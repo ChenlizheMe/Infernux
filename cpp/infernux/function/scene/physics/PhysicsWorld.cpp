@@ -935,9 +935,37 @@ PhysicsContactPublication::Policy PhysicsWorld::CaptureContactPolicy(const Physi
     PhysicsContactPublication::Policy policy{
         domain.contactEventStreamEnabled, domain.contactIncludeTriggers, domain.contactImpulseStreamEnabled, {}};
     const auto &store = PhysicsECSStore::Instance();
-    for (const auto id : domain.bodyIds)
-        if (const auto *entry = FindBodyRegistration(id))
-            policy.CaptureActor(domain.owner, store.GetActor(entry->actor));
+    std::vector<uint32_t> bodies;
+    const auto addActor = [&](PhysicsActorHandle handle) {
+        if (!store.IsValid(handle))
+            return;
+        const auto id = store.GetActor(handle).bodyId;
+        if (domain.bodyIds.find(id) != domain.bodyIds.end())
+            bodies.push_back(id);
+    };
+    const auto collect = [&](Scene &scene) {
+        for (const auto handle : scene.GetContactCallbackObjects()) {
+            const auto *object = scene.ResolveGameObject(handle);
+            if (!object || !object->IsActiveInHierarchy())
+                continue;
+            // An object receives contacts from its own actor and from any
+            // collider it contributes to a parent Rigidbody's compound.
+            addActor(store.FindActor(object));
+            for (const auto &component : object->GetAllComponents())
+                if (const auto *collider = dynamic_cast<const Collider *>(component.get()))
+                    addActor(store.GetCollider(collider->GetECSHandle()).actorHandle);
+        }
+    };
+    for (const auto &scene : domain.owner.scenes.loaded)
+        if (scene)
+            collect(*scene);
+    if (domain.owner.scenes.persistent)
+        collect(*domain.owner.scenes.persistent);
+
+    std::sort(bodies.begin(), bodies.end());
+    bodies.erase(std::unique(bodies.begin(), bodies.end()), bodies.end());
+    for (const auto id : bodies)
+        policy.CaptureActor(domain.owner, store.GetActor(FindBodyRegistration(id)->actor));
     return policy;
 }
 

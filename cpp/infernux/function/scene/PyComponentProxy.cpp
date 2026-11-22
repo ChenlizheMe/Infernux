@@ -360,6 +360,7 @@ void PyComponentProxy::InitializeRecoveredScript(bool enabled)
 void PyComponentProxy::RefreshPythonLifecycleDispatch()
 {
     py::gil_scoped_acquire acquire;
+    const bool hadContactCallback = WantsPhysicsCallbacks();
     if (!m_pyComponent.is_none()) {
         // A body reload retains this proxy and its component/script identity. Authored
         // declaration names must still follow the published Python class so
@@ -379,6 +380,8 @@ void PyComponentProxy::RefreshPythonLifecycleDispatch()
     }
     RefreshPythonLifecycleDispatchPlan();
     RefreshPythonLifecycleOverrideMask();
+    if (hadContactCallback != WantsPhysicsCallbacks() && m_gameObject && m_gameObject->GetScene())
+        m_gameObject->GetScene()->BumpStructureVersion();
 }
 
 void PyComponentProxy::RefreshPythonLifecycleOverrideMask()

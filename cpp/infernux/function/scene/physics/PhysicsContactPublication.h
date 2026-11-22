@@ -10,6 +10,7 @@
 
 namespace infernux
 {
+class Component;
 struct PhysicsActorData;
 class RuntimeWorld;
 /// Publishes events, impulses and callbacks from a completed Fixed step.
@@ -25,6 +26,7 @@ class PhysicsContactPublication final
         PhysicsTargetReference target;
         uint8_t mask = 0;
     };
+    [[nodiscard]] static uint8_t ReceiverMask(const Component &component);
     struct Policy
     {
         bool events = false, triggers = true, impulses = false;

@@ -321,6 +321,8 @@ class Scene : public NativeLifetimeOwner
         return m_structureVersion;
     }
 
+    [[nodiscard]] const std::vector<ObjectHandle> &GetContactCallbackObjects();
+
     /// @brief Bump structure version (public so that external mutators can signal changes)
     void BumpStructureVersion()
     {
@@ -546,6 +548,7 @@ class Scene : public NativeLifetimeOwner
     uint64_t m_lifecycleObjectCacheVersion = UINT64_MAX;
     std::vector<ObjectHandle> m_updateObjects;
     std::vector<ObjectHandle> m_fixedUpdateObjects;
+    std::vector<ObjectHandle> m_contactCallbackObjects;
     std::pair<uint64_t, uint64_t> m_fixedDispatchStep{};
     std::vector<ObjectHandle> m_fixedDispatchObjects;
     size_t m_fixedDispatchCursor = 0;

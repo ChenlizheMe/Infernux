@@ -16,22 +16,12 @@ using State = PhysicsContactPublication;
 constexpr uint8_t CollisionInterest = CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
 constexpr uint8_t TriggerInterest = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
 
-uint8_t Mask(const Component &c)
-{
-    return uint8_t((c.WantsCollisionEnterCallbacks() ? CollisionEnterInterest : 0) |
-                   (c.WantsCollisionStayCallbacks() ? CollisionStayInterest : 0) |
-                   (c.WantsCollisionExitCallbacks() ? CollisionExitInterest : 0) |
-                   (c.WantsTriggerEnterCallbacks() ? TriggerEnterInterest : 0) |
-                   (c.WantsTriggerStayCallbacks() ? TriggerStayInterest : 0) |
-                   (c.WantsTriggerExitCallbacks() ? TriggerExitInterest : 0));
-}
-
 void CaptureReceivers(const GameObject &object, std::vector<State::Receiver> &receivers)
 {
     for (const auto &component : object.GetAllComponents()) {
         if (!component || component->IsDestroyed() || component->IsBeingDestroyed())
             continue;
-        if (const auto mask = Mask(*component))
+        if (const auto mask = State::ReceiverMask(*component))
             receivers.push_back({PhysicsTargetReference(component.get()), mask});
     }
 }
@@ -76,6 +66,16 @@ ContactEventType Type(bool trigger, uint32_t phase)
     return static_cast<ContactEventType>((trigger ? 3 : 0) + phase);
 }
 } // namespace
+uint8_t State::ReceiverMask(const Component &c)
+{
+    return uint8_t((c.WantsCollisionEnterCallbacks() ? CollisionEnterInterest : 0) |
+                   (c.WantsCollisionStayCallbacks() ? CollisionStayInterest : 0) |
+                   (c.WantsCollisionExitCallbacks() ? CollisionExitInterest : 0) |
+                   (c.WantsTriggerEnterCallbacks() ? TriggerEnterInterest : 0) |
+                   (c.WantsTriggerStayCallbacks() ? TriggerStayInterest : 0) |
+                   (c.WantsTriggerExitCallbacks() ? TriggerExitInterest : 0));
+}
+
 void State::Policy::CaptureActor(const RuntimeWorld &world, const PhysicsActorData &actor)
 {
     if (actor.runtimeWorld != &world || !actor.owner || actor.sceneSuspended || !actor.owner->IsActiveInHierarchy())

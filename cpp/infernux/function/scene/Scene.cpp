@@ -536,6 +536,7 @@ void Scene::RetireRootObjects()
     m_lifecycleObjectCacheVersion = UINT64_MAX;
     m_updateObjects.clear();
     m_fixedUpdateObjects.clear();
+    m_contactCallbackObjects.clear();
     m_lateUpdateObjects.clear();
     m_updateDispatchObjects.clear();
     m_lateDispatchObjects.clear();
@@ -1233,6 +1234,11 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
         m_fixedUpdateObjects.push_back(obj->GetHandle());
     if (obj->m_hasLateUpdateReceivers)
         m_lateUpdateObjects.push_back(obj->GetHandle());
+    const auto &components = obj->GetAllComponents();
+    if (std::any_of(components.begin(), components.end(), [](const auto &component) {
+            return component && PhysicsContactPublication::ReceiverMask(*component);
+        }))
+        m_contactCallbackObjects.push_back(obj->GetHandle());
 
     const auto &children = obj->GetChildren();
     for (const auto &child : children)
@@ -1247,9 +1253,16 @@ void Scene::RebuildRuntimeLifecycleObjectCaches()
     m_updateObjects.clear();
     m_fixedUpdateObjects.clear();
     m_lateUpdateObjects.clear();
+    m_contactCallbackObjects.clear();
     for (const auto &root : m_rootObjects)
         CollectRuntimeLifecycleObjects(root.get());
     m_lifecycleObjectCacheVersion = m_structureVersion;
+}
+
+const std::vector<ObjectHandle> &Scene::GetContactCallbackObjects()
+{
+    RebuildRuntimeLifecycleObjectCaches();
+    return m_contactCallbackObjects;
 }
 
 void Scene::FixedUpdateObject(GameObject *obj, float fixedDeltaTime)
