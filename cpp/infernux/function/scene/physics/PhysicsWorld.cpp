@@ -1355,7 +1355,7 @@ GpuSceneRuntime::FixedOutput PrepareInxPhyGpuRender(const physics::inxphygpu::In
 struct FixedMotionRequest
 {
     uint64_t worldId;
-    std::map<uint32_t, PhysicsStateFields> bodies;
+    std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> selections;
 };
 
 void AppendInxPhyGpuMotion(GpuSceneRuntime::FixedOutput &output,
@@ -1367,11 +1367,21 @@ void AppendInxPhyGpuMotion(GpuSceneRuntime::FixedOutput &output,
     uint32_t mask = 0;
     for (const auto &request : requests) {
         const auto first = selected.size();
-        for (const auto &[id, fields] : request.bodies)
-            if (auto motion = poses.FindMotion(request.worldId, id)) {
-                selected.push_back(*motion);
-                mask |= static_cast<uint32_t>(fields);
-            }
+        for (const auto &selection : request.selections) {
+            const auto start = selected.size();
+            for (const auto id : selection->bodies)
+                if (auto motion = poses.FindMotion(request.worldId, id))
+                    selected.push_back(*motion);
+            if (selected.size() != start)
+                mask |= static_cast<uint32_t>(selection->fields);
+        }
+        if (request.selections.size() > 1) {
+            const auto head = selected.begin() + first;
+            std::sort(head, selected.end(), [](const auto &a, const auto &b) { return a.pose.id < b.pose.id; });
+            selected.erase(std::unique(head, selected.end(),
+                                       [](const auto &a, const auto &b) { return a.pose.id == b.pose.id; }),
+                           selected.end());
+        }
         if (selected.size() != first)
             groups.emplace_back(request.worldId, selected.size() - first);
     }
@@ -2975,11 +2985,15 @@ void PhysicsWorld::MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbody
     }
 }
 
-void PhysicsWorld::PrepareRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields)
+PhysicsRigidbodyStateSelection
+PhysicsWorld::SelectRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields) const
 {
     RequireOwnerThread();
-    std::vector<std::pair<PhysicsDomain *, uint32_t>> selected;
-    selected.reserve(bodies.size());
+    PhysicsRigidbodyStateSelection selection;
+    selection.fields = fields;
+    selection.order.reserve(bodies.size());
+    std::unordered_map<uint64_t, size_t> byWorld;
+    std::vector<std::vector<uint32_t>> byGroup;
     for (auto *body : bodies) {
         if (!body || !body->IsEnabled() || body->IsDestroyed() || !body->GetGameObject())
             throw std::invalid_argument("Physics batch requires live enabled Rigidbody components");
@@ -2987,17 +3001,97 @@ void PhysicsWorld::PrepareRigidbodyStates(const std::vector<Rigidbody *> &bodies
         const auto *registration = FindBodyRegistration(id);
         if (!registration || registration->backend == Backend::StaticBoundary)
             throw std::invalid_argument("Physics batch requires registered Rigidbody identities");
-        if (registration->backend == Backend::Gpu && HasPhysicsStateField(fields, PhysicsStateFields::All)) {
-            auto &domain = DomainForComponent(*body);
-            RequireHealthyStep(domain);
-            selected.emplace_back(&domain, id);
+        auto &domain = DomainForComponent(*body);
+        const auto [entry, inserted] = byWorld.try_emplace(domain.owner.id, selection.worlds.size());
+        if (inserted) {
+            selection.worlds.push_back({domain.owner.id, domain.owner.simulation.simulationEpoch,
+                                        domain.bodyIdentityRevision, registration->backend == Backend::Gpu, {}});
+            byGroup.emplace_back();
         }
+        byGroup[entry->second].push_back(id);
+        selection.order.emplace_back(entry->second, id);
     }
-    for (const auto &[domain, id] : selected) {
-        auto &requested = domain->nextFixedMotion[id];
-        requested = static_cast<PhysicsStateFields>(static_cast<uint32_t>(requested) |
-                                                     static_cast<uint32_t>(fields));
+    for (size_t group = 0; group < byGroup.size(); ++group) {
+        auto &ids = byGroup[group];
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        selection.worlds[group].rows = std::make_shared<PhysicsFixedMotionRows>(
+            PhysicsFixedMotionRows{std::move(ids), fields});
     }
+    return selection;
+}
+
+PhysicsDomain &PhysicsWorld::ResolveStateSelectionWorld(const PhysicsRigidbodyStateSelection::World &group) const
+{
+    auto *world = SceneManager::Instance().FindRuntimeWorld(group.id);
+    if (!world || !world->physics || world->physics->retiring ||
+        world->simulation.simulationEpoch != group.simulationEpoch)
+        throw std::invalid_argument("Rigidbody state selection belongs to a retired physics world");
+    auto &domain = *world->physics;
+    RequireHealthyStep(domain);
+    if (group.bodyIdentityRevision != domain.bodyIdentityRevision) {
+        for (const auto id : group.rows->bodies)
+            if (domain.bodyIds.find(id) == domain.bodyIds.end())
+                throw std::invalid_argument("Rigidbody state selection contains a retired body");
+        group.bodyIdentityRevision = domain.bodyIdentityRevision;
+    }
+    return domain;
+}
+
+void PhysicsWorld::PrepareRigidbodyStates(const PhysicsRigidbodyStateSelection &selection)
+{
+    RequireOwnerThread();
+    std::vector<PhysicsDomain *> domains;
+    domains.reserve(selection.worlds.size());
+    for (const auto &world : selection.worlds)
+        domains.push_back(&ResolveStateSelectionWorld(world));
+    if (!HasPhysicsStateField(selection.fields, PhysicsStateFields::All))
+        return;
+    for (size_t group = 0; group < domains.size(); ++group) {
+        const auto &world = selection.worlds[group];
+        auto &requests = domains[group]->nextFixedMotion;
+        if (world.gpu && (requests.empty() || requests.back() != world.rows))
+            requests.push_back(world.rows);
+    }
+}
+
+std::optional<std::vector<PhysicsBodyMotionState>>
+PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &selection) const
+{
+    RequireOwnerThread();
+    std::vector<PhysicsDomain *> domains;
+    domains.reserve(selection.worlds.size());
+    for (const auto &group : selection.worlds)
+        domains.push_back(&ResolveStateSelectionWorld(group));
+    if (std::any_of(selection.worlds.begin(), selection.worlds.end(), [](const auto &world) { return !world.gpu; }))
+        return std::nullopt;
+    const auto required = static_cast<uint32_t>(selection.fields) & static_cast<uint32_t>(PhysicsStateFields::All);
+    std::vector<const std::vector<PhysicsBodyMotionState> *> groups;
+    std::vector<std::shared_ptr<const GpuFixedPublication>> publications;
+    groups.reserve(selection.worlds.size());
+    publications.reserve(selection.worlds.size());
+    for (size_t index = 0; index < selection.worlds.size(); ++index) {
+        const auto &group = selection.worlds[index];
+        auto &domain = *domains[index];
+        const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        const auto observed = publication.observedMotion.find(group.id);
+        if (observed == publication.observedMotion.end() ||
+            (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
+            return std::nullopt;
+        publications.push_back(domain.nativeFixedPublication);
+        groups.push_back(&observed->second);
+    }
+    std::vector<PhysicsBodyMotionState> result;
+    result.reserve(selection.order.size());
+    for (const auto &[group, id] : selection.order) {
+        const auto &states = *groups[group];
+        const auto state = std::lower_bound(states.begin(), states.end(), id,
+                                            [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
+        if (state == states.end() || state->bodyId != id)
+            return std::nullopt;
+        result.push_back(*state);
+    }
+    return result;
 }
 
 PhysicsRigidbodyStateBatch
@@ -4653,11 +4747,13 @@ void PhysicsWorld::RegisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId, 
         throw;
     }
     domain.MarkInxPhyGpuTopology();
+    ++domain.bodyIdentityRevision;
 }
 void PhysicsWorld::UnregisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId) noexcept
 {
     m_bodyActors.erase(bodyId);
     domain.bodyIds.erase(bodyId);
+    ++domain.bodyIdentityRevision;
     domain.pendingStatic.erase(bodyId);
     domain.pendingStaticMoves.erase(bodyId);
     if (domain.UsesGpu()) {

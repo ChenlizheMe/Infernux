@@ -435,12 +435,24 @@ struct RigidbodyStateArrayWriter
 
     RigidbodyStateArrayWriter(py::ssize_t rowCount, py::object output, py::object fields) : count(rowCount)
     {
+        const auto selected = SelectRigidbodyStateFields(fields, mask);
+        Build(output, selected, !fields.is_none());
+    }
+
+    RigidbodyStateArrayWriter(py::ssize_t rowCount, py::object output,
+                              const std::vector<const RigidbodyStateField *> &selected, bool strict)
+        : count(rowCount)
+    {
+        Build(output, selected, strict);
+    }
+
+    void Build(const py::object &output, const std::vector<const RigidbodyStateField *> &selected, bool strict)
+    {
         const bool create = output.is_none();
         if (!create && !py::isinstance<py::dict>(output))
             throw py::type_error("Rigidbody state output must be a dictionary of writable arrays");
-        const auto selected = SelectRigidbodyStateFields(fields, mask);
         result = create ? py::dict() : py::reinterpret_borrow<py::dict>(output);
-        if (!create && !fields.is_none() && result.size() != selected.size())
+        if (!create && strict && result.size() != selected.size())
             throw py::value_error("Selected Rigidbody state output must contain exactly the requested fields");
         writers.reserve(selected.size());
         for (const auto *field : selected) {
@@ -533,12 +545,43 @@ py::dict GetRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py
     return writer.Write(batch.states);
 }
 
-void PrepareRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py::object fields)
+struct PreparedRigidbodyStateRead
 {
+    PhysicsRigidbodyStateSelection selection;
+    std::vector<RigidbodyStateSource> sources;
+    std::vector<const RigidbodyStateField *> fields;
+    bool explicitFields = false;
+
+    void Prepare() const
+    {
+        PhysicsWorld::Instance().PrepareRigidbodyStates(selection);
+    }
+
+    py::dict Read(py::object output) const
+    {
+        RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sources.size()), output, fields, explicitFields);
+        auto &physics = PhysicsWorld::Instance();
+        if (auto states = physics.ReadPreparedRigidbodyStates(selection))
+            return writer.Write(*states);
+        const auto batch = physics.GatherRigidbodyStates(
+            ResolveRigidbodyStateSources(sources), selection.fields, false, true);
+        return writer.Write(batch.states);
+    }
+};
+
+PreparedRigidbodyStateRead PrepareRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py::object fields)
+{
+    PreparedRigidbodyStateRead result;
     uint32_t mask = 0;
-    (void)SelectRigidbodyStateFields(fields, mask);
-    PhysicsWorld::Instance().PrepareRigidbodyStates(ResolveRigidbodyStateSources(sources),
-                                                   static_cast<PhysicsStateFields>(mask));
+    result.fields = SelectRigidbodyStateFields(fields, mask);
+    result.explicitFields = !fields.is_none();
+    const auto bodies = ResolveRigidbodyStateSources(sources);
+    result.selection = PhysicsWorld::Instance().SelectRigidbodyStates(bodies, static_cast<PhysicsStateFields>(mask));
+    result.sources.reserve(bodies.size());
+    for (const auto *body : bodies)
+        result.sources.emplace_back(body->GetHandle());
+    result.Prepare();
+    return result;
 }
 
 // The public Buffer supplies the allocation, byte offset and logical length of its view.
@@ -1831,6 +1874,10 @@ void RegisterPhysicsBindings(py::module_ &m)
             const std::string bytes = value;
             owner.SetControl(name, std::vector<uint8_t>(bytes.begin(), bytes.end()));
         });
+
+    py::class_<PreparedRigidbodyStateRead>(m, "_RigidbodyStateSelection")
+        .def("prepare", &PreparedRigidbodyStateRead::Prepare)
+        .def("read", &PreparedRigidbodyStateRead::Read, "output"_a = py::none());
 
     py::class_<PhysicsWorld, std::unique_ptr<PhysicsWorld, py::nodelete>>(m, "Physics")
         .def_static("_register_participant", [](const Component &component, PhysicsParticipant::Recipes recipes,

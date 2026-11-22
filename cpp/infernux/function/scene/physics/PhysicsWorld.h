@@ -160,6 +160,26 @@ struct PhysicsRigidbodyStateBatch
     std::vector<uint32_t> sourceForBody;
 };
 
+struct PhysicsFixedMotionRows
+{
+    std::vector<uint32_t> bodies;
+    PhysicsStateFields fields;
+};
+
+struct PhysicsRigidbodyStateSelection
+{
+    struct World
+    {
+        uint64_t id, simulationEpoch;
+        mutable uint64_t bodyIdentityRevision;
+        bool gpu;
+        std::shared_ptr<const PhysicsFixedMotionRows> rows;
+    };
+    PhysicsStateFields fields = PhysicsStateFields::None;
+    std::vector<World> worlds;
+    std::vector<std::pair<size_t, uint32_t>> order;
+};
+
 /// Fixed-step wall time. Jolt includes its collision/solver jobs and their wait.
 struct PhysicsStepProfile
 {
@@ -503,7 +523,11 @@ class PhysicsWorld
     [[nodiscard]] glm::vec3 GetBodyCenterOfMassPosition(uint32_t bodyId) const;
     [[nodiscard]] PhysicsBodyMotionState GetBodyMotionState(uint32_t bodyId,
                                                             PhysicsStateFields fields = PhysicsStateFields::All) const;
-    void PrepareRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields);
+    [[nodiscard]] PhysicsRigidbodyStateSelection
+    SelectRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields) const;
+    void PrepareRigidbodyStates(const PhysicsRigidbodyStateSelection &selection);
+    [[nodiscard]] std::optional<std::vector<PhysicsBodyMotionState>>
+    ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &selection) const;
     [[nodiscard]] PhysicsRigidbodyStateBatch
     GatherRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields, bool includeBoxes,
                           bool queryTriggers, const std::vector<PhysicsDeviceQueryOutput> &exports = {}) const;
@@ -893,6 +917,7 @@ class PhysicsWorld
                                                          PhysicsStateFields fields, bool *sleeping = nullptr) const;
     void MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbodyStateBatch &batch,
                                const PhysicsGpuBoxExport &boxes, PhysicsStateFields fields, bool storeCache = true) const;
+    [[nodiscard]] PhysicsDomain &ResolveStateSelectionWorld(const PhysicsRigidbodyStateSelection::World &world) const;
 
     bool m_initialized = false;
     std::thread::id m_ownerThreadId{};

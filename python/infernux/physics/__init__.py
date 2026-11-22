@@ -40,6 +40,15 @@ def _rigidbody_state_sources(rigidbodies):
     return sources
 
 
+class RigidbodyStateSelection:
+    """An ordered body and field selection returned by Physics.prepare_rigidbody_states."""
+
+    __slots__ = ("_native",)
+
+    def __init__(self, native):
+        self._native = native
+
+
 def _gpu_state_output(out, names, *, flush: bool = True):
     from infernux.compute import Buffer, _flush_commands
 
@@ -120,8 +129,20 @@ class Physics(metaclass=_PhysicsMeta):
         same step are combined, including across worlds sharing a GPU batch.
         Fields follow the synchronous getter. CPU physics has its state ready
         at the fixed boundary and needs no extra transfer.
+
+        Keep the returned selection for repeated steps. Pass it back here to
+        request the same bodies and fields, and to get_rigidbody_states to
+        read them in their original order. A selection is bound to the
+        registered bodies of the current physics session.
         """
-        _CppPhysics.prepare_rigidbody_states(_rigidbody_state_sources(rigidbodies), fields)
+        if isinstance(rigidbodies, RigidbodyStateSelection):
+            if fields is not None:
+                raise TypeError("Rigidbody state selection already defines its fields")
+            rigidbodies._native.prepare()
+            return rigidbodies
+        return RigidbodyStateSelection(
+            _CppPhysics.prepare_rigidbody_states(_rigidbody_state_sources(rigidbodies), fields)
+        )
 
     @staticmethod
     def get_rigidbody_states(rigidbodies, out=None, *, fields=None):
@@ -144,6 +165,7 @@ class Physics(metaclass=_PhysicsMeta):
         sequence, and ``shape_revision`` adds uint64 (N,) shared actor shape
         identity. Selected CPU outputs contain exactly those keys. Selection
         skips unrequested solver values, including inertia calculations.
+        A prepared selection supplies its own fields and accepts CPU outputs.
 
         inverse_mass contains the three diagonal entries after translation
         locks. Kinematic/static bodies have zero inverse mass and inertia.
@@ -154,6 +176,22 @@ class Physics(metaclass=_PhysicsMeta):
         its physics world; Collider components are optional. Arrays are snapshots;
         modifying them does not modify the physics world.
         """
+        if isinstance(rigidbodies, RigidbodyStateSelection):
+            if fields is not None:
+                raise TypeError("Rigidbody state selection already defines its fields")
+            if out is None:
+                return rigidbodies._native.read()
+            if not isinstance(out, dict):
+                raise TypeError("Rigidbody state output must be a dictionary")
+            from infernux.compute import Buffer
+            if any(isinstance(value, Buffer) and value.device != "cpu" for value in out.values()):
+                raise TypeError("Prepared Rigidbody state selections require CPU outputs")
+            native_output = {
+                name: value.numpy(copy=False) if isinstance(value, Buffer) else value
+                for name, value in out.items()
+            }
+            rigidbodies._native.read(native_output)
+            return out
         sources = _rigidbody_state_sources(rigidbodies)
         if out is None:
             return _CppPhysics.get_rigidbody_states(sources, fields=fields)

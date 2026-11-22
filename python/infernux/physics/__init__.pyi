@@ -53,6 +53,9 @@ class RaycastDeviceOutput(TypedDict):
     query_generation: NotRequired[int]
 
 
+class RigidbodyStateSelection: ...
+
+
 class Physics:
     """Global physics system for raycasting and spatial queries."""
 
@@ -67,9 +70,10 @@ class Physics:
                             collider_b: Any, position_b: Any, rotation_b: Any) -> Optional[PenetrationResult]: ...
 
     @staticmethod
-    def prepare_rigidbody_states(rigidbodies: Sequence[Any], *, fields: Optional[Sequence[str]] = ...) -> None: ...
+    def prepare_rigidbody_states(rigidbodies: Sequence[Any] | RigidbodyStateSelection,
+                                  *, fields: Optional[Sequence[str]] = ...) -> RigidbodyStateSelection: ...
     @staticmethod
-    def get_rigidbody_states(rigidbodies: List[Any], out: Optional[dict[str, Any]] = ...,
+    def get_rigidbody_states(rigidbodies: Sequence[Any] | RigidbodyStateSelection, out: Optional[dict[str, Any]] = ...,
                              *, fields: Optional[Sequence[str]] = ...) -> dict[str, Any]: ...
     @staticmethod
     def reset_rigidbodies(rigidbodies: Sequence[Any], state: dict[str, Any]) -> None: ...
