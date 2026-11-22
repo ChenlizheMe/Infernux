@@ -111,7 +111,7 @@ class PlayerRuntimeSession(WorkRuntime):
         # active.  Only mark the registry scan here; the scheduler consumes it
         # at its next owner safe point and publishes the immutable phase plan.
         scheduler = self.execution_scheduler
-        scheduler._registry_scan_pending = True
+        scheduler._mark_scene_membership_dirty()
         # Advertise that Python work exists immediately.  This only changes
         # the cheap native gate; the phase counts are published by
         # ``prepare_frame`` at the next owner safe point.
@@ -479,7 +479,7 @@ class PlayerRuntimeSession(WorkRuntime):
             with _Infernux._RuntimeWorldScope(identity):
                 domain = engine._world_runtimes[int(identity)]
                 if self._membership_warmup_frames > 0:
-                    domain.scheduler._registry_scan_pending = True
+                    domain.scheduler._mark_scene_membership_dirty()
                     domain.scheduler._sync_native_work_availability()
                 domain.scene_loads._runtime_scene_service.process_pending_load()
         if self._membership_warmup_frames > 0:

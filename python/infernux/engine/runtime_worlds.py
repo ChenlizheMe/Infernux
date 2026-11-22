@@ -333,6 +333,7 @@ class WorldRuntime:
 
     def begin_retirement(self):
         from infernux.physics.participant import _retire_component_physics
+        self.scheduler._set_world_preparation_listener(None)
         for plan in tuple(self.physics_plans.values()):
             if plan._component is not None:
                 _retire_component_physics(plan._component)
@@ -579,6 +580,7 @@ class RuntimeWorldSession:
                 if not self.initialization_current(handle):
                     self.cancel_initialization(handle)
                     return
+                self.engine._track_runtime_world_scheduler(domain.scheduler)
                 if start_play:
                     manager.play()
                     if not self.initialization_current(handle, started=True):

@@ -21,7 +21,6 @@ from infernux.engine.runtime_dispatch import (
     RUNTIME_PHASE_NAMES as _RUNTIME_PHASE_NAMES,
     RUNTIME_SCHEDULER_PHASES as _RUNTIME_SCHEDULER_PHASES,
 )
-from infernux.engine.runtime_change_journal import RuntimeFrameBarrier as _RuntimeFrameBarrier
 _MISSING = object()
 _runtime_phase_presence_fn = None
 _structure_change_domains = None
@@ -105,6 +104,7 @@ class RuntimeExecutionScheduler:
         self._native_bridge = bool(native_bridge)
         self._native_scene_manager = None
         self._change_journal = change_journal
+        self._request_world_preparation = None
         self._change_cursor = change_journal.create_cursor(
             f"runtime-execution:{self.name}:{id(self):x}",
             domains=_SCHEDULER_CHANGE_DOMAINS,
@@ -264,6 +264,17 @@ class RuntimeExecutionScheduler:
         self.prepare_frame()
         self._sync_native_work_availability(force=True)
 
+    def _set_world_preparation_listener(self, request) -> None:
+        self._request_world_preparation = request
+        self._change_journal._set_pending_listener(request)
+        if request is not None:
+            request()
+
+    def _mark_scene_membership_dirty(self) -> None:
+        self._registry_scan_pending = True
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
+
     @classmethod
     def _update_component_owner(cls, component: Any) -> int:
         from infernux.engine.runtime_worlds import component_world_id
@@ -327,6 +338,8 @@ class RuntimeExecutionScheduler:
         self._execution_snapshot = None
         self._counters["coroutine_plan_invalidations"] += 1
         self._note_component_work(component, present=True)
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
 
     @classmethod
     def _component_schedulers(cls, component: Any) -> tuple[Any, ...]:
@@ -438,6 +451,8 @@ class RuntimeExecutionScheduler:
             next_revision = max(next_revision, int(revision))
         self._structure_revision = next_revision
         self._counters["plan_invalidations"] += 1
+        if self._request_world_preparation is not None:
+            self._request_world_preparation()
 
     def _on_component_structure(self, component: Any, *, present: bool) -> None:
         if present and component._runtime_scheduler_world_id != self.world_id:
@@ -530,6 +545,8 @@ class RuntimeExecutionScheduler:
         if revision > self._structure_revision:
             self._structure_revision = revision
             self._counters["plan_invalidations"] += 1
+            if self._request_world_preparation is not None:
+                self._request_world_preparation()
 
     def _sync_active_registry_once(self) -> None:
         if not self._registry_scan_pending:
@@ -907,15 +924,10 @@ class RuntimeExecutionScheduler:
             frame.close()
 
     def _prepare_world_frame(self, world_scope) -> None:
-        """An unchanged plan can record its safe point without entering native World scope."""
+        """Consume a queued preparation if a phase has not consumed it already."""
         if (not self._registry_scan_pending and not self._dispatch_types_dirty and not self._native_work_dirty
                 and self._plan_revision == self._structure_revision):
-            unchanged = self._change_journal._unchanged_at_barrier(self._change_cursor)
-            if unchanged is not None:
-                self._last_barrier_changes[_RuntimeFrameBarrier.SAFE_POINT] = unchanged
-                self._counters["change_barriers"] += 1
-                self._counters["plan_hits"] += 1
-                self._counters["plan_prepare_calls"] += 1
+            if self._change_journal._unchanged_at_barrier(self._change_cursor) is not None:
                 return
         with world_scope(self.world_id):
             self.prepare_frame()

@@ -4,6 +4,7 @@ Native SceneManager owns worlds and clocks. This companion binds Python
 realms, phase plans and result consumers to those same native identities.
 """
 import weakref
+from threading import Lock
 
 from .work_runtime import WorkRuntime
 from .runtime_change_journal import RuntimeChangeDomain, RuntimeFrameBarrier
@@ -39,6 +40,8 @@ class RuntimeWorldHost(WorkRuntime):
 
         scene_manager = SceneManager.instance()
         self._runtime_scene_manager = scene_manager
+        self._pending_world_preparations = set()
+        self._world_preparation_lock = Lock()
         def _begin_retire_world(identity):
             engine = engine_ref()
             if engine is None:
@@ -46,6 +49,8 @@ class RuntimeWorldHost(WorkRuntime):
             domain = engine._world_runtimes.get(int(identity))
             if domain is not None:
                 domain.begin_retirement()
+                with engine._world_preparation_lock:
+                    engine._pending_world_preparations.discard(int(identity))
             for consumer in tuple(engine._result_consumers):
                 if consumer._world_id == int(identity):
                     consumer.cancel()
@@ -196,17 +201,37 @@ class RuntimeWorldHost(WorkRuntime):
         scene_manager._set_result_consumers_present(bool(self._result_consumers))
         self._authoring_scheduler.bind_native_bridge(scene_manager)
 
+    def _track_runtime_world_scheduler(self, scheduler):
+        identity = scheduler.world_id
+        pending = self._pending_world_preparations
+        lock = self._world_preparation_lock
+
+        def request():
+            with lock:
+                pending.add(identity)
+
+        scheduler._set_world_preparation_listener(request)
+
     def _prepare_runtime_world_schedulers(self):
-        from infernux.lib import SceneManager, _Infernux
-        manager = SceneManager.instance()
-        identities = manager._runtime_world_ids
-        author_only = not identities and self._runtime_world_session is None
-        if author_only:
+        from infernux.lib import _Infernux
+        manager = self._runtime_scene_manager
+        if manager._primary_runtime_world_handle is None:
+            if self._runtime_world_session is not None:
+                return False
             with _Infernux._RuntimeWorldScope(manager._authoring_runtime_world_id):
                 self._authoring_scheduler.prepare_frame()
-        for identity in identities:
-            self._world_runtimes[identity].scheduler._prepare_world_frame(_Infernux._RuntimeWorldScope)
-        return bool(identities) or author_only
+            return True
+
+        pending = self._pending_world_preparations
+        if pending:
+            # Order comes from native publication, including primary-world
+            # changes. Leave a notification sent after this world's turn queued.
+            for identity in manager._runtime_world_ids:
+                if identity in pending:
+                    with self._world_preparation_lock:
+                        pending.discard(identity)
+                    self._world_runtimes[identity].scheduler._prepare_world_frame(_Infernux._RuntimeWorldScope)
+        return True
 
     def _retire_world_presentation(self, identity):
         """Platform presentation resources may outlive the retired scene graph."""
