@@ -688,7 +688,7 @@ void PhysicsWorld::ReadJointMotion(PhysicsDomain &domain, const std::vector<uint
     if (ids.empty())
         return;
     const auto &publication = ReadInxPhyGpuQueryPublication(domain);
-    const auto prepared = domain.nativeRuntime->PrepareJointMotion(publication, 0, ids, true, kind);
+    const auto prepared = domain.nativeRuntime->PrepareJointMotion(publication, publication.WorldRow(domain.owner.id), ids, true, kind);
     RunPreparedWork(domain, prepared.packet);
     if (!prepared.packet)
         throw std::runtime_error("GPU joint motion did not produce a result");

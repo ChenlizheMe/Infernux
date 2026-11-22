@@ -101,6 +101,11 @@ struct InxPhyGpuFixedPublication
         return m_integrated;
     }
     [[nodiscard]] std::optional<uint32_t> FindAcceptedWorld(ContactStreamIdentity identity) const;
+    [[nodiscard]] uint32_t WorldRow(uint64_t worldId) const;
+    [[nodiscard]] const InxPhyGpuFixedWorld &WorldState(uint64_t worldId) const
+    {
+        return worlds[WorldRow(worldId)];
+    }
     [[nodiscard]] std::optional<InxPhyGpuSceneJointReference> FindJointReference(uint32_t world,
                                                                                  uint64_t jointId) const;
     [[nodiscard]] PhysicsGpuPoseSource PoseSource(uint32_t world) const;
@@ -222,7 +227,7 @@ class InxPhyGpuSceneRuntime final
                           float timestep, const ModelVector &gravity, InxPhyGpuCollisionCapacity collisionCapacity,
                           const InxPhyGpuContactSolver &solver, uint32_t commandCapacity, bool contactReports = false,
                           uint32_t substeps = 1, InxPhyGpuRayBatchLayout rayLayout = {},
-                          const InxPhyGpuFixedPublication *previous = nullptr);
+                          const std::vector<const InxPhyGpuFixedPublication *> &predecessors = {});
     ~InxPhyGpuSceneRuntime();
     InxPhyGpuSceneRuntime(const InxPhyGpuSceneRuntime &) = delete;
     InxPhyGpuSceneRuntime &operator=(const InxPhyGpuSceneRuntime &) = delete;

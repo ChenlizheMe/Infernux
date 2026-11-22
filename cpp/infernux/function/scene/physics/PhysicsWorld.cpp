@@ -1511,7 +1511,7 @@ bool PhysicsWorld::ServiceParticipantOutputs()
     auto epoch = clock.simulationEpoch, step = clock.publishedFixedStepIndex;
     bool fixed = false;
     if (domain.nativeFixedPublication) {
-        const auto &publication = domain.nativeFixedPublication->worlds.front();
+        const auto &publication = domain.nativeFixedPublication->WorldState(domain.owner.id);
         step = publication.identity.fixedStepIndex;
         fixed = domain.nativeFixedPublication->IsFixed();
     }
@@ -1694,7 +1694,7 @@ bool PhysicsWorld::ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous
     InxPhyGpuSceneRuntime::PublicationConsumer render;
     if (job)
         render = PrepareInxPhyGpuRender(domain, EnsureGpuRenderPoses(), job,
-                                        domain.nativeFixedPublication->worlds.front().identity);
+                                        domain.nativeFixedPublication->WorldState(domain.owner.id).identity);
     domain.nativeRuntime->BeginEdits(domain.gpuBodyCommands, edits, std::move(render));
     domain.nativeEdit.emplace(PhysicsDomain::InxPhyGpuEdit{std::move(job), numericalChange});
     domain.gpuBodyCommands.clear();
@@ -1915,8 +1915,8 @@ PhysicsWorld::ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const
         }
     }
     const auto &publication = *domain.nativeFixedPublication;
-    const auto &identity = publication.worlds.front().identity;
-    if (identity.worldId != domain.owner.id || identity.simulationEpoch != domain.owner.simulation.simulationEpoch ||
+    const auto &identity = publication.WorldState(domain.owner.id).identity;
+    if (identity.simulationEpoch != domain.owner.simulation.simulationEpoch ||
         (IsFixedPublicationHeld(domain) && identity.fixedStepIndex != domain.stepIndex))
         throw std::logic_error("inxphygpu query has no matching scene publication");
     return publication;
@@ -1929,7 +1929,7 @@ std::vector<Collider *> PhysicsWorld::QueryColliders(PhysicsDomain &domain, cons
     std::vector<Collider *> colliders;
     if (domain.UsesGpu()) {
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
-        const auto query = domain.nativeRuntime->PrepareOverlap(publication, 0, request);
+        const auto query = domain.nativeRuntime->PrepareOverlap(publication, publication.WorldRow(domain.owner.id), request);
         if (!query.packet)
             return {};
         RunPreparedWork(domain, query.packet);
@@ -1977,10 +1977,10 @@ bool PhysicsWorld::RunGpuShapeCast(PhysicsDomain &domain, const physics::inxphyg
     if (swept) {
         const InxPhyGpuSceneSweepSource source{ColliderBodyIdentity(*swept), swept->GetComponentID(),
                                                swept->GetLifetimeGeneration(), swept->GetGameObject()->GetID()};
-        query = domain.nativeRuntime->PrepareShapeCast(publication, 0, volume, motion, maximum, &source,
+        query = domain.nativeRuntime->PrepareShapeCast(publication, publication.WorldRow(domain.owner.id), volume, motion, maximum, &source,
                                                        *CaptureColliderPairs(domain));
     } else {
-        query = domain.nativeRuntime->PrepareShapeCast(publication, 0, volume, motion, maximum, nullptr, {});
+        query = domain.nativeRuntime->PrepareShapeCast(publication, publication.WorldRow(domain.owner.id), volume, motion, maximum, nullptr, {});
     }
     if (!query.packet)
         return false;
@@ -2360,8 +2360,8 @@ bool PhysicsWorld::IsBodyInBroadphase(uint32_t id) const
     auto &domain = DomainForBody(id);
     const auto &entry = m_bodyActors.at(id);
     if (domain.UsesGpu()) {
-        (void)ReadInxPhyGpuQueryPublication(domain);
-        return domain.nativeRuntime->BodyRow(0, id).has_value();
+        const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        return publication.FindPoseBody(publication.WorldRow(domain.owner.id), entry.actor, id).has_value();
     }
     if (entry.HasCpuBody()) {
         RunCpuControl(domain);
@@ -2734,7 +2734,8 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
             }
         } else {
             const auto &publication = sealed ? *domain.nativeFixedPublication : ReadInxPhyGpuQueryPublication(domain);
-            const auto &identity = publication.worlds.front().identity;
+            const auto row = publication.WorldRow(domain.owner.id);
+            const auto &identity = publication.worlds[row].identity;
             const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
             auto &rows = group.batch;
             rows.bodies = group.bodies;
@@ -2744,9 +2745,9 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
             ids.reserve(group.bodies.size());
             for (const auto *body : group.bodies)
                 ids.push_back(body->GetBodyId());
-            group.motion = publication.GatherMotion(0, ids);
+            group.motion = publication.GatherMotion(row, ids);
             group.gpuBoxes =
-                includeBoxes ? publication.GatherBoxes(0, ids, triggers) : PhysicsGpuBoxExport{group.motion.poses, {}};
+                includeBoxes ? publication.GatherBoxes(row, ids, triggers) : PhysicsGpuBoxExport{group.motion.poses, {}};
             rows.states.reserve(group.motion.bodies.size());
             for (const auto &body : group.motion.bodies)
                 rows.states.push_back({body.pose.id, body.shapeRevision});
@@ -2996,7 +2997,7 @@ bool PhysicsWorld::ServicePresentationPoseReads(PhysicsDomain &domain, const std
     ids.reserve(missing.size());
     for (const auto *body : missing)
         ids.push_back(body->GetBodyId());
-    auto motion = job->nativePublication->GatherMotion(0, ids);
+    auto motion = job->nativePublication->GatherMotion(job->nativePublication->WorldRow(domain.owner.id), ids);
     job->read = PhysicsGpuMotionRead::Prepare(*m_gpuHost, motion.poses, std::move(motion.bodies), fields);
     job->request = EnsureGpuPublicationReader().Enqueue(job->read.packet);
     domain.presentationPoseReads = std::move(job);
@@ -3058,7 +3059,7 @@ PhysicsBodyMotionState PhysicsWorld::ReadMotionState(PhysicsDomain &domain, uint
         readFields |= static_cast<uint32_t>(PresentationPoseFields);
     const auto requested = static_cast<PhysicsStateFields>(readFields);
     const auto &publication = ReadInxPhyGpuQueryPublication(domain);
-    auto motion = publication.GatherMotion(0, {id});
+    auto motion = publication.GatherMotion(publication.WorldRow(domain.owner.id), {id});
     const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
     const auto read = PhysicsGpuMotionRead::Prepare(*m_gpuHost, motion.poses, std::move(motion.bodies), requested,
                                                     sleeping != nullptr);
@@ -3109,7 +3110,7 @@ glm::vec3 PhysicsWorld::GetBodyPrincipalInertia(uint32_t id) const
     auto &domain = DomainForBody(id);
     if (domain.UsesGpu()) {
         const auto &state = ReadInxPhyGpuQueryPublication(domain);
-        const auto d = state.GatherMotion(0, {id}).bodies.front().inverseInertia;
+        const auto d = state.GatherMotion(state.WorldRow(domain.owner.id), {id}).bodies.front().inverseInertia;
         if (glm::any(glm::lessThanEqual(d, glm::vec3(0))))
             throw std::logic_error("Rigidbody has no accepted positive principal inertia");
         return glm::vec3(1.0f) / d;
@@ -3124,8 +3125,10 @@ glm::quat PhysicsWorld::GetBodyPrincipalInertiaRotation(uint32_t id) const
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    if (domain.UsesGpu())
-        return ReadInxPhyGpuQueryPublication(domain).GatherMotion(0, {id}).bodies.front().inertiaFrame;
+    if (domain.UsesGpu()) {
+        const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        return publication.GatherMotion(publication.WorldRow(domain.owner.id), {id}).bodies.front().inertiaFrame;
+    }
     (void)ReadBodyBackend(domain, id);
     RunCpuControl(domain);
     const auto q = domain.cpuScene->GetAcceptedMass(id).axes;
@@ -3211,7 +3214,7 @@ void PhysicsWorld::RaycastBatchPublished(const float *origins, const float *dire
     if (domain.UsesGpu()) {
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
         const auto rays = PackSceneRays(origins, directions, count, maximum, layers, triggers);
-        const auto batch = domain.nativeRuntime->PrepareRaycast(publication, 0, rays, true);
+        const auto batch = domain.nativeRuntime->PrepareRaycast(publication, publication.WorldRow(domain.owner.id), rays, true);
         RunPreparedWork(domain, batch.query.packet);
         FrameWorkOwner::Scope materialize(*m_gpuWork);
         auto nativeHits = batch.ReadHostHits();
@@ -3270,11 +3273,12 @@ PhysicsRigidbodyBatchSource PhysicsWorld::ExportRaycastBatch(const std::vector<p
         throw std::invalid_argument("Device raycast output requires a GPU physics scene");
     const auto &publication = ReadInxPhyGpuQueryPublication(domain);
     if (device ? device->count != 0 : !host.empty()) {
-        const auto batch = device ? domain.nativeRuntime->PrepareDeviceRaycast(publication, 0, *device, &outputs)
-                                  : domain.nativeRuntime->PrepareRaycast(publication, 0, host, false, &outputs);
+        const auto row = publication.WorldRow(domain.owner.id);
+        const auto batch = device ? domain.nativeRuntime->PrepareDeviceRaycast(publication, row, *device, &outputs)
+                                  : domain.nativeRuntime->PrepareRaycast(publication, row, host, false, &outputs);
         RunPreparedWork(domain, batch.query.packet);
     }
-    const auto &identity = publication.worlds.front().identity;
+    const auto &identity = publication.WorldState(domain.owner.id).identity;
     return {identity.worldId, identity.simulationEpoch, identity.fixedStepIndex,
             domain.queryGeneration.load(std::memory_order_acquire)};
 }
@@ -3318,7 +3322,7 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
     const auto &clock = world.simulation;
     const auto *previous = domain.nativeFixedPublication.get();
     const auto lastPhysicalStep =
-        previous ? previous->worlds.front().identity.fixedStepIndex : clock.publishedFixedStepIndex;
+        previous ? previous->WorldState(world.id).identity.fixedStepIndex : clock.publishedFixedStepIndex;
     const ContactStreamIdentity identity{world.id, clock.simulationEpoch, lastPhysicalStep};
     const auto accepted = previous ? previous->FindAcceptedWorld(identity) : std::nullopt;
     if ((domain.stepPending &&
@@ -3881,7 +3885,7 @@ bool PhysicsWorld::RaycastCollider(const Collider &collider, const glm::vec3 &or
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
         const float coordinates[]{origin.x, origin.y, origin.z}, axes[]{direction.x, direction.y, direction.z};
         const auto rays = PackSceneRays(coordinates, axes, 1, maximum, UINT32_MAX, true);
-        const auto batch = domain.nativeRuntime->PrepareColliderRaycast(publication, 0, ColliderBodyIdentity(collider),
+        const auto batch = domain.nativeRuntime->PrepareColliderRaycast(publication, publication.WorldRow(domain.owner.id), ColliderBodyIdentity(collider),
                                                                         collider.GetComponentID(),
                                                                         collider.GetLifetimeGeneration(), rays.front());
         if (!batch.query.packet)
@@ -3922,8 +3926,9 @@ glm::vec3 PhysicsWorld::ClosestPointOnCollider(const Collider &collider, const g
     const auto *mesh = dynamic_cast<const MeshCollider *>(&collider);
     if (domain.UsesGpu()) {
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        const auto row = publication.WorldRow(domain.owner.id);
         const auto result = domain.nativeRuntime->PrepareClosestPoint(
-            publication, 0, ColliderBodyIdentity(collider), collider.GetComponentID(), collider.GetLifetimeGeneration(),
+            publication, row, ColliderBodyIdentity(collider), collider.GetComponentID(), collider.GetLifetimeGeneration(),
             {point.x, point.y, point.z, 0.0f}, mesh && mesh->IsPublishedMeshClosed());
         if (result)
             RunPreparedWork(domain, result);
@@ -3959,7 +3964,7 @@ std::vector<RaycastHit> PhysicsWorld::RaycastAll(const glm::vec3 &origin, const 
         const auto rays = PackSceneRays(coordinates, axes, 1, maximum, layers, triggers);
         uint32_t count = 0;
         const auto read = [&](uint32_t limit) {
-            const auto batch = domain.nativeRuntime->PrepareRaycast(publication, 0, rays, true, nullptr, limit);
+            const auto batch = domain.nativeRuntime->PrepareRaycast(publication, publication.WorldRow(domain.owner.id), rays, true, nullptr, limit);
             RunPreparedWork(domain, batch.query.packet);
             FrameWorkOwner::Scope materialize(*m_gpuWork);
             return batch.ReadHostHits(&count);
@@ -4005,8 +4010,9 @@ std::vector<Rigidbody *> PhysicsWorld::QueryRigidbodiesInBounds(const glm::vec3 
         throw std::invalid_argument("Physics query bounds require minimum <= maximum");
     if (domain.UsesGpu()) {
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        const auto row = publication.WorldRow(domain.owner.id);
         const auto query =
-            domain.nativeRuntime->PrepareBodyBounds(publication, 0, {minimum.x, minimum.y, minimum.z, 0},
+            domain.nativeRuntime->PrepareBodyBounds(publication, row, {minimum.x, minimum.y, minimum.z, 0},
                                                     {maximum.x, maximum.y, maximum.z, 0}, layers, triggers);
         if (!query.query.packet)
             return {};
@@ -4082,7 +4088,7 @@ std::vector<PhysicsShapeState> PhysicsWorld::GetBodyShapeStates(uint32_t id, boo
     }
 
     const auto &publication = ReadInxPhyGpuQueryPublication(domain);
-    const auto work = domain.nativeRuntime->PrepareBodyShapes(publication, 0, id, triggers);
+    const auto work = domain.nativeRuntime->PrepareBodyShapes(publication, publication.WorldRow(domain.owner.id), id, triggers);
     if (work.packet)
         RunPreparedWork(domain, work.packet);
     FrameWorkOwner::Scope materialize(*m_gpuWork);
@@ -4122,7 +4128,7 @@ std::shared_ptr<particle::GpuParticleCollisionDevicePayload> PhysicsWorld::Prepa
     InxPhyGpuSceneRuntime::PublicationWork work;
     {
         FrameWorkOwner::Scope preparation(*m_gpuWork);
-        work = domain.nativeRuntime->PrepareParticleCollision(*publication, 0, &scene, previous, revision,
+        work = domain.nativeRuntime->PrepareParticleCollision(*publication, publication->WorldRow(domain.owner.id), &scene, previous, revision,
                                                               [&](auto payload) { result = std::move(payload); });
     }
     for (;;) {

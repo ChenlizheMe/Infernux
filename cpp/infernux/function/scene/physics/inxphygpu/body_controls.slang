@@ -121,15 +121,16 @@ void import_body_states(uint3 id : SV_DispatchThreadID)
     const ModelDimensions size = model;
     if (id.x >= size.state.z)
         return;
-    const uint first = id.y * size.state.z;
-    const uint address = previousAddresses[first + id.x];
+    const uint route = id.y * (size.state.z + 1u);
+    const uint world = previousAddresses[route];
+    const uint address = previousAddresses[route + 1u + id.x];
     if (address == NoIndex)
         return;
     if (id.x == 0)
     {
         const uint4 header = previousStates[address];
-        importedClocks[id.y] = asfloat(header.x);
-        importedSteps[id.y] = header.z;
+        importedClocks[world] = asfloat(header.x);
+        importedSteps[world] = header.z;
         return;
     }
     const BodyModel body = bodies[id.x];
@@ -139,26 +140,26 @@ void import_body_states(uint3 id : SV_DispatchThreadID)
     const float3 shift = centerOffset(body, pose);
     if (body.dofs.y != 0)
     {
-        const uint2 offset = freeAddresses(size, body, id.y);
+        const uint2 offset = freeAddresses(size, body, world);
         storeOrigin(offset.x, pose);
         store3(qvel, offset.y, linear - cross(spin, shift));
         store3(qvel, offset.y + 3, rotateVector(spin, conjugate(pose.rotation)));
-        bodyActivity[first + id.x] = {previousStates[address + 3].w,
+        bodyActivity[world * size.state.z + id.x] = {previousStates[address + 3].w,
             asfloat(previousStates[address + 2].w) != 0.0 ? id.x : NoIndex, previousStates[address + 4].w, 0u};
     }
     else if (body.hierarchy.w != NoIndex)
     {
-        const uint row = id.y * size.layout.y + body.hierarchy.w;
+        const uint row = world * size.layout.y + body.hierarchy.w;
         mocap[row] = pose;
-        const uint accepted = previousStates[previousAddresses[first]].z;
-        const uint motionRow = id.y * prescribedStride(size, bodies[0]) + body.hierarchy.w;
+        const uint accepted = previousStates[previousAddresses[route + 1u]].z;
+        const uint motionRow = world * prescribedStride(size, bodies[0]) + body.hierarchy.w;
         const float mode = float(previousStates[address + 3].w == PersistentKinematicVelocity);
         prescribed[motionRow] = {float4(linear, mode), float4(spin, 0.0),
                                  pose.position.xyz + shift, accepted};
     }
     else if (body.dofs.z != 0)
     {
-        staticPoses[id.y * bodies[0].dofs.w + body.dofs.z - 1] = pose;
+        staticPoses[world * bodies[0].dofs.w + body.dofs.z - 1] = pose;
     }
 }
 
@@ -169,8 +170,9 @@ void import_pending_wrenches(uint3 id : SV_DispatchThreadID)
     const uint width = model.state.z;
     if (id.x == 0 || id.x >= width || bodies[id.x].dofs.y == 0)
         return;
-    const uint row = id.y * width + id.x;
-    const uint address = previousAddresses[row];
+    const uint route = id.y * (width + 1u);
+    const uint row = previousAddresses[route] * width + id.x;
+    const uint address = previousAddresses[route + 1u + id.x];
     if (address == NoIndex)
         return;
     const uint source = (address / 5) * 6;

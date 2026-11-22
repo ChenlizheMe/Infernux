@@ -305,12 +305,16 @@ struct InxPhyGpuStateHandoff
         ModelWords orientation;
     };
 
-    std::shared_ptr<rhi::ComputeBuffer> states;
-    // World-major, one source uint4 address per destination body. Body zero
-    // maps the fixed-step header. NoModelIndex keeps the authored seed.
-    std::vector<uint32_t> addresses;
+    struct Source
+    {
+        std::shared_ptr<rhi::ComputeBuffer> states, pendingWrenches;
+        // Each row starts with the destination world, followed by a source
+        // uint4 address per body. Body zero maps the fixed-step header.
+        // NoModelIndex keeps the authored seed.
+        std::vector<uint32_t> addresses;
+    };
+    std::vector<Source> sources;
     std::vector<PoseTarget> poseTargets{};
-    std::shared_ptr<rhi::ComputeBuffer> pendingWrenches;
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -345,8 +349,8 @@ class InxPhyGpuStep
     PrepareEdits(std::vector<InxPhyGpuBodyCommand> commands,
                  std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {}) const;
 
-    /// A reporting step appends the world counts to its readbacks. Read only
-    /// accepted worlds' populated ranges before issuing another step.
+    /// A reporting step appends device counts to its receipt. Publish the
+    /// accepted records in substep/world order through one host readback.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareContactReports(const std::vector<uint32_t> &acceptedCounts) const;
     [[nodiscard]] bool HasContactReports() const noexcept
@@ -492,6 +496,7 @@ class InxPhyGpuStep
     BodyControls m_controls;
     mutable BodyCommandStreams m_expandedBodyCommands;
     ContactReports m_reports;
+    mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
     std::shared_ptr<rhi::ComputeReplayCache> m_fixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_collisionReplay = rhi::MakeComputeReplayCache();

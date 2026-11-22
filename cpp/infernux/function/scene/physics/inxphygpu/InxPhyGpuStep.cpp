@@ -2046,35 +2046,44 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                            {4, snapshotSlot, W, true}});
     const auto residentSlots = b.slots.size();
     const auto residentPorts = b.ports.size();
-    if (handoff.states) {
-        if (!controlSlots || handoff.addresses.size() != worldWords(nb))
+    std::vector<ComputeWorkDispatch> handoffPasses;
+    std::vector<std::shared_ptr<rhi::ComputeBuffer>> handoffInputs;
+    for (const auto &source : handoff.sources) {
+        const uint64_t stride = uint64_t{nb} + 1;
+        const auto worldCount = source.addresses.size() / stride;
+        if (!controlSlots || worldCount == 0 || worldCount > worlds || source.addresses.size() % stride != 0)
             throw std::invalid_argument("inxphygpu topology handoff requires one mapping per controlled body");
-        const auto addresses = b.Shared("topologyHandoff", handoff.addresses);
-        // The frozen source is attached to this initialization dispatch below.
-        b.initialize.insert(b.initialize.begin() + firstBodyPublication,
-                            b.Dispatch("body_controls", "import_body_states", nb,
-                                       {{0, dimensions, R},
-                                        {1, kinematics.bodies, R},
-                                        {2, kinematics.joints, R},
-                                        {5, positions, RW},
-                                        {6, velocities, RW},
-                                        {7, kinematics.mocap, RW},
-                                        {12, controlSlots->prescribed, RW},
-                                        {16, kinematics.staticPoses, RW},
-                                        {18, clocks, RW},
-                                        {19, controlSlots->fixedSteps, RW},
-                                        {20, addresses, R},
-                                        {23, controlSlots->activity, RW},
-                                        {17, positions, R}}));
-        if (handoff.pendingWrenches)
-            b.initialize.insert(b.initialize.begin() + firstBodyPublication + 1,
-                                b.Dispatch("body_controls", "import_pending_wrenches", nb,
-                                           {{0, dimensions, R},
-                                            {1, kinematics.bodies, R},
-                                            {20, addresses, R},
-                                            {24, controlSlots->pendingWrenches, W},
-                                            {25, positions, R}}));
+        const auto addresses = b.Shared("topologyHandoff", source.addresses);
+        // Attach the actual predecessor instead of the matching binding placeholder.
+        handoffPasses.push_back(b.Dispatch("body_controls", "import_body_states", nb,
+                                          {{0, dimensions, R},
+                                           {1, kinematics.bodies, R},
+                                           {2, kinematics.joints, R},
+                                           {5, positions, RW},
+                                           {6, velocities, RW},
+                                           {7, kinematics.mocap, RW},
+                                           {12, controlSlots->prescribed, RW},
+                                           {16, kinematics.staticPoses, RW},
+                                           {18, clocks, RW},
+                                           {19, controlSlots->fixedSteps, RW},
+                                           {20, addresses, R},
+                                           {23, controlSlots->activity, RW},
+                                           {17, positions, R}}));
+        handoffPasses.back().groupCountY = static_cast<uint32_t>(worldCount);
+        handoffInputs.push_back(source.states);
+        if (source.pendingWrenches) {
+            handoffPasses.push_back(b.Dispatch("body_controls", "import_pending_wrenches", nb,
+                                              {{0, dimensions, R},
+                                               {1, kinematics.bodies, R},
+                                               {20, addresses, R},
+                                               {24, controlSlots->pendingWrenches, W},
+                                               {25, positions, R}}));
+            handoffPasses.back().groupCountY = static_cast<uint32_t>(worldCount);
+            handoffInputs.push_back(source.pendingWrenches);
+        }
     }
+    b.initialize.insert(b.initialize.begin() + firstBodyPublication, std::make_move_iterator(handoffPasses.begin()),
+                        std::make_move_iterator(handoffPasses.end()));
     if (reference)
         InitializeWeights(b, model, *reference);
     std::vector<rhi::ComputeBufferDesc> initializationStorage;
@@ -2104,15 +2113,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     initialDispatches.reserve(b.initialize.size());
     for (auto &dispatch : b.initialize)
         initialDispatches.push_back(BindDispatch(std::move(dispatch), initializationBuffers));
-    if (handoff.states) {
-        auto &importState = initialDispatches[firstBodyPublication];
-        importState.buffers.back() = handoff.states;
-        importState.proof->reads.back().byteSize = handoff.states->GetByteSize();
-        if (handoff.pendingWrenches) {
-            auto &importWrenches = initialDispatches[firstBodyPublication + 1];
-            importWrenches.buffers.back() = handoff.pendingWrenches;
-            importWrenches.proof->reads.back().byteSize = handoff.pendingWrenches->GetByteSize();
-        }
+    for (size_t i = 0; i < handoffInputs.size(); ++i) {
+        auto &import = initialDispatches[firstBodyPublication + i];
+        import.buffers.back() = handoffInputs[i];
+        import.proof->reads.back().byteSize = handoffInputs[i]->GetByteSize();
     }
     auto initialize = rhi::PrepareComputeBatch(host, std::move(initial), std::move(initialDispatches));
     InxPhyGpuContactStream contacts;
@@ -3056,20 +3060,42 @@ void InxPhyGpuStep::FixedInputs::Append(std::vector<rhi::ComputeBufferUpdate> &u
 std::shared_ptr<rhi::PreparedComputeBatch>
 InxPhyGpuStep::PrepareContactReports(const std::vector<uint32_t> &counts) const
 {
-    std::vector<rhi::ComputeBufferRead> reads;
-    for (size_t world = 0; world < counts.size(); ++world) {
-        const auto count = counts[world];
+    constexpr auto recordBytes = sizeof(InxPhyGpuContactReport);
+    std::vector<rhi::BufferCopyRegion> ranges;
+    uint64_t total = 0;
+    for (size_t slice = 0; slice < counts.size(); ++slice) {
+        const auto count = counts[slice];
         if (count > m_reports.capacity)
             throw std::logic_error("Accepted inxphygpu contact report count exceeds its world capacity");
-        if (count != 0) {
-            const auto base = world * m_reports.capacity * sizeof(InxPhyGpuContactReport);
-            reads.push_back({m_reports.records, base, count * sizeof(InxPhyGpuContactReport)});
+        if (count == 0)
+            continue;
+        const uint64_t base = uint64_t{slice} * m_reports.capacity * recordBytes;
+        const uint64_t bytes = uint64_t{count} * recordBytes;
+        if (!ranges.empty() && ranges.back().sourceOffset + ranges.back().byteSize == base) {
+            ranges.back().byteSize += bytes;
+        } else {
+            ranges.push_back({base, total, bytes});
         }
+        total += bytes;
     }
-    if (reads.empty())
+    if (ranges.empty())
         return {};
     auto host = m_work->GetRecipe().GetHost();
-    return rhi::PrepareComputeBatch(host, {}, {}, std::move(reads));
+    if (ranges.size() == 1)
+        return rhi::PrepareComputeBatch(host, {}, {}, {{m_reports.records, ranges.front().sourceOffset, total}});
+    if (!m_packedContactReports || m_packedContactReports->GetByteSize() < total) {
+        using Usage = rhi::BufferUsageFlags;
+        m_packedContactReports = rhi::ComputeBuffer::TryCreatePrivate(
+            host, {total / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1,
+                   Usage::TransferDestination | Usage::TransferSource});
+        if (!m_packedContactReports)
+            throw std::runtime_error("inxphygpu could not reserve the packed contact report");
+    }
+    std::vector<rhi::ComputeBufferCopy> copies;
+    copies.reserve(ranges.size());
+    for (const auto &range : ranges)
+        copies.push_back({m_reports.records, m_packedContactReports, range});
+    return rhi::PrepareComputeBatch(host, {}, {}, {{m_packedContactReports, 0, total}}, std::move(copies));
 }
 
 std::shared_ptr<rhi::ComputeBuffer> InxPhyGpuStep::BodyStates() const noexcept
