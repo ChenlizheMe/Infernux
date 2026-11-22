@@ -613,11 +613,13 @@ void BindSceneManager(py::module_ &m)
             py::arg("editor_update"), py::arg("end_frame"), "Install the shared Editor/Player runtime lifecycle bridge")
         .def(
             "set_runtime_frame_barrier_callback",
-            [](SceneManager &manager, py::object callback, bool trackedWorldWork) {
+            [](SceneManager &manager, py::object callback, bool trackedWorldWork, py::object canBatchFixed) {
                 manager.SetRuntimeFrameBarrierCallback(
-                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork);
+                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork,
+                    BindFrameCallback<bool>(std::move(canBatchFixed)));
             },
-            py::arg("callback"), py::arg("tracked_world_work") = false, "Install the native runtime frame barrier bridge")
+            py::arg("callback"), py::arg("tracked_world_work") = false, py::arg("can_batch_fixed") = py::none(),
+            "Install the native runtime frame barrier bridge")
         .def(
             "set_runtime_result_consumer_callback",
             [](SceneManager &manager, py::object callback, bool trackedWorldWork) {

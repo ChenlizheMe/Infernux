@@ -1040,10 +1040,12 @@ void SceneManager::SetRuntimeLifecyclePlan(uint64_t revision, size_t fixedUpdate
     world.lifecycle.runtimeLifecycleLateUpdateCount = lateUpdateCount;
 }
 
-void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork)
+void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork,
+                                                   std::function<bool()> canBatchFixed)
 {
     m_runtimeFrameBarrier = std::move(callback);
     m_runtimeFrameBarrierTracksWorldWork = trackedWorldWork;
+    m_canBatchRuntimeFixed = std::move(canBatchFixed);
 }
 
 void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork)
@@ -1135,6 +1137,7 @@ void SceneManager::ClearRuntimeLifecycleCallbacks()
     m_runtimeLifecycleEditorUpdate = nullptr;
     m_runtimeLifecycleEnd = nullptr;
     m_runtimeFrameBarrier = nullptr;
+    m_canBatchRuntimeFixed = nullptr;
     m_runtimeResultConsumer = nullptr;
     m_runtimeFrameBarrierTracksWorldWork = false;
     m_runtimeResultConsumerTracksWorldWork = false;
@@ -2868,6 +2871,47 @@ void SceneManager::PublishAuthoredTransformsToPhysics()
     PhysicsWorld::Instance().RefreshRenderPoses();
 }
 
+uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
+{
+    const auto &simulation = world.simulation;
+    const auto &lifecycle = world.lifecycle;
+    const float dt = simulation.admittedFixedDeltaTime;
+    float debt = simulation.fixedTimeAccumulator - dt;
+    if (debt < dt || !world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
+        world.frame.hadRuntimeLifecycleScope || lifecycle.runtimeLifecycleWorkAvailable ||
+        lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
+        (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
+        (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || !m_canBatchRuntimeFixed)))
+        return 1;
+
+    const auto hasFixedObserver = [](Scene *scene) {
+        if (!scene)
+            return false;
+        scene->RebuildRuntimeLifecycleObjectCaches();
+        return !scene->m_fixedUpdateObjects.empty();
+    };
+    for (const auto &scene : world.scenes.loaded)
+        if (hasFixedObserver(scene.get()))
+            return 1;
+    if (hasFixedObserver(world.scenes.persistent.get()) || (m_canBatchRuntimeFixed && !m_canBatchRuntimeFixed()))
+        return 1;
+
+    // Bound the indivisible packet. The GPU scheduler further limits the
+    // common length using the measured cost of this resident model.
+    constexpr uint32_t MaxResidentFixedTicks = 4;
+    const auto *timeline = world.inputTimeline.get();
+    const bool inputBoundary = timeline && timeline->automaticFrame && !timeline->points.empty();
+    double nextTick = inputBoundary ? timeline->fixedTime + dt : 0.0;
+    uint32_t ticks = 1;
+    while (ticks < MaxResidentFixedTicks && debt >= dt &&
+           (!inputBoundary || nextTick < timeline->points.front().time)) {
+        ++ticks;
+        debt -= dt;
+        nextTick += dt;
+    }
+    return ticks;
+}
+
 bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const SimulationState &admittedState)
 {
     const WorldExecutionScope worldScope(&CurrentWorld());
@@ -2907,9 +2951,9 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         world.simulation.fixedHasPhysics = false;
         ++world.simulation.fixedStepIndex;
         world.simulation.fixedTime += static_cast<double>(world.simulation.admittedFixedDeltaTime);
-        if (world.simulation.timeScale > 0.0f)
-            world.simulation.fixedUnscaledTime +=
-                static_cast<double>(world.simulation.admittedFixedDeltaTime / world.simulation.timeScale);
+        world.simulation.admittedFixedUnscaledDeltaTime = world.simulation.timeScale > 0.0f
+            ? static_cast<double>(world.simulation.admittedFixedDeltaTime / world.simulation.timeScale) : 0.0;
+        world.simulation.fixedUnscaledTime += world.simulation.admittedFixedUnscaledDeltaTime;
         world.simulation.fixedSceneWorlds.clear();
         for (const auto &scene : world.scenes.loaded)
             if (scene)
@@ -2963,18 +3007,41 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
             return false;
     }
     if (world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Integration) {
-        if (PhysicsWorld::Instance().HasPendingStep() || PhysicsWorld::Instance().HasPendingControl() ||
+        const auto accountFixed = [&](uint32_t completedTicks, bool failed) {
+            auto &simulation = world.simulation;
+            const auto dt = simulation.admittedFixedDeltaTime;
+            const auto extraAttempts = failed ? completedTicks : completedTicks - 1;
+            if (completedTicks)
+                simulation.completedFixedStepIndex = simulation.fixedStepIndex + completedTicks - 1;
+            for (uint32_t tick = 0; tick < extraAttempts; ++tick) {
+                simulation.fixedTime += static_cast<double>(dt);
+                simulation.fixedUnscaledTime += simulation.admittedFixedUnscaledDeltaTime;
+            }
+            simulation.fixedStepIndex += extraAttempts;
+            for (uint32_t tick = 0; tick < completedTicks; ++tick) {
+                simulation.fixedTimeAccumulator -= dt;
+                if (world.inputTimeline && world.inputTimeline->automaticFrame)
+                    world.inputTimeline->fixedTime += dt;
+            }
+            m_lastFrameProfile.fixedSteps += completedTicks;
+        };
+        auto &physics = PhysicsWorld::Instance();
+        const bool pending = physics.HasPendingStep();
+        uint32_t completedTicks = 1;
+        if (pending || physics.HasPendingControl() ||
             PhysicsECSStore::Instance().GetAliveRigidbodyCount(world) > 0 ||
-            PhysicsWorld::Instance().HasActiveParticipants()) {
+            physics.HasActiveParticipants()) {
             world.simulation.fixedHasPhysics = true;
             const auto phaseStart = ProfileClock::now();
             PhysicsStepProfile profile;
             bool completed = false;
             try {
-                completed = PhysicsWorld::Instance().Step(world.simulation.admittedFixedDeltaTime, &profile);
+                const auto ticks = pending ? 1u : ResidentFixedTickLimit(world);
+                completed = physics.Step(world.simulation.admittedFixedDeltaTime, &profile, ticks);
             } catch (...) {
                 // Accepted GPU work may have changed its retained storage. Preserve the
                 // last published world and never replay this admitted step.
+                accountFixed(world.physics->completedFixedTicks, true);
                 world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;
                 world.simulation.pausedStepPending = false;
                 Pause();
@@ -2987,12 +3054,13 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
             m_lastFrameProfile.physicsFinishMs += profile.finishNs * 1e-6;
             if (!completed)
                 return false;
+            completedTicks = world.physics->completedFixedTicks;
         }
+        accountFixed(completedTicks, false);
+        if (world.simulation.fixedHasPhysics)
+            world.physics->stepIndex = world.simulation.fixedStepIndex;
         if (world.inputTimeline && world.inputTimeline->automaticFrame)
-            world.inputTimeline->fixedTime += world.simulation.admittedFixedDeltaTime;
-        world.simulation.completedFixedStepIndex = world.simulation.fixedStepIndex;
-        m_lastFrameProfile.fixedSteps += 1.0;
-        world.simulation.fixedTimeAccumulator -= world.simulation.admittedFixedDeltaTime;
+            world.inputTimeline->currentFixedWaitSeconds /= completedTicks;
         // Mark before user collision callbacks: a Pause or delayed publication
         // must never repeat the solver or dispatch this batch a second time.
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Publication;

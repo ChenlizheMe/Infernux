@@ -630,7 +630,8 @@ class SceneManager
                                       RuntimeLifecyclePhaseCallback fixedUpdate, RuntimeLifecyclePhaseCallback update,
                                       RuntimeLifecyclePhaseCallback lateUpdate,
                                       RuntimeLifecyclePhaseCallback editorUpdate, RuntimeLifecycleEndCallback endFrame);
-    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork = false);
+    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork = false,
+                                        std::function<bool()> canBatchFixed = {});
     void SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork = false);
     void SetRuntimeResultConsumersPresent(bool present) noexcept
     {
@@ -786,6 +787,7 @@ class SceneManager
     /// play and paused single-step use this path so transform synchronization,
     /// Jolt stepping and lifecycle callbacks cannot run twice in one step.
     bool RunFixedSimulationStep(bool useRuntimeScheduler, const SimulationState &admittedState);
+    uint32_t ResidentFixedTickLimit(RuntimeWorld &world);
     void InvalidatePhysicsSkeletonPoses();
 
     Scene *EnsureRuntimePersistentScene();
@@ -859,6 +861,7 @@ class SceneManager
     RuntimeFrameBarrierCallback m_runtimeFrameBarrier;
     RuntimeResultConsumerCallback m_runtimeResultConsumer;
     bool m_runtimeFrameBarrierTracksWorldWork = false;
+    std::function<bool()> m_canBatchRuntimeFixed;
     bool m_runtimeResultConsumerTracksWorldWork = false;
     bool m_runtimeLifecycleSchedulerEnabled = false;
     FrameProfile m_lastFrameProfile;

@@ -64,6 +64,8 @@ struct TreeActivity
 [[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
 [[vk::binding(40, 0)]] RWStructuredBuffer<float> sceneSmoothForce;
 [[vk::binding(41, 0)]] RWStructuredBuffer<uint> fixedSummary;
+[[vk::binding(42, 0)]] RWStructuredBuffer<uint> fixedWindowStatus;
+[[vk::binding(43, 0)]] RWStructuredBuffer<uint> fixedWindowStarts;
 
 uint4 treeRange(uint tree)
 {
@@ -572,18 +574,35 @@ void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
     finishSceneSleep<true>(id);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void checkpoint_scene_activity(uint3 id : SV_DispatchThreadID)
+void checkpointSceneActivity(uint3 id)
 {
-    if (id.x == 0 && id.y == 0)
-        fixedSummary[0] = 0;
     const uint count = sceneDimensions[0].state.z;
     if (id.x < count)
     {
         const uint row = id.y * count + id.x;
         activityCheckpoint[row] = sceneActivity[row];
     }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_scene_activity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x == 0)
+    {
+        fixedWindowStatus[id.y] = 0u;
+        fixedWindowStarts[id.y] = sceneFixedSteps[id.y];
+        if (id.y == 0)
+            fixedSummary[0] = 0u;
+    }
+    checkpointSceneActivity(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_continuing_scene_activity(uint3 id : SV_DispatchThreadID)
+{
+    checkpointSceneActivity(id);
 }
 
 [shader("compute")]

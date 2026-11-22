@@ -1071,13 +1071,13 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
                {17, products, RW}});
         indirectLast(RowsOrDofs);
     }
-    b.Add("contact_cg", "finish_contact_step", 1,
+    b.Add("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1,
           {{0, settings, R},
            {1, opt, R},
            {16, worldState, R},
            {25, stream.candidateCount, R},
            {26, stream.counts, R},
-           {27, status, multiple ? RW : W, !multiple && !contactReports},
+           {27, status, wake.control ? RW : W, !wake.control && !contactReports},
            {30, stream.narrowphaseStatus, R}});
     ContactResponse response{acceleration,    status,   contactTopology, NoModelIndex, {},
                              jointParameters, settings, worldDefaults,   {},           0};
@@ -1896,7 +1896,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         b.dispatches.push_back(std::move(clock));
 
     std::vector<ComputeWorkDispatch> begin;
-    ComputeWorkDispatch advance, restore, restoreActivity, drive;
+    ComputeWorkDispatch advance, restore, restoreActivity, continuingCheckpoint, drive;
     if (multiple) {
         const auto place = controlSlots->fixedSteps;
         begin.push_back(b.Dispatch("fixed_substeps", "begin_substeps", 1, {{5, place, RW}}));
@@ -1915,8 +1915,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                     {1, positions, R},
                                     {2, velocities, R},
                                     {3, warmstart, R},
-                                    {4, backup, W, true},
-                                    {6, response->status, W}}));
+                                    {4, backup, W, true}}));
         restore = b.Dispatch("fixed_substeps", "restore_rejected_fixed_step", rows,
                              {{0, dimensions, R},
                               {1, positions, W},
@@ -1926,14 +1925,18 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                               {6, response->status, R}});
     }
 
-    uint32_t fixedStatusSlot = NoModelIndex;
+    uint32_t fixedStatusSlot = NoModelIndex, fixedWindowStarts = NoModelIndex;
     if (response && controlSlots) {
         const auto backup = b.Slot(worldWords(4 * uint64_t{nb}));
         const auto activity = controlSlots->activity;
         fixedStatusSlot = b.Slot(1, BufferUsageFlags::TransferSource);
+        fixedWindowStarts = b.Slot(worlds);
         begin.push_back(b.Dispatch("sleep", "checkpoint_scene_activity", nb,
                                    {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true},
-                                    {41, fixedStatusSlot, W, true}}));
+                                    {29, controlSlots->fixedSteps, R}, {41, fixedStatusSlot, W, true},
+                                    {42, response->status, W}, {43, fixedWindowStarts, W, true}}));
+        continuingCheckpoint = b.Dispatch("sleep", "checkpoint_continuing_scene_activity", nb,
+                                           {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true}});
         restoreActivity =
             b.Dispatch("sleep", "restore_scene_activity", nb,
                        {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
@@ -2022,6 +2025,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         if (response) {
             stateBindings.insert(stateBindings.begin() + 4, {10, response->status, R});
             stateBindings.push_back({26, fixedStatusSlot, RW});
+            stateBindings.push_back({27, fixedWindowStarts, R});
             publishBodiesWithStatus = b.Bind("body_controls", "publish_contact_body_states", nb, stateBindings);
         }
     }
@@ -2215,6 +2219,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     schedule.collisionPasses = collisionPasses;
     for (auto &dispatch : begin)
         schedule.begin.push_back(BindDispatch(std::move(dispatch), buffers));
+    schedule.continueWindow = schedule.begin;
+    if (continuingCheckpoint.kernel)
+        schedule.continueWindow.back() = BindDispatch(std::move(continuingCheckpoint), buffers);
     if (restoreActivity.kernel)
         schedule.restoreActivity = BindDispatch(std::move(restoreActivity), buffers);
     if (restore.kernel)
@@ -2801,7 +2808,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
                                  const std::vector<PhysicsFixedInputs> &fixedInputs,
                                  std::vector<InxPhyGpuFixedStageWork> projectStages,
-                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches) const
+                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -2821,12 +2828,21 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     const auto &streams = BodyCommandStorage(commands.size());
     const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
     const bool resident = spanCount == 0 && stageWork.empty() && !captureContacts;
+    if (fixedTicks != 1 && (!resident || fixedTicks == 0))
+        throw std::logic_error("inxphygpu consecutive ticks require independent resident physics");
     AppendFixedWork(dispatches, replays, spanCount, captureContacts, streams, std::move(stageWork));
     if (resident) {
         // The resident program starts with the checkpoint and owns every
         // substep through its accepted clock. Snapshot destinations can be
         // replaced by the RHI while an older publication remains leased.
         replays.assign(1, {0, dispatches.size(), m_residentFixedReplay});
+        for (uint32_t tick = 1; tick < fixedTicks; ++tick) {
+            const size_t first = dispatches.size(), retainedRanges = replays.size();
+            dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
+            AppendFixedWork(dispatches, replays, 0, false, streams);
+            replays.resize(retainedRanges); // The continuation replays all phases as one range.
+            replays.push_back({first, dispatches.size() - first, m_continueFixedReplay});
+        }
     }
     if (spanCount != 0) {
         auto finish = m_controls.finish;

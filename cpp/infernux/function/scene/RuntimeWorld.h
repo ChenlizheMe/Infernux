@@ -263,6 +263,7 @@ class RuntimeWorld final
         uint64_t publishedFixedStepIndex = 0;
         FixedPhase fixedPhase = FixedPhase::Idle;
         float admittedFixedDeltaTime = 0.0f;
+        double admittedFixedUnscaledDeltaTime = 0.0;
         bool fixedHasPhysics = false;
         bool fixedExecuting = false;
         std::vector<uint64_t> fixedSceneWorlds;

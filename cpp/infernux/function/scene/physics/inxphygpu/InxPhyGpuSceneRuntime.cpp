@@ -722,12 +722,21 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
     return replacement;
 }
 
+uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested) const noexcept
+{
+    if (!m_fixedGpuNanoseconds || (m_kinematicTargets && !m_kinematicTargets->rows.empty()) ||
+        !m_kinematicVelocityRows.empty() || !m_pendingWrenchRows.empty())
+        return 1;
+    const auto remaining = m_work.ResourceRemaining(FrameWorkResource::Gpu);
+    return static_cast<uint32_t>(std::clamp<uint64_t>(remaining / m_fixedGpuNanoseconds, 1, requested));
+}
+
 void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identities,
                                        const std::vector<PhysicsSceneBodyCommand> &commands, bool host,
                                        bool captureContacts, const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates,
                                        FixedOutputPreparation prepareOutput, std::vector<PhysicsFixedInputs> fixedInputs,
                                        const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses,
-                                       const std::vector<InxPhyGpuSceneParticipants> &participants)
+                                       const std::vector<InxPhyGpuSceneParticipants> &participants, uint32_t fixedTicks)
 {
     if (m_projectStepFailed)
         throw std::logic_error("inxphygpu must restart the scene after a rejected project physics step");
@@ -749,6 +758,7 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
     }
     Operation operation{std::move(identities), {}, {}, host, captureContacts, {}, true,
                         std::move(fixedInputs)};
+    operation.fixedTicks = fixedTicks;
     operation.prepareFixedOutput = std::move(prepareOutput);
     auto &actions = operation.commands;
     if (m_kinematicTargets)
@@ -1456,7 +1466,8 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, std::move(render.uploads),
                                              m_operation->captureContacts,
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
-                                             std::move(m_operation->projectStages), std::move(render.dispatches));
+                                             std::move(m_operation->projectStages), std::move(render.dispatches),
+                                             m_operation->fixedTicks);
         m_operation->sealFixedOutput = std::move(render.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {
@@ -1478,7 +1489,7 @@ bool InxPhyGpuSceneRuntime::Submit()
     const auto bytes = packet->GetTransferBytes();
     const auto dispatches = packet->GetExecutionSignature().front();
     const auto prediction = kind == Packet::Fixed && m_fixedGpuNanoseconds != 0
-                                ? m_fixedGpuNanoseconds
+                                ? m_fixedGpuNanoseconds * m_operation->fixedTicks
                                 : 4'000 * std::max(uint64_t{1}, dispatches);
     if (!m_work.CanAdmitResource(FrameWorkResource::Gpu, prediction, true) ||
         (bytes != 0 && !m_work.CanAdmitResource(FrameWorkResource::Transfer, bytes, true)) || !packet->TrySubmit())
@@ -1488,6 +1499,8 @@ bool InxPhyGpuSceneRuntime::Submit()
                               bytes == 0 ? 0 : m_work.RecordAcceptedResource(FrameWorkResource::Transfer, bytes),
                               bytes});
     if (kind == Packet::Fixed) {
+        if (m_fixedGpuNanoseconds == 0)
+            m_fixedGpuNanoseconds = prediction / m_operation->fixedTicks;
         for (const auto &accept : m_operation->acceptProjectStages)
             accept();
         m_operation->acceptProjectStages.clear();
@@ -1512,7 +1525,7 @@ void InxPhyGpuSceneRuntime::Finish()
         const auto nanos = static_cast<uint64_t>(*measured);
         m_work.ObserveResource(FrameWorkResource::Gpu, nanos, m_receipt->opportunity, m_receipt->gpuGrant);
         if (kind == Packet::Fixed)
-            m_fixedGpuNanoseconds = nanos;
+            m_fixedGpuNanoseconds = std::max(uint64_t{1}, nanos / m_operation->fixedTicks);
     }
     if (m_receipt->transferBytes != 0)
         m_work.ObserveResource(FrameWorkResource::Transfer, m_receipt->transferBytes, m_receipt->opportunity,
@@ -1625,11 +1638,19 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     for (size_t world = 0; world < worldCount; ++world) {
         const auto &identity = m_operation->identities[world];
         uint32_t status = 0;
-        if (headers)
-            std::memcpy(&status, headers + world * sizeof(ModelWords) + sizeof(uint32_t), sizeof(status));
-        // Rejected rows carry the state restored by the device.
-        const auto &accepted = status == 0 ? identity : m_acceptedWorlds[world].identity;
-        result.worlds.push_back({accepted, status, identity.fixedStepIndex});
+        uint32_t ticks = m_operation->fixedTicks;
+        if (headers) {
+            ModelWords header;
+            std::memcpy(&header, headers + world * sizeof(header), sizeof(header));
+            status = header[1];
+            if (status != 0)
+                ticks = header[3];
+        }
+        // On rejection the device carries the state and ordinal of the last accepted tick.
+        auto accepted = ticks != 0 ? identity : m_acceptedWorlds[world].identity;
+        if (ticks != 0)
+            accepted.fixedStepIndex -= m_operation->fixedTicks - ticks;
+        result.worlds.push_back({accepted, status, identity.fixedStepIndex, false, ticks});
     }
     for (const auto world : m_operation->projectWorlds) {
         auto &resultWorld = result.worlds[world];

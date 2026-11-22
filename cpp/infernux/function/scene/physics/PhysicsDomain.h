@@ -127,6 +127,7 @@ struct PhysicsDomain final
     FixedGpuPhase fixedGpuPhase = FixedGpuPhase::Idle;
     float admittedDeltaTime = 0;
     uint32_t admittedSubsteps = 1;
+    uint32_t requestedFixedTicks = 1, completedFixedTicks = 0;
     JPH::PhysicsSettings admittedCpuSettings;
     JPH::Vec3 admittedGravity = JPH::Vec3::sZero();
     [[nodiscard]] PhysicsFixedInputs AdmittedFixedInputs() const
@@ -164,6 +165,7 @@ struct PhysicsDomain final
         std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> jointEdits;
         std::vector<std::weak_ptr<PhysicsParticipant>> participants;
         std::shared_ptr<PhysicsGpuFixedBatch> batch;
+        uint32_t fixedTicks = 1;
     };
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;

@@ -240,7 +240,7 @@ class PhysicsWorld
     /// Advance the simulation by one fixed step.
     /// True only when this admitted fixed step has completed and published.
     /// False retains the same epoch/step and its shared-source continuation.
-    bool Step(float deltaTime, PhysicsStepProfile *profile = nullptr);
+    bool Step(float deltaTime, PhysicsStepProfile *profile = nullptr, uint32_t requestedFixedTicks = 1);
     void ConfigureSceneBackend(RuntimeWorld &world, PhysicsBackend backend);
     std::shared_ptr<PhysicsParticipant> RegisterParticipant(const Component &component,
                                                             PhysicsParticipant::Recipes recipes,

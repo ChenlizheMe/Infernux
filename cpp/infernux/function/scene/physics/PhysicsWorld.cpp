@@ -1378,9 +1378,12 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
         throw std::logic_error("inxphygpu fixed admission requires its live scene layout and fixed identity");
     auto policy = physics.CaptureContactPolicy(*this);
     auto job = physics.CaptureGpuRenderJob(*this, true);
+    auto edits = CaptureGpuJointEdits();
+    const auto fixedTicks = !policy.Requested() && gpuBodyCommands.empty() && edits.empty() && participants.empty()
+                                ? requestedFixedTicks : 1u;
     nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity, input, std::move(policy), std::move(job),
-                                                         std::exchange(gpuBodyCommands, {}), CaptureGpuJointEdits(),
-                                                         participants, {}});
+                                                         std::exchange(gpuBodyCommands, {}), std::move(edits),
+                                                         participants, {}, fixedTicks});
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -1494,14 +1497,22 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             }
 
             bool reports = false;
+            uint32_t fixedTicks = members.front()->nativeFixedAdmission->fixedTicks;
+            for (const auto *domain : members)
+                fixedTicks = std::min(fixedTicks, domain->nativeFixedAdmission->fixedTicks);
+            fixedTicks = reuse ? runtime->ResidentFixedTickLimit(fixedTicks) : 1;
             std::vector<PhysicsFixedInputs> inputs;
             std::vector<PhysicsSceneBodyCommand> commands;
             std::vector<InxPhyGpuSceneJointUpdate> edits;
             std::vector<InxPhyGpuSceneParticipants> participants;
             std::vector<PhysicsGpuRenderConsumer> consumers;
             inputs.reserve(members.size());
-            for (auto *domain : members) {
+            for (size_t member = 0; member < members.size(); ++member) {
+                auto *domain = members[member];
                 auto &admission = *domain->nativeFixedAdmission;
+                admission.fixedTicks = fixedTicks;
+                admission.identity.fixedStepIndex += fixedTicks - 1;
+                identities[member] = admission.identity;
                 inputs.push_back(admission.input);
                 reports |= admission.contacts.Requested();
                 commands.insert(commands.end(), std::make_move_iterator(admission.commands.begin()),
@@ -1522,12 +1533,12 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                     return PrepareInxPhyGpuRender(poses, consumers, EnsureGpuRenderPoses());
                 };
             batch->runtime = runtime;
-            batch->begin = [runtime = runtime.get(), reports, identities = std::move(identities),
+            batch->begin = [runtime = runtime.get(), reports, fixedTicks, identities = std::move(identities),
                             commands = std::move(commands), edits = std::move(edits),
                             prepareOutput = std::move(prepareOutput),
                             inputs = std::move(inputs), participants = std::move(participants)]() mutable {
                 runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(prepareOutput),
-                                    std::move(inputs), {}, participants);
+                                    std::move(inputs), {}, participants, fixedTicks);
             };
             m_runningGpuFixed.push_back(batch);
         } catch (...) {
@@ -1552,17 +1563,20 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
                    world.attemptedFixedStepIndex == id.fixedStepIndex;
         });
         if (attempted != completed->worlds.end()) {
+            completedFixedTicks = attempted->completedTicks;
             if ((attempted->status & physics::inxphygpu::SceneCcdImpactCapacityExceeded) != 0)
                 throw std::runtime_error("inxphygpu CCD exceeded the scene impact capacity");
             if ((attempted->status & physics::inxphygpu::SceneCcdUnresolvedSweep) != 0)
                 throw std::runtime_error("inxphygpu CCD sweep did not converge");
-            throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(id.fixedStepIndex) +
+            const auto firstRejected = id.fixedStepIndex - admission.fixedTicks + 1 + completedFixedTicks;
+            throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(firstRejected) +
                                      " for world " + std::to_string(id.worldId) +
                                      " with device status " + std::to_string(attempted->status));
         }
     }
     if (!row || completed->worlds[*row].status != 0)
         throw std::runtime_error("inxphygpu did not complete the admitted scene fixed step");
+    completedFixedTicks = completed->worlds[*row].completedTicks;
     completed->PublishContacts(*row, contacts, admission.contacts);
     auto &physics = PhysicsWorld::Instance();
     physics.AcceptInxPhyGpuGeometry(*this);
@@ -1742,7 +1756,7 @@ bool PhysicsWorld::ServiceParticipantOutputs()
     domain.participantOutput = EnsureGpuPublicationReader().Enqueue(std::move(copies));
     return false;
 }
-bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile)
+bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requestedFixedTicks)
 {
     auto &domain = CurrentDomain();
     RequireOwnerThread();
@@ -1762,6 +1776,7 @@ bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile)
                 return true;
             }
         } else {
+            domain.completedFixedTicks = 0;
             // A registered observation owns the earliest safe state before any
             // later numerical writer, including the next fixed integration.
             if ((domain.UsesGpu() && !ServiceParticipantPreparation()) || !ServiceParticipantOutputs())
@@ -1770,6 +1785,7 @@ bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile)
             domain.stepEpoch = epoch;
             domain.stepIndex = index;
             domain.admittedDeltaTime = dt;
+            domain.requestedFixedTicks = requestedFixedTicks;
             domain.admittedGravity = JPH::Vec3(domain.gravity.x, domain.gravity.y, domain.gravity.z);
             const auto &config = EngineConfig::Get();
             if (config.physicsVelocitySteps < 0 || config.physicsPositionSteps < 0 || config.physicsCollisionSteps <= 0)
@@ -1806,6 +1822,7 @@ bool PhysicsWorld::AdvanceFixedStep(PhysicsDomain &domain, bool synchronous)
             domain.stepCompleted = true;
         } else {
             FinishFixed(domain);
+            domain.completedFixedTicks = 1;
         }
         return true;
     } catch (...) {

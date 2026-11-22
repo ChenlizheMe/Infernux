@@ -40,8 +40,6 @@ void checkpoint_fixed_step(uint3 id : SV_DispatchThreadID)
     const uint2 width = model[0].state.xy;
     const uint stride = width.x + 2u * width.y;
     const uint base = id.y * stride;
-    if (id.x == 0)
-        status[id.y] = 0u;
     if (id.x < width.x)
         previous[base + id.x] = qpos[id.y * width.x + id.x];
     else if (id.x < stride)

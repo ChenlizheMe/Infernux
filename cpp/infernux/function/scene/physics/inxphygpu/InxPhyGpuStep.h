@@ -342,7 +342,7 @@ class InxPhyGpuStep
                       std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {},
                       const std::vector<PhysicsFixedInputs> &fixedInputs = {},
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
-                      std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}) const;
+                      std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1) const;
 
     /// Absolute edits and impulses publish new poses at the current fixed time.
     /// Time-dependent force and movement commands are admitted by the fixed step.
@@ -457,6 +457,7 @@ class InxPhyGpuStep
         uint32_t count = 1;
         size_t collisionPasses = 0;
         std::vector<rhi::ComputeDispatchDesc> begin;
+        std::vector<rhi::ComputeDispatchDesc> continueWindow;
         rhi::ComputeDispatchDesc drive, advance, restore, restoreActivity, clock;
     };
     struct FixedInputs
@@ -505,6 +506,7 @@ class InxPhyGpuStep
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
     std::shared_ptr<rhi::ComputeReplayCache> m_residentFixedReplay = rhi::MakeComputeReplayCache();
+    std::shared_ptr<rhi::ComputeReplayCache> m_continueFixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_fixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_collisionReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_dynamicsReplay = rhi::MakeComputeReplayCache();

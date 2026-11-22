@@ -77,19 +77,32 @@ void prepare_contact_solve_dispatches(uint lane : SV_GroupIndex)
     }
 }
 
+void finishContactStep<let RetainFailure : bool>(uint world)
+{
+    if (RetainFailure && contactStepStatus[world] != 0u)
+        return;
+    const uint progress = worlds[world].progress.y;
+    const uint candidates = candidateCount[0] > cgOptions[1].x ? 1u : 0u;
+    const uint contactsOverflow = contactCounts[world] > settings[0].y ? 2u : 0u;
+    const uint constraintsOverflow = progress == CapacityExceeded ? 4u : 0u;
+    const uint invalid = progress == InvalidFactor || progress == Running ? 8u : 0u;
+    const uint workspaceOverflow = (narrowphaseStatus[world] & ConvexCapacityFlags) != 0 ? 16u : 0u;
+    // A bounded solve may integrate its best accepted iterate. Capacity failure cannot.
+    contactStepStatus[world] = candidates | contactsOverflow | constraintsOverflow | invalid | workspaceOverflow;
+}
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void finish_contact_step(uint3 id : SV_DispatchThreadID)
 {
-    const uint progress = worlds[id.y].progress.y;
-    const uint candidates = candidateCount[0] > cgOptions[1].x ? 1u : 0u;
-    const uint contactsOverflow = contactCounts[id.y] > settings[0].y ? 2u : 0u;
-    const uint constraintsOverflow = progress == CapacityExceeded ? 4u : 0u;
-    const uint invalid = progress == InvalidFactor || progress == Running ? 8u : 0u;
-    const uint workspaceOverflow = (narrowphaseStatus[id.y] & ConvexCapacityFlags) != 0 ? 16u : 0u;
-    // A bounded solve may integrate its best accepted iterate. Capacity failure cannot.
-    const uint earlier = cgOptions[1].y > 1u ? contactStepStatus[id.y] : 0u;
-    contactStepStatus[id.y] = earlier | candidates | contactsOverflow | constraintsOverflow | invalid | workspaceOverflow;
+    finishContactStep<false>(id.y);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
+{
+    finishContactStep<true>(id.y);
 }
 
 [shader("compute")]

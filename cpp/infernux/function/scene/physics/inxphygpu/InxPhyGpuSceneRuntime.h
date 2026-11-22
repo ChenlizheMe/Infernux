@@ -82,6 +82,7 @@ struct InxPhyGpuFixedWorld
     uint32_t status = 0;
     uint64_t attemptedFixedStepIndex = 0; // The request that produced status.
     bool projectStateInvalidated = false;
+    uint32_t completedTicks = 0;
 };
 
 struct InxPhyGpuBodyPoseRows
@@ -293,7 +294,8 @@ class InxPhyGpuSceneRuntime final
                     FixedOutputPreparation prepareOutput = {},
                     std::vector<PhysicsFixedInputs> fixedInputs = {},
                     const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses = {},
-                    const std::vector<InxPhyGpuSceneParticipants> &participants = {});
+                    const std::vector<InxPhyGpuSceneParticipants> &participants = {}, uint32_t fixedTicks = 1);
+    [[nodiscard]] uint32_t ResidentFixedTickLimit(uint32_t requested) const noexcept;
     /// Apply world-scoped body and joint edits at each world's accepted simulation time.
     /// Forces and kinematic targets wait for the next accepted fixed step, while
     /// pose edits publish immediately. Joint changes wake their endpoints on integration.
@@ -375,6 +377,7 @@ class InxPhyGpuSceneRuntime final
         PublicationConsumer consumer;
         bool integrate;
         std::vector<PhysicsFixedInputs> fixedInputs;
+        uint32_t fixedTicks = 1;
         std::shared_ptr<const InxPhyGpuScenePoseTargets> poseTargets{};
         std::vector<std::pair<uint32_t, uint32_t>> pendingWrenchRows{};
         std::shared_ptr<const InxPhyGpuSceneKinematicTargets> kinematicTargets{};

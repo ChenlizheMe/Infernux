@@ -72,6 +72,7 @@ struct SavedMotion
 [[vk::binding(24, 0)]] RWStructuredBuffer<float> pendingWrenches;
 [[vk::binding(25, 0)]] StructuredBuffer<float> previousWrenches;
 [[vk::binding(26, 0)]] RWStructuredBuffer<Atomic<uint>> fixedSummary;
+[[vk::binding(27, 0)]] StructuredBuffer<uint> fixedWindowStarts;
 [[vk::binding(29, 0)]] StructuredBuffer<uint4> impulseRows;
 [[vk::binding(30, 0)]] StructuredBuffer<float> deviceImpulses;
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
@@ -711,7 +712,9 @@ void publishBodies<let HasStatus : bool>(uint3 id)
         uint count, stride;
         clocks.GetDimensions(count, stride);
         const uint value = HasStatus ? status[id.y] : 0u;
-        bodyStates[5 * count * size.state.z + id.y] = uint4(asuint(time), value, fixedSteps[id.y], 0);
+        const uint accepted = fixedSteps[id.y];
+        const uint completed = HasStatus ? accepted - fixedWindowStarts[id.y] : 0u;
+        bodyStates[5 * count * size.state.z + id.y] = uint4(asuint(time), value, accepted, completed);
         if (HasStatus && value != 0)
             fixedSummary[0].or(value);
     }

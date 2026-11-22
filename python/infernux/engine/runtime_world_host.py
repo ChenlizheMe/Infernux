@@ -126,7 +126,14 @@ class RuntimeWorldHost(WorkRuntime):
                 return None
             return engine._consume_runtime_frame_barrier(RuntimeFrameBarrier.from_native(barrier))
 
-        scene_manager.set_runtime_frame_barrier_callback(_consume_native_barrier, tracked_world_work=True)
+        def _can_batch_fixed():
+            from infernux.compute import _transform_bindings
+
+            return not _transform_bindings
+
+        scene_manager.set_runtime_frame_barrier_callback(
+            _consume_native_barrier, tracked_world_work=True, can_batch_fixed=_can_batch_fixed,
+        )
         def _consume_results(barrier):
             engine = engine_ref()
             if engine is None:
