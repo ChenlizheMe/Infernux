@@ -801,6 +801,7 @@ class PhysicsWorld
     PhysicsDomain &DomainForComponent(const Component &component) const;
     [[nodiscard]] bool HasCpuControl(const PhysicsDomain &domain) const noexcept;
     [[nodiscard]] bool HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept;
+    [[nodiscard]] bool IsRunningGpuFixedReady(const PhysicsDomain &domain) const noexcept;
     bool HasDomainControl(PhysicsDomain &domain) const;
     void CompleteDomainStep(PhysicsDomain &domain);
     void RegisterDomain(PhysicsDomain &domain);

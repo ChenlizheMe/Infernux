@@ -1179,7 +1179,7 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
         facts.pending = true;
         if (failed || !early)
             return true;
-        return (frame || step) && PhysicsWorld::Instance().HasRunningGpuFixed(*world->physics);
+        return (frame || step) && PhysicsWorld::Instance().IsRunningGpuFixedReady(*world->physics);
     };
     const auto end = m_runtimeWorlds.end();
     const auto cursor = m_runtimeWorlds.begin() + PublishedWorldSlot(m_nextRuntimeWorldId);
@@ -1250,11 +1250,11 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         const auto &admission = world->physics->nativeFixedAdmission;
         if (admission && !admission->batch)
             continue; // This world's fixed inputs are sealed until the late scan dispatches them.
-        const WorldExecutionScope scope(world);
         // Early work only services the admitted solver, including its sealed
         // control prefix. The late path owns authoring and script callbacks.
-        if (!work->IsLate() && !PhysicsWorld::Instance().HasRunningGpuFixed(*world->physics))
+        if (!work->IsLate() && !PhysicsWorld::Instance().IsRunningGpuFixedReady(*world->physics))
             continue;
+        const WorldExecutionScope scope(world);
         m_nextRuntimeWorldId = m_runtimeWorlds[slot]->id;
         const auto cursor = [&] {
             return std::make_tuple(
@@ -1925,6 +1925,10 @@ bool SceneManager::ServiceCurrentWorldFrame()
         !m_canBeginRenderFrame(world))
         return false;
     if (IsRuntimeFrameWaitingForPhysics(world)) {
+        // The shared physics source observes its receipt. Do not enter each
+        // clone's fixed phase while that receipt is still in flight.
+        if (!PhysicsWorld::Instance().IsRunningGpuFixedReady(*world.physics))
+            return false;
         const auto admittedState = GetSimulationState();
         const bool complete = AdvanceRunningPhysics(world);
         if (GetSimulationState() != admittedState || !CanContinueRuntimeFrame())

@@ -244,6 +244,10 @@ class InxPhyGpuSceneRuntime final
 
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.
+    [[nodiscard]] bool HasInitialPublication() const noexcept
+    {
+        return m_initialPublication.has_value();
+    }
     [[nodiscard]] std::optional<InxPhyGpuFixedPublication> TakeInitial();
     [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime> Rebuild(const InxPhyGpuSceneSetup &setup,
                                                                  const InxPhyGpuFixedPublication &previous,

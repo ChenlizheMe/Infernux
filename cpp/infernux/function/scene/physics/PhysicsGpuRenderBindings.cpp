@@ -393,6 +393,9 @@ PhysicsGpuRenderBindings::~PhysicsGpuRenderBindings()
 PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeWorld &world) const
 {
     const WorldExecutionScope ownerScope(&world);
+    const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
+    if (renderers.empty() && m_impl->entries.empty())
+        return {};
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->continuity = m_impl->continuity;
     snapshot->lifetime = m_impl->lifetime;
@@ -409,7 +412,6 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
     std::unordered_map<const Transform *, uint32_t> indices;
     ActiveHierarchy active;
     std::vector<Transform *> ancestryPath, capturePath;
-    const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
     ancestry.reserve(renderers.size());
     indices.reserve(renderers.size());
     snapshot->renderers.reserve(renderers.size());
@@ -499,6 +501,8 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
 
 bool PhysicsGpuRenderBindings::NeedsExport(const Snapshot &snapshot, uint64_t numericalGeneration) const
 {
+    if (snapshot.renderers.empty() && m_impl->entries.empty())
+        return false;
     if (!m_impl->published || m_impl->numericalGeneration != numericalGeneration ||
         !SameSnapshot(snapshot, *m_impl->published))
         return true;
@@ -586,31 +590,66 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     return prepared;
 }
 
-PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(SnapshotPtr snapshot, const Source &source,
-                                                                         const PhysicsGpuRenderPoses &program) const
+PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(SnapshotPtr snapshot,
+                                                                         const ResolveBody &resolve) const
 {
     Export result;
-    result.bindings = Prepare(std::move(snapshot), source.resolve);
-    auto work = program.Prepare(source.poses, result.bindings.nodes, result.bindings.bindings);
-    result.packet = std::move(work.batch);
-    result.models = std::move(work.models);
-    result.bounds = std::move(work.bounds);
+    result.bindings = Prepare(std::move(snapshot), resolve);
     return result;
 }
 
-void PhysicsGpuRenderBindings::Export::Seal()
+PhysicsGpuRenderPoseBatch
+PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &source, const std::vector<Export *> &exports,
+                                             const PhysicsGpuRenderPoses &program)
 {
-    if (!packet)
-        return;
-    models = models->Freeze();
-    bounds = bounds->Freeze();
-    packet.reset();
+    using namespace physics::gpu_render;
+    size_t nodeCount = 0, outputCount = 0;
+    for (const auto *output : exports) {
+        if (output->bindings.bindings.empty())
+            continue;
+        nodeCount += output->bindings.nodes.size();
+        outputCount += output->bindings.bindings.size();
+    }
+    if (nodeCount > UINT32_MAX / 8 || outputCount > UINT32_MAX / 4)
+        throw std::length_error("GPU physics render batch exceeds its device index range");
+    std::vector<PoseNode> nodes;
+    std::vector<PoseBinding> bindings;
+    nodes.reserve(nodeCount);
+    bindings.reserve(outputCount);
+    for (auto *output : exports) {
+        auto &prepared = output->bindings;
+        if (prepared.bindings.empty())
+            continue;
+        const auto firstNode = static_cast<uint32_t>(nodes.size());
+        output->firstOutput = static_cast<uint32_t>(bindings.size());
+        for (auto &node : prepared.nodes) {
+            if (node.bodyParent.y != PoseNoParent)
+                node.bodyParent.y += firstNode;
+            nodes.push_back(node);
+        }
+        for (auto &binding : prepared.bindings) {
+            binding.nodeIndex.x += firstNode;
+            bindings.push_back(binding);
+        }
+        prepared.nodes.clear();
+        prepared.bindings.clear();
+    }
+    return program.Prepare(source, nodes, bindings);
+}
+
+void PhysicsGpuRenderBindings::SealDeviceExports(const std::vector<Export *> &exports,
+                                                const PhysicsGpuRenderPoseBatch &completed)
+{
+    auto models = completed.models->Freeze();
+    auto bounds = completed.bounds->Freeze();
+    for (auto *output : exports) {
+        output->models = models;
+        output->bounds = bounds;
+    }
 }
 
 bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGeneration)
 {
-    if (work.packet)
-        throw std::logic_error("GPU pose export must be sealed before scene publication");
     const auto &prepared = work.bindings;
     const auto &models = work.models;
     const auto &bounds = work.bounds;
@@ -689,11 +728,11 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
                 comparison.previous = entry.snapshot;
             rebind = !comparison.Matches(snapshot, entry.transform, captured.transform);
         }
+        const auto deviceRow = work.firstOutput + static_cast<uint32_t>(output);
         if (!entry.source)
-            entry.source = std::make_shared<RenderPoseBuffer>(models, bounds, 1, static_cast<uint32_t>(output),
-                                                              static_cast<uint32_t>(output));
+            entry.source = std::make_shared<RenderPoseBuffer>(models, bounds, 1, deviceRow, deviceRow);
         else
-            entry.source->Publish(models, bounds, static_cast<uint32_t>(output), static_cast<uint32_t>(output));
+            entry.source->Publish(models, bounds, deviceRow, deviceRow);
         entry.reference = captured.reference;
         entry.actor = target.actor;
         entry.bodyId = target.bodyId;

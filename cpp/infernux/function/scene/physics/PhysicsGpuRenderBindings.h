@@ -15,6 +15,7 @@ namespace infernux
 {
 class RuntimeWorld;
 class PhysicsGpuRenderPoses;
+struct PhysicsGpuRenderPoseBatch;
 namespace rhi
 {
 class ComputeHost;
@@ -70,11 +71,6 @@ class PhysicsGpuRenderBindings final
     struct Snapshot;
     using SnapshotPtr = std::shared_ptr<const Snapshot>;
     using ResolveBody = std::function<std::optional<PhysicsGpuBodyPoseBinding>(PhysicsActorHandle, uint32_t bodyId)>;
-    struct Source
-    {
-        PhysicsGpuPoseSource poses;
-        ResolveBody resolve;
-    };
     struct Prepared
     {
         std::vector<physics::gpu_render::PoseNode> nodes;
@@ -95,17 +91,10 @@ class PhysicsGpuRenderBindings final
 
     struct Export
     {
-        [[nodiscard]] const std::shared_ptr<rhi::PreparedComputeBatch> &Packet() const noexcept
-        {
-            return packet;
-        }
-        /// Seal after the export receipt, while these endpoints still name this work.
-        void Seal();
-
       private:
         friend class PhysicsGpuRenderBindings;
         Prepared bindings;
-        std::shared_ptr<rhi::PreparedComputeBatch> packet;
+        uint32_t firstOutput = 0;
         std::shared_ptr<rhi::ComputeBuffer> models, bounds;
     };
 
@@ -121,8 +110,13 @@ class PhysicsGpuRenderBindings final
     [[nodiscard]] bool NeedsExport(const Snapshot &snapshot, uint64_t numericalGeneration) const;
     /// Resolves accepted actor identities and COMs against the captured author
     /// hierarchy. Never reads newer Transform values while preparing GPU work.
-    [[nodiscard]] Export PrepareExport(SnapshotPtr snapshot, const Source &source,
-                                       const PhysicsGpuRenderPoses &program) const;
+    [[nodiscard]] Export PrepareExport(SnapshotPtr snapshot, const ResolveBody &resolve) const;
+    /// Body rows in all exports address the same immutable publication.
+    [[nodiscard]] static PhysicsGpuRenderPoseBatch PrepareDeviceExports(const PhysicsGpuPoseSource &source,
+                                                                        const std::vector<Export *> &exports,
+                                                                        const PhysicsGpuRenderPoses &program);
+    /// Seal only after the shared export receipt. Each world keeps its own output range.
+    static void SealDeviceExports(const std::vector<Export *> &exports, const PhysicsGpuRenderPoseBatch &completed);
 
     /// Called only for the completed export packet, including an empty mapping.
     /// Each renderer keeps a count-one endpoint selecting the packed buffers.
