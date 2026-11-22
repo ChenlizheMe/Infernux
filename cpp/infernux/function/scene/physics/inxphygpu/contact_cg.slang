@@ -6,7 +6,9 @@
 #include "contact_solve_common.slang"
 #include "constraint_transpose.slang"
 #include "convex_status.slang"
+#include "small_mass.slang"
 
+[[vk::binding(18, 0)]] RWStructuredBuffer<float> smallMassFactors;
 [[vk::binding(25, 0)]] StructuredBuffer<uint> candidateCount;
 [[vk::binding(26, 0)]] StructuredBuffer<uint> contactCounts;
 [[vk::binding(27, 0)]] RWStructuredBuffer<uint> contactStepStatus;
@@ -25,6 +27,10 @@ static const uint ContactGridCount = 7;
 
 groupshared uint2 activeWorldStats[CgWidth]; // Maximum row count and number of worlds still solving.
 groupshared uint transposePrefix[2][CgWidth];
+// The scene planner uses the same bound when it selects workgroup-local iteration.
+static const uint LocalCgDofLimit = 512;
+groupshared float localGradient[LocalCgDofLimit];
+groupshared float localPreconditioned[LocalCgDofLimit];
 
 void setContactGrid(uint index, uint x, uint worlds, uint remaining)
 {
@@ -270,6 +276,28 @@ void sortTransposeEntries(uint start, uint end)
     }
 }
 
+float projectGradient(uint world, uint dof, uint nv, bool first)
+{
+    const uint4 limits = settings[0];
+    const uint entryBase = world * limits.w;
+    const uint offset = transposeOffsetBase(world, nv) + dof;
+    const uint start = entryBase + transposeAddress[offset].load();
+    const uint end = entryBase + transposeAddress[offset + 1].load();
+    // Canonicalize the integer scatter once per substep. Each lane owns its entire column.
+    if (first)
+        sortTransposeEntries(start, end);
+
+    const uint rowBase = world * limits.z;
+    precise float force = 0.0;
+    for (uint i = start; i < end; ++i)
+    {
+        const TransposedConstraint entry = transposeEntries[i];
+        force += entry.value * constraintState[rowBase + entry.row].force;
+    }
+    const uint index = world * nv + dof;
+    return massProducts[index].x - smoothForce[index] - force;
+}
+
 void projectCgGradient<let First : bool>(uint3 id)
 {
     id = solverDispatchId(id);
@@ -279,25 +307,7 @@ void projectCgGradient<let First : bool>(uint3 id)
     const uint index = id.y * nv + id.x;
     float result = 0.0;
     if (worlds[id.y].progress.y == Running)
-    {
-        const uint4 limits = settings[0];
-        const uint entryBase = id.y * limits.w;
-        const uint offset = transposeOffsetBase(id.y, nv) + id.x;
-        const uint start = entryBase + transposeAddress[offset].load();
-        const uint end = entryBase + transposeAddress[offset + 1].load();
-        // Canonicalize the integer scatter once per substep. Each lane owns its entire column.
-        if (First)
-            sortTransposeEntries(start, end);
-
-        const uint rowBase = id.y * limits.z;
-        precise float force = 0.0;
-        for (uint i = start; i < end; ++i)
-        {
-            const TransposedConstraint entry = transposeEntries[i];
-            force += entry.value * constraintState[rowBase + entry.row].force;
-        }
-        result = massProducts[index].x - smoothForce[index] - force;
-    }
+        result = projectGradient(id.y, id.x, nv, First);
     gradient[index] = result;
 }
 
@@ -315,22 +325,23 @@ void cg_project_gradient(uint3 id : SV_DispatchThreadID)
     projectCgGradient<false>(id);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+float2 getCgGradient<let Local : bool>(uint base, uint dof)
 {
-    group = solverDispatchId(group);
-    const uint world = group.y;
-    CgWorld state = worlds[world];
-    if (broadcastCg(state.progress.y, lane) != Running)
-        return;
+    if (Local)
+        return float2(localGradient[dof], localPreconditioned[dof]);
+    return float2(gradient[base + dof], preconditionedGradient[base + dof]);
+}
+
+bool selectCgDirection<let Local : bool>(uint world, uint lane, inout CgWorld state)
+{
     const uint nv = settings[1].y;
     const uint base = world * nv;
     float4 partial = float4(0.0);
     for (uint i = lane; i < nv; i += CgWidth)
     {
-        const float grad = gradient[base + i];
-        const float scaled = preconditionedGradient[base + i];
+        const float2 value = getCgGradient<Local>(base, i);
+        const float grad = value.x;
+        const float scaled = value.y;
         const float2 prev = directionHistory[base + i].xy;
         partial += float4(grad * (scaled - prev.y), prev.x * prev.y, grad * grad, grad * scaled);
     }
@@ -344,19 +355,8 @@ void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const bool exhausted = state.progress.x >= cgOptions[0].x;
     if (broadcastCg(done || exhausted ? 1u : 0u, lane) != 0u)
     {
-        if (lane == 0)
-        {
-            state.progress.y = done ? Converged : IterationLimit;
-            worlds[world] = state;
-            // Only a Running world can retire here. The final one disables
-            // the remaining variable-size grids for this substep.
-            if (contactSolveDispatches[0].remainingWorlds.add(0xffffffffu) == 1u)
-            {
-                for (uint grid = 0; grid < ContactGridCount; ++grid)
-                    contactSolveDispatches[grid].groupsY = 0u;
-            }
-        }
-        return;
+        state.progress.y = done ? Converged : IterationLimit;
+        return false;
     }
 
     const float beta = initial ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
@@ -364,16 +364,31 @@ void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     for (uint i = lane; i < nv; i += CgWidth)
     {
         const uint index = base + i;
-        const float scaled = preconditionedGradient[index];
-        const float direction = initial ? -scaled : -scaled + beta * directionHistory[index].z;
-        directionHistory[index] = float4(gradient[index], scaled, direction, 0.0);
+        const float2 value = getCgGradient<Local>(base, i);
+        const float direction = initial ? -value.y : -value.y + beta * directionHistory[index].z;
+        directionHistory[index] = float4(value, direction, 0.0);
         directionNorm += direction * direction;
     }
-    directionNorm = reduceCg(float4(directionNorm, 0, 0, 0), lane).x;
+    state.search.z = reduceCg(float4(directionNorm, 0, 0, 0), lane).x;
+    return true;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint world = solverDispatchId(group).y;
+    CgWorld state = worlds[world];
+    if (broadcastCg(state.progress.y, lane) != Running)
+        return;
+    const bool keepSolving = selectCgDirection<false>(world, lane, state);
     if (lane == 0)
     {
-        state.search.z = directionNorm;
         worlds[world] = state;
+        // The final Running world disables the remaining grids for this substep.
+        if (!keepSolving && contactSolveDispatches[0].remainingWorlds.add(0xffffffffu) == 1u)
+            for (uint grid = 0; grid < ContactGridCount; ++grid)
+                contactSolveDispatches[grid].groupsY = 0u;
     }
 }
 
@@ -629,7 +644,7 @@ void syncConstraintRayStorage()
     }
 }
 
-float searchContactRay(uint world, uint lane, CgWorld state)
+void searchContactRay(uint world, uint lane, inout CgWorld state)
 {
     // A workgroup owns the world's line search. Its lanes share the projected
     // rows, including the tangent rows read together for an elliptic cone.
@@ -696,15 +711,10 @@ float searchContactRay(uint world, uint lane, CgWorld state)
             }
         }
     }
-    if (lane == 0)
-    {
-        state.progress.x += 1;
-        if (!finished)
-            state.progress.w |= LineSearchLimit;
-        state.search.xy = float2(best.alpha, -best.value.x);
-        worlds[world] = state;
-    }
-    return best.alpha;
+    state.progress.x += 1;
+    if (!finished)
+        state.progress.w |= LineSearchLimit;
+    state.search.xy = float2(best.alpha, -best.value.x);
 }
 
 [shader("compute")]
@@ -712,9 +722,12 @@ float searchContactRay(uint world, uint lane, CgWorld state)
 void cg_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     group = solverDispatchId(group);
-    const CgWorld state = worlds[group.y];
-    if (broadcastCg(state.progress.y, lane) == Running)
-        searchContactRay(group.y, lane, state);
+    CgWorld state = worlds[group.y];
+    if (broadcastCg(state.progress.y, lane) != Running)
+        return;
+    searchContactRay(group.y, lane, state);
+    if (lane == 0)
+        worlds[group.y] = state;
 }
 
 static const ConstraintEvaluation SatisfiedRow = {0.0, 0.0, SatisfiedConstraint};
@@ -849,6 +862,17 @@ void cg_apply_step(uint3 id : SV_DispatchThreadID)
         applyContactStep(id.y, id.x, settings[1].y, state.progress.z, state.search.x);
 }
 
+void searchAndApply(uint world, uint lane, inout CgWorld state)
+{
+    searchContactRay(world, lane, state);
+    // End the search's shared constraint reads before advancing the same rows.
+    syncConstraintRayStorage();
+    const uint nv = settings[1].y;
+    const uint rowCount = state.progress.z;
+    for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
+        applyContactStep(world, index, nv, rowCount, state.search.x);
+}
+
 void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
 {
     CgWorld state = worlds[world];
@@ -856,13 +880,9 @@ void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
         return;
     if (IncludeMass)
         state.gauss = computeMassRay(world, lane);
-    const float alpha = searchContactRay(world, lane, state);
-    // End the search's shared constraint reads before advancing the same rows.
-    syncConstraintRayStorage();
-    const uint nv = settings[1].y;
-    const uint rowCount = state.progress.z;
-    for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
-        applyContactStep(world, index, nv, rowCount, alpha);
+    searchAndApply(world, lane, state);
+    if (lane == 0)
+        worlds[world] = state;
 }
 
 [shader("compute")]
@@ -877,4 +897,72 @@ void cg_line_search_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupInd
 void cg_search_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     searchApplyContactStep<true>(solverDispatchId(group).y, lane);
+}
+
+void preconditionLocalGradient(uint world, uint nv, uint lane)
+{
+    const uint4 layout = cgOptions[3]; // Small block count, topology word offset, factor stride.
+    const uint massBase = world * cgOptions[0].z;
+    for (uint block = lane; block < layout.x; block += CgWidth)
+    {
+        const uint offset = layout.y + 4 * block;
+        const uint first = massTopology[offset];
+        const uint count = massTopology[offset + 1];
+        const uint factor = massTopology[offset + 2];
+        if (factor == CompactMassBlock)
+        {
+            for (uint i = first; i < first + count; ++i)
+            {
+                const uint diagonal = massTopology[nv + 2 + 2 * massTopology[i]];
+                localPreconditioned[i] = localGradient[i] * (1.0 / massMatrix[massBase + diagonal]);
+            }
+        }
+        else
+        {
+            float values[SmallMassWidth];
+            for (uint i = 0; i < count; ++i)
+                values[i] = localGradient[first + i];
+            solveSmallDenseMass(count, world * layout.z + factor, smallMassFactors, values);
+            for (uint i = 0; i < count; ++i)
+                localPreconditioned[first + i] = values[i];
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint world = solverDispatchId(group).y;
+    CgWorld state = worlds[world];
+    if (broadcastCg(state.progress.y, lane) != Running)
+        return;
+    const uint nv = settings[1].y;
+    const uint base = world * nv;
+    const uint rowBase = world * settings[0].z;
+    for (uint i = lane; i < state.progress.z; i += CgWidth)
+        updateConstraintRows<true>(world, rowBase + i, 0.0);
+    for (uint i = lane; i < nv; i += CgWidth)
+        massProducts[base + i] = float2(multiplyMass<false>(world, i), 0.0);
+    syncConstraintRayStorage();
+
+    const uint iterationLimit = broadcastCg(cgOptions[0].x, lane);
+    for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
+    {
+        for (uint i = lane; i < nv; i += CgWidth)
+            localGradient[i] = projectGradient(world, i, nv, iteration == 0);
+        GroupMemoryBarrierWithGroupSync();
+        preconditionLocalGradient(world, nv, lane);
+        GroupMemoryBarrierWithGroupSync();
+
+        const bool keepSolving = selectCgDirection<true>(world, lane, state);
+        if (broadcastCg(keepSolving ? 1u : 0u, lane) == 0u)
+            break;
+        syncConstraintRayStorage();
+        state.gauss = computeMassRay(world, lane);
+        searchAndApply(world, lane, state);
+        syncConstraintRayStorage();
+    }
+    if (lane == 0)
+        worlds[world] = state;
 }

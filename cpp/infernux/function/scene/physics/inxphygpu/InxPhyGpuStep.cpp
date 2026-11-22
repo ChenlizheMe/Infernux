@@ -725,7 +725,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
 ContactResponse
 AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
                    InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver &solver, float timestep,
-                   const ContactDynamics &dyn, std::vector<ComputeWorkDispatch> precondition, bool contactReports,
+                   const ContactDynamics &dyn, std::vector<ComputeWorkDispatch> precondition, uint32_t factors,
+                   bool contactReports,
                    uint32_t substeps, uint32_t maxStorageBuffers, const SceneWakeWork &wake, uint32_t sceneJoints,
                    const std::vector<InxPhyGpuStateHandoff::PoseTarget> &poseTargets, SweptContactReports swept)
 {
@@ -907,8 +908,14 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
            {13, dyn.warmstart, R},
            {14, acceleration, W},
            {23, transposeAddress, W}});
-    std::array<ModelWords, 3> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
+    constexpr uint32_t LocalCgDofLimit = 512; // contact_cg.slang workgroup scratch capacity
+    constexpr uint32_t LocalCgStorageBindings = 16;
+    const auto &massFactors = model.massFactors;
+    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings &&
+                         massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
                                        {capacity.candidates, substeps, 0, 0},
+                                       {},
                                        {}}};
     const auto indirectSlot = b.Slot(7 * 4, BufferUsageFlags::Indirect);
     const auto directionIndirect = b.Slot(4, BufferUsageFlags::Indirect);
@@ -924,10 +931,17 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         return ComputeWorkRange{indirectSlot, uint64_t{item} * sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
     };
     const auto indirectLast = [&](DispatchExtent extent) { b.dispatches.back().indirectArguments = grid(extent); };
-    const auto massTopology = b.Shared("massAdjacency", model.massAdjacency);
+    auto localMassTopology = localCg ? model.massAdjacency : std::vector<uint32_t>{};
+    if (localCg) {
+        options[3] = {static_cast<uint32_t>(massFactors.smallBlocks.size()),
+                      static_cast<uint32_t>(localMassTopology.size()), massFactors.layout[0], 0};
+        for (const auto &block : massFactors.smallBlocks)
+            localMassTopology.insert(localMassTopology.end(), block.begin(), block.end());
+    }
+    const auto massTopology = b.Shared("massAdjacency", localCg ? localMassTopology : model.massAdjacency);
     const auto worldState = b.Slot(across(12));
-    const auto gradient = b.Zero("contactGradient", across(nv));
-    const auto preconditioned = b.Zero("preconditionedContactGradient", across(nv));
+    const auto gradient = localCg ? NoModelIndex : b.Zero("contactGradient", across(nv));
+    const auto preconditioned = localCg ? NoModelIndex : b.Zero("preconditionedContactGradient", across(nv));
     const auto history = b.Zero("contactSearchHistory", across(4 * uint64_t{nv}));
     const auto products = b.Zero("contactMassProducts", across(2 * uint64_t{nv}));
     const bool multiple = substeps > 1;
@@ -935,14 +949,14 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
                             ? b.Zero("fixedStepStatus", across(uint64_t{1} + (contactReports ? substeps : 0)),
                                      contactReports ? BufferUsageFlags::TransferSource : BufferUsageFlags::None)
                             : b.Slot(b.worlds);
-    for (uint32_t index = 0; index < precondition.size(); ++index) {
+    for (uint32_t index = 0; !localCg && index < precondition.size(); ++index) {
         auto &solve = precondition[index];
         options[2][index] = solve.groupCountX;
         solve.bindings[solve.bindings.size() - 2].range = b.Range(gradient);
         solve.bindings.back().range = b.Range(preconditioned);
         solve.indirectArguments = grid(FirstMassBlock + index);
     }
-    const auto opt = b.Seed("contactSolverOptions", 12, &options);
+    const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     b.Add("contact_cg", "begin_contact_cg", 1,
           {{0, settings, R},
            {1, opt, R},
@@ -970,108 +984,129 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
            {23, transposeAddress, RW},
            {24, transposeEntries, W}});
     indirectLast(Rows);
-    b.Add("contact_cg", "cg_initialize_constraint_residuals", rows,
-          {{0, settings, R},
-           {3, rowStore, R},
-           {4, columnStore, R},
-           {5, stream.records, R},
-           {6, constraintState, W},
-           {8, acceleration, R},
-           {16, worldState, R}});
-    indirectLast(Rows);
-    b.Add("contact_cg", "cg_initial_mass_product", nv,
-          {{0, settings, R},
-           {1, opt, R},
-           {8, acceleration, R},
-           {10, dyn.mass, R},
-           {11, massTopology, R},
-           {16, worldState, R},
-           {17, products, W}});
-    indirectLast(Dofs);
-
-    constexpr uint32_t FullSearchStorageBindings = 13;
-    constexpr uint32_t LineSearchApplyStorageBindings = 10;
-    const bool fusedApply = maxStorageBuffers >= LineSearchApplyStorageBindings;
-    std::optional<ComputeWorkDispatch> massSearch;
-    ComputeWorkDispatch search;
-    if (maxStorageBuffers >= FullSearchStorageBindings) {
-        search = b.Dispatch("contact_cg", "cg_search_apply_step", 1,
-                            {{0, settings, R},
-                             {1, opt, R},
-                             {3, rowStore, R},
-                             {4, columnStore, R},
-                             {5, stream.records, R},
-                             {6, constraintState, RW},
-                             {8, acceleration, RW},
-                             {9, dyn.smoothForce, R},
-                             {10, dyn.mass, R},
-                             {11, massTopology, R},
-                             {15, history, R},
-                             {16, worldState, RW},
-                             {17, products, RW}});
+    if (localCg) {
+        b.Add("contact_cg", "cg_solve_local_blocks", 1,
+              {{0, settings, R},
+               {1, opt, R},
+               {3, rowStore, R},
+               {4, columnStore, R},
+               {5, stream.records, R},
+               {6, constraintState, RW},
+               {8, acceleration, RW},
+               {9, dyn.smoothForce, R},
+               {10, dyn.mass, R},
+               {11, massTopology, R},
+               {15, history, RW},
+               {16, worldState, RW},
+               {17, products, RW},
+               {18, factors, R},
+               {23, transposeAddress, R},
+               {24, transposeEntries, RW}});
+        indirectLast(Worlds);
     } else {
-        massSearch = b.Dispatch("contact_cg", "cg_ray_mass_and_gauss", 1,
+        b.Add("contact_cg", "cg_initialize_constraint_residuals", rows,
+              {{0, settings, R},
+               {3, rowStore, R},
+               {4, columnStore, R},
+               {5, stream.records, R},
+               {6, constraintState, W},
+               {8, acceleration, R},
+               {16, worldState, R}});
+        indirectLast(Rows);
+        b.Add("contact_cg", "cg_initial_mass_product", nv,
+              {{0, settings, R},
+               {1, opt, R},
+               {8, acceleration, R},
+               {10, dyn.mass, R},
+               {11, massTopology, R},
+               {16, worldState, R},
+               {17, products, W}});
+        indirectLast(Dofs);
+
+        constexpr uint32_t FullSearchStorageBindings = 13;
+        constexpr uint32_t LineSearchApplyStorageBindings = 10;
+        const bool fusedApply = maxStorageBuffers >= LineSearchApplyStorageBindings;
+        std::optional<ComputeWorkDispatch> massSearch;
+        ComputeWorkDispatch search;
+        if (maxStorageBuffers >= FullSearchStorageBindings) {
+            search = b.Dispatch("contact_cg", "cg_search_apply_step", 1,
                                 {{0, settings, R},
                                  {1, opt, R},
+                                 {3, rowStore, R},
+                                 {4, columnStore, R},
+                                 {5, stream.records, R},
+                                 {6, constraintState, RW},
+                                 {8, acceleration, RW},
                                  {9, dyn.smoothForce, R},
                                  {10, dyn.mass, R},
                                  {11, massTopology, R},
                                  {15, history, R},
                                  {16, worldState, RW},
                                  {17, products, RW}});
-        massSearch->indirectArguments = grid(Worlds);
-        std::vector<Use> uses{{0, settings, R}, {1, opt, R},         {3, rowStore, R}, {4, columnStore, R},
-                              {5, stream.records, R}, {6, constraintState, RW}, {15, history, R}, {16, worldState, RW}};
-        if (fusedApply) {
-            uses.push_back({8, acceleration, RW});
-            uses.push_back({17, products, RW});
+        } else {
+            massSearch = b.Dispatch("contact_cg", "cg_ray_mass_and_gauss", 1,
+                                    {{0, settings, R},
+                                     {1, opt, R},
+                                     {9, dyn.smoothForce, R},
+                                     {10, dyn.mass, R},
+                                     {11, massTopology, R},
+                                     {15, history, R},
+                                     {16, worldState, RW},
+                                     {17, products, RW}});
+            massSearch->indirectArguments = grid(Worlds);
+            std::vector<Use> uses{{0, settings, R}, {1, opt, R},         {3, rowStore, R}, {4, columnStore, R},
+                                  {5, stream.records, R}, {6, constraintState, RW}, {15, history, R}, {16, worldState, RW}};
+            if (fusedApply) {
+                uses.push_back({8, acceleration, RW});
+                uses.push_back({17, products, RW});
+            }
+            search = b.Bind("contact_cg", fusedApply ? "cg_line_search_apply_step" : "cg_line_search", 1, uses);
         }
-        search = b.Bind("contact_cg", fusedApply ? "cg_line_search_apply_step" : "cg_line_search", 1, uses);
-    }
-    search.indirectArguments = grid(Worlds);
+        search.indirectArguments = grid(Worlds);
 
-    // A fixed recipe records the upper bound. Each world's progress controls its device work.
-    for (uint32_t iteration = 0; iteration <= solver.iterations; ++iteration) {
-        const bool first = iteration == 0;
-        b.Add("contact_cg", first ? "cg_project_first_gradient" : "cg_project_gradient", nv,
-              {{0, settings, R},
-               {6, constraintState, R},
-               {9, dyn.smoothForce, R},
-               {12, gradient, W},
-               {16, worldState, R},
-               {17, products, R},
-               {23, transposeAddress, R},
-               {24, transposeEntries, first ? RW : R}});
-        indirectLast(Dofs);
-        b.dispatches.insert(b.dispatches.end(), precondition.begin(), precondition.end());
-        b.Add("contact_cg", "cg_search_direction", 1,
-              {{0, settings, R},
-               {1, opt, R},
-               {12, gradient, R},
-               {13, preconditioned, R},
-               {15, history, RW},
-               {16, worldState, RW},
-               {28, indirectSlot, RW}});
-        // This dispatch updates the consumer grids, so its own arguments
-        // live in a separate allocation on both Vulkan and WebGPU.
-        b.dispatches.back().indirectArguments =
-            ComputeWorkRange{directionIndirect, 0, ComputeIndirectArguments::ByteSize};
-        if (iteration == solver.iterations)
-            break;
-        if (massSearch)
-            b.dispatches.push_back(*massSearch);
-        b.dispatches.push_back(search);
-        if (!fusedApply) {
-            b.Add("contact_cg", "cg_apply_step", std::max(nv, rows),
+        // A fixed recipe records the upper bound. Each world's progress controls its device work.
+        for (uint32_t iteration = 0; iteration <= solver.iterations; ++iteration) {
+            const bool first = iteration == 0;
+            b.Add("contact_cg", first ? "cg_project_first_gradient" : "cg_project_gradient", nv,
                   {{0, settings, R},
-                   {3, rowStore, R},
-                   {5, stream.records, R},
-                   {6, constraintState, RW},
-                   {8, acceleration, RW},
-                   {15, history, R},
+                   {6, constraintState, R},
+                   {9, dyn.smoothForce, R},
+                   {12, gradient, W},
                    {16, worldState, R},
-                   {17, products, RW}});
-            indirectLast(RowsOrDofs);
+                   {17, products, R},
+                   {23, transposeAddress, R},
+                   {24, transposeEntries, first ? RW : R}});
+            indirectLast(Dofs);
+            b.dispatches.insert(b.dispatches.end(), precondition.begin(), precondition.end());
+            b.Add("contact_cg", "cg_search_direction", 1,
+                  {{0, settings, R},
+                   {1, opt, R},
+                   {12, gradient, R},
+                   {13, preconditioned, R},
+                   {15, history, RW},
+                   {16, worldState, RW},
+                   {28, indirectSlot, RW}});
+            // This dispatch updates the consumer grids, so its own arguments
+            // live in a separate allocation on both Vulkan and WebGPU.
+            b.dispatches.back().indirectArguments =
+                ComputeWorkRange{directionIndirect, 0, ComputeIndirectArguments::ByteSize};
+            if (iteration == solver.iterations)
+                break;
+            if (massSearch)
+                b.dispatches.push_back(*massSearch);
+            b.dispatches.push_back(search);
+            if (!fusedApply) {
+                b.Add("contact_cg", "cg_apply_step", std::max(nv, rows),
+                      {{0, settings, R},
+                       {3, rowStore, R},
+                       {5, stream.records, R},
+                       {6, constraintState, RW},
+                       {8, acceleration, RW},
+                       {15, history, R},
+                       {16, worldState, R},
+                       {17, products, RW}});
+                indirectLast(RowsOrDofs);
+            }
         }
     }
     b.Add("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1,
@@ -1780,7 +1815,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 swept = {b.Zero("sweptContactReports", worldWords(24 * records)), ccdImpactCapacity};
             }
             response = AddContactResponse(b, model, *contactSlots, capacity, *solver, substepDt, dynamics,
-                                          std::move(massSolves), contactReports, substeps,
+                                          std::move(massSolves), factors, contactReports, substeps,
                                           host.device.GetCapabilities().limits.maxStorageBuffersPerStage, wake,
                                           sceneJointDescriptors, handoff.poseTargets, swept);
             reference = {dimensions, dofs, mass, centeredDof, inertialFrame, subtreeCom, response->topology};
