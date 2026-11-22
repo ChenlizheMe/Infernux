@@ -629,7 +629,7 @@ void syncConstraintRayStorage()
     }
 }
 
-void searchContactRay(uint world, uint lane, CgWorld state)
+float searchContactRay(uint world, uint lane, CgWorld state)
 {
     // A workgroup owns the world's line search. Its lanes share the projected
     // rows, including the tangent rows read together for an elliptic cone.
@@ -704,6 +704,7 @@ void searchContactRay(uint world, uint lane, CgWorld state)
         state.search.xy = float2(best.alpha, -best.value.x);
         worlds[world] = state;
     }
+    return best.alpha;
 }
 
 [shader("compute")]
@@ -714,18 +715,6 @@ void cg_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const CgWorld state = worlds[group.y];
     if (broadcastCg(state.progress.y, lane) == Running)
         searchContactRay(group.y, lane, state);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cg_search_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    const uint world = solverDispatchId(group).y;
-    CgWorld state = worlds[world];
-    if (broadcastCg(state.progress.y, lane) != Running)
-        return;
-    state.gauss = computeMassRay(world, lane);
-    searchContactRay(world, lane, state);
 }
 
 static const ConstraintEvaluation SatisfiedRow = {0.0, 0.0, SatisfiedConstraint};
@@ -837,23 +826,55 @@ void cg_initialize_constraint_residuals(uint3 id : SV_DispatchThreadID)
         updateConstraintRows<true>(id.y, id.y * settings[0].z + id.x, 0.0);
 }
 
+void applyContactStep(uint world, uint index, uint nv, uint rowCount, float alpha)
+{
+    if (index < nv)
+    {
+        const uint dof = world * nv + index;
+        const float2 m = massProducts[dof];
+        acceleration[dof] += alpha * directionHistory[dof].z;
+        massProducts[dof] = float2(m.x + alpha * m.y, m.y);
+    }
+    if (index < rowCount)
+        updateConstraintRows<false>(world, world * settings[0].z + index, alpha);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cg_apply_step(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const CgWorld state = worlds[id.y];
-    if (state.progress.y != Running)
+    if (state.progress.y == Running)
+        applyContactStep(id.y, id.x, settings[1].y, state.progress.z, state.search.x);
+}
+
+void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
+{
+    CgWorld state = worlds[world];
+    if (broadcastCg(state.progress.y, lane) != Running)
         return;
-    const float alpha = state.search.x;
+    if (IncludeMass)
+        state.gauss = computeMassRay(world, lane);
+    const float alpha = searchContactRay(world, lane, state);
+    // End the search's shared constraint reads before advancing the same rows.
+    syncConstraintRayStorage();
     const uint nv = settings[1].y;
-    if (id.x < nv)
-    {
-        const uint dof = id.y * nv + id.x;
-        const float2 m = massProducts[dof];
-        acceleration[dof] += alpha * directionHistory[dof].z;
-        massProducts[dof] = float2(m.x + alpha * m.y, m.y);
-    }
-    if (id.x < state.progress.z)
-        updateConstraintRows<false>(id.y, id.y * settings[0].z + id.x, alpha);
+    const uint rowCount = state.progress.z;
+    for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
+        applyContactStep(world, index, nv, rowCount, alpha);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_line_search_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    searchApplyContactStep<false>(solverDispatchId(group).y, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_search_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    searchApplyContactStep<true>(solverDispatchId(group).y, lane);
 }

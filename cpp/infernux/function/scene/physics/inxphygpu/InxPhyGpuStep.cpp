@@ -989,17 +989,20 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
            {17, products, W}});
     indirectLast(Dofs);
 
-    constexpr uint32_t FullSearchStorageBindings = 12;
+    constexpr uint32_t FullSearchStorageBindings = 13;
+    constexpr uint32_t LineSearchApplyStorageBindings = 10;
+    const bool fusedApply = maxStorageBuffers >= LineSearchApplyStorageBindings;
     std::optional<ComputeWorkDispatch> massSearch;
     ComputeWorkDispatch search;
     if (maxStorageBuffers >= FullSearchStorageBindings) {
-        search = b.Dispatch("contact_cg", "cg_search_step", 1,
+        search = b.Dispatch("contact_cg", "cg_search_apply_step", 1,
                             {{0, settings, R},
                              {1, opt, R},
                              {3, rowStore, R},
                              {4, columnStore, R},
                              {5, stream.records, R},
                              {6, constraintState, RW},
+                             {8, acceleration, RW},
                              {9, dyn.smoothForce, R},
                              {10, dyn.mass, R},
                              {11, massTopology, R},
@@ -1017,15 +1020,13 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
                                  {16, worldState, RW},
                                  {17, products, RW}});
         massSearch->indirectArguments = grid(Worlds);
-        search = b.Dispatch("contact_cg", "cg_line_search", 1,
-                            {{0, settings, R},
-                             {1, opt, R},
-                             {3, rowStore, R},
-                             {4, columnStore, R},
-                             {5, stream.records, R},
-                             {6, constraintState, RW},
-                             {15, history, R},
-                             {16, worldState, RW}});
+        std::vector<Use> uses{{0, settings, R}, {1, opt, R},         {3, rowStore, R}, {4, columnStore, R},
+                              {5, stream.records, R}, {6, constraintState, RW}, {15, history, R}, {16, worldState, RW}};
+        if (fusedApply) {
+            uses.push_back({8, acceleration, RW});
+            uses.push_back({17, products, RW});
+        }
+        search = b.Bind("contact_cg", fusedApply ? "cg_line_search_apply_step" : "cg_line_search", 1, uses);
     }
     search.indirectArguments = grid(Worlds);
 
@@ -1060,16 +1061,18 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         if (massSearch)
             b.dispatches.push_back(*massSearch);
         b.dispatches.push_back(search);
-        b.Add("contact_cg", "cg_apply_step", std::max(nv, rows),
-              {{0, settings, R},
-               {3, rowStore, R},
-               {5, stream.records, R},
-               {6, constraintState, RW},
-               {8, acceleration, RW},
-               {15, history, R},
-               {16, worldState, R},
-               {17, products, RW}});
-        indirectLast(RowsOrDofs);
+        if (!fusedApply) {
+            b.Add("contact_cg", "cg_apply_step", std::max(nv, rows),
+                  {{0, settings, R},
+                   {3, rowStore, R},
+                   {5, stream.records, R},
+                   {6, constraintState, RW},
+                   {8, acceleration, RW},
+                   {15, history, R},
+                   {16, worldState, R},
+                   {17, products, RW}});
+            indirectLast(RowsOrDofs);
+        }
     }
     b.Add("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1,
           {{0, settings, R},
