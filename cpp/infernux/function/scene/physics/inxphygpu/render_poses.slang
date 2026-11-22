@@ -200,12 +200,26 @@ struct MotionExportParams
 {
     uint4 source; // First body row and request stride.
     uint4 target; // First request, count, destination scalar offset, field.
-    uint4 output; // Values per row, scatter flag, reserved.
+    uint4 output; // Values per row, scatter flag, readback lane mask, reserved.
 };
 
 ConstantBuffer<MotionExportParams> motion_params;
 StructuredBuffer<uint> motion_rows;
 RWStructuredBuffer<float> motion_values;
+RWStructuredBuffer<float4> motion_readback;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void pack_body_motion_readback(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= motion_params.target.y)
+        return;
+    const uint body = 5u * (motion_params.source.x + motion_rows[id.x]);
+    uint output = id.x * motion_params.output.x;
+    for (uint lane = 0; lane < 5u; ++lane)
+        if ((motion_params.output.z & (1u << lane)) != 0u)
+            motion_readback[output++] = body_states[body + lane];
+}
 
 float3 motion_allowed_axes(uint mask)
 {

@@ -45,7 +45,8 @@ struct PhysicsGpuMotionRead
 
     [[nodiscard]] static PhysicsGpuMotionRead Prepare(rhi::ComputeHost &host, const PhysicsGpuPoseSource &source,
                                                       std::vector<PhysicsGpuMotionBinding> selected,
-                                                      PhysicsStateFields fields, bool includeActivity = false);
+                                                      PhysicsStateFields fields, bool includeActivity = false,
+                                                      const PhysicsGpuRenderPoses *packer = nullptr);
     [[nodiscard]] bool Empty() const noexcept
     {
         return m_selected.empty();

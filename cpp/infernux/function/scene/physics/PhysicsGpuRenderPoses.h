@@ -43,6 +43,9 @@ class PhysicsGpuRenderPoses final
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareBoxes(const PhysicsGpuBoxExport &source, const std::vector<PhysicsDeviceQueryOutput> &outputs,
                  const std::vector<size_t> &scatter = {}) const;
+    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
+    PrepareMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
+                          uint32_t mask, uint32_t lanes) const;
 
   private:
     struct Entry
@@ -59,8 +62,10 @@ class PhysicsGpuRenderPoses final
         std::shared_ptr<rhi::ComputeBuffer> buffer;
     };
     rhi::ComputeHost m_host;
-    Entry m_nodes, m_meshes, m_motion, m_box;
+    Entry m_nodes, m_meshes, m_motion, m_box, m_motionReadback;
     mutable InputCache m_parameters, m_nodeInputs, m_bindingInputs;
+    mutable InputCache m_motionReadbackRows;
+    mutable std::shared_ptr<rhi::ComputeBuffer> m_packedMotion;
     mutable std::vector<InputCache> m_levelParameters;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_nodeModels, m_models, m_bounds;
     mutable std::weak_ptr<rhi::PreparedComputeBatch> m_outputProducer;

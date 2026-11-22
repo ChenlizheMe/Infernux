@@ -28,6 +28,7 @@ enum Port : uint8_t
     MotionRows,
     MotionValues,
     BoxValues,
+    MotionReadback,
     PortCount
 };
 
@@ -64,11 +65,13 @@ constexpr PortLayout Ports[] = {
     {"motion_rows", sizeof(uint32_t), {}, 0, false},
     {"motion_values", sizeof(float), {}, 0, false},
     {"box_values", sizeof(uint32_t), {}, 0, false},
+    {"motion_readback", sizeof(Float4), {}, 0, true},
 };
 
 bool Writer(uint8_t port)
 {
-    return port == NodeModels || port == Models || port == Bounds || port == MotionValues || port == BoxValues;
+    return port == NodeModels || port == Models || port == Bounds || port == MotionValues || port == BoxValues ||
+           port == MotionReadback;
 }
 
 void ValidateVector(const ShaderValueLayout &value, ShaderScalarKind scalar)
@@ -155,6 +158,8 @@ PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const Shade
                      (1u << MotionParameters) | (1u << States) | (1u << MotionRows) | (1u << MotionValues));
     m_box =
         build("export_body_boxes", (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << BoxValues));
+    m_motionReadback = build("pack_body_motion_readback",
+                             (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << MotionReadback));
 }
 
 PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &output,
@@ -395,6 +400,64 @@ PhysicsGpuRenderPoses::PrepareBoxes(const PhysicsGpuBoxExport &input,
         std::memcpy(row + 4, values, sizeof(values));
     }
     return PrepareFields(m_box, input.poses, std::move(packed), stride, outputs, scatter);
+}
+
+std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareMotionReadback(
+    const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask, uint32_t lanes) const
+{
+    auto host = m_host;
+    const uint64_t laneCount = uint64_t{lanes} * rows.size();
+    const uint64_t workgroups = (rows.size() + 63) / 64;
+    if (laneCount > UINT32_MAX || workgroups > host.device.GetCapabilities().limits.maxComputeWorkgroupCount[0])
+        throw std::length_error("GPU body motion readback exceeds its dispatch layout");
+    const uint64_t bytes = laneCount * sizeof(Float4);
+    const auto reserve = [&](rhi::ComputeBufferDesc desc) {
+        auto buffer = rhi::ComputeBuffer::TryCreatePrivate(host, desc);
+        if (!buffer)
+            throw std::runtime_error("GPU body motion readback exceeded its managed device budget");
+        return buffer;
+    };
+    std::vector<rhi::ComputeBufferUpdate> updates;
+    const auto upload = [&](const auto &buffer, const void *data, size_t size) {
+        auto &update = updates.emplace_back(rhi::ComputeBufferUpdate{buffer, 0, std::vector<uint8_t>(size)});
+        std::memcpy(update.data.data(), data, size);
+    };
+    const auto rowsBytes = rows.size() * sizeof(uint32_t);
+    auto &rowCache = m_motionReadbackRows;
+    if (!rowCache.buffer || rowCache.bytes.size() != rowsBytes ||
+        std::memcmp(rowCache.bytes.data(), rows.data(), rowsBytes) != 0 ||
+        !rowCache.buffer->HasInitializedRange(0, rowsBytes)) {
+        rowCache.buffer = reserve({rows.size(), rhi::ComputeScalarType::UInt32, 1});
+        upload(rowCache.buffer, rows.data(), rowsBytes);
+        rowCache.bytes = updates.back().data;
+    }
+    const std::array<uint32_t, 12> parameters{static_cast<uint32_t>(source.firstRow), 0, 0, 0,
+                                               0, static_cast<uint32_t>(rows.size()), 0, 0, lanes, 0, mask, 0};
+    const auto uniform = reserve({parameters.size(), rhi::ComputeScalarType::UInt32, 1});
+    upload(uniform, parameters.data(), sizeof(parameters));
+    if (!m_packedMotion || m_packedMotion->GetByteSize() < bytes)
+        m_packedMotion = reserve({laneCount, rhi::ComputeScalarType::Float32, 4, rhi::BufferUsageFlags::TransferSource});
+
+    rhi::ComputeDispatchDesc dispatch;
+    dispatch.kernel = m_motionReadback.kernel;
+    dispatch.groupCountX = static_cast<uint32_t>(workgroups);
+    auto &proof = dispatch.proof.emplace();
+    for (const auto port : m_motionReadback.ports) {
+        const auto slot = static_cast<uint32_t>(dispatch.buffers.size());
+        const bool writing = port == MotionReadback;
+        const auto &buffer = port == MotionParameters ? uniform : port == MotionRows ? rowCache.buffer
+                            : port == States ? source.states : m_packedMotion;
+        dispatch.buffers.push_back(buffer);
+        dispatch.bufferAccesses.push_back(writing ? rhi::ComputeBufferAccess::Write : rhi::ComputeBufferAccess::Read);
+        if (writing)
+            proof.writes.push_back({slot, 0, bytes});
+        else if (port == States)
+            proof.reads.push_back({slot, source.firstRow * PhysicsGpuPoseSource::RowBytes,
+                                   uint64_t{source.bodyCount} * PhysicsGpuPoseSource::RowBytes});
+        else
+            proof.reads.push_back({slot, 0, buffer->GetByteSize()});
+    }
+    return rhi::PrepareComputeBatch(host, std::move(updates), {std::move(dispatch)}, {{m_packedMotion, 0, bytes}});
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareFields(

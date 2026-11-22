@@ -35,7 +35,8 @@ glm::vec3 AllowedMotionAxes(uint32_t mask)
 
 PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const PhysicsGpuPoseSource &source,
                                                    std::vector<PhysicsGpuMotionBinding> selected,
-                                                   PhysicsStateFields fields, bool includeActivity)
+                                                   PhysicsStateFields fields, bool includeActivity,
+                                                   const PhysicsGpuRenderPoses *packer)
 {
     PhysicsGpuMotionRead read;
     using Lanes = PhysicsGpuPoseSource;
@@ -65,20 +66,28 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const
     std::sort(rows.begin(), rows.end());
     constexpr auto laneBytes = 4 * sizeof(float);
     std::vector<rhi::ComputeBufferRead> ranges;
+    std::vector<uint32_t> uniqueRows;
+    if (packer && mask != 0)
+        uniqueRows.reserve(rows.size());
     uint32_t previous = UINT32_MAX;
     for (const auto &[row, index] : rows) {
         if (row != previous) {
-            const auto base = (source.firstRow + row) * Lanes::RowBytes;
-            for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
-                if ((mask & (1u << lane)) == 0)
-                    continue;
-                const auto offset = base + lane * laneBytes;
-                if (ranges.empty() || ranges.back().offset + ranges.back().byteSize != offset) {
-                    ranges.push_back({source.states, offset, laneBytes});
-                    read.m_transferWords.push_back(1);
-                } else {
-                    ranges.back().byteSize += laneBytes;
-                    ++read.m_transferWords.back();
+            if (packer) {
+                if (mask != 0)
+                    uniqueRows.push_back(row);
+            } else {
+                const auto base = (source.firstRow + row) * Lanes::RowBytes;
+                for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
+                    if ((mask & (1u << lane)) == 0)
+                        continue;
+                    const auto offset = base + lane * laneBytes;
+                    if (ranges.empty() || ranges.back().offset + ranges.back().byteSize != offset) {
+                        ranges.push_back({source.states, offset, laneBytes});
+                        read.m_transferWords.push_back(1);
+                    } else {
+                        ranges.back().byteSize += laneBytes;
+                        ++read.m_transferWords.back();
+                    }
                 }
             }
             ++read.m_uniqueRows;
@@ -86,8 +95,12 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const
         }
         read.m_rows[index] = static_cast<uint32_t>(read.m_uniqueRows - 1);
     }
-    if (!ranges.empty())
+    if (!uniqueRows.empty()) {
+        read.packet = packer->PrepareMotionReadback(source, uniqueRows, mask, read.m_rowWords);
+        read.m_transferWords.push_back(read.m_uniqueRows * read.m_rowWords);
+    } else if (!ranges.empty()) {
         read.packet = rhi::PrepareComputeBatch(host, {}, {}, std::move(ranges));
+    }
     return read;
 }
 

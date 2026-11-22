@@ -887,8 +887,7 @@ class PhysicsWorld
     [[nodiscard]] PhysicsBodyMotionState ReadMotionState(PhysicsDomain &domain, uint32_t bodyId,
                                                          PhysicsStateFields fields, bool *sleeping = nullptr) const;
     void MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbodyStateBatch &batch,
-                               const PhysicsGpuMotionRead &hostMotion, const PhysicsGpuBoxExport &boxes, bool numerical,
-                               PhysicsStateFields cachedFields = static_cast<PhysicsStateFields>(0x1ff)) const;
+                               const PhysicsGpuBoxExport &boxes, PhysicsStateFields fields) const;
 
     bool m_initialized = false;
     std::thread::id m_ownerThreadId{};
