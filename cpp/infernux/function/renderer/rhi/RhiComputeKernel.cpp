@@ -679,8 +679,8 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
     }
     using Allocation = const ComputeBufferAllocation *;
     std::vector<PrefixValue<Allocation>> prefixes;
-    for (const auto &dispatch : batch.dispatches) {
-        const auto &work = dispatch.work;
+    const auto prepareDispatch = [&](size_t dispatchIndex) {
+        const auto &work = batch.dispatches[dispatchIndex].work;
         std::optional<PrefixValue<Allocation>> produced;
         if (work.proof) {
             for (const auto &read : work.proof->reads)
@@ -719,7 +719,19 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
             }
         if (produced)
             prefixes.push_back(*produced);
+    };
+    size_t next = 0;
+    for (const auto &range : batch.replayRanges) {
+        for (; next < range.first; ++next)
+            prepareDispatch(next);
+        const size_t end = range.first + range.count;
+        for (uint32_t repetition = 0; repetition < range.repetitions; ++repetition)
+            for (size_t index = range.first; index < end; ++index)
+                prepareDispatch(index);
+        next = end;
     }
+    for (; next < batch.dispatches.size(); ++next)
+        prepareDispatch(next);
     for (const auto &copy : batch.copies) {
         const auto &region = copy.region;
         if (!copy.preserveInitialization &&
@@ -778,6 +790,9 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
             recorder.PipelineBarrier(PipelineStage::ComputeShader, Access::ShaderWrite, destinationStage,
                                      computeAccess);
         };
+        const auto repeatBarrier = [&] {
+            context.PipelineBarrier(destinationStage, Access::ShaderWrite, destinationStage, computeAccess);
+        };
         const auto recordDispatches = [&](ComputeRecordingContext &recorder, size_t first, size_t end,
                                           bool enteredRange) {
             const auto encoder = recorder.Compute();
@@ -822,9 +837,10 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     }
                 }
                 auto commands = signature == cache.signature ? cache.commands : nullptr;
-                if (!context.ExecuteComputeCommands(commands, [&](ComputeRecordingContext &recorder) {
-                        return recordDispatches(recorder, range.first, end, true);
-                    }))
+                const auto recordRange = [&](ComputeRecordingContext &recorder) {
+                    return recordDispatches(recorder, range.first, end, true);
+                };
+                if (!context.ExecuteComputeCommands(commands, recordRange))
                     return false;
                 if (cache.commands != commands) {
                     std::unordered_set<ComputeBufferAllocation *> allocations;
@@ -844,7 +860,26 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     cache.allocations = std::move(retainedAllocations);
                     cache.kernels = std::move(retainedKernels);
                 }
+                for (uint32_t repetition = 1; repetition < range.repetitions; ++repetition) {
+                    repeatBarrier();
+                    if (!context.ExecuteComputeCommands(commands, recordRange))
+                        return false;
+                }
                 batch.replayOwners.push_back(std::move(commands));
+                first = end;
+            }
+        } else {
+            for (const auto &range : batch.replayRanges) {
+                if (range.repetitions == 1)
+                    continue;
+                const size_t end = range.first + range.count;
+                if (!recordDispatches(context, first, end, false))
+                    return false;
+                for (uint32_t repetition = 1; repetition < range.repetitions; ++repetition) {
+                    repeatBarrier();
+                    if (!recordDispatches(context, range.first, end, true))
+                        return false;
+                }
                 first = end;
             }
         }
@@ -967,11 +1002,16 @@ void PreparedComputeBatch::SetDispatchReplay(std::vector<ComputeReplayRange> ran
         throw std::logic_error("Compute replay ranges require an unsubmitted batch");
     size_t end = 0;
     const auto size = m_batch->dispatches.size();
+    uint64_t dispatchCount = size;
     for (const auto &range : ranges) {
-        if (!range.cache || !range.count || range.first < end || range.first > size || range.count > size - range.first)
+        if (!range.cache || !range.count || !range.repetitions || range.first < end || range.first > size ||
+            range.count > size - range.first)
             throw std::invalid_argument("Compute replay ranges must be ordered and contained in the dispatch list");
         end = range.first + range.count;
+        dispatchCount += static_cast<uint64_t>(range.count) * (range.repetitions - 1);
     }
+    m_dispatchCount = dispatchCount;
+    m_executionSignature.front() = dispatchCount;
     m_batch->replayRanges = std::move(ranges);
     m_batch->replayOwners.reserve(m_batch->replayRanges.size());
 }

@@ -33,6 +33,8 @@ struct ComputeReplayRange
     size_t first;
     size_t count;
     std::shared_ptr<ComputeReplayCache> cache;
+    // Execute the same range in place with a compute dependency between repetitions.
+    uint32_t repetitions = 1;
 };
 
 [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeReplayCache> MakeComputeReplayCache();

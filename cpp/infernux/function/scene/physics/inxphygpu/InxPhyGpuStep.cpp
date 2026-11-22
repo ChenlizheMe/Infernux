@@ -2836,12 +2836,12 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         // substep through its accepted clock. Snapshot destinations can be
         // replaced by the RHI while an older publication remains leased.
         replays.assign(1, {0, dispatches.size(), m_residentFixedReplay});
-        for (uint32_t tick = 1; tick < fixedTicks; ++tick) {
-            const size_t first = dispatches.size(), retainedRanges = replays.size();
+        if (fixedTicks > 1) {
+            const size_t first = dispatches.size();
             dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
             AppendFixedWork(dispatches, replays, 0, false, streams);
-            replays.resize(retainedRanges); // The continuation replays all phases as one range.
-            replays.push_back({first, dispatches.size() - first, m_continueFixedReplay});
+            replays.resize(1);
+            replays.push_back({first, dispatches.size() - first, m_continueFixedReplay, fixedTicks - 1});
         }
     }
     if (spanCount != 0) {
