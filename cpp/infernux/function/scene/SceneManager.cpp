@@ -1245,10 +1245,12 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
     auto &physics = PhysicsWorld::Instance();
     if (!worldId)
         return physics.AdvanceReadyInxPhyGpuFixedBatch() || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
-    // Visit each published peer at most once. A membership change during a
-    // callback ends this probe and the next service uses the new order.
+    // Serve the ready members of a native GPU batch in one owner visit. Each
+    // member still owns its logical phases and the owner accounts for the
+    // whole visit against the current host budget.
     const auto revision = m_publishedWorldOrderRevision;
     const size_t count = m_runtimeWorlds.size();
+    bool progressed = false;
     size_t slot = PublishedWorldSlot(worldId);
     if (slot == count)
         slot = PublishedWorldSlot(m_nextRuntimeWorldId);
@@ -1256,7 +1258,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         slot = 0;
     for (size_t remaining = count; remaining != 0; --remaining) {
         if (m_runtimeFrameWork != work || !work->IsActive() || !work->IsAccepting() || work->ServiceRemaining() <= 0)
-            return false;
+            return progressed;
         auto *world = m_runtimeWorlds[slot].get();
         slot = slot + 1 == count ? 0 : slot + 1;
         if (!world->simulation.isPlaying || world->handle->state == "failed")
@@ -1298,6 +1300,12 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         // the logical frame and runs the World's authoring and callbacks.
         if (!work->IsLate() || IsRuntimeFrameWaitingForPhysics(*world))
             continue;
+        const bool nativeFixed = m_runtimeFrameBarrierTracksWorldWork && m_runtimeResultConsumerTracksWorldWork &&
+                                 !world->frame.hadRuntimeLifecycleScope &&
+                                 !world->lifecycle.runtimeLifecycleWorkAvailable &&
+                                 !world->lifecycle.runtimePhysicsPreparationPending &&
+                                 !world->lifecycle.runtimeResultConsumersPresent;
+        const bool resumedFixed = nativeFixed && admission.has_value();
         const WorldExecutionScope scope(world);
         m_nextRuntimeWorldId = m_runtimeWorlds[slot]->id;
         const auto cursor = [&] {
@@ -1313,17 +1321,20 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         const auto before = cursor();
         const auto progress = work->ProgressSerial();
         const bool published = ServiceCurrentWorldFrame();
-        const bool accepted = published || work->ProgressSerial() != progress;
+        const bool externalProgress = work->ProgressSerial() != progress;
         if (revision != m_publishedWorldOrderRevision)
             return true;
         if (m_runtimeFrameWork != work || !work->IsAccepting())
-            return accepted;
-        if (accepted || cursor() != before)
-            return true;
-        // No retained change: try the next World while the same credit remains.
-        // Every pointer/cursor reference above expires with this real scope.
+            return progressed || published || externalProgress;
+        if (published || externalProgress || cursor() != before) {
+            progressed = true;
+            // A script, an author publication or newly woken work may change
+            // the scheduler's choices before the next World advances.
+            if (externalProgress || (!resumedFixed && !(nativeFixed && admission)))
+                return true;
+        }
     }
-    return work->IsLate() && physics.DispatchInxPhyGpuFixed();
+    return progressed || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
 }
 
 void SceneManager::SetRuntimeInputCallback(std::function<void()> callback)
@@ -1937,6 +1948,7 @@ bool SceneManager::IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) co
 bool SceneManager::ServiceCurrentWorldFrame()
 {
     auto &world = CurrentWorld();
+    const bool pausedAuthorPending = world.pausedAuthor.Pending();
     if (!ServicePausedAuthorPresentation())
         return false;
     if (world.simulation.isPaused && !world.simulation.pausedStepPending)
@@ -1946,7 +1958,7 @@ bool SceneManager::ServiceCurrentWorldFrame()
         !world.frame.pending.empty() && world.frame.pending.front().automaticHost && m_canBeginRenderFrame &&
         !m_canBeginRenderFrame(world))
         return false;
-    if (IsRuntimeFrameWaitingForPhysics(world))
+    if (pausedAuthorPending && IsRuntimeFrameWaitingForPhysics(world))
         return false;
     RuntimeLifecycleScopeEnd lifecycleEnd{world, m_runtimeLifecycleEnd};
     TransformECSStore::Instance().BeginFrameCache();
