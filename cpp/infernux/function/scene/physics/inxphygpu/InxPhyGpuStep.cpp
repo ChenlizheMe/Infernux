@@ -1926,18 +1926,20 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                               {6, response->status, R}});
     }
 
+    uint32_t fixedStatusSlot = NoModelIndex;
     if (response && controlSlots) {
         const auto backup = b.Slot(worldWords(4 * uint64_t{nb}));
         const auto activity = controlSlots->activity;
+        fixedStatusSlot = b.Slot(1, BufferUsageFlags::TransferSource);
         begin.push_back(b.Dispatch("sleep", "checkpoint_scene_activity", nb,
-                                   {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true}}));
+                                   {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true},
+                                    {41, fixedStatusSlot, W, true}}));
         restoreActivity =
             b.Dispatch("sleep", "restore_scene_activity", nb,
                        {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
     }
     ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishPose,
-        publishBodies, publishBodiesWithStatus, reduceFixedStatus;
-    uint32_t fixedStatusSlot = NoModelIndex;
+        publishBodies, publishBodiesWithStatus;
     const auto firstBodyPublication = b.initialize.size();
     if (controlSlots) {
         const auto &[spans, commands, force, saved, prescribed, fixedSteps, activity, pending] = *controlSlots;
@@ -2019,13 +2021,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         b.initialize.push_back(publishBodies);
         if (response) {
             stateBindings.insert(stateBindings.begin() + 4, {10, response->status, R});
+            stateBindings.push_back({26, fixedStatusSlot, RW});
             publishBodiesWithStatus = b.Bind("body_controls", "publish_contact_body_states", nb, stateBindings);
         }
-        fixedStatusSlot = b.Slot(1, BufferUsageFlags::TransferSource);
-        reduceFixedStatus = b.Dispatch(
-            "body_controls", "reduce_fixed_status", 1,
-            {{0, dimensions, R}, {9, clocks, R}, {17, states, R}, {26, fixedStatusSlot, W, true}});
-        reduceFixedStatus.groupCountY = 1;
     }
 
     const auto snapshotSlot =
@@ -2185,10 +2183,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         if (publishPose.kernel)
             controls.pose = BindDispatch(std::move(publishPose), buffers);
         controls.publish = BindDispatch(std::move(publishBodies), buffers);
-        if (publishBodiesWithStatus.kernel)
+        if (publishBodiesWithStatus.kernel) {
             controls.publishWithStatus = BindDispatch(std::move(publishBodiesWithStatus), buffers);
-        controls.fixedStatus = buffers[fixedStatusSlot];
-        controls.reduceFixedStatus = BindDispatch(std::move(reduceFixedStatus), buffers);
+            controls.fixedStatus = buffers[fixedStatusSlot];
+        }
     }
     ContactReports reports;
     if (response && !response->capture.empty()) {
@@ -2822,7 +2820,14 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     std::vector<rhi::ComputeReplayRange> replays;
     const auto &streams = BodyCommandStorage(commands.size());
     const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
+    const bool resident = spanCount == 0 && stageWork.empty() && !captureContacts;
     AppendFixedWork(dispatches, replays, spanCount, captureContacts, streams, std::move(stageWork));
+    if (resident) {
+        // The resident program starts with the checkpoint and owns every
+        // substep through its accepted clock. Snapshot destinations can be
+        // replaced by the RHI while an older publication remains leased.
+        replays.assign(1, {0, dispatches.size(), m_residentFixedReplay});
+    }
     if (spanCount != 0) {
         auto finish = m_controls.finish;
         BindBodyCommandStreams(finish, streams, 0, spanCount);
@@ -2837,10 +2842,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     std::vector<rhi::ComputeBufferRead> reads;
     if (publication == InxPhyGpuBodyPublication::Cpu)
         reads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
-    if (publication == InxPhyGpuBodyPublication::Status) {
-        dispatches.push_back(m_controls.reduceFixedStatus);
+    if (publication == InxPhyGpuBodyPublication::Status && CanRejectFixed())
         reads.push_back({m_controls.fixedStatus, 0, sizeof(uint32_t)});
-    }
     if (captureContacts && m_reports.records)
         reads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();

@@ -61,7 +61,9 @@ struct TreeActivity
 [[vk::binding(36, 0)]] StructuredBuffer<float> sceneCommandedForce;
 [[vk::binding(37, 0)]] StructuredBuffer<float> sceneTimestep;
 [[vk::binding(38, 0)]] StructuredBuffer<float> scenePositions;
+[[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
 [[vk::binding(40, 0)]] RWStructuredBuffer<float> sceneSmoothForce;
+[[vk::binding(41, 0)]] RWStructuredBuffer<uint> fixedSummary;
 
 uint4 treeRange(uint tree)
 {
@@ -504,8 +506,6 @@ void resolve_scene_wakes(uint3 id : SV_DispatchThreadID)
     }
 }
 
-[[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
-
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
@@ -576,6 +576,8 @@ void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void checkpoint_scene_activity(uint3 id : SV_DispatchThreadID)
 {
+    if (id.x == 0 && id.y == 0)
+        fixedSummary[0] = 0;
     const uint count = sceneDimensions[0].state.z;
     if (id.x < count)
     {

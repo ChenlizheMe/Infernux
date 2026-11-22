@@ -1580,11 +1580,15 @@ void InxPhyGpuSceneRuntime::RetainWrenches(InxPhyGpuFixedPublication &publicatio
 
 void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet)
 {
+    auto result = CapturePublication(packet->GetSubmission());
+    result.m_integrated = true;
+    if (!m_operation->host && !m_step->CanRejectFixed()) {
+        FinishAcceptedFixed(std::move(result), nullptr, *packet);
+        return;
+    }
     auto readback = packet->Readback(0);
     (void)readback->IsComplete(); // The enclosing packet receipt is already complete.
     const auto data = readback->GetData();
-    auto result = CapturePublication(packet->GetSubmission());
-    result.m_integrated = true;
     if (m_operation->host) {
         result.hostBodies.resize(uint64_t{m_bodyCount} * m_layout->worlds.size());
         const auto bytes = result.hostBodies.size() * sizeof(InxPhyGpuBodyState);

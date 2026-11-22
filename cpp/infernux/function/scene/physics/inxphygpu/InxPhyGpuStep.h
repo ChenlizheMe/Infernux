@@ -416,6 +416,10 @@ class InxPhyGpuStep
         return m_contacts;
     }
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch> PrepareFixedStatusDetails() const;
+    [[nodiscard]] bool CanRejectFixed() const noexcept
+    {
+        return static_cast<bool>(m_controls.fixedStatus);
+    }
 
   private:
     struct BodyCommandStreams
@@ -428,7 +432,6 @@ class InxPhyGpuStep
         BodyCommandStreams streams;
         std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus;
         rhi::ComputeDispatchDesc apply, edit, finish, pose, publish, publishWithStatus, deviceMotion, deviceImpulse;
-        rhi::ComputeDispatchDesc reduceFixedStatus;
         std::vector<uint8_t> motion;
         uint32_t worlds = 0;
     };
@@ -501,6 +504,7 @@ class InxPhyGpuStep
     ContactReports m_reports;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
+    std::shared_ptr<rhi::ComputeReplayCache> m_residentFixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_fixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_collisionReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_dynamicsReplay = rhi::MakeComputeReplayCache();
