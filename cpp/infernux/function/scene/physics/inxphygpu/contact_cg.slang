@@ -364,19 +364,10 @@ void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cg_ray_constraint_product(uint3 id : SV_DispatchThreadID)
+void writeConstraintRay(uint world, uint index, ConstraintRow row)
 {
-    id = solverDispatchId(id);
-    const uint4 progress = worlds[id.y].progress;
-    if (progress.y != Running || id.x >= progress.z)
-        return;
-    const uint4 limit = settings[0];
-    const uint index = id.y * limit.z + id.x;
-    const ConstraintRow row = rows[index];
-    const uint base = id.y * limit.w + row.layout.x;
-    const uint dofBase = id.y * settings[1].y;
+    const uint base = world * settings[0].w + row.layout.x;
+    const uint dofBase = world * settings[1].y;
     float value = 0.0;
     for (uint i = 0; i < row.layout.y; ++i)
     {
@@ -616,8 +607,23 @@ float newtonAlpha(RayPoint point)
     return point.alpha - point.value.y / max(CgMinValue, point.value.z);
 }
 
+void syncConstraintRayStorage()
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "storageBarrier()";
+    default: DeviceMemoryBarrierWithGroupSync();
+    }
+}
+
 void searchContactRay(uint world, uint lane, CgWorld state)
 {
+    // A workgroup owns the world's line search. Its lanes share the projected
+    // rows, including the tangent rows read together for an elliptic cone.
+    const uint base = world * settings[0].z;
+    for (uint i = lane; i < state.progress.z; i += CgWidth)
+        writeConstraintRay(world, base + i, rows[base + i]);
+    syncConstraintRayStorage();
     // Equality is quadratic at every alpha, so its ray coefficients can be evaluated once.
     CgWorld ray = state;
     ray.gauss += equalityRayTerms(world, state.progress.z, lane);
