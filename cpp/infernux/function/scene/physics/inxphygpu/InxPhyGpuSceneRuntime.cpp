@@ -204,6 +204,20 @@ std::optional<PhysicsGpuBodyPoseBinding> InxPhyGpuBodyPoseRows::FindBody(uint64_
     return binding;
 }
 
+std::optional<PhysicsGpuMotionBinding> InxPhyGpuBodyPoseRows::FindMotion(uint64_t worldId, uint32_t bodyId) const
+{
+    const auto world = layout->WorldRow(worldId);
+    const auto &mapping = layout->worlds[world];
+    const auto row = mapping.BodyRow(bodyId);
+    if (!row)
+        return std::nullopt;
+    auto binding = layout->motion[*row];
+    binding.pose.id = bodyId;
+    binding.pose.row += static_cast<uint32_t>(world * mapping.bodies.size());
+    binding.shapeRevision = mapping.bodies[*row].shapeRevision;
+    return binding;
+}
+
 std::optional<uint32_t> InxPhyGpuFixedPublication::FindAcceptedWorld(ContactStreamIdentity identity) const
 {
     if (!m_layout)
@@ -1460,15 +1474,17 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         m_preservation = std::move(prepared.copy);
     } else if (m_operation->integrate) {
         const auto output = m_operation->host ? InxPhyGpuBodyPublication::Cpu : InxPhyGpuBodyPublication::Status;
-        FixedOutput render;
+        FixedOutput outputWork;
         if (auto prepare = std::exchange(m_operation->prepareFixedOutput, {}))
-            render = prepare(MakeRenderPoseRows(m_step->BodyStates(), m_layout, m_bodyCount));
-        m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, std::move(render.uploads),
+            outputWork = prepare(MakeRenderPoseRows(m_step->BodyStates(), m_layout, m_bodyCount));
+        m_operation->fixedOutputReadCount = outputWork.reads.size();
+        m_operation->acceptFixedOutput = std::move(outputWork.accept);
+        m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, std::move(outputWork.uploads),
                                              m_operation->captureContacts,
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
-                                             std::move(m_operation->projectStages), std::move(render.dispatches),
-                                             m_operation->fixedTicks);
-        m_operation->sealFixedOutput = std::move(render.seal);
+                                             std::move(m_operation->projectStages), std::move(outputWork.dispatches),
+                                             m_operation->fixedTicks, std::move(outputWork.reads));
+        m_operation->sealFixedOutput = std::move(outputWork.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {
         auto result = CapturePublication(m_step->BodyStates()->GetLastWriteSubmission());
@@ -1599,7 +1615,7 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
         FinishAcceptedFixed(std::move(result), nullptr, *packet);
         return;
     }
-    auto readback = packet->Readback(0);
+    auto readback = packet->Readback(m_operation->fixedOutputReadCount);
     (void)readback->IsComplete(); // The enclosing packet receipt is already complete.
     const auto data = readback->GetData();
     if (m_operation->host) {
@@ -1662,10 +1678,13 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     if (auto seal = std::exchange(m_operation->sealFixedOutput, {});
         seal && std::any_of(result.worlds.begin(), result.worlds.end(), [](const auto &world) { return world.status == 0; }))
         seal();
+    if (auto accept = std::exchange(m_operation->acceptFixedOutput, {}))
+        accept(result, packet);
     if (m_operation->captureContacts) {
         result.contacts.resize(worldCount * result.substeps);
         if (m_step->HasContactReports()) {
-            auto receipt = packet.Readback(1);
+            const auto statusReads = m_operation->host || m_step->CanRejectFixed() ? 1u : 0u;
+            auto receipt = packet.Readback(m_operation->fixedOutputReadCount + statusReads);
             (void)receipt->IsComplete();
             const auto counts = receipt->GetData();
             std::vector<uint32_t> acceptedCounts(result.contacts.size());

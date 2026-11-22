@@ -391,6 +391,35 @@ std::vector<Rigidbody *> ResolveRigidbodyStateSources(const std::vector<Rigidbod
     return bodies;
 }
 
+std::vector<const RigidbodyStateField *> SelectRigidbodyStateFields(const py::object &fields, uint32_t &mask)
+{
+    std::vector<const RigidbodyStateField *> selected;
+    if (fields.is_none()) {
+        for (const auto &field : kRigidbodyStateFields)
+            if (HasPhysicsStateField(PhysicsStateFields::All, field.field))
+                selected.push_back(&field);
+        mask = static_cast<uint32_t>(PhysicsStateFields::All);
+    } else {
+        if (py::isinstance<py::str>(fields))
+            throw py::type_error("Rigidbody state fields must be a sequence of field names");
+        const auto names = py::cast<std::vector<std::string>>(fields);
+        if (names.empty())
+            throw py::value_error("Rigidbody state fields must not be empty");
+        for (const auto &name : names) {
+            const auto field = std::find_if(std::begin(kRigidbodyStateFields), std::end(kRigidbodyStateFields),
+                                            [&](const auto &candidate) { return name == candidate.name; });
+            if (field == std::end(kRigidbodyStateFields))
+                throw py::value_error("Unknown Rigidbody state field: " + name);
+            const auto bit = static_cast<uint32_t>(field->field);
+            if (mask & bit)
+                throw py::value_error("Duplicate Rigidbody state field: " + name);
+            mask |= bit;
+            selected.push_back(field);
+        }
+    }
+    return selected;
+}
+
 struct RigidbodyStateArrayWriter
 {
     struct Writer
@@ -409,30 +438,7 @@ struct RigidbodyStateArrayWriter
         const bool create = output.is_none();
         if (!create && !py::isinstance<py::dict>(output))
             throw py::type_error("Rigidbody state output must be a dictionary of writable arrays");
-        std::vector<const RigidbodyStateField *> selected;
-        if (fields.is_none()) {
-            for (const auto &field : kRigidbodyStateFields)
-                if (HasPhysicsStateField(PhysicsStateFields::All, field.field))
-                    selected.push_back(&field);
-            mask = static_cast<uint32_t>(PhysicsStateFields::All);
-        } else {
-            if (py::isinstance<py::str>(fields))
-                throw py::type_error("Rigidbody state fields must be a sequence of field names");
-            const auto names = py::cast<std::vector<std::string>>(fields);
-            if (names.empty())
-                throw py::value_error("Rigidbody state fields must not be empty");
-            for (const auto &name : names) {
-                const auto field = std::find_if(std::begin(kRigidbodyStateFields), std::end(kRigidbodyStateFields),
-                                                [&](const auto &candidate) { return name == candidate.name; });
-                if (field == std::end(kRigidbodyStateFields))
-                    throw py::value_error("Unknown Rigidbody state field: " + name);
-                const auto bit = static_cast<uint32_t>(field->field);
-                if (mask & bit)
-                    throw py::value_error("Duplicate Rigidbody state field: " + name);
-                mask |= bit;
-                selected.push_back(field);
-            }
-        }
+        const auto selected = SelectRigidbodyStateFields(fields, mask);
         result = create ? py::dict() : py::reinterpret_borrow<py::dict>(output);
         if (!create && !fields.is_none() && result.size() != selected.size())
             throw py::value_error("Selected Rigidbody state output must contain exactly the requested fields");
@@ -525,6 +531,14 @@ py::dict GetRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py
     const auto batch = PhysicsWorld::Instance().GatherRigidbodyStates(
         bodies, static_cast<PhysicsStateFields>(writer.mask), false, true);
     return writer.Write(batch.states);
+}
+
+void PrepareRigidbodyStates(const std::vector<RigidbodyStateSource> &sources, py::object fields)
+{
+    uint32_t mask = 0;
+    (void)SelectRigidbodyStateFields(fields, mask);
+    PhysicsWorld::Instance().PrepareRigidbodyStates(ResolveRigidbodyStateSources(sources),
+                                                   static_cast<PhysicsStateFields>(mask));
 }
 
 // The public Buffer supplies the allocation, byte offset and logical length of its view.
@@ -1845,6 +1859,8 @@ void RegisterPhysicsBindings(py::module_ &m)
             },
             "collider_a"_a, "position_a"_a, "rotation_a"_a, "collider_b"_a, "position_b"_a, "rotation_b"_a,
             "Pure primitive geometry query at supplied world poses; returns None or separation/contact data")
+        .def_static("prepare_rigidbody_states", &PrepareRigidbodyStates, "rigidbodies"_a, "fields"_a = py::none(),
+                    "Prepare the next fixed step's CPU motion observation for these bodies")
         .def_static("get_rigidbody_states", &GetRigidbodyStates, "rigidbodies"_a, "output"_a = py::none(),
                     "fields"_a = py::none(),
                     "Write selected solver fields in input body order; None selects the seven float fields")

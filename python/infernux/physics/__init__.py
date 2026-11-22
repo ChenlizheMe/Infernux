@@ -112,6 +112,18 @@ class Physics(metaclass=_PhysicsMeta):
         _CppPhysics.sync_transforms()
 
     @staticmethod
+    def prepare_rigidbody_states(rigidbodies, *, fields=None):
+        """Include a one-shot CPU state observation in the next fixed step.
+
+        Request this before the fixed step is admitted, then read the published
+        state with :meth:`get_rigidbody_states`. Requests made before the
+        same step are combined, including across worlds sharing a GPU batch.
+        Fields follow the synchronous getter. CPU physics has its state ready
+        at the fixed boundary and needs no extra transfer.
+        """
+        _CppPhysics.prepare_rigidbody_states(_rigidbody_state_sources(rigidbodies), fields)
+
+    @staticmethod
     def get_rigidbody_states(rigidbodies, out=None, *, fields=None):
         """Read current solver state for a sequence of Rigidbody components.
 

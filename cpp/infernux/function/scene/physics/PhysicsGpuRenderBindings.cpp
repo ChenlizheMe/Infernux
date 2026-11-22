@@ -38,6 +38,20 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const
                                                    PhysicsStateFields fields, bool includeActivity,
                                                    const PhysicsGpuRenderPoses *packer)
 {
+    std::vector<rhi::ComputeBufferUpdate> updates;
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
+    std::vector<rhi::ComputeBufferRead> reads;
+    auto result = Append(source, std::move(selected), fields, includeActivity, packer, updates, dispatches, reads);
+    if (!reads.empty())
+        result.packet = rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads));
+    return result;
+}
+
+PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
+    const PhysicsGpuPoseSource &source, std::vector<PhysicsGpuMotionBinding> selected, PhysicsStateFields fields,
+    bool includeActivity, const PhysicsGpuRenderPoses *packer, std::vector<rhi::ComputeBufferUpdate> &updates,
+    std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads)
+{
     PhysicsGpuMotionRead read;
     using Lanes = PhysicsGpuPoseSource;
     read.m_fields = fields;
@@ -96,22 +110,30 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const
         read.m_rows[index] = static_cast<uint32_t>(read.m_uniqueRows - 1);
     }
     if (!uniqueRows.empty()) {
-        read.packet = packer->PrepareMotionReadback(source, uniqueRows, mask, read.m_rowWords);
+        packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads);
         read.m_transferWords.push_back(read.m_uniqueRows * read.m_rowWords);
     } else if (!ranges.empty()) {
-        read.packet = rhi::PrepareComputeBatch(host, {}, {}, std::move(ranges));
+        reads.insert(reads.end(), std::make_move_iterator(ranges.begin()), std::make_move_iterator(ranges.end()));
     }
     return read;
 }
 
 std::vector<PhysicsBodyMotionState> PhysicsGpuMotionRead::Read(std::vector<bool> *sleeping) const
 {
+    return ReadFrom(packet.get(), sleeping);
+}
+
+std::vector<PhysicsBodyMotionState>
+PhysicsGpuMotionRead::ReadFrom(const rhi::PreparedComputeBatch *source, std::vector<bool> *sleeping) const
+{
     using Word = std::array<float, 4>;
     std::vector<Word> raw(m_uniqueRows * m_rowWords);
     size_t wordsRead = 0;
     for (size_t receipt = 0; receipt < m_transferWords.size(); ++receipt) {
         const size_t words = m_transferWords[receipt];
-        packet->Readback(receipt)->ReadInto(raw[wordsRead].data(), words * sizeof(Word));
+        const auto readback = source->Readback(receipt);
+        (void)readback->IsComplete();
+        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word));
         wordsRead += words;
     }
     using Lanes = PhysicsGpuPoseSource;

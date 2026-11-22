@@ -2846,7 +2846,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
                                  const std::vector<PhysicsFixedInputs> &fixedInputs,
                                  std::vector<InxPhyGpuFixedStageWork> projectStages,
-                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks) const
+                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks,
+                                 std::vector<rhi::ComputeBufferRead> outputReads) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -2893,15 +2894,14 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
                       std::make_move_iterator(outputDispatches.end()));
-    std::vector<rhi::ComputeBufferRead> reads;
     if (publication == InxPhyGpuBodyPublication::Cpu)
-        reads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
+        outputReads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
     if (publication == InxPhyGpuBodyPublication::Status && CanRejectFixed())
-        reads.push_back({m_controls.fixedStatus, 0, sizeof(uint32_t)});
+        outputReads.push_back({m_controls.fixedStatus, 0, sizeof(uint32_t)});
     if (captureContacts && m_reports.records)
-        reads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
+        outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();
-    auto packet = rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads));
+    auto packet = rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads));
     packet->SetDispatchReplay(std::move(replays));
     return packet;
 }

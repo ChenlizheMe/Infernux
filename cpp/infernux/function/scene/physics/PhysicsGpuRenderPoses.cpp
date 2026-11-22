@@ -402,8 +402,10 @@ PhysicsGpuRenderPoses::PrepareBoxes(const PhysicsGpuBoxExport &input,
     return PrepareFields(m_box, input.poses, std::move(packed), stride, outputs, scatter);
 }
 
-std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareMotionReadback(
-    const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask, uint32_t lanes) const
+void PhysicsGpuRenderPoses::AppendMotionReadback(
+    const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask, uint32_t lanes,
+    std::vector<rhi::ComputeBufferUpdate> &updates, std::vector<rhi::ComputeDispatchDesc> &dispatches,
+    std::vector<rhi::ComputeBufferRead> &reads) const
 {
     auto host = m_host;
     const uint64_t laneCount = uint64_t{lanes} * rows.size();
@@ -417,7 +419,6 @@ std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareMotionR
             throw std::runtime_error("GPU body motion readback exceeded its managed device budget");
         return buffer;
     };
-    std::vector<rhi::ComputeBufferUpdate> updates;
     const auto upload = [&](const auto &buffer, const void *data, size_t size) {
         auto &update = updates.emplace_back(rhi::ComputeBufferUpdate{buffer, 0, std::vector<uint8_t>(size)});
         std::memcpy(update.data.data(), data, size);
@@ -457,7 +458,8 @@ std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareMotionR
         else
             proof.reads.push_back({slot, 0, buffer->GetByteSize()});
     }
-    return rhi::PrepareComputeBatch(host, std::move(updates), {std::move(dispatch)}, {{m_packedMotion, 0, bytes}});
+    dispatches.push_back(std::move(dispatch));
+    reads.push_back({m_packedMotion, 0, bytes});
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareFields(

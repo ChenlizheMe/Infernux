@@ -342,7 +342,8 @@ class InxPhyGpuStep
                       std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {},
                       const std::vector<PhysicsFixedInputs> &fixedInputs = {},
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
-                      std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1) const;
+                      std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1,
+                      std::vector<rhi::ComputeBufferRead> outputReads = {}) const;
 
     /// Absolute edits and impulses publish new poses at the current fixed time.
     /// Time-dependent force and movement commands are admitted by the fixed step.

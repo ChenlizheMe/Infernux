@@ -145,6 +145,7 @@ struct PhysicsDomain final
         PhysicsStateFields fields = PhysicsStateFields::None;
     };
     std::unordered_map<uint32_t, CachedMotionState> requestedMotion;
+    std::map<uint32_t, PhysicsStateFields> nextFixedMotion;
     struct ColliderPairPolicy
     {
         bool user = false;
@@ -166,6 +167,7 @@ struct PhysicsDomain final
         std::vector<std::weak_ptr<PhysicsParticipant>> participants;
         std::shared_ptr<PhysicsGpuFixedBatch> batch;
         uint32_t fixedTicks = 1;
+        std::map<uint32_t, PhysicsStateFields> motion;
     };
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;

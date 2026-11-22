@@ -18,6 +18,7 @@
 #include <array>
 #include <core/threading/FrameWorkOwner.h>
 #include <functional>
+#include <unordered_map>
 #include <variant>
 
 namespace infernux
@@ -92,6 +93,7 @@ struct InxPhyGpuBodyPoseRows
 
     [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding>
     FindBody(uint64_t worldId, PhysicsActorHandle actor, uint32_t bodyId) const;
+    [[nodiscard]] std::optional<PhysicsGpuMotionBinding> FindMotion(uint64_t worldId, uint32_t bodyId) const;
 };
 
 struct InxPhyGpuFixedPublication
@@ -100,6 +102,8 @@ struct InxPhyGpuFixedPublication
     std::shared_ptr<rhi::ComputeBuffer> bodyStates;
     std::vector<InxPhyGpuFixedWorld> worlds;
     std::vector<InxPhyGpuBodyState> hostBodies;
+    PhysicsStateFields observedFields = PhysicsStateFields::None;
+    std::unordered_map<uint64_t, std::vector<PhysicsBodyMotionState>> observedMotion;
     std::vector<std::vector<InxPhyGpuContactReport>> contacts; // Substep-major, then enrolled world.
     uint32_t bodiesPerWorld = 0;
     uint32_t substeps = 1;
@@ -278,6 +282,8 @@ class InxPhyGpuSceneRuntime final
         std::vector<rhi::ComputeBufferUpdate> uploads;
         std::vector<rhi::ComputeDispatchDesc> dispatches;
         std::function<void()> seal;
+        std::vector<rhi::ComputeBufferRead> reads;
+        std::function<void(InxPhyGpuFixedPublication &, const rhi::PreparedComputeBatch &)> accept;
     };
     using FixedOutputPreparation = std::function<FixedOutput(const InxPhyGpuBodyPoseRows &)>;
 
@@ -394,6 +400,8 @@ class InxPhyGpuSceneRuntime final
         std::vector<TargetCompletion> targetCompletions{};
         FixedOutputPreparation prepareFixedOutput{};
         std::function<void()> sealFixedOutput{};
+        size_t fixedOutputReadCount = 0;
+        std::function<void(InxPhyGpuFixedPublication &, const rhi::PreparedComputeBatch &)> acceptFixedOutput{};
     };
     struct Receipt
     {

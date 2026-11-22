@@ -21,6 +21,9 @@ namespace rhi
 {
 class ComputeHost;
 class PreparedComputeBatch;
+struct ComputeBufferUpdate;
+struct ComputeDispatchDesc;
+struct ComputeBufferRead;
 } // namespace rhi
 
 struct PhysicsGpuMotionBinding
@@ -49,12 +52,18 @@ struct PhysicsGpuMotionRead
                                                       std::vector<PhysicsGpuMotionBinding> selected,
                                                       PhysicsStateFields fields, bool includeActivity = false,
                                                       const PhysicsGpuRenderPoses *packer = nullptr);
+    [[nodiscard]] static PhysicsGpuMotionRead Append(
+        const PhysicsGpuPoseSource &source, std::vector<PhysicsGpuMotionBinding> selected, PhysicsStateFields fields,
+        bool includeActivity, const PhysicsGpuRenderPoses *packer, std::vector<rhi::ComputeBufferUpdate> &updates,
+        std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads);
     [[nodiscard]] bool Empty() const noexcept
     {
         return m_selected.empty();
     }
     /// Activity is available whenever preparation selected the center-of-mass lane.
     [[nodiscard]] std::vector<PhysicsBodyMotionState> Read(std::vector<bool> *sleeping = nullptr) const;
+    [[nodiscard]] std::vector<PhysicsBodyMotionState> ReadFrom(const rhi::PreparedComputeBatch *source,
+                                                              std::vector<bool> *sleeping = nullptr) const;
 
   private:
     PhysicsStateFields m_fields = PhysicsStateFields::None;

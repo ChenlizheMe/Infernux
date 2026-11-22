@@ -49,9 +49,10 @@ class PhysicsGpuRenderPoses final
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareBoxes(const PhysicsGpuBoxExport &source, const std::vector<PhysicsDeviceQueryOutput> &outputs,
                  const std::vector<size_t> &scatter = {}) const;
-    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
-    PrepareMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
-                          uint32_t mask, uint32_t lanes) const;
+    void AppendMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
+                              uint32_t mask, uint32_t lanes, std::vector<rhi::ComputeBufferUpdate> &updates,
+                              std::vector<rhi::ComputeDispatchDesc> &dispatches,
+                              std::vector<rhi::ComputeBufferRead> &reads) const;
 
   private:
     struct Entry

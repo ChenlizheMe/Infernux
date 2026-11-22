@@ -503,6 +503,7 @@ class PhysicsWorld
     [[nodiscard]] glm::vec3 GetBodyCenterOfMassPosition(uint32_t bodyId) const;
     [[nodiscard]] PhysicsBodyMotionState GetBodyMotionState(uint32_t bodyId,
                                                             PhysicsStateFields fields = PhysicsStateFields::All) const;
+    void PrepareRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields);
     [[nodiscard]] PhysicsRigidbodyStateBatch
     GatherRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields, bool includeBoxes,
                           bool queryTriggers, const std::vector<PhysicsDeviceQueryOutput> &exports = {}) const;
@@ -891,7 +892,7 @@ class PhysicsWorld
     [[nodiscard]] PhysicsBodyMotionState ReadMotionState(PhysicsDomain &domain, uint32_t bodyId,
                                                          PhysicsStateFields fields, bool *sleeping = nullptr) const;
     void MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbodyStateBatch &batch,
-                               const PhysicsGpuBoxExport &boxes, PhysicsStateFields fields) const;
+                               const PhysicsGpuBoxExport &boxes, PhysicsStateFields fields, bool storeCache = true) const;
 
     bool m_initialized = false;
     std::thread::id m_ownerThreadId{};
