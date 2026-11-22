@@ -1322,41 +1322,32 @@ struct PhysicsGpuRenderConsumer
     ContactStreamIdentity identity;
 };
 
-GpuSceneRuntime::PublicationWork PrepareInxPhyGpuRender(const GpuFixedPublication &publication,
-                                                        const std::vector<PhysicsGpuRenderConsumer> &consumers,
-                                                        const PhysicsGpuRenderPoses &program)
+GpuSceneRuntime::FixedOutput PrepareInxPhyGpuRender(const physics::inxphygpu::InxPhyGpuBodyPoseRows &poses,
+                                                   const std::vector<PhysicsGpuRenderConsumer> &consumers,
+                                                   const PhysicsGpuRenderPoses &program)
 {
-    const auto bodyCount = uint64_t{publication.bodiesPerWorld} * publication.worlds.size();
-    if (bodyCount > UINT32_MAX / PhysicsGpuPoseSource::RowWords)
-        throw std::length_error("GPU physics render batch exceeds its body row index range");
     std::vector<std::shared_ptr<PhysicsGpuRenderJob>> jobs;
     std::vector<PhysicsGpuRenderBindings::Export *> exports;
     jobs.reserve(consumers.size());
     exports.reserve(consumers.size());
     for (const auto &consumer : consumers) {
         auto job = consumer.job.lock();
-        const auto row = publication.FindAcceptedWorld(consumer.identity);
-        if (!job || !row)
+        if (!job)
             continue;
         const WorldExecutionScope scope(&consumer.domain->owner);
-        const auto firstBody = *row * publication.bodiesPerWorld;
         job->output = consumer.domain->rendering.bindings.PrepareExport(
             job->snapshot, [&](PhysicsActorHandle actor, uint32_t body) {
-                auto binding = publication.FindPoseBody(*row, actor, body);
-                if (binding)
-                    binding->row += firstBody;
-                return binding;
+                return poses.FindBody(consumer.identity.worldId, actor, body);
             });
         exports.push_back(&*job->output);
         jobs.push_back(std::move(job));
     }
-    auto batch = PhysicsGpuRenderBindings::PrepareDeviceExports(
-        {publication.bodyStates, 0, static_cast<uint32_t>(bodyCount)}, exports, program);
-    if (!batch.batch)
+    auto batch = PhysicsGpuRenderBindings::PrepareDeviceExports(poses.source, exports, program);
+    if (!batch.output)
         return {};
-    auto packet = std::move(batch.batch);
-    return {std::move(packet), [jobs = std::move(jobs), exports = std::move(exports), batch = std::move(batch)] {
-                PhysicsGpuRenderBindings::SealDeviceExports(exports, batch);
+    return {std::move(batch.uploads), std::move(batch.dispatches),
+            [jobs = std::move(jobs), exports = std::move(exports), output = std::move(batch.output)] {
+                PhysicsGpuRenderBindings::SealDeviceExports(exports, *output);
             }};
 }
 } // namespace
@@ -1481,16 +1472,17 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                 domain->nativeRuntime = runtime;
                 domain->nativeNeedsLayout = false;
             }
-            GpuSceneRuntime::PublicationConsumer consumer;
+            GpuSceneRuntime::FixedOutputPreparation prepareOutput;
             if (!consumers.empty())
-                consumer = [this, consumers = std::move(consumers)](const auto &publication) {
-                    return PrepareInxPhyGpuRender(publication, consumers, EnsureGpuRenderPoses());
+                prepareOutput = [this, consumers = std::move(consumers)](const auto &poses) {
+                    return PrepareInxPhyGpuRender(poses, consumers, EnsureGpuRenderPoses());
                 };
             batch->runtime = runtime;
             batch->begin = [runtime = runtime.get(), reports, identities = std::move(identities),
-                            commands = std::move(commands), edits = std::move(edits), consumer = std::move(consumer),
+                            commands = std::move(commands), edits = std::move(edits),
+                            prepareOutput = std::move(prepareOutput),
                             inputs = std::move(inputs), participants = std::move(participants)]() mutable {
-                runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(consumer),
+                runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(prepareOutput),
                                     std::move(inputs), {}, participants);
             };
         } catch (...) {
@@ -1891,8 +1883,14 @@ bool PhysicsWorld::ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous
     if (job) {
         const auto identity = domain.nativeFixedPublication->WorldState(domain.owner.id).identity;
         render = [this, consumers = std::vector<PhysicsGpuRenderConsumer>{{&domain, job, identity}}](
-                     const auto &publication) {
-            return PrepareInxPhyGpuRender(publication, consumers, EnsureGpuRenderPoses());
+                     const GpuFixedPublication &publication) -> GpuSceneRuntime::PublicationWork {
+            if (!publication.FindAcceptedWorld(consumers.front().identity))
+                return {};
+            auto output = PrepareInxPhyGpuRender(publication.RenderPoseRows(), consumers, EnsureGpuRenderPoses());
+            if (output.dispatches.empty())
+                return {};
+            return {rhi::PrepareComputeBatch(*m_gpuHost, std::move(output.uploads), std::move(output.dispatches)),
+                    std::move(output.seal)};
         };
     }
     domain.nativeRuntime->BeginEdits(domain.gpuBodyCommands, edits, std::move(render));

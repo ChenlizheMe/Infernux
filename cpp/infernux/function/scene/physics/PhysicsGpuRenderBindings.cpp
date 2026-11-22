@@ -638,7 +638,7 @@ PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &sourc
 }
 
 void PhysicsGpuRenderBindings::SealDeviceExports(const std::vector<Export *> &exports,
-                                                const PhysicsGpuRenderPoseBatch &completed)
+                                                const PhysicsGpuRenderPoseOutput &completed)
 {
     auto models = completed.models->Freeze();
     auto bounds = completed.bounds->Freeze();

@@ -162,28 +162,27 @@ PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const Shade
                              (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << MotionReadback));
 }
 
-PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &output,
+PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &source,
                                                          const std::vector<PoseNode> &nodes,
                                                          const std::vector<PoseBinding> &bindings) const
 {
-    const auto &frozenBodyStates = output.states;
+    const auto &states = source.states;
     if (bindings.empty())
         return {};
     if (nodes.empty() || nodes.size() > std::numeric_limits<uint32_t>::max() / 8 ||
         bindings.size() > std::numeric_limits<uint32_t>::max() / 4)
         throw std::invalid_argument("GPU render-pose inputs exceed their node or mesh device index range");
-    if (!frozenBodyStates || !frozenBodyStates->IsFrozen() || !m_host.SharesServicesWith(frozenBodyStates->GetHost()) ||
-        frozenBodyStates->GetByteSize() % sizeof(Float4))
-        throw std::invalid_argument("GPU render poses require a frozen final state from the same compute owner");
-    const auto bodyCount = output.bodyCount;
+    if (!states || !m_host.SharesServicesWith(states->GetHost()) || states->GetByteSize() % sizeof(Float4))
+        throw std::invalid_argument("GPU render poses require body states on their compute device");
+    const auto bodyCount = source.bodyCount;
     constexpr auto bodyStride = PhysicsGpuPoseSource::RowBytes;
-    const auto rows = frozenBodyStates->GetByteSize() / bodyStride;
-    if (output.firstRow > rows || bodyCount > rows - output.firstRow ||
-        output.firstRow + bodyCount > UINT32_MAX / (bodyStride / sizeof(Float4)))
+    const auto rows = states->GetByteSize() / bodyStride;
+    if (source.firstRow > rows || bodyCount > rows - source.firstRow ||
+        source.firstRow + bodyCount > UINT32_MAX / (bodyStride / sizeof(Float4)))
         throw std::invalid_argument("GPU render poses address outside the completed body state extent");
-    const uint64_t stateOffset = output.firstRow * bodyStride;
+    const uint64_t stateOffset = source.firstRow * bodyStride;
     const uint64_t stateBytes = uint64_t{bodyCount} * bodyStride;
-    const UInt4 stateRows{static_cast<uint32_t>(output.firstRow), 0, 0, 0};
+    const UInt4 stateRows{static_cast<uint32_t>(source.firstRow), 0, 0, 0};
     const auto &caps = m_host.device.GetCapabilities();
     const auto checkedBytes = [&](uint64_t count, uint64_t stride) {
         if (count > std::numeric_limits<size_t>::max() / stride ||
@@ -199,7 +198,7 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
     (void)checkedBytes(nodes.size(), 8 * sizeof(Float4));
     (void)checkedBytes(bindings.size(), 4 * sizeof(Float4));
     (void)checkedBytes(bindings.size(), 2 * sizeof(Float4));
-    (void)checkedBytes(frozenBodyStates->GetByteSize() / sizeof(Float4), sizeof(Float4));
+    (void)checkedBytes(states->GetByteSize() / sizeof(Float4), sizeof(Float4));
 
     // Every node has at most one physical parent. Stable breadth-first Kahn
     // ordering visits each edge once and makes each level a contiguous range.
@@ -276,9 +275,10 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
     const auto count = static_cast<uint32_t>(bindings.size());
     input(Nodes, m_nodeInputs, orderedNodes.data(), nodeInputBytes);
     input(Bindings, m_bindingInputs, orderedBindings.data(), bindingInputBytes);
-    buffers[States] = frozenBodyStates;
-    const auto previous = m_outputProducer.lock();
-    const bool reusableOutputs = !previous || previous->GetSubmission().IsValid();
+    buffers[States] = states;
+    // Reserve these mutable slots through the output receipt. Published
+    // readers then retain the frozen generation through ordinary RHI COW.
+    const bool reusableOutputs = m_pendingOutput.expired();
     const auto outputBuffer = [&](std::shared_ptr<rhi::ComputeBuffer> &cache, uint64_t records) {
         if (!reusableOutputs || !cache || cache->GetByteSize() != records * sizeof(Float4))
             cache = std::make_shared<rhi::ComputeBuffer>(
@@ -329,9 +329,9 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
     const PoseParams parameters{{nodeCount, count, 0, 0}, {}};
     input(Parameters, m_parameters, &parameters, sizeof(parameters));
     dispatches.push_back(dispatch(m_meshes, count, 0, false));
-    auto batch = rhi::PrepareComputeBatch(host, std::move(uploads), std::move(dispatches));
-    m_outputProducer = batch;
-    return {std::move(batch), buffers[Models], buffers[Bounds], count};
+    auto output = std::make_shared<PhysicsGpuRenderPoseOutput>(PhysicsGpuRenderPoseOutput{buffers[Models], buffers[Bounds]});
+    m_pendingOutput = output;
+    return {std::move(uploads), std::move(dispatches), std::move(output)};
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch>

@@ -16,6 +16,7 @@ namespace infernux
 class RuntimeWorld;
 class PhysicsGpuRenderPoses;
 struct PhysicsGpuRenderPoseBatch;
+struct PhysicsGpuRenderPoseOutput;
 namespace rhi
 {
 class ComputeHost;
@@ -116,7 +117,7 @@ class PhysicsGpuRenderBindings final
                                                                         const std::vector<Export *> &exports,
                                                                         const PhysicsGpuRenderPoses &program);
     /// Seal only after the shared export receipt. Each world keeps its own output range.
-    static void SealDeviceExports(const std::vector<Export *> &exports, const PhysicsGpuRenderPoseBatch &completed);
+    static void SealDeviceExports(const std::vector<Export *> &exports, const PhysicsGpuRenderPoseOutput &completed);
 
     /// Called only for the completed export packet, including an empty mapping.
     /// Each renderer keeps a count-one endpoint selecting the packed buffers.

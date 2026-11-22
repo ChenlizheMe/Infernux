@@ -33,6 +33,15 @@ struct InxPhyGpuSceneLayout
             return found == rows.end() ? std::nullopt : std::make_optional(found->second);
         }
 
+        [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding> FindPoseBody(PhysicsActorHandle actor,
+                                                                           uint32_t bodyId) const
+        {
+            const auto row = BodyRow(bodyId);
+            if (!row || bodies[*row].actor != actor)
+                return std::nullopt;
+            return PhysicsGpuBodyPoseBinding{bodyId, *row};
+        }
+
         [[nodiscard]] std::vector<uint32_t> ResolveExchangeBodies(const std::vector<uint32_t> &ids) const
         {
             std::vector<uint32_t> result;
@@ -143,6 +152,16 @@ struct InxPhyGpuSceneKinematicTargets
 
 namespace
 {
+InxPhyGpuBodyPoseRows MakeRenderPoseRows(std::shared_ptr<rhi::ComputeBuffer> states,
+                                       const std::shared_ptr<const InxPhyGpuSceneLayout> &layout,
+                                       uint32_t bodiesPerWorld)
+{
+    const auto rows = uint64_t{bodiesPerWorld} * layout->worlds.size();
+    if (rows > UINT32_MAX / PhysicsGpuPoseSource::RowWords)
+        throw std::length_error("GPU physics render batch exceeds its body row index range");
+    return {{std::move(states), 0, static_cast<uint32_t>(rows)}, layout};
+}
+
 void CompleteAuthoredTarget(const PhysicsTargetSource &source, uint8_t channel)
 {
     const auto *author = source.Get();
@@ -173,6 +192,17 @@ InxPhyGpuHostBody DecodeHostBody(const InxPhyGpuBodyState &raw, uint32_t bodyId,
             raw.centerOfMass[3] != 0.0f};
 }
 } // namespace
+
+std::optional<PhysicsGpuBodyPoseBinding> InxPhyGpuBodyPoseRows::FindBody(uint64_t worldId,
+                                                                        PhysicsActorHandle actor, uint32_t bodyId) const
+{
+    const auto world = layout->WorldRow(worldId);
+    const auto &mapping = layout->worlds[world];
+    auto binding = mapping.FindPoseBody(actor, bodyId);
+    if (binding)
+        binding->row += static_cast<uint32_t>(world * mapping.bodies.size());
+    return binding;
+}
 
 std::optional<uint32_t> InxPhyGpuFixedPublication::FindAcceptedWorld(ContactStreamIdentity identity) const
 {
@@ -207,14 +237,15 @@ PhysicsGpuPoseSource InxPhyGpuFixedPublication::PoseSource(uint32_t world) const
     return {bodyStates, uint64_t{world} * bodiesPerWorld, bodiesPerWorld};
 }
 
+InxPhyGpuBodyPoseRows InxPhyGpuFixedPublication::RenderPoseRows() const
+{
+    return MakeRenderPoseRows(bodyStates, m_layout, bodiesPerWorld);
+}
+
 std::optional<PhysicsGpuBodyPoseBinding>
 InxPhyGpuFixedPublication::FindPoseBody(uint32_t world, PhysicsActorHandle actor, uint32_t bodyId) const
 {
-    const auto &layout = m_layout->worlds.at(world);
-    const auto row = layout.BodyRow(bodyId);
-    if (!row || layout.bodies[*row].actor != actor)
-        return std::nullopt;
-    return PhysicsGpuBodyPoseBinding{bodyId, *row};
+    return m_layout->worlds.at(world).FindPoseBody(actor, bodyId);
 }
 
 PhysicsGpuMotionExport InxPhyGpuFixedPublication::GatherMotion(uint32_t world,
@@ -694,7 +725,7 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
 void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identities,
                                        const std::vector<PhysicsSceneBodyCommand> &commands, bool host,
                                        bool captureContacts, const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates,
-                                       PublicationConsumer consumer, std::vector<PhysicsFixedInputs> fixedInputs,
+                                       FixedOutputPreparation prepareOutput, std::vector<PhysicsFixedInputs> fixedInputs,
                                        const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses,
                                        const std::vector<InxPhyGpuSceneParticipants> &participants)
 {
@@ -716,8 +747,9 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
             next.fixedStepIndex <= previous.fixedStepIndex)
             throw std::invalid_argument("inxphygpu fixed step must advance the enrolled world and epoch");
     }
-    Operation operation{std::move(identities), {}, {}, host, captureContacts, std::move(consumer), true,
+    Operation operation{std::move(identities), {}, {}, host, captureContacts, {}, true,
                         std::move(fixedInputs)};
+    operation.prepareFixedOutput = std::move(prepareOutput);
     auto &actions = operation.commands;
     if (m_kinematicTargets)
         for (const auto &[key, target] : m_kinematicTargets->rows) {
@@ -1418,9 +1450,14 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         m_preservation = std::move(prepared.copy);
     } else if (m_operation->integrate) {
         const auto output = m_operation->host ? InxPhyGpuBodyPublication::Cpu : InxPhyGpuBodyPublication::Status;
-        m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, {}, m_operation->captureContacts,
+        FixedOutput render;
+        if (auto prepare = std::exchange(m_operation->prepareFixedOutput, {}))
+            render = prepare(MakeRenderPoseRows(m_step->BodyStates(), m_layout, m_bodyCount));
+        m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, std::move(render.uploads),
+                                             m_operation->captureContacts,
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
-                                             std::move(m_operation->projectStages));
+                                             std::move(m_operation->projectStages), std::move(render.dispatches));
+        m_operation->sealFixedOutput = std::move(render.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {
         auto result = CapturePublication(m_step->BodyStates()->GetLastWriteSubmission());
@@ -1597,6 +1634,9 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
             m_projectStepFailed = true;
         }
     }
+    if (auto seal = std::exchange(m_operation->sealFixedOutput, {});
+        seal && std::any_of(result.worlds.begin(), result.worlds.end(), [](const auto &world) { return world.status == 0; }))
+        seal();
     if (m_operation->captureContacts) {
         result.contacts.resize(worldCount * result.substeps);
         if (m_step->HasContactReports()) {
@@ -1668,9 +1708,7 @@ void InxPhyGpuSceneRuntime::PrepareConsumer(InxPhyGpuFixedPublication publicatio
     }
     publication.m_kinematicVelocityRows = std::move(velocities);
     PublicationWork work;
-    if (m_operation->consumer &&
-        (!m_operation->integrate || std::any_of(publication.worlds.begin(), publication.worlds.end(),
-                                                [](const auto &world) { return world.status == 0; })))
+    if (m_operation->consumer)
         work = m_operation->consumer(publication);
     m_pendingPublication.emplace(std::move(publication));
     ContinueConsumer(std::move(work));

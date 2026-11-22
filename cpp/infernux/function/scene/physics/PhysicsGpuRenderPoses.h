@@ -10,13 +10,18 @@ namespace infernux
 {
 struct PhysicsGpuMotionExport;
 
-struct PhysicsGpuRenderPoseBatch
+struct PhysicsGpuRenderPoseOutput
 {
-    std::shared_ptr<rhi::PreparedComputeBatch> batch;
     /// Float32 buffers: four model columns and two world AABB records per mesh.
     std::shared_ptr<rhi::ComputeBuffer> models;
     std::shared_ptr<rhi::ComputeBuffer> bounds;
-    uint32_t count = 0;
+};
+
+struct PhysicsGpuRenderPoseBatch
+{
+    std::vector<rhi::ComputeBufferUpdate> uploads;
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
+    std::shared_ptr<PhysicsGpuRenderPoseOutput> output;
 };
 
 /// Topological node levels and a final mesh dispatch share one immutable state. The
@@ -32,7 +37,8 @@ class PhysicsGpuRenderPoses final
     /// contain finite author affine data and authored quaternion products;
     /// signed/zero scales are valid. This boundary checks snapshot ownership,
     /// sizes and bounded node/index domains, not dynamic GPU numerical state.
-    /// Empty bindings return no packet or output allocation.
+    /// The input is either a frozen state or the body-state writer earlier in
+    /// the same ordered compute batch. Empty bindings allocate no output.
     [[nodiscard]] PhysicsGpuRenderPoseBatch
     Prepare(const PhysicsGpuPoseSource &output, const std::vector<physics::gpu_render::PoseNode> &nodes,
             const std::vector<physics::gpu_render::PoseBinding> &bindings) const;
@@ -68,7 +74,7 @@ class PhysicsGpuRenderPoses final
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedMotion;
     mutable std::vector<InputCache> m_levelParameters;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_nodeModels, m_models, m_bounds;
-    mutable std::weak_ptr<rhi::PreparedComputeBatch> m_outputProducer;
+    mutable std::weak_ptr<const PhysicsGpuRenderPoseOutput> m_pendingOutput;
 };
 
 } // namespace infernux

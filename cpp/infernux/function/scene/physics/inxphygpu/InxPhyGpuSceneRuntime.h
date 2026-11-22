@@ -84,6 +84,15 @@ struct InxPhyGpuFixedWorld
     bool projectStateInvalidated = false;
 };
 
+struct InxPhyGpuBodyPoseRows
+{
+    PhysicsGpuPoseSource source;
+    std::shared_ptr<const InxPhyGpuSceneLayout> layout;
+
+    [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding>
+    FindBody(uint64_t worldId, PhysicsActorHandle actor, uint32_t bodyId) const;
+};
+
 struct InxPhyGpuFixedPublication
 {
     rhi::SubmissionTicket submission;
@@ -107,6 +116,7 @@ struct InxPhyGpuFixedPublication
     [[nodiscard]] std::optional<InxPhyGpuSceneJointReference> FindJointReference(uint32_t world,
                                                                                  uint64_t jointId) const;
     [[nodiscard]] PhysicsGpuPoseSource PoseSource(uint32_t world) const;
+    [[nodiscard]] InxPhyGpuBodyPoseRows RenderPoseRows() const;
     [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding> FindPoseBody(uint32_t world, PhysicsActorHandle actor,
                                                                         uint32_t bodyId) const;
     [[nodiscard]] PhysicsGpuMotionExport GatherMotion(uint32_t world, const std::vector<uint32_t> &bodies) const;
@@ -262,20 +272,25 @@ class InxPhyGpuSceneRuntime final
     using PublicationConsumer = std::function<PublicationWork(const InxPhyGpuFixedPublication &completed)>;
     using ParticleConsumer = std::function<void(std::shared_ptr<particle::GpuParticleCollisionDevicePayload>)>;
 
+    struct FixedOutput
+    {
+        std::vector<rhi::ComputeBufferUpdate> uploads;
+        std::vector<rhi::ComputeDispatchDesc> dispatches;
+        std::function<void()> seal;
+    };
+    using FixedOutputPreparation = std::function<FixedOutput(const InxPhyGpuBodyPoseRows &)>;
+
     /// Own the fixed identity until its publication is consumed. The device
     /// profile reports status only, while the host profile includes motion.
     /// Joint edits change authored settings at this boundary and remain in
     /// effect until changed again. They do not rewind with simulated motion.
-    /// A required consumer prepares device work after the numerical receipt.
-    /// In a mixed result it prepares work for the accepted worlds (status zero).
-    /// A fully rejected batch remains available through TakePublication.
-    /// The whole fixed publication becomes available once that work completes.
-    /// This source performs admission and submission, then seals the consumer's
-    /// outputs after its receipt and before releasing the fixed publication.
+    /// Device outputs run after integration in the same submission. They are
+    /// sealed after the receipt and only accepted worlds can publish them.
     /// Fixed input rows follow the enrolled world order and are captured at admission.
     void BeginFixed(std::vector<ContactStreamIdentity> identities, const std::vector<PhysicsSceneBodyCommand> &commands,
                     bool host, bool captureContacts = false,
-                    const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates = {}, PublicationConsumer consumer = {},
+                    const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates = {},
+                    FixedOutputPreparation prepareOutput = {},
                     std::vector<PhysicsFixedInputs> fixedInputs = {},
                     const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses = {},
                     const std::vector<InxPhyGpuSceneParticipants> &participants = {});
@@ -374,6 +389,8 @@ class InxPhyGpuSceneRuntime final
             uint8_t channel;
         };
         std::vector<TargetCompletion> targetCompletions{};
+        FixedOutputPreparation prepareFixedOutput{};
+        std::function<void()> sealFixedOutput{};
     };
     struct Receipt
     {

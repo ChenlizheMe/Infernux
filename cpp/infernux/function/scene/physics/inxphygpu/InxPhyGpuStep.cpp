@@ -2802,7 +2802,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  std::vector<rhi::ComputeBufferUpdate> updates, bool captureContacts,
                                  std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
                                  const std::vector<PhysicsFixedInputs> &fixedInputs,
-                                 std::vector<InxPhyGpuFixedStageWork> projectStages) const
+                                 std::vector<InxPhyGpuFixedStageWork> projectStages,
+                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -2813,6 +2814,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     }
     AppendJointEdits(updates, std::move(jointUpdates));
     auto stageWork = PrepareFixedStages(std::move(projectStages), commands, updates);
+    if (publication == InxPhyGpuBodyPublication::None && !outputDispatches.empty())
+        throw std::invalid_argument("inxphygpu fixed outputs require the final body-state writer");
     if (commands.empty() && stageWork.empty() && publication == InxPhyGpuBodyPublication::None && !captureContacts)
         return Prepare(false, std::move(updates));
     auto dispatches = m_substeps.begin;
@@ -2829,6 +2832,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     }
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
+    dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
+                      std::make_move_iterator(outputDispatches.end()));
     std::vector<rhi::ComputeBufferRead> reads;
     if (publication == InxPhyGpuBodyPublication::Cpu)
         reads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
