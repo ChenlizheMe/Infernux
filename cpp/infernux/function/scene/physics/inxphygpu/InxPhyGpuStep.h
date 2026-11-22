@@ -433,6 +433,7 @@ class InxPhyGpuStep
         BodyCommandStreams streams;
         std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus;
         rhi::ComputeDispatchDesc apply, edit, finish, pose, publish, publishWithStatus, deviceMotion, deviceImpulse;
+        rhi::ComputeDispatchDesc clearResetWarmstart;
         std::vector<uint8_t> motion;
         uint32_t worlds = 0;
     };

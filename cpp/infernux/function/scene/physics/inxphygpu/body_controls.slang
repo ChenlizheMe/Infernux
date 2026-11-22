@@ -73,6 +73,7 @@ struct SavedMotion
 [[vk::binding(25, 0)]] StructuredBuffer<float> previousWrenches;
 [[vk::binding(26, 0)]] RWStructuredBuffer<Atomic<uint>> fixedSummary;
 [[vk::binding(27, 0)]] StructuredBuffer<uint> fixedWindowStarts;
+[[vk::binding(28, 0)]] RWStructuredBuffer<float> warmstartAcceleration;
 [[vk::binding(29, 0)]] StructuredBuffer<uint4> impulseRows;
 [[vk::binding(30, 0)]] StructuredBuffer<float> deviceImpulses;
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
@@ -612,6 +613,27 @@ void apply_scene_body_commands(uint3 id : SV_DispatchThreadID)
 void edit_scene_body_state(uint3 id : SV_DispatchThreadID)
 {
     applyBodyCommands<false, true>(linearWorkIndex<64>(id));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void clear_reset_warmstart(uint3 id : SV_DispatchThreadID)
+{
+    const uint index = linearWorkIndex<64>(id);
+    if (index >= spans[0].x)
+        return;
+    const uint4 span = spans[index + 1];
+    const uint2 dofs = bodies[span.y].dofs.xy;
+    for (uint i = span.z; i < span.z + span.w; ++i)
+    {
+        if (commands[i].fields.z == ResetMotion)
+        {
+            const uint first = span.x * model.state.y + dofs.x;
+            for (uint dof = 0; dof < dofs.y; ++dof)
+                warmstartAcceleration[first + dof] = 0.0;
+            return;
+        }
+    }
 }
 
 void finishCommands<let HasStatus : bool>(uint index)

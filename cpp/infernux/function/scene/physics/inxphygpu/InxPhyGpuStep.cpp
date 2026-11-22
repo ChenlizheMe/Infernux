@@ -1980,7 +1980,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                        {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
     }
     ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishPose,
-        publishBodies, publishBodiesWithStatus;
+        publishBodies, publishBodiesWithStatus, clearResetWarmstart;
     const auto firstBodyPublication = b.initialize.size();
     if (controlSlots) {
         const auto &[spans, commands, force, saved, prescribed, fixedSteps, activity, pending] = *controlSlots;
@@ -1998,6 +1998,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         commandBindings.insert(commandBindings.end(), {{8, force, RW}, {11, saved, W}, {22, fixedSizes, R}});
         applyCommands = b.Bind("body_controls", sceneDynamics ? "apply_scene_body_commands" : "apply_body_commands",
                                bodyCommandCapacity, commandBindings);
+        if (nv != 0)
+            clearResetWarmstart = b.Dispatch("body_controls", "clear_reset_warmstart", bodyCommandCapacity,
+                                             {{0, dimensions, R}, {1, bodies, R}, {3, spans, R},
+                                              {4, commands, R}, {28, warmstart, RW}});
         deviceImpulse = b.Dispatch("body_controls", "apply_device_body_impulses", 1,
                                    {{0, dimensions, R},
                                     {1, bodies, R},
@@ -2222,6 +2226,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.finish = BindDispatch(std::move(finishCommands), buffers);
         controls.deviceMotion = BindDispatch(std::move(deviceMotion), buffers);
         controls.deviceImpulse = BindDispatch(std::move(deviceImpulse), buffers);
+        if (clearResetWarmstart.kernel)
+            controls.clearResetWarmstart = BindDispatch(std::move(clearResetWarmstart), buffers);
         if (publishPose.kernel)
             controls.pose = BindDispatch(std::move(publishPose), buffers);
         controls.publish = BindDispatch(std::move(publishBodies), buffers);
@@ -3013,10 +3019,12 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
     const auto key = [](const auto &command) { return std::tie(command.world, command.body); };
     std::stable_sort(commands.begin(), commands.end(), [&](const auto &a, const auto &b) { return key(a) < key(b); });
     std::vector<ModelWords> spans(1);
+    bool hasReset = false;
     for (uint32_t index = 0; index < commands.size(); ++index) {
         const auto &command = commands[index];
         const auto kind = command.kind;
         const auto motion = m_controls.motion.at(command.body);
+        hasReset |= kind == InxPhyGpuBodyCommandKind::ResetMotion && motion == DynamicControl;
         const bool move =
             kind == InxPhyGpuBodyCommandKind::MovePosition || kind == InxPhyGpuBodyCommandKind::MoveRotation;
         const bool dynamic =
@@ -3048,11 +3056,15 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
         streams.commands, 0, std::vector<uint8_t>(commands.size() * sizeof(InxPhyGpuBodyCommand))});
     std::memcpy(commandsUpload.data.data(), commands.data(), commandsUpload.data.size());
 
-    auto apply = integrate ? m_controls.apply : m_controls.edit;
-    BindBodyCommandStreams(apply, streams, static_cast<uint32_t>(commands.size()), spanCount);
-    apply.groupCountX = (spanCount - 1) / 64 + 1;
-    LinearGrid(apply);
-    dispatches.push_back(std::move(apply));
+    const auto append = [&](rhi::ComputeDispatchDesc dispatch) {
+        BindBodyCommandStreams(dispatch, streams, static_cast<uint32_t>(commands.size()), spanCount);
+        dispatch.groupCountX = (spanCount - 1) / 64 + 1;
+        LinearGrid(dispatch);
+        dispatches.push_back(std::move(dispatch));
+    };
+    if (hasReset)
+        append(m_controls.clearResetWarmstart);
+    append(integrate ? m_controls.apply : m_controls.edit);
     return spanCount;
 }
 
