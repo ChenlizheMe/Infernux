@@ -1202,7 +1202,7 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
     const bool early = !m_runtimeFrameWork->IsLate();
     auto &physics = PhysicsWorld::Instance();
     FrameWorkFacts facts;
-    if (physics.HasReadyInxPhyGpuFixedBatch()) {
+    if (physics.HasReadyInxPhyGpuBatch()) {
         facts.pending = true;
         facts.host = {0, 0, true, early};
         return facts;
@@ -1247,7 +1247,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         return false;
     auto &physics = PhysicsWorld::Instance();
     if (!worldId)
-        return physics.AdvanceReadyInxPhyGpuFixedBatch() || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
+        return physics.AdvanceReadyInxPhyGpuBatch() || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
     // Serve the ready members of a native GPU batch in one owner visit. Each
     // member still owns its logical phases and the owner accounts for the
     // whole visit against the current host budget.

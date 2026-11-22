@@ -903,7 +903,7 @@ void PhysicsWorld::Shutdown()
     m_gpuPublicationReader.reset();
     m_cpuServices.reset();
     m_domains.clear();
-    m_runningGpuFixed.clear();
+    m_runningGpuBatches.clear();
     m_gpuHost.reset();
     m_gpuWork = nullptr;
     m_initialized = false;
@@ -1471,36 +1471,59 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     AcceptGpuJointEdits();
 }
 
-struct PhysicsGpuFixedBatch
+struct PhysicsGpuSceneBatch
 {
     std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> runtime;
+    std::shared_ptr<PhysicsGpuSceneBatch> predecessor;
     std::shared_ptr<physics::inxphygpu::InxPhyGpuFixedPublication> completed;
     std::function<void()> begin;
     std::exception_ptr error;
+    size_t admissions = 0;
     bool initialize = false;
 
-    [[nodiscard]] bool InFlight() const noexcept { return !completed && !error; }
+    [[nodiscard]] bool InFlight() const noexcept
+    {
+        // A started operation still owns the runtime's receipt if its last World retires.
+        return !completed && !error && (admissions != 0 || !begin);
+    }
 
     [[nodiscard]] bool Ready() const noexcept
     {
-        return InFlight() && (initialize ? runtime->HasInitialPublication() : begin || runtime->HasPublication());
+        return InFlight() && (!predecessor || !predecessor->InFlight()) &&
+               (runtime->IsRetiring() ||
+                (initialize ? runtime->HasInitialPublication() : begin || runtime->HasPublication()));
     }
 };
 
-bool PhysicsWorld::HasReadyInxPhyGpuFixedBatch() const
+void PhysicsWorld::EnqueueGpuSceneBatch(const std::shared_ptr<PhysicsGpuSceneBatch> &batch)
 {
-    return std::any_of(m_runningGpuFixed.begin(), m_runningGpuFixed.end(), [](const auto &entry) {
-        const auto batch = entry.lock();
-        return batch && batch->Ready();
+    auto &running = m_runningGpuBatches;
+    const auto previous = std::find_if(running.rbegin(), running.rend(), [&](const auto &entry) {
+        return entry->InFlight() && entry->runtime == batch->runtime;
     });
+    if (previous != running.rend())
+        batch->predecessor = *previous;
+    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &entry) {
+                      return !entry->InFlight();
+                  }), running.end());
+    running.push_back(batch);
 }
 
-bool PhysicsWorld::AdvanceReadyInxPhyGpuFixedBatch()
+bool PhysicsWorld::HasReadyInxPhyGpuBatch()
 {
-    for (auto entry = m_runningGpuFixed.begin(); entry != m_runningGpuFixed.end();) {
-        const auto batch = entry->lock();
-        if (!batch || !batch->InFlight()) {
-            entry = m_runningGpuFixed.erase(entry);
+    auto &running = m_runningGpuBatches;
+    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &batch) {
+                      return !batch->InFlight();
+                  }), running.end());
+    return std::any_of(running.begin(), running.end(), [](const auto &batch) { return batch->Ready(); });
+}
+
+bool PhysicsWorld::AdvanceReadyInxPhyGpuBatch()
+{
+    for (auto entry = m_runningGpuBatches.begin(); entry != m_runningGpuBatches.end();) {
+        const auto batch = *entry;
+        if (!batch->InFlight()) {
+            entry = m_runningGpuBatches.erase(entry);
             continue;
         }
         if (!batch->Ready()) {
@@ -1508,13 +1531,12 @@ bool PhysicsWorld::AdvanceReadyInxPhyGpuFixedBatch()
             continue;
         }
         try {
-            (void)AdvanceGpuFixedBatch(*batch, false);
+            (void)AdvanceGpuSceneBatch(*batch, false);
         } catch (...) {
-            // Each live World reports the retained failure through its Fixed
-            // boundary. Peers with other receipts remain serviceable.
+            // The admitting World reports the failure at its boundary.
         }
         if (!batch->InFlight())
-            m_runningGpuFixed.erase(entry);
+            m_runningGpuBatches.erase(entry);
         return true;
     }
     return false;
@@ -1526,9 +1548,6 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
     auto pending = std::exchange(m_pendingGpuFixed, {});
     if (pending.empty())
         return false;
-    m_runningGpuFixed.erase(std::remove_if(m_runningGpuFixed.begin(), m_runningGpuFixed.end(),
-                                           [](const auto &entry) { return entry.expired(); }),
-                            m_runningGpuFixed.end());
     std::sort(pending.begin(), pending.end(), [](auto *a, auto *b) { return a->owner.id < b->owner.id; });
     std::vector<std::vector<PhysicsDomain *>> groups;
     for (auto *world : pending) {
@@ -1545,7 +1564,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             group->push_back(world);
     }
     for (const auto &members : groups) {
-        auto batch = std::make_shared<PhysicsGpuFixedBatch>();
+        auto batch = std::make_shared<PhysicsGpuSceneBatch>();
+        batch->admissions = members.size();
         for (auto *domain : members)
             domain->nativeFixedAdmission->batch = batch;
         try {
@@ -1630,7 +1650,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                 runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(prepareOutput),
                                     std::move(inputs), {}, participants, fixedTicks);
             };
-            m_runningGpuFixed.push_back(batch);
+            EnqueueGpuSceneBatch(batch);
         } catch (...) {
             batch->error = std::current_exception();
         }
@@ -1671,6 +1691,7 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
     auto &physics = PhysicsWorld::Instance();
     physics.AcceptInxPhyGpuGeometry(*this);
     physics.AcceptInxPhyGpuPublication(*this, completed, true, admission.renderJob);
+    --admission.batch->admissions;
     nativeFixedAdmission.reset();
     return true;
 }
@@ -1681,6 +1702,10 @@ void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
         auto &pending = PhysicsWorld::Instance().m_pendingGpuFixed;
         pending.erase(std::remove(pending.begin(), pending.end(), this), pending.end());
     }
+    if (nativeFixedAdmission && nativeFixedAdmission->batch)
+        --nativeFixedAdmission->batch->admissions;
+    if (nativeEdit)
+        --nativeEdit->batch->admissions;
     nativeFixedAdmission.reset();
     nextFixedMotion.clear();
     if (nativeTopology)
@@ -1976,70 +2001,110 @@ void PhysicsWorld::AdvanceInxPhyGpuSource(physics::inxphygpu::InxPhyGpuSceneRunt
     }
 }
 
+struct PhysicsGpuSceneEdit
+{
+    PhysicsDomain *domain;
+    std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> joints;
+    std::shared_ptr<PhysicsGpuRenderJob> render;
+};
+
 bool PhysicsWorld::AdvanceInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous)
 {
-    using namespace physics::inxphygpu;
     if (!domain.nativeEdit)
         return true;
-    auto &runtime = *domain.nativeRuntime;
-    if (!runtime.HasPublication())
-        AdvanceInxPhyGpuSource(runtime, synchronous);
-    auto published = runtime.TakePublication();
-    if (!published)
-        return false;
     const auto &edit = *domain.nativeEdit;
-    auto publication =
-        edit.numericalChange ? std::make_shared<InxPhyGpuFixedPublication>(std::move(*published)) : nullptr;
-    AcceptInxPhyGpuPublication(domain, std::move(publication), edit.numericalChange, edit.renderJob);
+    auto &batch = *edit.batch;
+    if (!AdvanceGpuSceneBatch(batch, synchronous))
+        return false;
+    AcceptInxPhyGpuPublication(domain, batch.completed, edit.numericalChange, edit.renderJob);
+    --batch.admissions;
     domain.nativeEdit.reset();
     return true;
 }
 
-bool PhysicsWorld::ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous)
+bool PhysicsWorld::PrepareInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous, std::vector<PhysicsGpuSceneEdit> &pending)
 {
-    using namespace physics::inxphygpu;
     if (!AdvanceInxPhyGpuEdit(domain, synchronous))
         return false;
     const auto count = EngineConfig::Get().physicsCollisionSteps;
     if (count <= 0)
         throw std::invalid_argument("Physics substeps must be positive");
-    const auto substeps = static_cast<uint32_t>(count);
     const PhysicsFixedInputs input{domain.owner.simulation.fixedTimeStep, domain.gravity};
-    if (!EnsureStaticBoundaries(domain) || !PrepareInxPhyGpuTopology(domain, input, substeps, synchronous))
+    if (!EnsureStaticBoundaries(domain) ||
+        !PrepareInxPhyGpuTopology(domain, input, static_cast<uint32_t>(count), synchronous))
         return false;
-    auto edits = domain.CaptureGpuJointEdits();
-    const bool numericalChange = !domain.gpuBodyCommands.empty() || !edits.empty();
-    auto job = CaptureGpuRenderJob(domain, numericalChange);
-    if (!numericalChange && !job)
-        return true;
-    if (domain.nativeRuntime->IsShared()) {
-        if (!StageInxPhyGpuSetup(domain))
-            return false;
-        domain.nativeTopology = domain.nativeRuntime->Rebuild(*domain.nativeSetup, *domain.nativeFixedPublication,
-                                                              input, substeps);
-        domain.nativeNeedsLayout = false;
-        if (!PollInxPhyGpuTopology(domain, synchronous))
-            return false;
+    auto joints = domain.CaptureGpuJointEdits();
+    const bool numerical = !domain.gpuBodyCommands.empty() || !joints.empty();
+    auto render = CaptureGpuRenderJob(domain, numerical);
+    if (numerical || render)
+        pending.push_back({&domain, std::move(joints), std::move(render)});
+    return true;
+}
+
+void PhysicsWorld::DispatchInxPhyGpuEdits(std::vector<PhysicsGpuSceneEdit> pending)
+{
+    using namespace physics::inxphygpu;
+    struct EditGroup
+    {
+        std::shared_ptr<PhysicsGpuSceneBatch> batch;
+        std::vector<PhysicsSceneBodyCommand> commands;
+        std::vector<InxPhyGpuSceneJointUpdate> joints;
+        std::vector<PhysicsGpuRenderConsumer> consumers;
+    };
+    std::vector<EditGroup> groups;
+    std::unordered_map<GpuSceneRuntime *, size_t> byRuntime;
+    for (auto &request : pending) {
+        auto &domain = *request.domain;
+        auto &runtime = domain.nativeRuntime;
+        const auto [index, inserted] = byRuntime.try_emplace(runtime.get(), groups.size());
+        if (inserted) {
+            auto batch = std::make_shared<PhysicsGpuSceneBatch>();
+            batch->runtime = runtime;
+            groups.push_back({std::move(batch), {}, {}, {}});
+        }
+        auto &group = groups[index->second];
+        const bool numerical = !domain.gpuBodyCommands.empty() || !request.joints.empty();
+        if (request.render) {
+            const auto identity = domain.nativeFixedPublication->WorldState(domain.owner.id).identity;
+            group.consumers.push_back({&domain, request.render, identity});
+        }
+        group.commands.insert(group.commands.end(), std::make_move_iterator(domain.gpuBodyCommands.begin()),
+                              std::make_move_iterator(domain.gpuBodyCommands.end()));
+        group.joints.insert(group.joints.end(), std::make_move_iterator(request.joints.begin()),
+                            std::make_move_iterator(request.joints.end()));
+        domain.nativeEdit.emplace(PhysicsDomain::InxPhyGpuEdit{group.batch, std::move(request.render), numerical});
+        ++group.batch->admissions;
+        domain.gpuBodyCommands.clear();
+        domain.gpuTargetAuthors.reset();
+        domain.AcceptGpuJointEdits();
     }
-    InxPhyGpuSceneRuntime::PublicationConsumer render;
-    if (job) {
-        const auto identity = domain.nativeFixedPublication->WorldState(domain.owner.id).identity;
-        render = [this, consumers = std::vector<PhysicsGpuRenderConsumer>{{&domain, job, identity}}](
-                     const GpuFixedPublication &publication) -> GpuSceneRuntime::PublicationWork {
-            if (!publication.FindAcceptedWorld(consumers.front().identity))
-                return {};
-            auto output = PrepareInxPhyGpuRender(publication.RenderPoseRows(), consumers, EnsureGpuRenderPoses());
-            if (output.dispatches.empty())
-                return {};
-            return {rhi::PrepareComputeBatch(*m_gpuHost, std::move(output.uploads), std::move(output.dispatches)),
+    for (auto &group : groups) {
+        GpuSceneRuntime::PublicationConsumer render;
+        if (!group.consumers.empty()) {
+            render = [this, consumers = std::move(group.consumers)](const GpuFixedPublication &publication) {
+                auto output = PrepareInxPhyGpuRender(publication.RenderPoseRows(), consumers, EnsureGpuRenderPoses());
+                if (output.dispatches.empty())
+                    return GpuSceneRuntime::PublicationWork{};
+                return GpuSceneRuntime::PublicationWork{
+                    rhi::PrepareComputeBatch(*m_gpuHost, std::move(output.uploads), std::move(output.dispatches)),
                     std::move(output.seal)};
+            };
+        }
+        auto &batch = *group.batch;
+        batch.begin = [runtime = batch.runtime.get(), commands = std::move(group.commands),
+                       joints = std::move(group.joints), render = std::move(render)]() mutable {
+            runtime->BeginEdits(commands, joints, std::move(render));
         };
+        EnqueueGpuSceneBatch(group.batch);
     }
-    domain.nativeRuntime->BeginEdits(domain.gpuBodyCommands, edits, std::move(render));
-    domain.nativeEdit.emplace(PhysicsDomain::InxPhyGpuEdit{std::move(job), numericalChange});
-    domain.gpuBodyCommands.clear();
-    domain.gpuTargetAuthors.reset();
-    domain.AcceptGpuJointEdits();
+}
+
+bool PhysicsWorld::ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous)
+{
+    std::vector<PhysicsGpuSceneEdit> pending;
+    if (!PrepareInxPhyGpuEdit(domain, synchronous, pending))
+        return false;
+    DispatchInxPhyGpuEdits(std::move(pending));
     return AdvanceInxPhyGpuEdit(domain, synchronous);
 }
 
@@ -2066,13 +2131,23 @@ bool PhysicsWorld::AdvanceGpuJob(PhysicsDomain &domain, bool synchronous)
         std::rethrow_exception(batch.error);
     if (ownerDrivesBatch || batch.completed)
         return static_cast<bool>(batch.completed);
-    return AdvanceGpuFixedBatch(batch, synchronous);
+    return AdvanceGpuSceneBatch(batch, synchronous);
 }
 
-bool PhysicsWorld::AdvanceGpuFixedBatch(PhysicsGpuFixedBatch &batch, bool synchronous)
+bool PhysicsWorld::AdvanceGpuSceneBatch(PhysicsGpuSceneBatch &batch, bool synchronous)
 {
+    if (batch.error)
+        std::rethrow_exception(batch.error);
+    if (batch.completed)
+        return true;
     auto &runtime = *batch.runtime;
     try {
+        if (batch.predecessor && batch.predecessor->InFlight() &&
+            (!synchronous || !AdvanceGpuSceneBatch(*batch.predecessor, true)))
+            return false;
+        batch.predecessor.reset();
+        if (runtime.IsRetiring())
+            throw std::runtime_error("inxphygpu scene batch lost its execution state");
         if (batch.initialize) {
             auto initial = runtime.TakeInitial();
             if (!initial && synchronous) {
@@ -2281,17 +2356,35 @@ void PhysicsWorld::SealSpatialQuery(PhysicsDomain &domain) const
 const physics::inxphygpu::InxPhyGpuFixedPublication &
 PhysicsWorld::ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const
 {
+    PrepareInxPhyGpuQueries({&domain});
+    return InxPhyGpuQueryPublication(domain);
+}
+
+void PhysicsWorld::PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &domains) const
+{
     RequireOwnerThread();
-    RequireHealthyStep(domain);
     auto &physics = *const_cast<PhysicsWorld *>(this);
-    if (!IsFixedPublicationHeld(domain)) {
-        physics.CompleteDomainStep(domain);
-        if (!IsFixedPublicationHeld(domain)) {
-            FlushAuthoring(domain);
-            if (!physics.ServiceInxPhyGpuEdits(domain, true))
-                throw std::runtime_error("Synchronous physics read is waiting for authored scene geometry");
-        }
+    std::vector<PhysicsGpuSceneEdit> pending;
+    for (auto *domain : domains) {
+        RequireHealthyStep(*domain);
+        if (IsFixedPublicationHeld(*domain))
+            continue;
+        physics.CompleteDomainStep(*domain);
+        if (IsFixedPublicationHeld(*domain))
+            continue;
+        FlushAuthoring(*domain);
+        if (!physics.PrepareInxPhyGpuEdit(*domain, true, pending))
+            throw std::runtime_error("Synchronous physics read is waiting for authored scene geometry");
     }
+    physics.DispatchInxPhyGpuEdits(std::move(pending));
+    for (auto *domain : domains)
+        if (!physics.AdvanceInxPhyGpuEdit(*domain, true))
+            throw std::runtime_error("Synchronous physics read could not publish the admitted GPU edits");
+}
+
+const physics::inxphygpu::InxPhyGpuFixedPublication &
+PhysicsWorld::InxPhyGpuQueryPublication(const PhysicsDomain &domain) const
+{
     const auto &publication = *domain.nativeFixedPublication;
     const auto &identity = publication.WorldState(domain.owner.id).identity;
     if (identity.simulationEpoch != domain.owner.simulation.simulationEpoch ||
@@ -3093,6 +3186,7 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
         domains.push_back(&ResolveStateSelectionWorld(group));
     if (std::any_of(selection.worlds.begin(), selection.worlds.end(), [](const auto &world) { return !world.gpu; }))
         return std::nullopt;
+    PrepareInxPhyGpuQueries(domains);
     const auto required = static_cast<uint32_t>(selection.fields) & static_cast<uint32_t>(PhysicsStateFields::All);
     std::vector<const std::vector<PhysicsBodyMotionState> *> groups;
     std::vector<std::shared_ptr<const GpuFixedPublication>> publications;
@@ -3101,7 +3195,7 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
     for (size_t index = 0; index < selection.worlds.size(); ++index) {
         const auto &group = selection.worlds[index];
         auto &domain = *domains[index];
-        const auto &publication = ReadInxPhyGpuQueryPublication(domain);
+        const auto &publication = InxPhyGpuQueryPublication(domain);
         const auto observed = publication.observedMotion.find(group.id);
         if (observed == publication.observedMotion.end() ||
             (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
@@ -3196,6 +3290,13 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
     batch.sourceForBody.resize(aggregateRows);
     std::vector<uint32_t> shapeCounts(aggregateRows, 0u);
     std::vector<std::vector<PhysicsRigidbodyBoxState>> boxes(aggregateRows);
+    if (!sealed) {
+        std::vector<PhysicsDomain *> gpuDomains;
+        for (const auto &group : groups)
+            if (group.backend == Backend::Gpu)
+                gpuDomains.push_back(group.domain);
+        PrepareInxPhyGpuQueries(gpuDomains);
+    }
     for (auto &group : groups) {
         auto &domain = *group.domain;
         if (group.backend == Backend::Cpu) {
@@ -3218,7 +3319,7 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 return std::move(group.batch);
             }
         } else {
-            const auto &publication = sealed ? *domain.nativeFixedPublication : ReadInxPhyGpuQueryPublication(domain);
+            const auto &publication = sealed ? *domain.nativeFixedPublication : InxPhyGpuQueryPublication(domain);
             const auto row = publication.WorldRow(domain.owner.id);
             const auto &identity = publication.worlds[row].identity;
             const auto generation = domain.queryGeneration.load(std::memory_order_acquire);

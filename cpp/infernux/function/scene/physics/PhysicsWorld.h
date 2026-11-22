@@ -46,7 +46,8 @@ class FrameWorkOwner;
 class RuntimeWorld;
 enum class PhysicsBackend : uint8_t;
 struct PhysicsDomain;
-struct PhysicsGpuFixedBatch;
+struct PhysicsGpuSceneBatch;
+struct PhysicsGpuSceneEdit;
 struct PhysicsFixedInputs;
 struct PhysicsActorAuthoring;
 struct PhysicsSceneJointAuthor;
@@ -841,14 +842,16 @@ class PhysicsWorld
     bool PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous);
     bool StageInxPhyGpuSetup(PhysicsDomain &domain);
     void AcceptInxPhyGpuGeometry(PhysicsDomain &domain);
-    [[nodiscard]] bool HasReadyInxPhyGpuFixedBatch() const;
-    bool AdvanceReadyInxPhyGpuFixedBatch();
+    [[nodiscard]] bool HasReadyInxPhyGpuBatch();
+    bool AdvanceReadyInxPhyGpuBatch();
     bool DispatchInxPhyGpuFixed();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
     CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const;
     bool AdvanceInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous);
     bool ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous);
+    bool PrepareInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous, std::vector<PhysicsGpuSceneEdit> &edits);
+    void DispatchInxPhyGpuEdits(std::vector<PhysicsGpuSceneEdit> edits);
     void AcceptInxPhyGpuPublication(PhysicsDomain &,
                                     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication>,
                                     bool numericalChange, const std::shared_ptr<PhysicsGpuRenderJob> &);
@@ -873,12 +876,15 @@ class PhysicsWorld
                           bool cancelMove);
     bool EnsureStaticBoundaries(PhysicsDomain &domain);
     bool AdvanceGpuJob(PhysicsDomain &domain, bool synchronous);
-    bool AdvanceGpuFixedBatch(PhysicsGpuFixedBatch &batch, bool synchronous);
+    bool AdvanceGpuSceneBatch(PhysicsGpuSceneBatch &batch, bool synchronous);
+    void EnqueueGpuSceneBatch(const std::shared_ptr<PhysicsGpuSceneBatch> &batch);
     void RetryCapacityBodyCreations(PhysicsDomain &domain);
     [[nodiscard]] bool IsFixedPublicationHeld(const PhysicsDomain &domain) const noexcept;
     void FlushAuthoring(PhysicsDomain &domain) const;
     GpuPublicationReader &EnsureGpuPublicationReader();
     void SealSpatialQuery(PhysicsDomain &domain) const;
+    void PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &domains) const;
+    const physics::inxphygpu::InxPhyGpuFixedPublication &InxPhyGpuQueryPublication(const PhysicsDomain &domain) const;
     [[nodiscard]] const physics::inxphygpu::InxPhyGpuFixedPublication &
     ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const;
     PhysicsRigidbodyBatchSource ExportRaycastBatch(const std::vector<physics::inxphygpu::InxPhyGpuRay> &,
@@ -932,7 +938,7 @@ class PhysicsWorld
     std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
     std::unordered_set<PhysicsDomain *> m_domains;
     std::vector<PhysicsDomain *> m_pendingGpuFixed;
-    std::vector<std::weak_ptr<PhysicsGpuFixedBatch>> m_runningGpuFixed;
+    std::vector<std::shared_ptr<PhysicsGpuSceneBatch>> m_runningGpuBatches;
     mutable std::unique_ptr<physics::inxphygpu::InxPhyGpuPairQuery> m_gpuPairQuery;
 };
 

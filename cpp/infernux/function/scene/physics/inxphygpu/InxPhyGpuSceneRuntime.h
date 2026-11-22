@@ -255,7 +255,7 @@ class InxPhyGpuSceneRuntime final
         return m_step->Substeps();
     }
     [[nodiscard]] bool Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept;
-    [[nodiscard]] bool IsShared() const noexcept { return m_acceptedWorlds.size() > 1; }
+    [[nodiscard]] bool IsRetiring() const noexcept { return m_retiring; }
 
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.

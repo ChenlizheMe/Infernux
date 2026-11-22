@@ -25,7 +25,7 @@ class JoltCpuScene;
 class JoltCpuControl;
 class PhysicsConstraintOwner;
 struct PhysicsGpuPublicationRequest;
-struct PhysicsGpuFixedBatch;
+struct PhysicsGpuSceneBatch;
 
 struct PhysicsSceneJointAuthor
 {
@@ -166,7 +166,7 @@ struct PhysicsDomain final
         std::vector<PhysicsSceneBodyCommand> commands;
         std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> jointEdits;
         std::vector<std::weak_ptr<PhysicsParticipant>> participants;
-        std::shared_ptr<PhysicsGpuFixedBatch> batch;
+        std::shared_ptr<PhysicsGpuSceneBatch> batch;
         uint32_t fixedTicks = 1;
         std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> motion;
     };
@@ -181,6 +181,7 @@ struct PhysicsDomain final
     bool nativeBodyLayoutDirty = false;
     struct InxPhyGpuEdit
     {
+        std::shared_ptr<PhysicsGpuSceneBatch> batch;
         std::shared_ptr<PhysicsGpuRenderJob> renderJob;
         bool numericalChange;
     };
