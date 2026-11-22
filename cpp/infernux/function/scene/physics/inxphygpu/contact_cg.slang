@@ -31,6 +31,8 @@ groupshared uint transposePrefix[2][CgWidth];
 static const uint LocalCgDofLimit = 512;
 groupshared float localGradient[LocalCgDofLimit];
 groupshared float localPreconditioned[LocalCgDofLimit];
+groupshared Atomic<uint> localTransposeCursor[LocalCgDofLimit];
+groupshared uint localTransposeOffsets[LocalCgDofLimit + 1];
 
 void setContactGrid(uint index, uint x, uint worlds, uint remaining)
 {
@@ -111,12 +113,8 @@ void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
     finishContactStep<true>(id.y);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void begin_contact_cg(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+CgWorld beginContactCg(uint world, uint lane)
 {
-    group = solverDispatchId(group);
-    const uint world = group.y;
     const uint nv = settings[1].y;
     const uint4 limit = settings[0];
     const uint rowCount = rowCounts[2 * world].load();
@@ -126,17 +124,20 @@ void begin_contact_cg(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     for (uint i = lane; i < nv; i += CgWidth)
         trace += massMatrix[massBase + massTopology[nv + 2 + 2 * massTopology[i]]];
     trace = reduceCg(float4(trace, 0, 0, 0), lane).x;
+    uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
+    if (status == Running && (rowCount == 0 || nv == 0))
+        status = Converged;
+    return {uint4(0, status, rowCount, 0), float4(0, 0, 0, 1.0 / max(CgMinValue, trace)), float2(0.0)};
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void begin_contact_cg(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint world = solverDispatchId(group).y;
+    const CgWorld value = beginContactCg(world, lane);
     if (lane == 0)
-    {
-        CgWorld value;
-        uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
-        if (status == Running && (rowCount == 0 || nv == 0))
-            status = Converged;
-        value.progress = uint4(0, status, rowCount, 0);
-        value.search = float4(0, 0, 0, 1.0 / max(CgMinValue, trace));
-        value.gauss = float2(0.0);
         worlds[world] = value;
-    }
 }
 
 float multiplyMass<let Ray : bool>(uint world, uint dof)
@@ -168,54 +169,63 @@ void cg_initial_mass_product(uint3 id : SV_DispatchThreadID)
     }
 }
 
-void distributeTransposeEntries<let Scatter : bool>(uint3 id)
+uint reserveTransposeEntry<let Local : bool>(uint cursorBase, uint dof)
 {
-    id = solverDispatchId(id);
-    const uint4 progress = worlds[id.y].progress;
-    if (progress.y != Running || id.x >= progress.z)
-        return;
+    if (Local)
+        return localTransposeCursor[dof].add(1u);
+    return transposeAddress[cursorBase + dof].add(1u);
+}
 
+void distributeTransposeEntries<let Scatter : bool, let Local : bool>(uint world, uint rowIndex, uint nv)
+{
     const uint4 limits = settings[0];
-    const uint cursorBase = transposeCursorBase(id.y, settings[1].y);
-    const uint entryBase = id.y * limits.w;
-    const ConstraintRow row = rows[id.y * limits.z + id.x];
+    const uint cursorBase = transposeCursorBase(world, nv);
+    const uint entryBase = world * limits.w;
+    const ConstraintRow row = rows[world * limits.z + rowIndex];
     const uint columnBase = entryBase + row.layout.x;
     for (uint i = 0; i < row.layout.y; ++i)
     {
         const ConstraintColumn column = columns[columnBase + i];
         if (column.value != 0.0)
         {
-            const uint index = transposeAddress[cursorBase + column.dof].add(1u);
+            const uint index = reserveTransposeEntry<Local>(cursorBase, column.dof);
             if (Scatter)
-                transposeEntries[entryBase + index] = {id.x, column.value};
+                transposeEntries[entryBase + index] = {rowIndex, column.value};
         }
     }
+}
+
+void distributeCgTranspose<let Scatter : bool>(uint3 id)
+{
+    id = solverDispatchId(id);
+    const uint4 progress = worlds[id.y].progress;
+    if (progress.y == Running && id.x < progress.z)
+        distributeTransposeEntries<Scatter, false>(id.y, id.x, settings[1].y);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void count_cg_transpose(uint3 id : SV_DispatchThreadID)
 {
-    distributeTransposeEntries<false>(id);
+    distributeCgTranspose<false>(id);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void prefix_cg_transpose(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+uint transposeCount<let Local : bool>(uint cursorBase, uint dof)
 {
-    group = solverDispatchId(group);
-    const uint world = group.y;
-    if (broadcastCg(worlds[world].progress.y, lane) != Running)
-        return;
+    if (Local)
+        return localTransposeCursor[dof].load();
+    return transposeAddress[cursorBase + dof].load();
+}
 
-    const uint nv = settings[1].y;
+void prefixTranspose<let Local : bool>(uint world, uint nv, uint lane)
+{
     const uint offsetBase = transposeOffsetBase(world, nv);
     const uint cursorBase = transposeCursorBase(world, nv);
     uint total = 0;
     for (uint first = 0; first < nv; first += CgWidth)
     {
         const uint dof = first + lane;
-        const uint count = dof < nv ? transposeAddress[cursorBase + dof].load() : 0u;
+        const uint count = dof < nv ? transposeCount<Local>(cursorBase, dof) : 0u;
         transposePrefix[0][lane] = count;
         GroupMemoryBarrierWithGroupSync();
         uint read = 0;
@@ -231,19 +241,41 @@ void prefix_cg_transpose(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
         if (dof < nv)
         {
-            transposeAddress[offsetBase + dof].store(start);
-            transposeAddress[cursorBase + dof].store(start);
+            if (Local)
+            {
+                localTransposeOffsets[dof] = start;
+                localTransposeCursor[dof].store(start);
+            }
+            else
+            {
+                transposeAddress[offsetBase + dof].store(start);
+                transposeAddress[cursorBase + dof].store(start);
+            }
         }
     }
     if (lane == 0)
-        transposeAddress[offsetBase + nv].store(total);
+    {
+        if (Local)
+            localTransposeOffsets[nv] = total;
+        else
+            transposeAddress[offsetBase + nv].store(total);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void prefix_cg_transpose(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint world = solverDispatchId(group).y;
+    if (broadcastCg(worlds[world].progress.y, lane) == Running)
+        prefixTranspose<false>(world, settings[1].y, lane);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void scatter_cg_transpose(uint3 id : SV_DispatchThreadID)
 {
-    distributeTransposeEntries<true>(id);
+    distributeCgTranspose<true>(id);
 }
 
 bool precedesTransposeEntry(TransposedConstraint a, TransposedConstraint b)
@@ -276,13 +308,19 @@ void sortTransposeEntries(uint start, uint end)
     }
 }
 
-float projectGradient(uint world, uint dof, uint nv, bool first)
+uint transposeStart<let Local : bool>(uint world, uint dof, uint nv)
+{
+    if (Local)
+        return localTransposeOffsets[dof];
+    return transposeAddress[transposeOffsetBase(world, nv) + dof].load();
+}
+
+float projectGradient<let Local : bool>(uint world, uint dof, uint nv, bool first)
 {
     const uint4 limits = settings[0];
     const uint entryBase = world * limits.w;
-    const uint offset = transposeOffsetBase(world, nv) + dof;
-    const uint start = entryBase + transposeAddress[offset].load();
-    const uint end = entryBase + transposeAddress[offset + 1].load();
+    const uint start = entryBase + transposeStart<Local>(world, dof, nv);
+    const uint end = entryBase + transposeStart<Local>(world, dof + 1, nv);
     // Canonicalize the integer scatter once per substep. Each lane owns its entire column.
     if (first)
         sortTransposeEntries(start, end);
@@ -307,7 +345,7 @@ void projectCgGradient<let First : bool>(uint3 id)
     const uint index = id.y * nv + id.x;
     float result = 0.0;
     if (worlds[id.y].progress.y == Running)
-        result = projectGradient(id.y, id.x, nv, First);
+        result = projectGradient<false>(id.y, id.x, nv, First);
     gradient[index] = result;
 }
 
@@ -934,14 +972,29 @@ void preconditionLocalGradient(uint world, uint nv, uint lane)
 void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint world = solverDispatchId(group).y;
-    CgWorld state = worlds[world];
+    CgWorld state = beginContactCg(world, lane);
     if (broadcastCg(state.progress.y, lane) != Running)
+    {
+        if (lane == 0)
+            worlds[world] = state;
         return;
+    }
     const uint nv = settings[1].y;
     const uint base = world * nv;
     const uint rowBase = world * settings[0].z;
+    for (uint i = lane; i < nv; i += CgWidth)
+        localTransposeCursor[i].store(0u);
+    GroupMemoryBarrierWithGroupSync();
     for (uint i = lane; i < state.progress.z; i += CgWidth)
+        distributeTransposeEntries<false, true>(world, i, nv);
+    GroupMemoryBarrierWithGroupSync();
+    prefixTranspose<true>(world, nv, lane);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = lane; i < state.progress.z; i += CgWidth)
+    {
+        distributeTransposeEntries<true, true>(world, i, nv);
         updateConstraintRows<true>(world, rowBase + i, 0.0);
+    }
     for (uint i = lane; i < nv; i += CgWidth)
         massProducts[base + i] = float2(multiplyMass<false>(world, i), 0.0);
     syncConstraintRayStorage();
@@ -950,7 +1003,7 @@ void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
     {
         for (uint i = lane; i < nv; i += CgWidth)
-            localGradient[i] = projectGradient(world, i, nv, iteration == 0);
+            localGradient[i] = projectGradient<true>(world, i, nv, iteration == 0);
         GroupMemoryBarrierWithGroupSync();
         preconditionLocalGradient(world, nv, lane);
         GroupMemoryBarrierWithGroupSync();

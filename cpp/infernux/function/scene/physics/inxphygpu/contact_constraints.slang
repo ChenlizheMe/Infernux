@@ -460,20 +460,33 @@ uint activeConstraintRows(uint world, uint4 limits)
     return rowCount <= limits.z && columnCount <= limits.w ? rowCount : NoIndex;
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void seed_contact_acceleration(uint3 id : SV_DispatchThreadID)
+void seedContactAcceleration<let ResetTranspose : bool>(uint3 id)
 {
     id = solverDispatchId(id);
     const uint4 config = settings[1];
     if (id.x >= config.y)
         return;
     const uint nv = config.y;
-    transposeAddress[transposeCursorBase(id.y, nv) + id.x].store(0u);
+    if (ResetTranspose)
+        transposeAddress[transposeCursorBase(id.y, nv) + id.x].store(0u);
     const uint count = activeConstraintRows(id.y, settings[0]);
     if (count == NoIndex)
         return;
     const uint index = id.y * config.y + id.x;
     const bool warmstart = (config.w & DisableWarmstart) == 0 && count != 0u;
     acceleration[index] = warmstart ? warmstartAcceleration[index] : smoothAcceleration[index];
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void seed_contact_acceleration(uint3 id : SV_DispatchThreadID)
+{
+    seedContactAcceleration<true>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void seed_local_contact_acceleration(uint3 id : SV_DispatchThreadID)
+{
+    seedContactAcceleration<false>(id);
 }

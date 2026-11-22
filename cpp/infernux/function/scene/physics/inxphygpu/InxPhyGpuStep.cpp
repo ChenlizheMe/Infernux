@@ -789,7 +789,13 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     const auto reservations = b.Zero("contactReservations", across(4 * uint64_t{contacts}));
     const auto rowStore = b.Zero("constraintRows", across(12 * uint64_t{rows}));
     const auto columnStore = b.Zero("constraintColumns", across(2 * uint64_t{columns}));
-    const auto transposeAddress = b.Zero("constraintTransposeAddress", across(2 * uint64_t{nv} + 1));
+    constexpr uint32_t LocalCgDofLimit = 512; // contact_cg.slang workgroup scratch capacity
+    constexpr uint32_t LocalCgStorageBindings = 16;
+    const auto &massFactors = model.massFactors;
+    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings &&
+                         massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    const auto transposeAddress =
+        localCg ? NoModelIndex : b.Zero("constraintTransposeAddress", across(2 * uint64_t{nv} + 1));
     const auto transposeEntries = b.Zero("constraintTransposeEntries", across(2 * uint64_t{columns}));
     const auto constraintState = b.Zero("constraintSolveState", across(4 * uint64_t{rows}));
     const auto acceleration = b.Zero("contactAcceleration", across(nv));
@@ -901,24 +907,18 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         b.dispatches.push_back(
             b.Bind("spatial_constraints", entry, static_cast<uint32_t>(lockedBodies.size()), bindings));
     }
-    b.Add("contact_constraints", "seed_contact_acceleration", nv,
-          {{0, settings, R},
-           {5, counters, R},
-           {12, dyn.smoothAcceleration, R},
-           {13, dyn.warmstart, R},
-           {14, acceleration, W},
-           {23, transposeAddress, W}});
-    constexpr uint32_t LocalCgDofLimit = 512; // contact_cg.slang workgroup scratch capacity
-    constexpr uint32_t LocalCgStorageBindings = 16;
-    const auto &massFactors = model.massFactors;
-    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings &&
-                         massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    std::vector<Use> seed{{0, settings, R}, {5, counters, R}, {12, dyn.smoothAcceleration, R},
+                          {13, dyn.warmstart, R}, {14, acceleration, W}};
+    if (!localCg)
+        seed.push_back({23, transposeAddress, W});
+    b.dispatches.push_back(b.Bind("contact_constraints",
+                                 localCg ? "seed_local_contact_acceleration" : "seed_contact_acceleration", nv, seed));
     std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
                                        {capacity.candidates, substeps, 0, 0},
                                        {},
                                        {}}};
-    const auto indirectSlot = b.Slot(7 * 4, BufferUsageFlags::Indirect);
-    const auto directionIndirect = b.Slot(4, BufferUsageFlags::Indirect);
+    const auto indirectSlot = localCg ? NoModelIndex : b.Slot(7 * 4, BufferUsageFlags::Indirect);
+    const auto directionIndirect = localCg ? NoModelIndex : b.Slot(4, BufferUsageFlags::Indirect);
     enum DispatchExtent : uint32_t
     {
         Worlds,
@@ -957,37 +957,11 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         solve.indirectArguments = grid(FirstMassBlock + index);
     }
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
-    b.Add("contact_cg", "begin_contact_cg", 1,
-          {{0, settings, R},
-           {1, opt, R},
-           {2, counters, R},
-           {10, dyn.mass, R},
-           {11, massTopology, R},
-           {16, worldState, W, true}});
-    b.Add("contact_cg", "prepare_contact_solve_dispatches", 1,
-          {{0, settings, R},
-           {1, opt, R},
-           {16, worldState, R},
-           {28, indirectSlot, W, true},
-           {29, directionIndirect, W, true}});
-    b.dispatches.back().groupCountY = 1;
-    b.Add("contact_cg", "count_cg_transpose", rows,
-          {{0, settings, R}, {3, rowStore, R}, {4, columnStore, R}, {16, worldState, R}, {23, transposeAddress, RW}});
-    indirectLast(Rows);
-    b.Add("contact_cg", "prefix_cg_transpose", 1, {{0, settings, R}, {16, worldState, R}, {23, transposeAddress, RW}});
-    indirectLast(Worlds);
-    b.Add("contact_cg", "scatter_cg_transpose", rows,
-          {{0, settings, R},
-           {3, rowStore, R},
-           {4, columnStore, R},
-           {16, worldState, R},
-           {23, transposeAddress, RW},
-           {24, transposeEntries, W}});
-    indirectLast(Rows);
     if (localCg) {
         b.Add("contact_cg", "cg_solve_local_blocks", 1,
               {{0, settings, R},
                {1, opt, R},
+               {2, counters, R},
                {3, rowStore, R},
                {4, columnStore, R},
                {5, stream.records, R},
@@ -997,13 +971,39 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
                {10, dyn.mass, R},
                {11, massTopology, R},
                {15, history, RW},
-               {16, worldState, RW},
+               {16, worldState, W, true},
                {17, products, RW},
                {18, factors, R},
-               {23, transposeAddress, R},
                {24, transposeEntries, RW}});
-        indirectLast(Worlds);
     } else {
+        b.Add("contact_cg", "begin_contact_cg", 1,
+              {{0, settings, R},
+               {1, opt, R},
+               {2, counters, R},
+               {10, dyn.mass, R},
+               {11, massTopology, R},
+               {16, worldState, W, true}});
+        b.Add("contact_cg", "prepare_contact_solve_dispatches", 1,
+              {{0, settings, R},
+               {1, opt, R},
+               {16, worldState, R},
+               {28, indirectSlot, W, true},
+               {29, directionIndirect, W, true}});
+        b.dispatches.back().groupCountY = 1;
+        b.Add(
+            "contact_cg", "count_cg_transpose", rows,
+            {{0, settings, R}, {3, rowStore, R}, {4, columnStore, R}, {16, worldState, R}, {23, transposeAddress, RW}});
+        indirectLast(Rows);
+        b.Add("contact_cg", "prefix_cg_transpose", 1, {{0, settings, R}, {16, worldState, R}, {23, transposeAddress, RW}});
+        indirectLast(Worlds);
+        b.Add("contact_cg", "scatter_cg_transpose", rows,
+              {{0, settings, R},
+               {3, rowStore, R},
+               {4, columnStore, R},
+               {16, worldState, R},
+               {23, transposeAddress, RW},
+               {24, transposeEntries, W}});
+        indirectLast(Rows);
         b.Add("contact_cg", "cg_initialize_constraint_residuals", rows,
               {{0, settings, R},
                {3, rowStore, R},
