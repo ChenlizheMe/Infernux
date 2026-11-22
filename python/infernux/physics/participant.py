@@ -302,8 +302,8 @@ def _clear_preparation_marker(component):
     ticket = component.__dict__.get('_physics_preparation_ticket')
     engine = Application._current_engine()
     domain = engine._world_runtimes.get(key[0]) if engine is not None and key is not None else None
-    if domain is not None and domain.physics_preparations.get(id(component)) is ticket:
-        domain.physics_preparations.pop(id(component), None)
+    if domain is not None:
+        domain._clear_physics_preparation(component, ticket)
 
 
 def _note_preparing(component, value, *, ticket=None):
@@ -314,9 +314,9 @@ def _note_preparing(component, value, *, ticket=None):
     domain = engine._world_runtimes.get(component_world_id(component)) if engine is not None else None
     if domain is not None:
         if value:
-            domain.physics_preparations[id(component)] = component.__dict__.get('_physics_preparation_ticket')
-        elif domain.physics_preparations.get(id(component)) is ticket:
-            domain.physics_preparations.pop(id(component), None)
+            domain._note_physics_preparation(component, component.__dict__.get('_physics_preparation_ticket'))
+        else:
+            domain._clear_physics_preparation(component, ticket)
     from infernux.components._component_lifecycle import notify_runtime_component_changed
     notify_runtime_component_changed(component)
 

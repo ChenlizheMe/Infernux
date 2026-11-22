@@ -630,12 +630,13 @@ class SceneManager
                                       RuntimeLifecyclePhaseCallback fixedUpdate, RuntimeLifecyclePhaseCallback update,
                                       RuntimeLifecyclePhaseCallback lateUpdate,
                                       RuntimeLifecyclePhaseCallback editorUpdate, RuntimeLifecycleEndCallback endFrame);
-    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback);
-    void SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback);
+    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork = false);
+    void SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork = false);
     void SetRuntimeResultConsumersPresent(bool present) noexcept
     {
         CurrentWorld().lifecycle.runtimeResultConsumersPresent = present;
     }
+    void SetRuntimePhysicsPreparationPending(uint64_t worldId, bool pending) noexcept;
     /// Publish the immutable Python phase plan consumed by the native frame
     /// driver. Python still owns arbitrary user-callable objects; native code
     /// owns phase ordering, rejects stale revisions, and retains phase counts
@@ -758,7 +759,7 @@ class SceneManager
     void AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission);
     void ContinuePausedStep();
     void BeginRuntimePhaseScenes();
-    void BeginRuntimeLifecycleFrame(bool useScheduler);
+    bool BeginRuntimeLifecycleFrame();
     void CloseRuntimeFrame(bool completed);
     void CompleteRuntimeFrame();
     bool EndRuntimeFrame(bool completeStep);
@@ -857,6 +858,8 @@ class SceneManager
     RuntimeLifecycleEndCallback m_runtimeLifecycleEnd;
     RuntimeFrameBarrierCallback m_runtimeFrameBarrier;
     RuntimeResultConsumerCallback m_runtimeResultConsumer;
+    bool m_runtimeFrameBarrierTracksWorldWork = false;
+    bool m_runtimeResultConsumerTracksWorldWork = false;
     bool m_runtimeLifecycleSchedulerEnabled = false;
     FrameProfile m_lastFrameProfile;
 };

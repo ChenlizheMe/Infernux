@@ -316,6 +316,21 @@ class WorldRuntime:
                                                    runtime_updates=self.updates)
         self.modules = ProjectModules(self.identity, self.serializable_types.maps[0])
 
+    def _note_physics_preparation(self, component, ticket):
+        first = not self.physics_preparations
+        self.physics_preparations[id(component)] = ticket
+        if first:
+            from infernux.lib import SceneManager
+            SceneManager.instance()._set_runtime_physics_preparation_pending(self.identity, True)
+
+    def _clear_physics_preparation(self, component, ticket):
+        key = id(component)
+        if key in self.physics_preparations and self.physics_preparations[key] is ticket:
+            del self.physics_preparations[key]
+            if not self.physics_preparations:
+                from infernux.lib import SceneManager
+                SceneManager.instance()._set_runtime_physics_preparation_pending(self.identity, False)
+
     def close(self):
         self.begin_retirement()
         from infernux.components._cds_bridge import retire_runtime_realm
@@ -339,7 +354,10 @@ class WorldRuntime:
                 _retire_component_physics(plan._component)
         self.physics_plans.clear()
         self.prepared_component_activation = ()
-        self.physics_preparations.clear()
+        if self.physics_preparations:
+            self.physics_preparations.clear()
+            from infernux.lib import SceneManager
+            SceneManager.instance()._set_runtime_physics_preparation_pending(self.identity, False)
         self.initializing = False
         transaction = self.scene_loads._active_scene_transaction
         if transaction is not None and not transaction.is_complete:

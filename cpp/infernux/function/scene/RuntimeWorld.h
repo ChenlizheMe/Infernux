@@ -281,6 +281,7 @@ class RuntimeWorld final
     {
         bool runtimeLifecycleWorkAvailable = false;
         bool runtimeResultConsumersPresent = false;
+        bool runtimePhysicsPreparationPending = false;
         bool runtimeLifecycleFrameOpen = false;
         uint64_t runtimeLifecyclePlanRevision = 0;
         size_t runtimeLifecycleFixedUpdateCount = 0;

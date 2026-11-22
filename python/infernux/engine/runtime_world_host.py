@@ -78,7 +78,7 @@ class RuntimeWorldHost(WorkRuntime):
             if engine is None:
                 return
             engine._runtime_scheduler.begin_native_frame()
-            if engine is None or not scene_manager._is_executing_step():
+            if not engine._result_consumers or not scene_manager._is_executing_step():
                 return
             from infernux.execution import step_execution, capture_step_permission
             with step_execution():
@@ -126,7 +126,7 @@ class RuntimeWorldHost(WorkRuntime):
                 return None
             return engine._consume_runtime_frame_barrier(RuntimeFrameBarrier.from_native(barrier))
 
-        scene_manager.set_runtime_frame_barrier_callback(_consume_native_barrier)
+        scene_manager.set_runtime_frame_barrier_callback(_consume_native_barrier, tracked_world_work=True)
         def _consume_results(barrier):
             engine = engine_ref()
             if engine is None:
@@ -197,7 +197,7 @@ class RuntimeWorldHost(WorkRuntime):
                 if state != simulation_state():
                     return False
             return ready
-        scene_manager.set_runtime_result_consumer_callback(_consume_results)
+        scene_manager.set_runtime_result_consumer_callback(_consume_results, tracked_world_work=True)
         scene_manager._set_result_consumers_present(bool(self._result_consumers))
         self._authoring_scheduler.bind_native_bridge(scene_manager)
 

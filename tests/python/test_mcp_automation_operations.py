@@ -34,8 +34,8 @@ def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
         _set_runtime_world_retirement_callbacks=lambda *_args: None,
         set_runtime_input_callback=lambda *_args: None,
         set_runtime_lifecycle_callbacks=lambda *args: callbacks.update(begin=args[0]),
-        set_runtime_frame_barrier_callback=lambda _callback: None,
-        set_runtime_result_consumer_callback=lambda _callback: None,
+        set_runtime_frame_barrier_callback=lambda _callback, **_options: None,
+        set_runtime_result_consumer_callback=lambda _callback, **_options: None,
         _set_result_consumers_present=lambda _present: None,
         _is_executing_step=lambda: False,
     )
@@ -67,6 +67,7 @@ def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
         bind_native_bridge=lambda _manager: None,
     )
     engine._authoring_scheduler = engine._fake_scheduler
+    engine._world_runtimes = {}
     engine._runtime_world_session = None
     engine.tick_play_mode = lambda dt: calls.append(("reload", dt))
     engine._install_pre_scene_time_callback()

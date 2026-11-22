@@ -1040,18 +1040,34 @@ void SceneManager::SetRuntimeLifecyclePlan(uint64_t revision, size_t fixedUpdate
     world.lifecycle.runtimeLifecycleLateUpdateCount = lateUpdateCount;
 }
 
-void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback)
+void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork)
 {
     m_runtimeFrameBarrier = std::move(callback);
+    m_runtimeFrameBarrierTracksWorldWork = trackedWorldWork;
 }
 
-void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback)
+void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork)
 {
     m_runtimeResultConsumer = std::move(callback);
+    m_runtimeResultConsumerTracksWorldWork = trackedWorldWork;
+}
+
+void SceneManager::SetRuntimePhysicsPreparationPending(uint64_t worldId, bool pending) noexcept
+{
+    if (auto *world = FindRuntimeWorld(worldId))
+        world->lifecycle.runtimePhysicsPreparationPending = pending;
 }
 
 bool SceneManager::RuntimeResultsReady(RuntimeFrameBarrier boundary) const
 {
+    // The managed callback resumes retained script cursors, waits for Python
+    // participant preparation, and applies requested engine results.
+    if (m_runtimeResultConsumerTracksWorldWork) {
+        const auto &world = CurrentWorld();
+        if (!world.frame.hadRuntimeLifecycleScope && !world.lifecycle.runtimePhysicsPreparationPending &&
+            !world.lifecycle.runtimeResultConsumersPresent)
+            return true;
+    }
     if (auto callback = m_runtimeResultConsumer)
         return callback(boundary);
     return true;
@@ -1059,12 +1075,24 @@ bool SceneManager::RuntimeResultsReady(RuntimeFrameBarrier boundary) const
 
 void SceneManager::EmitRuntimeFrameBarrier(RuntimeFrameBarrier barrier) const
 {
-    // Frame barriers are authoritative engine-phase notifications, not an
-    // implementation detail of script lifecycle dispatch.  Edit Mode and
-    // script-free scenes still cross RenderExtraction/RenderGraph and need
-    // render-facing services (component gizmos, compute pose bindings, UI)
-    // to publish against those exact phases.  The Python scheduler already
-    // ignores lifecycle consumption when no native execution frame is open.
+    // Host services and actual Transform publication still observe their
+    // barriers outside a script scope, including during Edit and Pause.
+    if (m_runtimeFrameBarrierTracksWorldWork && !CurrentWorld().lifecycle.runtimeLifecycleFrameOpen) {
+        switch (barrier) {
+        case RuntimeFrameBarrier::PhysicsToTransform:
+        case RuntimeFrameBarrier::RenderExtraction:
+        case RuntimeFrameBarrier::RenderGraph:
+        case RuntimeFrameBarrier::RenderSubmitted:
+        case RuntimeFrameBarrier::RenderPresented:
+            break;
+        case RuntimeFrameBarrier::SnapshotPublication:
+            if (CurrentWorld().transformPublicationPending)
+                break;
+            return;
+        default:
+            return;
+        }
+    }
     if (auto callback = m_runtimeFrameBarrier)
         callback(barrier);
 }
@@ -1080,6 +1108,7 @@ void SceneManager::ClearRuntimeLifecycleCallbacks()
         }
         world.lifecycle.runtimeLifecycleWorkAvailable = false;
         world.lifecycle.runtimeResultConsumersPresent = false;
+        world.lifecycle.runtimePhysicsPreparationPending = false;
         world.lifecycle.runtimeLifecycleFrameOpen = false;
         world.lifecycle.runtimeLifecyclePlanRevision = 0;
         world.lifecycle.runtimeLifecycleFixedUpdateCount = 0;
@@ -1107,6 +1136,8 @@ void SceneManager::ClearRuntimeLifecycleCallbacks()
     m_runtimeLifecycleEnd = nullptr;
     m_runtimeFrameBarrier = nullptr;
     m_runtimeResultConsumer = nullptr;
+    m_runtimeFrameBarrierTracksWorldWork = false;
+    m_runtimeResultConsumerTracksWorldWork = false;
     m_runtimeLifecycleSchedulerEnabled = false;
 }
 
@@ -1533,16 +1564,21 @@ void SceneManager::BeginRuntimePhaseScenes()
     world.frame.sceneCursor = 0;
 }
 
-void SceneManager::BeginRuntimeLifecycleFrame(bool useScheduler)
+bool SceneManager::BeginRuntimeLifecycleFrame()
 {
     auto &world = CurrentWorld();
-    useScheduler = useScheduler || (m_runtimeLifecycleSchedulerEnabled && world.frame.hadRuntimeLifecycleScope);
-    if (useScheduler && !world.lifecycle.runtimeLifecycleFrameOpen) {
+    const bool tracked = m_runtimeFrameBarrierTracksWorldWork && m_runtimeResultConsumerTracksWorldWork;
+    const bool useScheduler = m_runtimeLifecycleSchedulerEnabled &&
+                              (world.lifecycle.runtimeLifecycleWorkAvailable ||
+                               world.lifecycle.runtimeResultConsumersPresent || (!tracked && HasPendingFixedStep()));
+    if ((useScheduler || (m_runtimeLifecycleSchedulerEnabled && world.frame.hadRuntimeLifecycleScope)) &&
+        !world.lifecycle.runtimeLifecycleFrameOpen) {
         world.frame.hadRuntimeLifecycleScope = true;
         world.lifecycle.runtimeLifecycleFrameOpen = true;
         if (auto callback = m_runtimeLifecycleBegin)
             callback();
     }
+    return useScheduler;
 }
 
 void SceneManager::CloseRuntimeFrame(bool completed)
@@ -1717,10 +1753,7 @@ void SceneManager::ContinueRuntimeUpdate()
         world.scenes.persistent->ProcessPendingStarts();
     if (GetSimulationState() != admittedState || !CanContinueRuntimeFrame())
         return;
-    const bool useRuntimeScheduler =
-        m_runtimeLifecycleSchedulerEnabled && (world.lifecycle.runtimeLifecycleWorkAvailable || HasPendingFixedStep() ||
-                                               world.lifecycle.runtimeResultConsumersPresent);
-    BeginRuntimeLifecycleFrame(useRuntimeScheduler);
+    const bool useRuntimeScheduler = BeginRuntimeLifecycleFrame();
     if (GetSimulationState() != admittedState)
         return;
     if (world.frame.phase == RuntimeWorld::FramePhase::Fixed) {
@@ -1801,10 +1834,7 @@ void SceneManager::ContinueRuntimeLateUpdate()
         world.scenes.persistent->ProcessPendingStarts();
     if (GetSimulationState() != admittedState || !CanContinueRuntimeFrame())
         return;
-    const bool useRuntimeScheduler =
-        m_runtimeLifecycleSchedulerEnabled &&
-        (world.lifecycle.runtimeLifecycleWorkAvailable || world.lifecycle.runtimeResultConsumersPresent);
-    BeginRuntimeLifecycleFrame(useRuntimeScheduler);
+    const bool useRuntimeScheduler = BeginRuntimeLifecycleFrame();
     if (GetSimulationState() != admittedState)
         return;
     const auto phaseStart = ProfileClock::now();
@@ -1990,9 +2020,7 @@ void SceneManager::CompleteRuntimeFrame()
     if (world.frame.phase == RuntimeWorld::FramePhase::Ready ||
         world.frame.phase == RuntimeWorld::FramePhase::Complete ||
         world.frame.phase == RuntimeWorld::FramePhase::Publish)
-        BeginRuntimeLifecycleFrame(m_runtimeLifecycleSchedulerEnabled &&
-                                   (world.lifecycle.runtimeLifecycleWorkAvailable ||
-                                    world.lifecycle.runtimeResultConsumersPresent || HasPendingFixedStep()));
+        BeginRuntimeLifecycleFrame();
     if (GetSimulationState() != admittedState)
         return;
     if (world.frame.phase == RuntimeWorld::FramePhase::Ready && CanContinueRuntimeFrame() &&

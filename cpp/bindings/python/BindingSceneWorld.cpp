@@ -613,19 +613,20 @@ void BindSceneManager(py::module_ &m)
             py::arg("editor_update"), py::arg("end_frame"), "Install the shared Editor/Player runtime lifecycle bridge")
         .def(
             "set_runtime_frame_barrier_callback",
-            [](SceneManager &manager, py::object callback) {
+            [](SceneManager &manager, py::object callback, bool trackedWorldWork) {
                 manager.SetRuntimeFrameBarrierCallback(
-                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)));
+                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork);
             },
-            py::arg("callback"), "Install the native runtime frame barrier bridge")
+            py::arg("callback"), py::arg("tracked_world_work") = false, "Install the native runtime frame barrier bridge")
         .def(
             "set_runtime_result_consumer_callback",
-            [](SceneManager &manager, py::object callback) {
+            [](SceneManager &manager, py::object callback, bool trackedWorldWork) {
                 manager.SetRuntimeResultConsumerCallback(
-                    BindFrameCallback<bool, SceneManager::RuntimeFrameBarrier>(std::move(callback)));
+                    BindFrameCallback<bool, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork);
             },
-            py::arg("callback"))
+            py::arg("callback"), py::arg("tracked_world_work") = false)
         .def("_set_result_consumers_present", &SceneManager::SetRuntimeResultConsumersPresent)
+        .def("_set_runtime_physics_preparation_pending", &SceneManager::SetRuntimePhysicsPreparationPending)
         .def("set_runtime_lifecycle_plan", &SceneManager::SetRuntimeLifecyclePlan, py::arg("revision"),
              py::arg("fixed_update_count"), py::arg("update_count"), py::arg("animation_update_count"),
              py::arg("late_update_count"),
