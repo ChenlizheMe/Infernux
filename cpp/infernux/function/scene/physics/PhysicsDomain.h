@@ -25,6 +25,7 @@ class JoltCpuScene;
 class JoltCpuControl;
 class PhysicsConstraintOwner;
 struct PhysicsGpuPublicationRequest;
+struct PhysicsGpuFixedBatch;
 
 struct PhysicsSceneJointAuthor
 {
@@ -156,13 +157,20 @@ struct PhysicsDomain final
     struct InxPhyGpuFixedAdmission
     {
         ContactStreamIdentity identity;
+        PhysicsFixedInputs input;
         PhysicsContactPublication::Policy contacts;
         std::shared_ptr<PhysicsGpuRenderJob> renderJob;
+        std::vector<PhysicsSceneBodyCommand> commands;
+        std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> jointEdits;
+        std::vector<std::weak_ptr<PhysicsParticipant>> participants;
+        std::shared_ptr<PhysicsGpuFixedBatch> batch;
     };
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;
-    std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeRuntime;
-    std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeTopology;
+    std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeRuntime;
+    std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeTopology;
+    std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup> nativeSetup;
+    bool nativeNeedsLayout = false;
     uint64_t nativeLayoutEpoch = 0;
     std::vector<std::pair<uint32_t, uint64_t>> nativeTopologyActors;
     bool nativeBodyLayoutDirty = false;

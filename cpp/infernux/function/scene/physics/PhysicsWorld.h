@@ -812,6 +812,10 @@ class PhysicsWorld
     bool AdvanceFixedStep(PhysicsDomain &domain, bool synchronous);
     bool TryBeginFixed(PhysicsDomain &domain, bool synchronous);
     bool PrepareInxPhyGpuTopology(PhysicsDomain &domain, PhysicsFixedInputs input, uint32_t substeps, bool synchronous);
+    bool PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous);
+    bool StageInxPhyGpuSetup(PhysicsDomain &domain);
+    void AcceptInxPhyGpuGeometry(PhysicsDomain &domain);
+    bool DispatchInxPhyGpuFixed();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
     CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const;
@@ -840,7 +844,7 @@ class PhysicsWorld
     void RecordStaticPose(PhysicsDomain &domain, uint32_t bodyId, const glm::vec3 *position, const glm::quat *rotation,
                           bool cancelMove);
     bool EnsureStaticBoundaries(PhysicsDomain &domain);
-    bool AdvanceGpuJob(PhysicsDomain &domain, bool synchronous) const;
+    bool AdvanceGpuJob(PhysicsDomain &domain, bool synchronous);
     void RetryCapacityBodyCreations(PhysicsDomain &domain);
     [[nodiscard]] bool IsFixedPublicationHeld(const PhysicsDomain &domain) const noexcept;
     void FlushAuthoring(PhysicsDomain &domain) const;
@@ -898,6 +902,7 @@ class PhysicsWorld
     std::unordered_map<uint32_t, BodyRegistration> m_bodyActors;
     std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
     std::unordered_set<PhysicsDomain *> m_domains;
+    std::vector<PhysicsDomain *> m_pendingGpuFixed;
     mutable std::unique_ptr<physics::inxphygpu::InxPhyGpuPairQuery> m_gpuPairQuery;
 };
 

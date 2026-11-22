@@ -940,8 +940,20 @@ PhysicsContactPublication::Policy PhysicsWorld::CaptureContactPolicy(const Physi
     return policy;
 }
 
-bool PhysicsWorld::PrepareInxPhyGpuTopology(PhysicsDomain &domain, PhysicsFixedInputs input, uint32_t substeps,
-                                            bool synchronous)
+void PhysicsWorld::AcceptInxPhyGpuGeometry(PhysicsDomain &domain)
+{
+    for (const auto &[id, revision] : domain.nativeTopologyActors) {
+        const auto *entry = FindBodyRegistration(id);
+        if (entry && entry->nativeAuthor && entry->stagedShapeRevision == revision) {
+            const auto &accepted = entry->nativeAuthor->publication;
+            accepted.AcceptGeometry(entry->actor, id, revision);
+            accepted.ConsumeInitialVelocities(entry->actor, id);
+        }
+    }
+    domain.nativeTopologyActors.clear();
+}
+
+bool PhysicsWorld::PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous)
 {
     using namespace physics::inxphygpu;
     const auto epoch = domain.owner.simulation.simulationEpoch;
@@ -951,72 +963,89 @@ bool PhysicsWorld::PrepareInxPhyGpuTopology(PhysicsDomain &domain, PhysicsFixedI
         domain.nativeRuntime.reset();
         domain.nativeLayoutEpoch = epoch;
     }
-    const auto observe = [&](InxPhyGpuSceneRuntime &runtime) {
-        auto initial = runtime.TakeInitial();
-        if (!initial) {
-            AdvanceInxPhyGpuSource(runtime, synchronous);
-            initial = runtime.TakeInitial();
-        }
-        return initial;
-    };
-    for (;;) {
-        if (domain.nativeTopology) {
-            auto ready = observe(*domain.nativeTopology);
-            if (!ready)
-                return false;
-            domain.nativeRuntime = std::move(domain.nativeTopology);
-            for (const auto &[id, revision] : domain.nativeTopologyActors) {
-                const auto *entry = FindBodyRegistration(id);
-                if (entry && entry->nativeAuthor && entry->stagedShapeRevision == revision) {
-                    const auto &accepted = entry->nativeAuthor->publication;
-                    accepted.AcceptGeometry(entry->actor, id, revision);
-                    accepted.ConsumeInitialVelocities(entry->actor, id);
-                }
-            }
-            domain.nativeTopologyActors.clear();
-            AcceptInxPhyGpuPublication(domain, std::make_shared<InxPhyGpuFixedPublication>(std::move(*ready)), true,
-                                       {});
-        }
-        if (domain.nativeRuntime && !domain.nativeBodyLayoutDirty && !domain.gpuJointLayoutDirty &&
-            domain.nativeRuntime->Substeps() == substeps)
+    if (!domain.nativeTopology)
+        return true;
+    auto ready = domain.nativeTopology->TakeInitial();
+    if (!ready) {
+        AdvanceInxPhyGpuSource(*domain.nativeTopology, synchronous);
+        ready = domain.nativeTopology->TakeInitial();
+    }
+    if (!ready)
+        return false;
+    domain.nativeRuntime = std::move(domain.nativeTopology);
+    AcceptInxPhyGpuGeometry(domain);
+    AcceptInxPhyGpuPublication(domain, std::make_shared<InxPhyGpuFixedPublication>(std::move(*ready)), true, {});
+    return true;
+}
+
+bool PhysicsWorld::StageInxPhyGpuSetup(PhysicsDomain &domain)
+{
+    auto setup = CaptureInxPhyGpuSceneSetup(domain);
+    if (!setup) {
+        RetryCapacityBodyCreations(domain);
+        setup = CaptureInxPhyGpuSceneSetup(domain);
+    }
+    if (!setup)
+        return false;
+    for (const auto &body : setup->world.bodies)
+        domain.nativeTopologyActors.emplace_back(body.bodyId, body.shapeRevision);
+    domain.nativeSetup = std::move(setup);
+    domain.nativeNeedsLayout = true;
+    domain.nativeBodyLayoutDirty = false;
+    domain.AcceptGpuJointEdits();
+    RegisterDomain(domain);
+    return true;
+}
+
+namespace
+{
+std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> CreateInxPhyGpuRuntime(
+    FrameWorkOwner &work, rhi::ComputeHost &host, const physics::inxphygpu::InxPhyGpuSceneModel &model,
+    std::vector<physics::inxphygpu::InxPhyGpuRegisteredWorld> worlds, PhysicsFixedInputs input, uint32_t substeps,
+    const std::vector<const physics::inxphygpu::InxPhyGpuFixedPublication *> &predecessors = {})
+{
+    using namespace physics::inxphygpu;
+    const auto &config = EngineConfig::Get();
+    const uint64_t shapes = model.geometries.size();
+    const auto contacts = std::clamp(shapes * 8, uint64_t{64},
+                                     std::max(uint64_t{64}, uint64_t{config.physicsMaxContactConstraints}));
+    const auto rows = contacts * 4 + model.jointBindings.size() * 6;
+    if (rows > UINT32_MAX / 12)
+        throw std::length_error("GPU physics scene exceeds constraint index range");
+    const InxPhyGpuCollisionCapacity collision{static_cast<uint32_t>(std::max(contacts, shapes * 16)),
+                                               static_cast<uint32_t>(contacts)};
+    InxPhyGpuContactSolver solver{static_cast<uint32_t>(rows), static_cast<uint32_t>(rows * 12)};
+    solver.minimumRestitutionSpeed = config.physicsMinVelocityForRestitution;
+    solver.linearCastThreshold = config.physicsLinearCastThreshold;
+    return std::make_shared<InxPhyGpuSceneRuntime>(
+        work, host, PhysicsShaderTarget(host), model, std::move(worlds), input.duration,
+        ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, 16, true, substeps,
+        InxPhyGpuRayBatchLayout{}, predecessors);
+}
+} // namespace
+
+bool PhysicsWorld::PrepareInxPhyGpuTopology(PhysicsDomain &domain, PhysicsFixedInputs input, uint32_t substeps,
+                                            bool synchronous)
+{
+    using namespace physics::inxphygpu;
+    while (PollInxPhyGpuTopology(domain, synchronous)) {
+        if (domain.nativeRuntime && !domain.nativeNeedsLayout && !domain.nativeBodyLayoutDirty &&
+            !domain.gpuJointLayoutDirty && domain.nativeRuntime->Substeps() == substeps)
             return true;
-        auto setup = CaptureInxPhyGpuSceneSetup(domain);
-        if (!setup) {
-            RetryCapacityBodyCreations(domain);
-            setup = CaptureInxPhyGpuSceneSetup(domain);
-        }
-        if (!setup)
+        if (!StageInxPhyGpuSetup(domain))
             return false;
-        domain.nativeTopologyActors.reserve(setup->world.bodies.size());
-        for (const auto &body : setup->world.bodies)
-            domain.nativeTopologyActors.emplace_back(body.bodyId, body.shapeRevision);
         if (domain.nativeRuntime) {
-            domain.nativeTopology =
-                domain.nativeRuntime->Rebuild(std::move(*setup), *domain.nativeFixedPublication, input, substeps);
+            domain.nativeTopology = domain.nativeRuntime->Rebuild(*domain.nativeSetup, *domain.nativeFixedPublication,
+                                                                  input, substeps);
         } else {
             if (!m_gpuHost || !m_gpuWork)
                 throw std::runtime_error("GPU physics requires engine compute services");
-            const auto &config = EngineConfig::Get();
-            const uint64_t shapes = setup->model.geometries.size();
-            const auto contacts = std::clamp(shapes * 8, uint64_t{64},
-                                             std::max(uint64_t{64}, uint64_t{config.physicsMaxContactConstraints}));
-            const auto rows = contacts * 4 + setup->world.joints.size() * 6;
-            if (rows > UINT32_MAX / 12)
-                throw std::length_error("GPU physics scene exceeds constraint index range");
-            const InxPhyGpuCollisionCapacity collision{static_cast<uint32_t>(std::max(contacts, shapes * 16)),
-                                                       static_cast<uint32_t>(contacts)};
-            InxPhyGpuContactSolver solver{static_cast<uint32_t>(rows), static_cast<uint32_t>(rows * 12)};
-            solver.minimumRestitutionSpeed = config.physicsMinVelocityForRestitution;
-            solver.linearCastThreshold = config.physicsLinearCastThreshold;
-            RegisterDomain(domain);
-            domain.nativeTopology = std::make_unique<InxPhyGpuSceneRuntime>(
-                *m_gpuWork, *m_gpuHost, PhysicsShaderTarget(*m_gpuHost), setup->model,
-                std::vector<InxPhyGpuRegisteredWorld>{std::move(setup->world)}, input.duration,
-                ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, 16, true, substeps);
+            domain.nativeTopology = CreateInxPhyGpuRuntime(*m_gpuWork, *m_gpuHost, *domain.nativeSetup->model,
+                                                            {domain.nativeSetup->world}, input, substeps);
         }
-        domain.nativeBodyLayoutDirty = false;
-        domain.AcceptGpuJointEdits();
+        domain.nativeNeedsLayout = false;
     }
+    return false;
 }
 
 bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
@@ -1024,8 +1053,11 @@ bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
     if (!EnsureStaticBoundaries(domain))
         return false;
     if (domain.UsesGpu()) {
-        if (!AdvanceInxPhyGpuEdit(domain, synchronous) ||
-            !PrepareInxPhyGpuTopology(domain, domain.AdmittedFixedInputs(), domain.admittedSubsteps, synchronous))
+        if (!AdvanceInxPhyGpuEdit(domain, synchronous) || !PollInxPhyGpuTopology(domain, synchronous))
+            return false;
+        if ((!domain.nativeRuntime || !domain.nativeSetup || domain.nativeBodyLayoutDirty || domain.gpuJointLayoutDirty ||
+             domain.nativeRuntime->Substeps() != domain.admittedSubsteps) &&
+            !StageInxPhyGpuSetup(domain))
             return false;
         QueueStaticFixedMoves(domain);
         domain.BeginInxPhyGpuFixed({domain.owner.id, domain.stepEpoch, domain.stepIndex}, domain.AdmittedFixedInputs());
@@ -1315,31 +1347,163 @@ void PhysicsWorld::AcceptInxPhyGpuPublication(
 
 void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsFixedInputs input)
 {
-    using namespace physics::inxphygpu;
     auto &physics = PhysicsWorld::Instance();
     physics.RequireOwnerThread();
     physics.RequireHealthyStep(*this);
-    if (!nativeRuntime || retiring || nativeEdit || nativeFixedAdmission || gpuJointLayoutDirty ||
+    if (!nativeSetup || retiring || nativeEdit || nativeFixedAdmission || gpuJointLayoutDirty ||
         identity.worldId != owner.id || identity.simulationEpoch != owner.simulation.simulationEpoch)
         throw std::logic_error("inxphygpu fixed admission requires its live scene layout and fixed identity");
     auto policy = physics.CaptureContactPolicy(*this);
     auto job = physics.CaptureGpuRenderJob(*this, true);
-    InxPhyGpuSceneRuntime::PublicationConsumer publish;
-    if (job)
-        publish = PrepareInxPhyGpuRender(*this, physics.EnsureGpuRenderPoses(), job, identity);
-    nativeRuntime->BeginFixed({identity}, gpuBodyCommands, false, policy.Requested(), CaptureGpuJointEdits(),
-                              std::move(publish), {input}, {}, {{owner.id, participants}});
-    nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity, std::move(policy), std::move(job)});
-    gpuBodyCommands.clear();
+    nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity, input, std::move(policy), std::move(job),
+                                                         std::exchange(gpuBodyCommands, {}), CaptureGpuJointEdits(),
+                                                         participants, {}});
+    physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
+}
+
+struct PhysicsGpuFixedBatch
+{
+    std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> runtime;
+    std::shared_ptr<physics::inxphygpu::InxPhyGpuFixedPublication> completed;
+    std::function<void()> begin;
+    std::exception_ptr error;
+    bool initialize = false;
+};
+
+namespace
+{
+using GpuSceneRuntime = physics::inxphygpu::InxPhyGpuSceneRuntime;
+using GpuFixedPublication = physics::inxphygpu::InxPhyGpuFixedPublication;
+
+GpuSceneRuntime::PublicationWork PrepareInxPhyGpuConsumers(
+    const std::shared_ptr<const std::vector<GpuSceneRuntime::PublicationConsumer>> &consumers,
+    size_t first, const GpuFixedPublication &publication)
+{
+    for (; first < consumers->size(); ++first) {
+        auto work = (*consumers)[first](publication);
+        if (!work.packet)
+            continue;
+        work.continueAfterReceipt = [consumers, next = first + 1](const GpuFixedPublication &accepted) {
+            return PrepareInxPhyGpuConsumers(consumers, next, accepted);
+        };
+        return work;
+    }
+    return {};
+}
+} // namespace
+
+bool PhysicsWorld::DispatchInxPhyGpuFixed()
+{
+    using namespace physics::inxphygpu;
+    auto pending = std::exchange(m_pendingGpuFixed, {});
+    if (pending.empty())
+        return false;
+    std::sort(pending.begin(), pending.end(), [](auto *a, auto *b) { return a->owner.id < b->owner.id; });
+    std::vector<std::vector<PhysicsDomain *>> groups;
+    for (auto *world : pending) {
+        const auto &model = world->nativeSetup->model;
+        const auto group = std::find_if(groups.begin(), groups.end(), [&](const auto &members) {
+            const auto &first = *members.front();
+            const auto &other = first.nativeSetup->model;
+            return world->admittedSubsteps == first.admittedSubsteps &&
+                   (model == other || model->Matches(*other));
+        });
+        if (group == groups.end())
+            groups.push_back({world});
+        else
+            group->push_back(world);
+    }
+    for (const auto &members : groups) {
+        auto batch = std::make_shared<PhysicsGpuFixedBatch>();
+        for (auto *domain : members)
+            domain->nativeFixedAdmission->batch = batch;
+        try {
+            const auto substeps = members.front()->admittedSubsteps;
+            auto model = members.front()->nativeSetup->model;
+            auto runtime = members.front()->nativeRuntime;
+            std::vector<ContactStreamIdentity> identities;
+            identities.reserve(members.size());
+            for (auto *domain : members)
+                identities.push_back(domain->nativeFixedAdmission->identity);
+            const bool reuse = runtime && runtime->Enrolls(identities) && runtime->Substeps() == substeps &&
+                               std::all_of(members.begin(), members.end(), [&](const auto *domain) {
+                                   return runtime == domain->nativeRuntime && !domain->nativeNeedsLayout;
+                               });
+            if (!reuse) {
+                std::vector<InxPhyGpuRegisteredWorld> worlds;
+                std::vector<const GpuFixedPublication *> predecessors;
+                worlds.reserve(members.size());
+                predecessors.reserve(members.size());
+                for (const auto *domain : members) {
+                    worlds.push_back(domain->nativeSetup->world);
+                    predecessors.push_back(domain->nativeFixedPublication.get());
+                }
+                const auto input = members.front()->nativeFixedAdmission->input;
+                if (members.size() == 1 && runtime)
+                    runtime = runtime->Rebuild(*members.front()->nativeSetup, *predecessors.front(), input, substeps);
+                else
+                    runtime = CreateInxPhyGpuRuntime(*m_gpuWork, *m_gpuHost, *model, std::move(worlds), input,
+                                                     substeps, predecessors);
+                batch->initialize = true;
+            }
+
+            bool reports = false;
+            std::vector<PhysicsFixedInputs> inputs;
+            std::vector<PhysicsSceneBodyCommand> commands;
+            std::vector<InxPhyGpuSceneJointUpdate> edits;
+            std::vector<InxPhyGpuSceneParticipants> participants;
+            auto consumers = std::make_shared<std::vector<GpuSceneRuntime::PublicationConsumer>>();
+            inputs.reserve(members.size());
+            for (auto *domain : members) {
+                auto &admission = *domain->nativeFixedAdmission;
+                inputs.push_back(admission.input);
+                reports |= admission.contacts.Requested();
+                commands.insert(commands.end(), std::make_move_iterator(admission.commands.begin()),
+                                std::make_move_iterator(admission.commands.end()));
+                edits.insert(edits.end(), std::make_move_iterator(admission.jointEdits.begin()),
+                             std::make_move_iterator(admission.jointEdits.end()));
+                if (!admission.participants.empty())
+                    participants.push_back({domain->owner.id, std::move(admission.participants)});
+                if (admission.renderJob) {
+                    const std::weak_ptr<PhysicsGpuRenderJob> job = admission.renderJob;
+                    consumers->push_back([this, domain, job, identity = admission.identity](const auto &publication) {
+                        auto queue = job.lock();
+                        if (!queue || !publication.FindAcceptedWorld(identity))
+                            return GpuSceneRuntime::PublicationWork{};
+                        const WorldExecutionScope scope(&domain->owner);
+                        return PrepareInxPhyGpuRender(*domain, EnsureGpuRenderPoses(), queue, identity)(publication);
+                    });
+                }
+                domain->nativeSetup->model = model;
+                domain->nativeRuntime = runtime;
+                domain->nativeNeedsLayout = false;
+            }
+            GpuSceneRuntime::PublicationConsumer consumer;
+            if (!consumers->empty())
+                consumer = [consumers](const auto &publication) {
+                    return PrepareInxPhyGpuConsumers(consumers, 0, publication);
+                };
+            batch->runtime = runtime;
+            batch->begin = [runtime = runtime.get(), reports, identities = std::move(identities),
+                            commands = std::move(commands), edits = std::move(edits), consumer = std::move(consumer),
+                            inputs = std::move(inputs), participants = std::move(participants)]() mutable {
+                runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(consumer),
+                                    std::move(inputs), {}, participants);
+            };
+        } catch (...) {
+            batch->error = std::current_exception();
+        }
+    }
+    return true;
 }
 
 bool PhysicsDomain::PublishInxPhyGpuFixed()
 {
     PhysicsWorld::Instance().RequireOwnerThread();
     const auto &admission = nativeFixedAdmission.value();
-    auto completed = nativeRuntime->TakePublication();
+    const auto &completed = admission.batch->completed;
     if (!completed)
         return false;
     const auto row = completed->FindAcceptedWorld(admission.identity);
@@ -1354,25 +1518,35 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
                 throw std::runtime_error("inxphygpu CCD exceeded the scene impact capacity");
             if ((attempted->status & physics::inxphygpu::SceneCcdUnresolvedSweep) != 0)
                 throw std::runtime_error("inxphygpu CCD sweep did not converge");
+            throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(id.fixedStepIndex) +
+                                     " for world " + std::to_string(id.worldId) +
+                                     " with device status " + std::to_string(attempted->status));
         }
     }
     if (!row || completed->worlds[*row].status != 0)
         throw std::runtime_error("inxphygpu did not complete the admitted scene fixed step");
-    auto publication = std::make_shared<physics::inxphygpu::InxPhyGpuFixedPublication>(std::move(*completed));
-    publication->PublishContacts(*row, contacts, admission.contacts);
-    PhysicsWorld::Instance().AcceptInxPhyGpuPublication(*this, std::move(publication), true, admission.renderJob);
+    completed->PublishContacts(*row, contacts, admission.contacts);
+    auto &physics = PhysicsWorld::Instance();
+    physics.AcceptInxPhyGpuGeometry(*this);
+    physics.AcceptInxPhyGpuPublication(*this, completed, true, admission.renderJob);
     nativeFixedAdmission.reset();
     return true;
 }
 
 void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
 {
+    if (nativeFixedAdmission && !nativeFixedAdmission->batch) {
+        auto &pending = PhysicsWorld::Instance().m_pendingGpuFixed;
+        pending.erase(std::remove(pending.begin(), pending.end(), this), pending.end());
+    }
+    nativeFixedAdmission.reset();
     if (nativeTopology)
         nativeTopology->Retire();
-    if (nativeRuntime)
+    if (nativeRuntime && nativeRuntime.use_count() == 1)
         nativeRuntime->Retire();
-    nativeFixedAdmission.reset();
     nativeEdit.reset();
+    nativeSetup.reset();
+    nativeNeedsLayout = true;
     nativeFixedPublication.reset();
     nativeTopologyActors.clear();
 }
@@ -1631,7 +1805,8 @@ bool PhysicsWorld::HasCpuControl(const PhysicsDomain &domain) const noexcept
 
 bool PhysicsWorld::HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept
 {
-    return domain.nativeFixedAdmission.has_value() && !domain.nativeRuntime->HasPublication();
+    return domain.nativeFixedAdmission && domain.nativeFixedAdmission->batch &&
+           !domain.nativeFixedAdmission->batch->completed;
 }
 
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
@@ -1691,6 +1866,15 @@ bool PhysicsWorld::ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous
     auto job = CaptureGpuRenderJob(domain, numericalChange);
     if (!numericalChange && !job)
         return true;
+    if (domain.nativeRuntime->IsShared()) {
+        if (!StageInxPhyGpuSetup(domain))
+            return false;
+        domain.nativeTopology = domain.nativeRuntime->Rebuild(*domain.nativeSetup, *domain.nativeFixedPublication,
+                                                              input, substeps);
+        domain.nativeNeedsLayout = false;
+        if (!PollInxPhyGpuTopology(domain, synchronous))
+            return false;
+    }
     InxPhyGpuSceneRuntime::PublicationConsumer render;
     if (job)
         render = PrepareInxPhyGpuRender(domain, EnsureGpuRenderPoses(), job,
@@ -1713,12 +1897,44 @@ void PhysicsWorld::CompleteDomainStep(PhysicsDomain &domain)
     }
 }
 
-bool PhysicsWorld::AdvanceGpuJob(PhysicsDomain &domain, bool synchronous) const
+bool PhysicsWorld::AdvanceGpuJob(PhysicsDomain &domain, bool synchronous)
 {
-    auto &runtime = *domain.nativeRuntime;
-    if (!runtime.HasPublication())
-        AdvanceInxPhyGpuSource(runtime, synchronous);
-    return runtime.HasPublication();
+    auto &admission = *domain.nativeFixedAdmission;
+    if (!admission.batch && (synchronous || !m_gpuWork->IsActive() || !m_gpuWork->IsLate()))
+        DispatchInxPhyGpuFixed();
+    if (!admission.batch)
+        return false;
+    auto &batch = *admission.batch;
+    if (batch.error)
+        std::rethrow_exception(batch.error);
+    if (batch.completed)
+        return true;
+    auto &runtime = *batch.runtime;
+    try {
+        if (batch.initialize) {
+            auto initial = runtime.TakeInitial();
+            if (!initial && synchronous) {
+                AdvanceInxPhyGpuSource(runtime, synchronous);
+                initial = runtime.TakeInitial();
+            }
+            if (!initial)
+                return false;
+            batch.initialize = false;
+        }
+        if (batch.begin)
+            std::exchange(batch.begin, {})();
+        auto completed = runtime.TakePublication();
+        if (!completed && synchronous) {
+            AdvanceInxPhyGpuSource(runtime, synchronous);
+            completed = runtime.TakePublication();
+        }
+        if (completed)
+            batch.completed = std::make_shared<GpuFixedPublication>(std::move(*completed));
+    } catch (...) {
+        batch.error = std::current_exception();
+        throw;
+    }
+    return static_cast<bool>(batch.completed);
 }
 void PhysicsWorld::RefreshRenderPoses()
 {
@@ -3395,10 +3611,11 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
         jointIds.push_back(id);
     }
 
-    setup->model = BuildInxPhyGpuSceneModel(actors, joints, *CaptureColliderPairs(domain, true),
-                                            EngineConfig::Get().physicsSpeculativeContactDistance);
+    setup->model = std::make_shared<InxPhyGpuSceneModel>(
+        BuildInxPhyGpuSceneModel(actors, joints, *CaptureColliderPairs(domain, true),
+                               EngineConfig::Get().physicsSpeculativeContactDistance));
     for (uint32_t index = 0; index < jointIds.size(); ++index) {
-        const auto &joint = setup->model.jointBindings[index];
+        const auto &joint = setup->model->jointBindings[index];
         if (joint.row == NoModelIndex)
             continue;
         const auto id = jointIds[index];

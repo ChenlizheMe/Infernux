@@ -414,6 +414,7 @@ class InxPhyGpuStep
     {
         return m_contacts;
     }
+    [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch> PrepareFixedStatusDetails() const;
 
   private:
     struct BodyCommandStreams
@@ -424,8 +425,9 @@ class InxPhyGpuStep
     struct BodyControls
     {
         BodyCommandStreams streams;
-        std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches;
+        std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus;
         rhi::ComputeDispatchDesc apply, edit, finish, pose, publish, publishWithStatus, deviceMotion, deviceImpulse;
+        rhi::ComputeDispatchDesc reduceFixedStatus;
         std::vector<uint8_t> motion;
         uint32_t worlds = 0;
     };

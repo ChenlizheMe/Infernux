@@ -18,6 +18,8 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
 #include <unordered_map>
 
 namespace infernux::physics::inxphygpu
@@ -639,4 +641,69 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     return result;
 }
 
+namespace
+{
+template <size_t Words, class Row>
+bool SameModelRows(const std::vector<Row> &first, const std::vector<Row> &second)
+{
+    static_assert(std::is_trivially_copyable_v<Row> && sizeof(Row) == Words * sizeof(ModelWords));
+    return first.size() == second.size() &&
+           (first.empty() || std::memcmp(first.data(), second.data(), first.size() * sizeof(Row)) == 0);
+}
+
+auto JointFrameFields(const InxPhyGpuSceneJointFrame &frame)
+{
+    return std::tie(frame.anchor, frame.orientation, frame.bindScale, frame.localAnchor);
+}
+} // namespace
+
+bool InxPhyGpuSceneModel::Matches(const InxPhyGpuSceneModel &other) const
+{
+    const auto &a = model;
+    const auto &b = other.model;
+    const auto &ma = a.massFactors;
+    const auto &mb = b.massFactors;
+    if (a.dimensions.state != b.dimensions.state || a.dimensions.layout != b.dimensions.layout ||
+        !SameModelRows<9>(a.bodies, b.bodies) || !SameModelRows<3>(a.joints, b.joints) ||
+        !SameModelRows<3>(a.geometries, b.geometries) || !SameModelRows<2>(a.dofs, b.dofs) ||
+        std::tie(a.bodyRows, a.branches, a.massAdjacency, a.initialPositions, a.initialVelocities,
+                 a.initialKinematicMotion, a.sceneContinuousCollision, a.sceneJoints, a.initialSceneJointParameters) !=
+            std::tie(b.bodyRows, b.branches, b.massAdjacency, b.initialPositions, b.initialVelocities,
+                     b.initialKinematicMotion, b.sceneContinuousCollision, b.sceneJoints, b.initialSceneJointParameters) ||
+        std::tie(ma.layout, ma.smallBlocks, ma.tiledBlocks, ma.tileElements, ma.sparseBlockCount, ma.sparseTopology) !=
+            std::tie(mb.layout, mb.smallBlocks, mb.tiledBlocks, mb.tileElements, mb.sparseBlockCount, mb.sparseTopology) ||
+        !SameModelRows<2>(a.initialKinematicPoses, b.initialKinematicPoses) ||
+        !SameModelRows<2>(a.initialStaticPoses, b.initialStaticPoses) ||
+        !SameModelRows<1>(a.sceneBodyMotion, b.sceneBodyMotion))
+        return false;
+    const auto &ca = collision;
+    const auto &cb = other.collision;
+    if (!SameModelRows<4>(ca.bounds, cb.bounds) || !SameModelRows<2>(ca.shapes, cb.shapes) ||
+        !SameModelRows<6>(ca.materials, cb.materials) ||
+        std::tie(ca.pairRules, ca.rayGeometry, ca.convexData, ca.filterConnectedBodies, ca.convexPairs,
+                 ca.heightfields, ca.triangleMeshes) !=
+            std::tie(cb.pairRules, cb.rayGeometry, cb.convexData, cb.filterConnectedBodies, cb.convexPairs,
+                     cb.heightfields, cb.triangleMeshes))
+        return false;
+    return std::equal(bodies.begin(), bodies.end(), other.bodies.begin(), other.bodies.end(),
+                      [](const auto &x, const auto &y) {
+                          return std::tie(x.bodyRow, x.position, x.velocity, x.surfaceCount) ==
+                                 std::tie(y.bodyRow, y.position, y.velocity, y.surfaceCount);
+                      }) &&
+           std::equal(geometries.begin(), geometries.end(), other.geometries.begin(), other.geometries.end(),
+                      [](const auto &x, const auto &y) {
+                          return std::tie(x.subShape, x.surface, x.centerOfMassOffset, x.localRotation) ==
+                                     std::tie(y.subShape, y.surface, y.centerOfMassOffset, y.localRotation) &&
+                                 x.shape->GetSubType() == y.shape->GetSubType();
+                      }) &&
+           std::equal(jointBindings.begin(), jointBindings.end(), other.jointBindings.begin(), other.jointBindings.end(),
+                      [](const auto &x, const auto &y) {
+                          return std::tie(x.row, x.kind, x.autoDistance, x.parameterOffset, x.dynamicEndpoints,
+                                          x.poseTargetOffset, x.reference.distance) ==
+                                     std::tie(y.row, y.kind, y.autoDistance, y.parameterOffset, y.dynamicEndpoints,
+                                              y.poseTargetOffset, y.reference.distance) &&
+                                 JointFrameFields(x.reference.owner) == JointFrameFields(y.reference.owner) &&
+                                 JointFrameFields(x.reference.connected) == JointFrameFields(y.reference.connected);
+                      });
+}
 } // namespace infernux::physics::inxphygpu

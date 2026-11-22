@@ -71,6 +71,7 @@ struct SavedMotion
 [[vk::binding(23, 0)]] RWStructuredBuffer<SceneBodyActivity> bodyActivity;
 [[vk::binding(24, 0)]] RWStructuredBuffer<float> pendingWrenches;
 [[vk::binding(25, 0)]] StructuredBuffer<float> previousWrenches;
+[[vk::binding(26, 0)]] RWStructuredBuffer<uint> fixedSummary;
 [[vk::binding(29, 0)]] StructuredBuffer<uint4> impulseRows;
 [[vk::binding(30, 0)]] StructuredBuffer<float> deviceImpulses;
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
@@ -726,4 +727,28 @@ void publish_body_states(uint3 id : SV_DispatchThreadID)
 void publish_contact_body_states(uint3 id : SV_DispatchThreadID)
 {
     publishBodies<true>(id);
+}
+
+groupshared uint batchStatusLanes[64];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void reduce_fixed_status(uint lane : SV_GroupIndex)
+{
+    uint worlds, stride;
+    clocks.GetDimensions(worlds, stride);
+    const uint header = 5 * worlds * model.state.z;
+    uint flags = 0;
+    for (uint world = lane; world < worlds; world += 64)
+        flags |= previousStates[header + world].y;
+    batchStatusLanes[lane] = flags;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint width = 32; width > 0; width >>= 1)
+    {
+        if (lane < width)
+            batchStatusLanes[lane] |= batchStatusLanes[lane + width];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0)
+        fixedSummary[0] = batchStatusLanes[0];
 }

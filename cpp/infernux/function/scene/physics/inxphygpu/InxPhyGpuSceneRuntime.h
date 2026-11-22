@@ -58,7 +58,7 @@ struct InxPhyGpuRegisteredWorld
 
 struct InxPhyGpuSceneSetup
 {
-    InxPhyGpuSceneModel model;
+    std::shared_ptr<const InxPhyGpuSceneModel> model;
     InxPhyGpuRegisteredWorld world;
 };
 
@@ -79,9 +79,7 @@ struct InxPhyGpuSceneParticipants
 struct InxPhyGpuFixedWorld
 {
     ContactStreamIdentity identity; // Identity of the state in bodyStates, even when the attempted step was rejected.
-    float time;
-    uint32_t status;
-    uint32_t acceptedStep;
+    uint32_t status = 0;
     uint64_t attemptedFixedStepIndex = 0; // The request that produced status.
     bool projectStateInvalidated = false;
 };
@@ -241,11 +239,13 @@ class InxPhyGpuSceneRuntime final
     {
         return m_step->Substeps();
     }
+    [[nodiscard]] bool Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept;
+    [[nodiscard]] bool IsShared() const noexcept { return m_acceptedWorlds.size() > 1; }
 
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.
     [[nodiscard]] std::optional<InxPhyGpuFixedPublication> TakeInitial();
-    [[nodiscard]] std::unique_ptr<InxPhyGpuSceneRuntime> Rebuild(InxPhyGpuSceneSetup setup,
+    [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime> Rebuild(const InxPhyGpuSceneSetup &setup,
                                                                  const InxPhyGpuFixedPublication &previous,
                                                                  PhysicsFixedInputs input, uint32_t substeps) const;
 
@@ -341,6 +341,7 @@ class InxPhyGpuSceneRuntime final
         Initialize,
         Preserve,
         Fixed,
+        FixedStatusDetails,
         Edit,
         Reports,
         Consumer,
@@ -395,7 +396,10 @@ class InxPhyGpuSceneRuntime final
     void Finish();
     [[nodiscard]] InxPhyGpuFixedPublication CapturePublication(rhi::SubmissionTicket submission) const;
     void RetainWrenches(InxPhyGpuFixedPublication &publication, std::vector<std::pair<uint32_t, uint32_t>> rows) const;
-    void FinishFixed(const rhi::PreparedComputeBatch &packet);
+    void FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet);
+    void FinishFixedStatusDetails(const rhi::PreparedComputeBatch &packet);
+    void FinishAcceptedFixed(InxPhyGpuFixedPublication result, const uint8_t *headers,
+                             const rhi::PreparedComputeBatch &packet);
     void FinishReports(const rhi::PreparedComputeBatch &packet);
     void PrepareConsumer(InxPhyGpuFixedPublication publication);
     void ContinueConsumer(PublicationWork work);
@@ -421,6 +425,7 @@ class InxPhyGpuSceneRuntime final
     InxPhyGpuRayBatchLayout m_rayLayout;
     uint64_t m_capacityBodyRows, m_capacityGeometryRows;
     std::shared_ptr<rhi::PreparedComputeBatch> m_packet, m_preservation;
+    std::shared_ptr<rhi::PreparedComputeBatch> m_failedFixedPacket;
     std::optional<Receipt> m_receipt;
     std::optional<Operation> m_operation;
     std::vector<InxPhyGpuFixedWorld> m_acceptedWorlds;

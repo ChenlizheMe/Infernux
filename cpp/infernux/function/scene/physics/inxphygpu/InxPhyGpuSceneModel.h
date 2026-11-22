@@ -207,6 +207,8 @@ struct InxPhyGpuSceneModel
     std::vector<InxPhyGpuSceneBodyBinding> bodies;         // Author actor order.
     std::vector<InxPhyGpuSceneGeometryBinding> geometries; // Device geometry order.
     std::vector<InxPhyGpuSceneJointBinding> jointBindings; // Author joint order.
+
+    [[nodiscard]] bool Matches(const InxPhyGpuSceneModel &other) const;
 };
 
 [[nodiscard]] InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author);

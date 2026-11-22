@@ -485,7 +485,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             if (joint.row == NoModelIndex || !world.joints.emplace(binding.jointId, joint).second)
                 throw std::invalid_argument("Duplicate or invalid inxphygpu scene joint identity");
         }
-        m_acceptedWorlds.push_back({{source.worldId, source.simulationEpoch, 0}, 0.0f, 0, 0});
+        m_acceptedWorlds.push_back({{source.worldId, source.simulationEpoch, 0}});
         layout->worlds.push_back(std::move(world));
     }
     InxPhyGpuStateHandoff handoff;
@@ -605,7 +605,13 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     const auto &config = EngineConfig::Get();
     if (!rayLayout.raysPerWorld)
         rayLayout = {1, true};
-    auto prepared = InxPhyGpuStep::Build(m_host, target, scene.model, static_cast<uint32_t>(m_layout->worlds.size()),
+    const auto worldCount = static_cast<uint32_t>(m_layout->worlds.size());
+    // The broadphase and narrowphase share one packed candidate stream across all world rows.
+    const auto candidates = uint64_t{collisionCapacity.candidates} * worldCount;
+    if (candidates > UINT32_MAX)
+        throw std::length_error("inxphygpu scene batch exceeds the shared candidate index range");
+    collisionCapacity.candidates = static_cast<uint32_t>(candidates);
+    auto prepared = InxPhyGpuStep::Build(m_host, target, scene.model, worldCount,
                                          timestep, gravity, &scene.collision, collisionCapacity, &solver, rayLayout,
                                          commandCapacity, contactReports, substeps, handoff,
                                          {config.physicsTimeBeforeSleep, config.physicsPointVelocitySleepThreshold});
@@ -641,7 +647,17 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakeInitial()
     return std::exchange(m_initialPublication, std::nullopt);
 }
 
-std::unique_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(InxPhyGpuSceneSetup setup,
+bool InxPhyGpuSceneRuntime::Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept
+{
+    return std::equal(identities.begin(), identities.end(), m_acceptedWorlds.begin(), m_acceptedWorlds.end(),
+                      [](const auto &identity, const auto &accepted) {
+                          return identity.worldId == accepted.identity.worldId &&
+                                 identity.simulationEpoch == accepted.identity.simulationEpoch &&
+                                 identity.fixedStepIndex > accepted.identity.fixedStepIndex;
+                      });
+}
+
+std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup,
                                                                       const InxPhyGpuFixedPublication &previous,
                                                                       PhysicsFixedInputs input, uint32_t substeps) const
 {
@@ -655,8 +671,8 @@ std::unique_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(InxPhyGpuS
             throw std::length_error("inxphygpu scene capacity exceeds its device index range");
         return static_cast<uint32_t>(next);
     };
-    const auto geometries = setup.model.geometries.size();
-    const auto bodies = uint64_t{setup.model.model.dimensions.state[2]};
+    const auto geometries = setup.model->geometries.size();
+    const auto bodies = uint64_t{setup.model->model.dimensions.state[2]};
     const auto scale = [&](uint32_t capacity) { return grow(capacity, m_capacityGeometryRows, geometries); };
     InxPhyGpuCollisionCapacity collision{scale(m_collisionCapacity.candidates),
                                          scale(m_collisionCapacity.contactsPerWorld)};
@@ -665,8 +681,8 @@ std::unique_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(InxPhyGpuS
     solver.columnsPerWorld = scale(solver.columnsPerWorld);
     const auto commandCapacity = grow(m_commandCapacity, m_capacityBodyRows, bodies);
     auto host = m_host;
-    auto replacement = std::make_unique<InxPhyGpuSceneRuntime>(
-        m_work, host, m_target, setup.model, std::vector<InxPhyGpuRegisteredWorld>{std::move(setup.world)},
+    auto replacement = std::make_shared<InxPhyGpuSceneRuntime>(
+        m_work, host, m_target, *setup.model, std::vector<InxPhyGpuRegisteredWorld>{setup.world},
         input.duration, ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver,
         commandCapacity, m_contactReportsConfigured, substeps, m_rayLayout,
         std::vector<const InxPhyGpuFixedPublication *>{&previous});
@@ -1486,7 +1502,9 @@ void InxPhyGpuSceneRuntime::Finish()
             m_initialPublication.emplace(std::move(result));
         }
     } else if (kind == Packet::Fixed) {
-        FinishFixed(*packet);
+        FinishFixed(packet);
+    } else if (kind == Packet::FixedStatusDetails) {
+        FinishFixedStatusDetails(*packet);
     } else if (kind == Packet::Edit) {
         auto result = CapturePublication(packet->GetSubmission());
         result.worlds = m_acceptedWorlds;
@@ -1523,31 +1541,54 @@ void InxPhyGpuSceneRuntime::RetainWrenches(InxPhyGpuFixedPublication &publicatio
     publication.m_pendingWrenches = m_step->PendingWrenches()->Freeze();
 }
 
-void InxPhyGpuSceneRuntime::FinishFixed(const rhi::PreparedComputeBatch &packet)
+void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet)
 {
-    auto readback = packet.Readback(0);
+    auto readback = packet->Readback(0);
     (void)readback->IsComplete(); // The enclosing packet receipt is already complete.
     const auto data = readback->GetData();
-    auto result = CapturePublication(packet.GetSubmission());
+    auto result = CapturePublication(packet->GetSubmission());
     result.m_integrated = true;
-    const auto worldCount = m_layout->worlds.size();
-    size_t offset = 0;
     if (m_operation->host) {
-        result.hostBodies.resize(uint64_t{m_bodyCount} * worldCount);
-        offset = result.hostBodies.size() * sizeof(InxPhyGpuBodyState);
-        std::memcpy(result.hostBodies.data(), data.data(), offset);
+        result.hostBodies.resize(uint64_t{m_bodyCount} * m_layout->worlds.size());
+        const auto bytes = result.hostBodies.size() * sizeof(InxPhyGpuBodyState);
+        std::memcpy(result.hostBodies.data(), data.data(), bytes);
+        FinishAcceptedFixed(std::move(result), data.data() + bytes, *packet);
+        return;
     }
+    uint32_t status;
+    std::memcpy(&status, data.data(), sizeof(status));
+    if (status == 0) {
+        FinishAcceptedFixed(std::move(result), nullptr, *packet);
+        return;
+    }
+    m_failedFixedPacket = packet;
+    m_pendingPublication.emplace(std::move(result));
+    m_packet = m_step->PrepareFixedStatusDetails();
+    m_packetKind = Packet::FixedStatusDetails;
+}
+
+void InxPhyGpuSceneRuntime::FinishFixedStatusDetails(const rhi::PreparedComputeBatch &packet)
+{
+    auto readback = packet.Readback(0);
+    (void)readback->IsComplete();
+    const auto details = readback->GetData();
+    auto result = std::exchange(m_pendingPublication, std::nullopt);
+    const auto fixed = std::exchange(m_failedFixedPacket, {});
+    FinishAcceptedFixed(std::move(*result), details.data(), *fixed);
+}
+
+void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result, const uint8_t *headers,
+                                                const rhi::PreparedComputeBatch &packet)
+{
+    const auto worldCount = m_layout->worlds.size();
     for (size_t world = 0; world < worldCount; ++world) {
         const auto &identity = m_operation->identities[world];
-        ModelWords header;
-        std::memcpy(header.data(), data.data() + offset, sizeof(header));
-        offset += sizeof(header);
-        float time;
-        std::memcpy(&time, header.data(), sizeof(time));
-        // Rejected rows carry the state restored by the device rollback. Give that
-        // state its accepted identity and keep the attempted index for diagnostics.
-        const auto &accepted = header[1] == 0 ? identity : m_acceptedWorlds[world].identity;
-        result.worlds.push_back({accepted, time, header[1], header[2], identity.fixedStepIndex});
+        uint32_t status = 0;
+        if (headers)
+            std::memcpy(&status, headers + world * sizeof(ModelWords) + sizeof(uint32_t), sizeof(status));
+        // Rejected rows carry the state restored by the device.
+        const auto &accepted = status == 0 ? identity : m_acceptedWorlds[world].identity;
+        result.worlds.push_back({accepted, status, identity.fixedStepIndex});
     }
     for (const auto world : m_operation->projectWorlds) {
         auto &resultWorld = result.worlds[world];
@@ -1705,6 +1746,7 @@ void InxPhyGpuSceneRuntime::Retire() noexcept
     m_initialPublication.reset();
     m_publication.reset();
     m_pendingPublication.reset();
+    m_failedFixedPacket.reset();
     m_sealConsumer = {};
     m_continueConsumer = {};
     if (m_packet && !m_packet->GetSubmission().IsValid()) {

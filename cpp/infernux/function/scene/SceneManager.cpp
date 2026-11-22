@@ -1247,6 +1247,9 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
                            (world->frame.phase != RuntimeWorld::FramePhase::Idle || !world->frame.pending.empty());
         if (!step && !frame && !world->pausedAuthor.Pending())
             continue;
+        const auto &admission = world->physics->nativeFixedAdmission;
+        if (admission && !admission->batch)
+            continue; // This world's fixed inputs are sealed until the late scan dispatches them.
         const WorldExecutionScope scope(world);
         // Early work only services the admitted solver, including its sealed
         // control prefix. The late path owns authoring and script callbacks.
@@ -1276,7 +1279,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         // No retained change: try the next World while the same credit remains.
         // Every pointer/cursor reference above expires with this real scope.
     }
-    return false;
+    return work->IsLate() && PhysicsWorld::Instance().DispatchInxPhyGpuFixed();
 }
 
 void SceneManager::SetRuntimeInputCallback(std::function<void()> callback)
