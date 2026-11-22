@@ -474,6 +474,28 @@ class SceneManager
     // One owner-boundary admission; no callback runs until every member is queued.
     void RequestRuntimeSteps(const std::vector<RuntimeStepRequest> &requests);
 
+    struct RuntimeStepGroup
+    {
+        struct Member
+        {
+            uint64_t worldId;
+            uint64_t simulationEpoch;
+            uint64_t logicalFrame;
+            uint64_t frameCount;
+        };
+        std::vector<Member> members;
+    };
+    enum class RuntimeStepStatus
+    {
+        Pending,
+        Completed,
+        Cancelled
+    };
+    // An empty group consumed the command without enrolling a world. A missing
+    // group leaves the command queued behind a previously admitted Step.
+    [[nodiscard]] std::optional<RuntimeStepGroup> RequestPausedRuntimeStep(std::optional<float> delta);
+    [[nodiscard]] RuntimeStepStatus ObservePausedRuntimeStep(const RuntimeStepGroup &group) const;
+
     [[nodiscard]] bool IsPaused() const
     {
         return CurrentWorld().simulation.isPaused;
@@ -721,7 +743,6 @@ class SceneManager
     [[nodiscard]] float ConsumeFrameDeltaTime(RuntimeWorld &world, float deltaTime) const noexcept;
     bool ServiceCurrentWorldFrame();
     bool IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) const;
-    bool AdvanceRunningPhysics(RuntimeWorld &world);
     FrameWorkFacts DescribeRuntimeFrames();
     bool AdvanceRuntimeFrame(bool gpu, uint64_t worldId);
     bool ServicePausedAuthorPresentation();

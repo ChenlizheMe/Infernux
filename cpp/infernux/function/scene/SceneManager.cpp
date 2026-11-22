@@ -1166,7 +1166,13 @@ void SceneManager::UnbindRuntimeFrameWork() noexcept
 FrameWorkFacts SceneManager::DescribeRuntimeFrames()
 {
     const bool early = !m_runtimeFrameWork->IsLate();
+    auto &physics = PhysicsWorld::Instance();
     FrameWorkFacts facts;
+    if (physics.HasReadyInxPhyGpuFixedBatch()) {
+        facts.pending = true;
+        facts.host = {0, 0, true, early};
+        return facts;
+    }
     const auto eligible = [&](const auto &world) {
         if (world->handle->state == "failed")
             return false;
@@ -1177,9 +1183,12 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
         if (!world->simulation.isPlaying || (!failed && !step && !frame && !world->pausedAuthor.Pending()))
             return false;
         facts.pending = true;
-        if (failed || !early)
+        if (failed)
             return true;
-        return (frame || step) && PhysicsWorld::Instance().IsRunningGpuFixedReady(*world->physics);
+        if (early)
+            return false;
+        const auto &admission = world->physics->nativeFixedAdmission;
+        return (!admission || admission->batch) && !IsRuntimeFrameWaitingForPhysics(*world);
     };
     const auto end = m_runtimeWorlds.end();
     const auto cursor = m_runtimeWorlds.begin() + PublishedWorldSlot(m_nextRuntimeWorldId);
@@ -1187,11 +1196,12 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
     auto selected = std::find_if(first, end, eligible);
     if (selected == end) {
         selected = std::find_if(m_runtimeWorlds.begin(), first, eligible);
-        if (selected == first)
+        if (selected == first) {
+            if (!early && !physics.m_pendingGpuFixed.empty())
+                facts.host = {0, 0, true, false};
             return facts;
+        }
     }
-    // A solver already started on an earlier host can continue before drawing.
-    // This includes a paused single step. New frames and callbacks stay late.
     facts.host = {(*selected)->id, 0, true, early};
     return facts;
 }
@@ -1201,6 +1211,9 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
     auto *work = m_runtimeFrameWork;
     if (gpu || !work || !work->IsActive() || !work->IsAccepting() || work->ServiceRemaining() <= 0)
         return false;
+    auto &physics = PhysicsWorld::Instance();
+    if (!worldId)
+        return physics.AdvanceReadyInxPhyGpuFixedBatch() || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
     // Visit each published peer at most once. A membership change during a
     // callback ends this probe and the next service uses the new order.
     const auto revision = m_publishedWorldOrderRevision;
@@ -1250,9 +1263,9 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         const auto &admission = world->physics->nativeFixedAdmission;
         if (admission && !admission->batch)
             continue; // This world's fixed inputs are sealed until the late scan dispatches them.
-        // Early work only services the admitted solver, including its sealed
-        // control prefix. The late path owns authoring and script callbacks.
-        if (!work->IsLate() && !PhysicsWorld::Instance().IsRunningGpuFixedReady(*world->physics))
+        // Receipts are handled once per cohort. Only the late path resumes
+        // the logical frame and runs the World's authoring and callbacks.
+        if (!work->IsLate() || IsRuntimeFrameWaitingForPhysics(*world))
             continue;
         const WorldExecutionScope scope(world);
         m_nextRuntimeWorldId = m_runtimeWorlds[slot]->id;
@@ -1268,7 +1281,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         };
         const auto before = cursor();
         const auto progress = work->ProgressSerial();
-        const bool published = work->IsLate() ? ServiceCurrentWorldFrame() : AdvanceRunningPhysics(*world);
+        const bool published = ServiceCurrentWorldFrame();
         const bool accepted = published || work->ProgressSerial() != progress;
         if (revision != m_publishedWorldOrderRevision)
             return true;
@@ -1279,7 +1292,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         // No retained change: try the next World while the same credit remains.
         // Every pointer/cursor reference above expires with this real scope.
     }
-    return work->IsLate() && PhysicsWorld::Instance().DispatchInxPhyGpuFixed();
+    return work->IsLate() && physics.DispatchInxPhyGpuFixed();
 }
 
 void SceneManager::SetRuntimeInputCallback(std::function<void()> callback)
@@ -1869,7 +1882,9 @@ void SceneManager::FinalizeRuntimeTransforms(bool completed)
 bool SceneManager::IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) const
 {
     const auto &physics = *world.physics;
-    if (!world.simulation.isPlaying || (world.simulation.isPaused && !world.simulation.pausedStepPending) ||
+    const auto &owner = PhysicsWorld::Instance();
+    if (!owner.HasRunningGpuFixed(physics) || !world.simulation.isPlaying ||
+        (world.simulation.isPaused && !world.simulation.pausedStepPending) ||
         world.pausedAuthor.Pending() || world.lifecycle.runtimeLifecycleFrameOpen ||
         TransformECSStore::Instance().IsFrameCacheActive() || world.frame.phase != RuntimeWorld::FramePhase::Fixed ||
         world.simulation.fixedPhase != RuntimeWorld::FixedPhase::Integration || !physics.stepPending ||
@@ -1886,30 +1901,7 @@ bool SceneManager::IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) co
         std::any_of(world.scenes.loaded.begin(), world.scenes.loaded.end(),
                     [&](const auto &scene) { return maintenance(scene.get()); }))
         return false;
-    const auto &owner = PhysicsWorld::Instance();
-    return owner.HasRunningGpuFixed(physics) && !owner.HasDomainControl(*world.physics);
-}
-
-bool SceneManager::AdvanceRunningPhysics(RuntimeWorld &world)
-{
-    const InputReadScope inputScope(
-        world.inputTimeline && world.inputTimeline->fixedInput ? world.inputTimeline->fixedInput : world.frame.input,
-        world.id);
-    auto &physics = PhysicsWorld::Instance();
-    const auto started = ProfileClock::now();
-    bool complete;
-    try {
-        FixedSimulationExecutionScope executionScope(world.simulation.fixedExecuting);
-        complete = physics.AdvanceGpuJob(*world.physics, false);
-    } catch (...) {
-        physics.FailStep(*world.physics);
-        world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;
-        world.simulation.pausedStepPending = false;
-        Pause();
-        throw;
-    }
-    m_lastFrameProfile.physicsStepMs += ProfileMsSince(started);
-    return complete;
+    return !owner.HasDomainControl(*world.physics);
 }
 
 bool SceneManager::ServiceCurrentWorldFrame()
@@ -1924,20 +1916,8 @@ bool SceneManager::ServiceCurrentWorldFrame()
         !world.frame.pending.empty() && world.frame.pending.front().automaticHost && m_canBeginRenderFrame &&
         !m_canBeginRenderFrame(world))
         return false;
-    if (IsRuntimeFrameWaitingForPhysics(world)) {
-        // The shared physics source observes its receipt. Do not enter each
-        // clone's fixed phase while that receipt is still in flight.
-        if (!PhysicsWorld::Instance().IsRunningGpuFixedReady(*world.physics))
-            return false;
-        const auto admittedState = GetSimulationState();
-        const bool complete = AdvanceRunningPhysics(world);
-        if (GetSimulationState() != admittedState || !CanContinueRuntimeFrame())
-            return false;
-        // Dependency preparation may have queued real scene/author work.
-        // Recheck before omitting its ordinary maintenance scope.
-        if (!complete && IsRuntimeFrameWaitingForPhysics(world))
-            return false;
-    }
+    if (IsRuntimeFrameWaitingForPhysics(world))
+        return false;
     RuntimeLifecycleScopeEnd lifecycleEnd{world, m_runtimeLifecycleEnd};
     TransformECSStore::Instance().BeginFrameCache();
     if (world.simulation.pausedStepPending && world.simulation.isPaused) {
@@ -2386,6 +2366,49 @@ void SceneManager::RequestRuntimeSteps(const std::vector<RuntimeStepRequest> &re
     }
     if (m_runtimeFrameWork && m_runtimeFrameSource)
         m_runtimeFrameWork->Wake(m_runtimeFrameSource);
+}
+
+std::optional<SceneManager::RuntimeStepGroup> SceneManager::RequestPausedRuntimeStep(std::optional<float> delta)
+{
+    RuntimeStepGroup group;
+    std::vector<RuntimeStepRequest> requests;
+    for (const auto &entry : m_runtimeWorlds) {
+        const auto &world = *entry;
+        const auto &simulation = world.simulation;
+        if (world.handle->state != "ready" || world.handle->destroyRequested || !simulation.isPlaying ||
+            !simulation.isPaused)
+            continue;
+        if (simulation.isStepping || simulation.pausedStepPending || simulation.stepFrameOpen)
+            return std::nullopt;
+        const auto &clock = simulation.frameTime;
+        const auto duration = delta.value_or(clock.frameCount ? clock.unscaledDeltaTime : 1.0f / 60.0f);
+        requests.push_back({world.id, simulation.simulationEpoch, duration});
+        group.members.push_back({world.id, simulation.simulationEpoch, world.frame.generation + 1, clock.frameCount + 1});
+    }
+    RequestRuntimeSteps(requests);
+    return group;
+}
+
+SceneManager::RuntimeStepStatus SceneManager::ObservePausedRuntimeStep(const RuntimeStepGroup &group) const
+{
+    bool cancelled = false;
+    for (const auto &member : group.members) {
+        const auto *world = FindRuntimeWorld(member.worldId);
+        if (!world || world->handle->state != "ready" || world->handle->destroyRequested ||
+            world->simulation.simulationEpoch != member.simulationEpoch || !world->simulation.isPaused) {
+            cancelled = true;
+            continue;
+        }
+        const auto &simulation = world->simulation;
+        const auto frame = simulation.pausedStepPending ? world->frame.stepLogicalFrameTarget : world->frame.generation;
+        if (frame != member.logicalFrame)
+            cancelled = true;
+        else if (simulation.isStepping || simulation.pausedStepPending || simulation.stepFrameOpen)
+            return RuntimeStepStatus::Pending;
+        else if (simulation.frameTime.frameCount < member.frameCount)
+            cancelled = true;
+    }
+    return cancelled ? RuntimeStepStatus::Cancelled : RuntimeStepStatus::Completed;
 }
 
 void SceneManager::ContinuePausedStep()

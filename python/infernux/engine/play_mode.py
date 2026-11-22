@@ -1175,23 +1175,12 @@ class PlayModeManager(PlayModeSerializationMixin):
         manager = self._get_scene_manager()
         if manager is None:
             return False
-        from infernux.lib import _Infernux
         if self._step_completion is not None:
-            cancelled = False
-            for handle, epoch, target, frame in self._step_completion:
-                if handle.state != "ready" or handle.destroy_requested:
-                    cancelled = True
-                    continue
-                with _Infernux._RuntimeWorldScope(int(handle.id)):
-                    if (int(manager.simulation_epoch) != epoch or not manager.is_paused()
-                            or int(manager._step_permission_index) != target):
-                        cancelled = True
-                    elif manager.is_stepping():
-                        # A group cannot publish until its last member finishes.
-                        return False
-                    elif int(manager._frame_time.frame_count) < frame:
-                        cancelled = True
-            if not cancelled:
+            from infernux.lib._Infernux import _RuntimeStepStatus
+            status = manager._observe_paused_runtime_step(self._step_completion)
+            if status == _RuntimeStepStatus.Pending:
+                return False
+            if status == _RuntimeStepStatus.Completed:
                 self._step_sequence += 1
             else:
                 Debug.log_warning("Paused group Step cancelled because a member left its admitted Play frame")
@@ -1199,35 +1188,14 @@ class PlayModeManager(PlayModeSerializationMixin):
         if not self._step_deltas:
             return False
         # An explicit duration belongs to the group command, including retries.
-        delta = self._step_deltas[0]
-        members = []
-        requests = []
-        for identity in tuple(manager._runtime_world_ids):
-            handle = manager._get_runtime_world_handle(identity)
-            if handle.state != "ready" or handle.destroy_requested:
-                continue
-            with _Infernux._RuntimeWorldScope(identity):
-                if not manager.is_playing() or not manager.is_paused():
-                    continue
-                if manager.is_stepping():
-                    return False
-                clock = manager._frame_time
-                # Time is this world's admitted logical clock, never paused wall time.
-                # Preserve the existing first-frame Step default only before any F.
-                source_delta = (delta if delta is not None else
-                                float(clock.unscaled_delta_time) if clock.frame_count else 1.0 / 60.0)
-                epoch = int(manager.simulation_epoch)
-                members.append((handle, epoch, int(clock.frame_count) + 1))
-                requests.append((int(identity), epoch, source_delta))
-        manager._request_runtime_steps(requests)
+        group = manager._request_paused_runtime_step(self._step_deltas[0])
+        if group is None:
+            return False
         self._step_deltas.popleft()
-        if members:
-            completion = []
-            for handle, epoch, frame in members:
-                with _Infernux._RuntimeWorldScope(int(handle.id)):
-                    completion.append((handle, epoch, int(manager._step_permission_index), frame))
-            self._step_completion = tuple(completion)
-        return bool(members)
+        if group:
+            self._step_completion = group
+            return True
+        return False
 
     def _prepare_active_scene_for_play(self, snapshot: Optional[Any]) -> bool:
         """Refresh Python component instances while preserving native objects."""

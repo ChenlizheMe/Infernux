@@ -46,6 +46,7 @@ class FrameWorkOwner;
 class RuntimeWorld;
 enum class PhysicsBackend : uint8_t;
 struct PhysicsDomain;
+struct PhysicsGpuFixedBatch;
 struct PhysicsFixedInputs;
 struct PhysicsActorAuthoring;
 struct PhysicsSceneJointAuthor;
@@ -801,7 +802,6 @@ class PhysicsWorld
     PhysicsDomain &DomainForComponent(const Component &component) const;
     [[nodiscard]] bool HasCpuControl(const PhysicsDomain &domain) const noexcept;
     [[nodiscard]] bool HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept;
-    [[nodiscard]] bool IsRunningGpuFixedReady(const PhysicsDomain &domain) const noexcept;
     bool HasDomainControl(PhysicsDomain &domain) const;
     void CompleteDomainStep(PhysicsDomain &domain);
     void RegisterDomain(PhysicsDomain &domain);
@@ -816,6 +816,8 @@ class PhysicsWorld
     bool PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous);
     bool StageInxPhyGpuSetup(PhysicsDomain &domain);
     void AcceptInxPhyGpuGeometry(PhysicsDomain &domain);
+    [[nodiscard]] bool HasReadyInxPhyGpuFixedBatch() const;
+    bool AdvanceReadyInxPhyGpuFixedBatch();
     bool DispatchInxPhyGpuFixed();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
@@ -846,6 +848,7 @@ class PhysicsWorld
                           bool cancelMove);
     bool EnsureStaticBoundaries(PhysicsDomain &domain);
     bool AdvanceGpuJob(PhysicsDomain &domain, bool synchronous);
+    bool AdvanceGpuFixedBatch(PhysicsGpuFixedBatch &batch, bool synchronous);
     void RetryCapacityBodyCreations(PhysicsDomain &domain);
     [[nodiscard]] bool IsFixedPublicationHeld(const PhysicsDomain &domain) const noexcept;
     void FlushAuthoring(PhysicsDomain &domain) const;
@@ -903,6 +906,7 @@ class PhysicsWorld
     std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
     std::unordered_set<PhysicsDomain *> m_domains;
     std::vector<PhysicsDomain *> m_pendingGpuFixed;
+    std::vector<std::weak_ptr<PhysicsGpuFixedBatch>> m_runningGpuFixed;
     mutable std::unique_ptr<physics::inxphygpu::InxPhyGpuPairQuery> m_gpuPairQuery;
 };
 

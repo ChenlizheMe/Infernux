@@ -903,6 +903,7 @@ void PhysicsWorld::Shutdown()
     m_gpuPublicationReader.reset();
     m_cpuServices.reset();
     m_domains.clear();
+    m_runningGpuFixed.clear();
     m_gpuHost.reset();
     m_gpuWork = nullptr;
     m_initialized = false;
@@ -1392,7 +1393,47 @@ struct PhysicsGpuFixedBatch
     std::function<void()> begin;
     std::exception_ptr error;
     bool initialize = false;
+
+    [[nodiscard]] bool InFlight() const noexcept { return !completed && !error; }
+
+    [[nodiscard]] bool Ready() const noexcept
+    {
+        return InFlight() && (initialize ? runtime->HasInitialPublication() : begin || runtime->HasPublication());
+    }
 };
+
+bool PhysicsWorld::HasReadyInxPhyGpuFixedBatch() const
+{
+    return std::any_of(m_runningGpuFixed.begin(), m_runningGpuFixed.end(), [](const auto &entry) {
+        const auto batch = entry.lock();
+        return batch && batch->Ready();
+    });
+}
+
+bool PhysicsWorld::AdvanceReadyInxPhyGpuFixedBatch()
+{
+    for (auto entry = m_runningGpuFixed.begin(); entry != m_runningGpuFixed.end();) {
+        const auto batch = entry->lock();
+        if (!batch || !batch->InFlight()) {
+            entry = m_runningGpuFixed.erase(entry);
+            continue;
+        }
+        if (!batch->Ready()) {
+            ++entry;
+            continue;
+        }
+        try {
+            (void)AdvanceGpuFixedBatch(*batch, false);
+        } catch (...) {
+            // Each live World reports the retained failure through its Fixed
+            // boundary. Peers with other receipts remain serviceable.
+        }
+        if (!batch->InFlight())
+            m_runningGpuFixed.erase(entry);
+        return true;
+    }
+    return false;
+}
 
 bool PhysicsWorld::DispatchInxPhyGpuFixed()
 {
@@ -1400,6 +1441,9 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
     auto pending = std::exchange(m_pendingGpuFixed, {});
     if (pending.empty())
         return false;
+    m_runningGpuFixed.erase(std::remove_if(m_runningGpuFixed.begin(), m_runningGpuFixed.end(),
+                                           [](const auto &entry) { return entry.expired(); }),
+                            m_runningGpuFixed.end());
     std::sort(pending.begin(), pending.end(), [](auto *a, auto *b) { return a->owner.id < b->owner.id; });
     std::vector<std::vector<PhysicsDomain *>> groups;
     for (auto *world : pending) {
@@ -1485,6 +1529,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                 runtime->BeginFixed(std::move(identities), commands, false, reports, edits, std::move(prepareOutput),
                                     std::move(inputs), {}, participants);
             };
+            m_runningGpuFixed.push_back(batch);
         } catch (...) {
             batch->error = std::current_exception();
         }
@@ -1799,18 +1844,7 @@ bool PhysicsWorld::HasCpuControl(const PhysicsDomain &domain) const noexcept
 bool PhysicsWorld::HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept
 {
     return domain.nativeFixedAdmission && domain.nativeFixedAdmission->batch &&
-           !domain.nativeFixedAdmission->batch->completed;
-}
-
-bool PhysicsWorld::IsRunningGpuFixedReady(const PhysicsDomain &domain) const noexcept
-{
-    if (!HasRunningGpuFixed(domain))
-        return false;
-    const auto &batch = *domain.nativeFixedAdmission->batch;
-    if (batch.error)
-        return true;
-    return batch.initialize ? batch.runtime->HasInitialPublication()
-                            : batch.begin || batch.runtime->HasPublication();
+           domain.nativeFixedAdmission->batch->InFlight();
 }
 
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
@@ -1914,15 +1948,21 @@ void PhysicsWorld::CompleteDomainStep(PhysicsDomain &domain)
 bool PhysicsWorld::AdvanceGpuJob(PhysicsDomain &domain, bool synchronous)
 {
     auto &admission = *domain.nativeFixedAdmission;
-    if (!admission.batch && (synchronous || !m_gpuWork->IsActive() || !m_gpuWork->IsLate()))
+    const bool ownerDrivesBatch = m_gpuWork->IsActive() && !synchronous;
+    if (!admission.batch && !ownerDrivesBatch)
         DispatchInxPhyGpuFixed();
     if (!admission.batch)
         return false;
     auto &batch = *admission.batch;
     if (batch.error)
         std::rethrow_exception(batch.error);
-    if (batch.completed)
-        return true;
+    if (ownerDrivesBatch || batch.completed)
+        return static_cast<bool>(batch.completed);
+    return AdvanceGpuFixedBatch(batch, synchronous);
+}
+
+bool PhysicsWorld::AdvanceGpuFixedBatch(PhysicsGpuFixedBatch &batch, bool synchronous)
+{
     auto &runtime = *batch.runtime;
     try {
         if (batch.initialize) {

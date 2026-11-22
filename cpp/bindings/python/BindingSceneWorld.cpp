@@ -497,6 +497,13 @@ void BindSceneManager(py::module_ &m)
         .def_readonly("smooth_delta_time", &RuntimeWorld::FrameTime::smoothDeltaTime)
         .def_readonly("frame_count", &RuntimeWorld::FrameTime::frameCount);
 
+    py::class_<SceneManager::RuntimeStepGroup>(m, "_RuntimeStepGroup")
+        .def("__bool__", [](const SceneManager::RuntimeStepGroup &group) { return !group.members.empty(); });
+    py::enum_<SceneManager::RuntimeStepStatus>(m, "_RuntimeStepStatus")
+        .value("Pending", SceneManager::RuntimeStepStatus::Pending)
+        .value("Completed", SceneManager::RuntimeStepStatus::Completed)
+        .value("Cancelled", SceneManager::RuntimeStepStatus::Cancelled);
+
     py::class_<SceneManager, std::unique_ptr<SceneManager, py::nodelete>>(m, "SceneManager")
         .def_static("instance", &SceneManager::Instance, py::return_value_policy::reference,
                     "Get the singleton SceneManager instance")
@@ -667,16 +674,8 @@ void BindSceneManager(py::module_ &m)
         .def("step", &SceneManager::Step, py::arg("delta_time") = 0.016f,
              "Queue one new logical frame for the paused target group. Existing admitted frames drain first; "
              "normal scaled accumulation determines zero or more unchanged fixed bundles.")
-        .def(
-            "_request_runtime_steps",
-            [](SceneManager &manager, const std::vector<std::tuple<uint64_t, uint64_t, float>> &members) {
-                std::vector<SceneManager::RuntimeStepRequest> requests;
-                requests.reserve(members.size());
-                for (const auto &[world, epoch, delta] : members)
-                    requests.push_back({world, epoch, delta});
-                manager.RequestRuntimeSteps(requests);
-            },
-            py::arg("members"))
+        .def("_request_paused_runtime_step", &SceneManager::RequestPausedRuntimeStep, py::arg("delta"))
+        .def("_observe_paused_runtime_step", &SceneManager::ObservePausedRuntimeStep, py::arg("group"))
         .def("get_last_collider_sync_candidate_count", &SceneManager::GetLastColliderSyncCandidateCount,
              "Number of dirty collider handles considered by the most recent simulation frame")
         .def("get_last_rigidbody_sync_candidate_count", &SceneManager::GetLastRigidbodySyncCandidateCount,

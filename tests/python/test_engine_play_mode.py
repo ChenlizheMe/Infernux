@@ -151,19 +151,40 @@ class _FakePausedGroupSceneManager(_FakeScriptSceneManager):
     def is_stepping(self):
         return self.worlds[self._scope_id].stepping
 
-    def _request_runtime_steps(self, requests):
-        batch = tuple(requests)
-        assert {identity for identity, _epoch, _delta in batch} == set(self.worlds)
-        for identity, epoch, delta in batch:
-            state = self.worlds[identity]
-            assert epoch == state.epoch and state.playing and state.paused and not state.stepping
-            assert delta >= 0
-        self.admissions.append(batch)
-        for identity, _epoch, delta in batch:
-            state = self.worlds[identity]
+    def _request_paused_runtime_step(self, delta):
+        members = [(identity, state) for identity, state in self.worlds.items()
+                   if state.playing and state.paused and state.handle.state == 'ready'
+                   and not state.handle.destroy_requested]
+        if any(state.stepping for _, state in members):
+            return None
+        requests = []
+        group = []
+        for identity, state in members:
+            duration = delta
+            if duration is None:
+                duration = state.clock.unscaled_delta_time if state.clock.frame_count else 1.0 / 60.0
+            assert duration >= 0
+            requests.append((identity, state.epoch, duration))
             state.target += 1
             state.stepping = True
-            state.pending_delta = delta
+            state.pending_delta = duration
+            group.append((identity, state.epoch, state.target, state.clock.frame_count + 1))
+        self.admissions.append(tuple(requests))
+        return group
+
+    def _observe_paused_runtime_step(self, group):
+        from infernux.lib._Infernux import _RuntimeStepStatus
+        cancelled = False
+        for identity, epoch, target, frame in group:
+            state = self.worlds[identity]
+            if (state.handle.state != 'ready' or state.handle.destroy_requested or
+                    state.epoch != epoch or not state.paused or state.target != target):
+                cancelled = True
+            elif state.stepping:
+                return _RuntimeStepStatus.Pending
+            elif state.clock.frame_count < frame:
+                cancelled = True
+        return _RuntimeStepStatus.Cancelled if cancelled else _RuntimeStepStatus.Completed
 
     def complete(self, identity):
         state = self.worlds[identity]
@@ -257,13 +278,13 @@ class TestPlayModeManager:
         mgr._state = PlayModeState.PAUSED
         scene_manager = _FakePausedGroupSceneManager()
         monkeypatch.setattr(_Infernux, '_RuntimeWorldScope', scene_manager.scope)
-        admit = scene_manager._request_runtime_steps
+        admit = scene_manager._request_paused_runtime_step
 
-        def request_steps(members):
+        def request_steps(delta):
             journal.flush()  # Fails if admission was moved inside the transaction.
-            admit(members)
+            return admit(delta)
 
-        scene_manager._request_runtime_steps = request_steps
+        scene_manager._request_paused_runtime_step = request_steps
         mgr._get_scene_manager = lambda: scene_manager
         with journal.transaction():
             assert mgr.step_frame()
