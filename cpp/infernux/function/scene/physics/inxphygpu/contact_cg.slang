@@ -90,7 +90,7 @@ void finishContactStep<let RetainFailure : bool>(uint world)
     if (RetainFailure && contactStepStatus[world] != 0u)
         return;
     const uint progress = worlds[world].progress.y;
-    const uint candidates = candidateCount[0] > cgOptions[1].x ? 1u : 0u;
+    const uint candidates = candidateCount[world] > cgOptions[1].x ? 1u : 0u;
     const uint contactsOverflow = contactCounts[world] > settings[0].y ? 2u : 0u;
     const uint constraintsOverflow = progress == CapacityExceeded ? 4u : 0u;
     const uint invalid = progress == InvalidFactor || progress == Running ? 8u : 0u;

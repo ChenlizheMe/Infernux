@@ -137,8 +137,7 @@ void geom_local_to_global(uint3 id : SV_DispatchThreadID)
         return;
     const GeomModel geom = geoms[id.x];
     const Pose pose = bodyPose[id.y * size.state.z + geom.indices.x];
-    geomFrame[id.y * size.layout.x + id.x] = cartesianFrame(
-        pose.position.xyz + rotateVector(geom.position.xyz, pose.rotation), mulQuat(pose.rotation, geom.rotation));
+    geomFrame[id.y * size.layout.x + id.x] = geometryFrame(geom, pose.position.xyz, pose.rotation);
 }
 
 [shader("compute")]
@@ -152,6 +151,5 @@ void published_geom_local_to_global(uint3 id : SV_DispatchThreadID)
     const uint base = 5 * (settings.w + geom.indices.x); // Published position, rotation, COM and two velocities.
     const float4 position = publishedBodies[base];
     const float4 rotation = publishedBodies[base + 1];
-    geomFrame[id.x] = cartesianFrame(position.xyz + rotateVector(geom.position.xyz, rotation),
-                                     mulQuat(rotation, geom.rotation));
+    geomFrame[id.x] = geometryFrame(geom, position.xyz, rotation);
 }

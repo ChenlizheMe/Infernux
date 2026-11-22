@@ -27,20 +27,37 @@ struct ContactBasis
     float3 bitangent;
 };
 
-// First record: geom count, batch candidate capacity, contact capacity per world, batch convex worker capacity.
-// Second record: flags, minimum restitution speed as float bits.
+// First record: geom count, candidates per world, contacts per world, batch convex worker capacity.
+// Second record: flags, minimum restitution speed as float bits, world count.
 [[vk::binding(0, 0)]] StructuredBuffer<uint4> contactSettings;
 [[vk::binding(1, 0)]] StructuredBuffer<CartesianFrame> geometryFrames;
 [[vk::binding(2, 0)]] StructuredBuffer<CollisionShape> shapes;
-[[vk::binding(3, 0)]] StructuredBuffer<CollisionCandidate> collisionPair;
-[[vk::binding(4, 0)]] StructuredBuffer<uint> collisionCount;
+[[vk::binding(3, 0)]] StructuredBuffer<uint4> collisionPair;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> candidateOffsets;
 [[vk::binding(5, 0)]] StructuredBuffer<ContactMaterial> materials;
 [[vk::binding(6, 0)]] RWStructuredBuffer<Contact> contacts;
 [[vk::binding(7, 0)]] RWStructuredBuffer<Atomic<uint>> contactCount;
 
-uint collisionWorkCount(uint4 settings)
+uint collisionWorkCount()
 {
-    return min(collisionCount[0], settings.y);
+    return candidateOffsets[contactSettings[1].z];
+}
+
+CollisionCandidate collisionCandidate(uint item, uint capacity)
+{
+    // The prefix describes the packed work. Each world's storage keeps its fixed stride.
+    uint lo = 0;
+    uint hi = contactSettings[1].z - 1;
+    while (lo < hi)
+    {
+        const uint middle = lo + (hi - lo) / 2;
+        if (item < candidateOffsets[middle + 1])
+            hi = middle;
+        else
+            lo = middle + 1;
+    }
+    const uint4 pair = collisionPair[lo * capacity + (item - candidateOffsets[lo])];
+    return {pair.x, pair.y, pair.z, pair.w, lo};
 }
 
 float3 basisReference(float3 normal)

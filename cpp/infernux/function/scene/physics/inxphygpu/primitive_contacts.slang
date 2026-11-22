@@ -163,18 +163,48 @@ void writePlaneCylinderContacts(uint world, uint4 pair, float3 plane, ContactBas
 }
 
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint4> narrowphaseDispatches;
+[[vk::binding(9, 0)]] StructuredBuffer<uint> candidateCounts;
+[[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> narrowphaseStatus;
+groupshared uint candidateSums[PrimitiveCollisionThreads];
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void prepare_narrowphase(uint3 id : SV_DispatchThreadID)
+[numthreads(PrimitiveCollisionThreads, 1, 1)]
+void prepare_narrowphase(uint lane : SV_GroupIndex)
 {
-    contactCount[id.y].store(0u);
-    if (id.y == 0)
+    const uint worlds = contactSettings[1].z;
+    const uint capacity = contactSettings[0].y;
+    const uint block = (worlds - 1) / PrimitiveCollisionThreads + 1;
+    const uint first = lane * block;
+    const uint end = min(first + block, worlds);
+    uint size = 0;
+    for (uint world = first; world < end; ++world)
     {
-        const uint4 settings = contactSettings[0];
-        const uint pairs = collisionWorkCount(settings);
+        contactCount[world].store(0);
+        narrowphaseStatus[world].store(0);
+        size += min(candidateCounts[world], capacity);
+    }
+    candidateSums[lane] = size;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 1; stride < PrimitiveCollisionThreads; stride *= 2)
+    {
+        const uint previous = lane < stride ? 0 : candidateSums[lane - stride];
+        GroupMemoryBarrierWithGroupSync();
+        candidateSums[lane] += previous;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint start = candidateSums[lane] - size;
+    for (uint world = first; world < end; ++world)
+    {
+        start += min(candidateCounts[world], capacity);
+        candidateOffsets[world + 1] = start;
+    }
+    if (lane == 0)
+    {
+        candidateOffsets[0] = 0;
+        const uint pairs = candidateSums[PrimitiveCollisionThreads - 1];
         narrowphaseDispatches[0] = linearDispatch<PrimitiveCollisionThreads>(pairs);
-        narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, settings.w));
+        narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, contactSettings[0].w));
     }
 }
 
@@ -320,9 +350,9 @@ void collide_primitives(uint3 id : SV_DispatchThreadID)
 {
     const uint index = linearWorkIndex<PrimitiveCollisionThreads>(id);
     const uint4 settings = contactSettings[0];
-    if (index >= collisionWorkCount(settings))
+    if (index >= collisionWorkCount())
         return;
 
-    const CollisionCandidate candidate = collisionPair[index];
+    const CollisionCandidate candidate = collisionCandidate(index, settings.y);
     collidePrimitivePair(candidate.pair(), candidate.world, settings);
 }

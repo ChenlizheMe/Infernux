@@ -105,18 +105,11 @@ void collidePlaneHull(uint world, uint4 pair, CartesianFrame plane, ConvexGeomet
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void clear_convex_status(uint3 id : SV_DispatchThreadID)
-{
-    convexStatus[id.y].store(0);
-}
-
-[shader("compute")]
 [numthreads(ConvexCollisionThreads, 1, 1)]
 void collide_convex(uint3 id : SV_DispatchThreadID)
 {
     const uint4 settings = contactSettings[0];
-    const uint pairCount = collisionWorkCount(settings);
+    const uint pairCount = collisionWorkCount();
     const uint worker = linearWorkIndex<ConvexCollisionThreads>(id);
     if (worker >= min(pairCount, settings.w))
         return;
@@ -130,7 +123,7 @@ void collide_convex(uint3 id : SV_DispatchThreadID)
     const uint clipBase = workspace.faceBase + layout.z;
     for (uint item = worker; item < pairCount; item += settings.w)
     {
-        const CollisionCandidate candidate = collisionPair[item];
+        const CollisionCandidate candidate = collisionCandidate(item, settings.y);
         const uint4 pair = candidate.pair();
         const CollisionShape shapeA = shapes[pair.x];
         const CollisionShape shapeB = shapes[pair.y];

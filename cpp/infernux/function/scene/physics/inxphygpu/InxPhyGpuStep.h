@@ -28,7 +28,7 @@ struct InxPhyGpuCollisionModel;
 
 struct InxPhyGpuCollisionCapacity
 {
-    uint32_t candidates = 0; // Shared across the batch.
+    uint32_t candidatesPerWorld = 0;
     uint32_t contactsPerWorld = 0;
 };
 
@@ -53,7 +53,7 @@ struct InxPhyGpuSleepSettings
 struct InxPhyGpuContactStream
 {
     // Counts retain the requested sizes even when a stream runs out of capacity.
-    std::shared_ptr<rhi::ComputeBuffer> candidateCount;
+    std::shared_ptr<rhi::ComputeBuffer> candidateCounts;
     std::shared_ptr<rhi::ComputeBuffer> contactCounts;
     std::shared_ptr<rhi::ComputeBuffer> records;
     std::shared_ptr<rhi::ComputeBuffer> stepStatus;

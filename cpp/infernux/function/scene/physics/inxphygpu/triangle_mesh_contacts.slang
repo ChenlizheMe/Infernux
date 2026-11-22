@@ -228,7 +228,7 @@ void collideMeshPair(CollisionCandidate candidate, CollisionShape other, Collisi
 void collide_triangle_mesh(uint3 id : SV_DispatchThreadID)
 {
     const uint4 settings = contactSettings[0];
-    const uint pairCount = collisionWorkCount(settings);
+    const uint pairCount = collisionWorkCount();
     const uint worker = linearWorkIndex<ConvexCollisionThreads>(id);
     if (worker >= min(pairCount, settings.w))
         return;
@@ -239,7 +239,7 @@ void collide_triangle_mesh(uint3 id : SV_DispatchThreadID)
                                      0, 0, float3(0.0)};
     for (uint item = worker; item < pairCount; item += settings.w)
     {
-        const CollisionCandidate candidate = collisionPair[item];
+        const CollisionCandidate candidate = collisionCandidate(item, settings.y);
         const CollisionShape other = shapes[candidate.firstGeometry];
         const CollisionShape mesh = shapes[candidate.secondGeometry];
         if (mesh.type.x == GeomTriangleMesh && other.type.x >= GeomSphere && other.type.x <= GeomMesh)

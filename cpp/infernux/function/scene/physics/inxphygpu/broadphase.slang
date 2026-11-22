@@ -22,10 +22,10 @@ struct SortKey
 };
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
-// Merge/scan settings: key stride, tile stride. Emission settings: unused, batch capacity, filter, workers.
+// Merge/scan settings: key stride, tile stride. Emission settings: unused, per-world capacity, filter, workers.
 [[vk::binding(1, 0)]] StructuredBuffer<uint4> sweepSettings;
 [[vk::binding(2, 0)]] StructuredBuffer<LocalBound> localBounds;
-[[vk::binding(3, 0)]] StructuredBuffer<CartesianFrame> geomFrame;
+[[vk::binding(3, 0)]] RWStructuredBuffer<CartesianFrame> geomFrame;
 [[vk::binding(4, 0)]] RWStructuredBuffer<ProjectedBound> worldBounds;
 [[vk::binding(5, 0)]] StructuredBuffer<SortKey> sortInput;
 [[vk::binding(6, 0)]] RWStructuredBuffer<SortKey> sortOutput;
@@ -35,9 +35,11 @@ struct SortKey
 // Exception rows: second geometry, explicit pair or policy, sensor, margin bits.
 [[vk::binding(9, 0)]] StructuredBuffer<uint4> pairRules;
 [[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> collisionCount;
-[[vk::binding(11, 0)]] RWStructuredBuffer<CollisionCandidate> collisionPair;
+[[vk::binding(11, 0)]] RWStructuredBuffer<uint4> collisionPair;
 [[vk::binding(12, 0)]] StructuredBuffer<uint> tilePrefix;
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint> tileTotals;
+[[vk::binding(14, 0)]] StructuredBuffer<GeomModel> geoms;
+[[vk::binding(15, 0)]] StructuredBuffer<Pose> bodyPose;
 
 groupshared SortKey projectedKeys[SweepTileSize];
 groupshared uint rangeSums[SweepTileSize];
@@ -51,13 +53,17 @@ bool precedes(SortKey a, SortKey b)
 [numthreads(SweepTileSize, 1, 1)]
 void sap_project_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    const uint count = model[0].layout.x;
+    const ModelDimensions size = model[0];
+    const uint count = size.layout.x;
     const uint tile = group.x * SweepTileSize;
     const uint geometry = tile + lane;
     const uint base = group.y * count;
     if (geometry < count)
     {
-        const CartesianFrame frame = geomFrame[base + geometry];
+        const GeomModel geom = geoms[geometry];
+        const Pose pose = bodyPose[group.y * size.state.z + geom.indices.x];
+        const CartesianFrame frame = geometryFrame(geom, pose.position.xyz, pose.rotation);
+        geomFrame[base + geometry] = frame;
         const LocalBound shape = localBounds[geometry];
         const float3 x = float3(frame.row0.x, frame.row1.x, frame.row2.x);
         const float3 y = float3(frame.row0.y, frame.row1.y, frame.row2.y);
@@ -163,8 +169,8 @@ void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         scanOutput[base + index] = range;
     if (lane == SweepTileSize - 1)
         tileTotals[group.y * tiles + group.x] = range;
-    if (index == 0 && group.y == 0)
-        collisionCount[0].store(0);
+    if (index == 0)
+        collisionCount[group.y].store(0);
 }
 
 [shader("compute")]
@@ -265,12 +271,11 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
             continue;
         if (!rule.distanceSensor && !boundsOverlap(one, two, rule, settings.z))
             continue;
-        const uint destination = collisionCount[0].add(1);
+        const uint destination = collisionCount[id.y].add(1);
         if (destination < settings.y)
         {
             const uint2 pair = one.geometry.x <= two.geometry.x ? uint2(first, second) : uint2(second, first);
-            const CollisionCandidate candidate = {pair.x, pair.y, asuint(rule.pair), asuint(rule.sensor), id.y};
-            collisionPair[destination] = candidate;
+            collisionPair[id.y * settings.y + destination] = uint4(pair, asuint(rule.pair), asuint(rule.sensor));
         }
     }
 }

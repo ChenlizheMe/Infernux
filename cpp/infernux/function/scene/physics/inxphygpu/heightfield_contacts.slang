@@ -229,7 +229,7 @@ void collideHeightfieldPair(uint world, uint4 pair, CollisionShape terrain, Coll
 void collide_heightfield(uint3 id : SV_DispatchThreadID)
 {
     const uint4 settings = contactSettings[0];
-    const uint pairCount = collisionWorkCount(settings);
+    const uint pairCount = collisionWorkCount();
     const uint worker = linearWorkIndex<ConvexCollisionThreads>(id);
     if (worker >= min(pairCount, settings.w))
         return;
@@ -241,7 +241,7 @@ void collide_heightfield(uint3 id : SV_DispatchThreadID)
                                      0, 0, float3(0.0)};
     for (uint item = worker; item < pairCount; item += settings.w)
     {
-        const CollisionCandidate candidate = collisionPair[item];
+        const CollisionCandidate candidate = collisionCandidate(item, settings.y);
         const uint4 pair = candidate.pair();
         const CollisionShape terrain = shapes[pair.x];
         const CollisionShape other = shapes[pair.y];

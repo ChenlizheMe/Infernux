@@ -651,11 +651,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     if (!rayLayout.raysPerWorld)
         rayLayout = {1, true};
     const auto worldCount = static_cast<uint32_t>(m_layout->worlds.size());
-    // The broadphase and narrowphase share one packed candidate stream across all world rows.
-    const auto candidates = uint64_t{collisionCapacity.candidates} * worldCount;
-    if (candidates > UINT32_MAX)
-        throw std::length_error("inxphygpu scene batch exceeds the shared candidate index range");
-    collisionCapacity.candidates = static_cast<uint32_t>(candidates);
     auto prepared = InxPhyGpuStep::Build(m_host, target, scene.model, worldCount,
                                          timestep, gravity, &scene.collision, collisionCapacity, &solver, rayLayout,
                                          commandCapacity, contactReports, substeps, handoff,
@@ -719,7 +714,7 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
     const auto geometries = setup.model->geometries.size();
     const auto bodies = uint64_t{setup.model->model.dimensions.state[2]};
     const auto scale = [&](uint32_t capacity) { return grow(capacity, m_capacityGeometryRows, geometries); };
-    InxPhyGpuCollisionCapacity collision{scale(m_collisionCapacity.candidates),
+    InxPhyGpuCollisionCapacity collision{scale(m_collisionCapacity.candidatesPerWorld),
                                          scale(m_collisionCapacity.contactsPerWorld)};
     auto solver = m_solver;
     solver.rowsPerWorld = scale(solver.rowsPerWorld);

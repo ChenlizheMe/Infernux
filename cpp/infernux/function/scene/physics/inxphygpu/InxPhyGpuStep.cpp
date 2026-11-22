@@ -239,7 +239,7 @@ class StepBuilder
 
 struct ContactSlots
 {
-    uint32_t candidateCount;
+    uint32_t candidateCounts;
     uint32_t counts;
     uint32_t records;
     uint32_t narrowphaseStatus;
@@ -263,8 +263,8 @@ GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const In
 }
 
 ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
-                          uint32_t dimensions, const GeometrySlots &geometry, InxPhyGpuCollisionCapacity capacity,
-                          float minimumRestitutionSpeed)
+                          uint32_t dimensions, uint32_t bodyPose, const GeometrySlots &geometry,
+                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed)
 {
     const auto ng = model.dimensions.layout[0];
     const auto geometryWords = uint64_t{ng} * b.worlds;
@@ -277,16 +277,20 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto tileWords = uint64_t{tiles} * b.worlds;
     const auto ranges = b.Slot(geometryWords);
     const uint32_t prefixes[] = {b.Slot(tileWords), b.Slot(tileWords)};
-    const auto pairCount = b.Slot(1, BufferUsageFlags::TransferSource);
-    const auto pairs = b.Zero("collisionCandidates", 5 * uint64_t{capacity.candidates});
+    const auto batchCapacity = uint64_t{capacity.candidatesPerWorld} * b.worlds;
+    if (batchCapacity > UINT32_MAX)
+        throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
+    const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
+    const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
     const auto workers = ng;
     constexpr uint32_t boundsFilters = 15;
     constexpr uint32_t parentFilter = 16;
     const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
-    const ModelWords options{0, capacity.candidates, filters, workers};
+    const ModelWords options{0, capacity.candidatesPerWorld, filters, workers};
     const auto emitSettings = b.Seed("sweepEmission", 4, &options);
     b.Add("broadphase", "sap_project_tiles", ng,
-          {{0, dimensions, R}, {2, bounds, R}, {3, frames, R}, {4, projected, W, true}, {6, sorts[0], W, true}});
+          {{0, dimensions, R}, {2, bounds, R}, {3, frames, W, true}, {4, projected, W, true},
+           {6, sorts[0], W, true}, {14, geometry.geometries, R}, {15, bodyPose, R}});
     std::vector<uint32_t> strides;
     uint32_t currentSort = 0;
     for (uint64_t width = sweepTile; width < ng; width *= 2) {
@@ -303,7 +307,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
            {4, projected, R},
            {5, sorts[currentSort], R},
            {8, ranges, W, true},
-           {10, pairCount, W, true},
+           {10, pairCounts, W, true},
            {13, prefixes[0], W, true}});
     uint32_t currentScan = 0;
     for (const auto settings : strides) {
@@ -321,7 +325,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
            {5, sorts[currentSort], R},
            {7, ranges, R},
            {9, rules, R},
-           {10, pairCount, RW},
+           {10, pairCounts, RW},
            {11, pairs, W},
            {12, prefixes[currentScan], R}});
 
@@ -329,25 +333,29 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
     const bool advanced = !collision.convexData.empty();
     const auto convexWorkers =
-        advanced ? static_cast<uint32_t>(std::min({uint64_t{capacity.candidates}, workerLimit, pairUpperBound})) : 0u;
+        advanced ? static_cast<uint32_t>(std::min({batchCapacity, workerLimit, pairUpperBound})) : 0u;
     constexpr uint32_t convexManifolds = 3;
     const std::array<ModelWords, 2> narrowOptions{
-        {{ng, capacity.candidates, capacity.contactsPerWorld, convexWorkers},
-         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), 0, 0}}};
+        {{ng, capacity.candidatesPerWorld, capacity.contactsPerWorld, convexWorkers},
+         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, 0}}};
     const auto settings = b.Seed("contactSettings", 8, &narrowOptions);
     const auto materials = b.Shared("collisionMaterials", collision.materials);
     const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
     const auto contacts =
         b.Zero("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld, BufferUsageFlags::TransferSource);
     const auto arguments = b.Slot(8, BufferUsageFlags::Indirect);
+    const auto spans = b.Slot(uint64_t{b.worlds} + 1);
+    const auto status = b.Slot(b.worlds);
     b.Add("primitive_contacts", "prepare_narrowphase", 1,
-          {{0, settings, R}, {4, pairCount, R}, {7, counts, W, true}, {8, arguments, W, true}});
-    auto narrow = b.Dispatch("primitive_contacts", "collide_primitives", capacity.candidates,
+          {{0, settings, R}, {4, spans, W, true}, {7, counts, W, true}, {8, arguments, W, true},
+           {9, pairCounts, R}, {10, status, W, true}});
+    b.dispatches.back().groupCountY = 1;
+    auto narrow = b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
                              {{0, settings, R},
                               {1, frames, R},
                               {2, shapes, R},
                               {3, pairs, R},
-                              {4, pairCount, R},
+                              {4, spans, R},
                               {5, materials, R},
                               {6, contacts, W},
                               {7, counts, RW}});
@@ -355,7 +363,6 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     narrow.indirectArguments = ComputeWorkRange{arguments, 0, ComputeIndirectArguments::ByteSize};
     b.dispatches.push_back(std::move(narrow));
 
-    const auto status = convexWorkers != 0 ? b.Slot(b.worlds) : b.Zero("narrowphaseStatus", b.worlds);
     if (convexWorkers != 0) {
         const auto &layout = collision.convexData[0];
         const auto polygonRecords = 5 * uint64_t{collision.convexData[1][3]};
@@ -363,14 +370,13 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         const auto workerRecords = 2 * uint64_t{layout[1]} + layout[2] + std::max(polygonRecords, candidateRecords);
         const auto scratch = b.Slot(4 * convexWorkers * workerRecords);
         const auto horizon = b.Slot(uint64_t{convexWorkers} * layout[3]);
-        b.Add("convex_contacts", "clear_convex_status", 1, {{11, status, W, true}});
         const auto narrowphase = [&](std::string_view module, std::string_view name) {
             auto dispatch = b.Dispatch(module, name, convexWorkers,
                                        {{0, settings, R},
                                         {1, frames, R},
                                         {2, shapes, R},
                                         {3, pairs, R},
-                                        {4, pairCount, R},
+                                        {4, spans, R},
                                         {5, materials, R},
                                         {6, contacts, W},
                                         {7, counts, RW},
@@ -390,7 +396,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         if (collision.triangleMeshes)
             narrowphase("triangle_mesh_contacts", "collide_triangle_mesh");
     }
-    return {pairCount, counts, contacts, status, rules, materials};
+    return {pairCounts, counts, contacts, status, rules, materials};
 }
 
 struct BodyControlSlots
@@ -914,7 +920,7 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     b.dispatches.push_back(b.Bind("contact_constraints",
                                  localCg ? "seed_local_contact_acceleration" : "seed_contact_acceleration", nv, seed));
     std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
-                                       {capacity.candidates, substeps, 0, 0},
+                                       {capacity.candidatesPerWorld, substeps, 0, 0},
                                        {},
                                        {}}};
     const auto indirectSlot = localCg ? NoModelIndex : b.Slot(7 * 4, BufferUsageFlags::Indirect);
@@ -1113,7 +1119,7 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
           {{0, settings, R},
            {1, opt, R},
            {16, worldState, R},
-           {25, stream.candidateCount, R},
+           {25, stream.candidateCounts, R},
            {26, stream.counts, R},
            {27, status, wake.control ? RW : W, !wake.control && !contactReports},
            {30, stream.narrowphaseStatus, R}});
@@ -1581,19 +1587,19 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                {7, jointPose, W, nj != 0},
                {13, staticPoses, R}});
         if (detectContacts) {
-            if (collision->bounds.size() != model.dimensions.layout[0] || capacity.candidates == 0 ||
+            if (collision->bounds.size() != model.dimensions.layout[0] || capacity.candidatesPerWorld == 0 ||
                 capacity.contactsPerWorld == 0)
                 throw std::invalid_argument("inxphygpu collision requires geometry rows and nonzero stream capacities");
             const auto geometry = BindGeometry(b, model, *collision, traceRays || controlSlots);
             if (controlSlots)
                 particleGeometry = geometry;
-            b.Add("position", "geom_local_to_global", model.dimensions.layout[0],
-                  {{0, dimensions, R}, {6, pose, R}, {9, geometry.geometries, R}, {10, geometry.frames, W, true}});
             if (traceRays) {
                 if (!publishedRaysEnabled) {
                     if (branches != 0)
                         rayDispatches.push_back(b.dispatches[kinematicsPass]);
-                    rayDispatches.push_back(b.dispatches.back());
+                    rayDispatches.push_back(b.Dispatch(
+                        "position", "geom_local_to_global", model.dimensions.layout[0],
+                        {{0, dimensions, R}, {6, pose, R}, {9, geometry.geometries, R}, {10, geometry.frames, W, true}}));
                 }
                 raySlots = AddRayWork(b, model, *collision, geometry, rayLayout, rayDispatches, publishedRaysEnabled);
                 if (publishedRaysEnabled) {
@@ -1611,7 +1617,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                         AddPublishedBodyBounds(b, geometry, raySlots->metadata, nb, model.geometries, std::move(rows));
                 }
             }
-            contactSlots = AddCollision(b, model, *collision, dimensions, geometry, capacity,
+            contactSlots = AddCollision(b, model, *collision, dimensions, pose, geometry, capacity,
                                         solver ? solver->minimumRestitutionSpeed : 0.0f);
         }
     }
@@ -2165,7 +2171,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     auto initialize = rhi::PrepareComputeBatch(host, std::move(initial), std::move(initialDispatches));
     InxPhyGpuContactStream contacts;
     if (contactSlots)
-        contacts = {buffers[contactSlots->candidateCount],
+        contacts = {buffers[contactSlots->candidateCounts],
                     buffers[contactSlots->counts],
                     buffers[contactSlots->records],
                     response ? buffers[response->status] : nullptr,
