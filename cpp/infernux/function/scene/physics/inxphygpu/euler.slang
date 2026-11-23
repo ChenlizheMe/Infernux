@@ -8,6 +8,7 @@
 #include "integrate_position.slang"
 #include "linear_dispatch.slang"
 #include "scene_motion.slang"
+#include "contact_step_status.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<JointModel> joints;
@@ -29,6 +30,14 @@
 [[vk::binding(17, 0)]] StructuredBuffer<BodyModel> sceneBodies;
 [[vk::binding(18, 0)]] StructuredBuffer<SceneRigidMotion> sceneMotion;
 [[vk::binding(19, 0)]] StructuredBuffer<SceneBodyActivity> bodyActivity;
+[[vk::binding(20, 0)]] RWStructuredBuffer<uint> islandStepStatus;
+[[vk::binding(21, 0)]] StructuredBuffer<uint4> constraintSettings;
+[[vk::binding(22, 0)]] StructuredBuffer<uint> candidateCounts;
+[[vk::binding(23, 0)]] StructuredBuffer<uint> contactCounts;
+[[vk::binding(24, 0)]] StructuredBuffer<uint> narrowphaseStatus;
+[[vk::binding(25, 0)]] StructuredBuffer<uint> remainingIslands;
+
+groupshared uint integratedWorldStatus;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -209,23 +218,54 @@ void advanceControlledVelocity<let Contact : bool>(uint3 id)
         advanceVelocity(id.x, id.y);
 }
 
-void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
+void advanceActivePosition<let Scene : bool>(uint jointIndex, uint world, ModelDimensions size)
 {
-    const ModelDimensions size = model[0];
-    if (id.x >= size.state.w || (Contact && contactStepStatus[id.y] != 0))
-        return;
-    const JointModel joint = joints[id.x];
-    if (sceneBodySleeps(id.y, joint.indices.w))
+    const JointModel joint = joints[jointIndex];
+    if (sceneBodySleeps(world, joint.indices.w))
     {
         if (Scene)
             for (uint dof = 0; dof < 6; ++dof)
-                qaccWarmstart[id.y * size.state.y + joint.indices.z + dof] = 0.0;
+                qaccWarmstart[world * size.state.y + joint.indices.z + dof] = 0.0;
         return;
     }
     if (Scene)
-        advanceSceneBody(id.x, id.y);
+        advanceSceneBody(jointIndex, world);
     else
-        advancePosition(id.x, id.y);
+        advancePosition(jointIndex, world);
+}
+
+void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
+{
+    const ModelDimensions size = model[0];
+    if (id.x < size.state.w && (!Contact || contactStepStatus[id.y] == 0u))
+        advanceActivePosition<Scene>(id.x, id.y, size);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void finish_and_advance_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint world = group.y;
+    if (lane == 0u)
+    {
+        uint status = islandStepStatus[world];
+        if (status == 0u)
+        {
+            const uint count = remainingIslands[world];
+            const uint2 limits = contactStepLimits(constraintSettings);
+            const bool overflow = count == IslandConstraintOverflow;
+            status = contactStepFailure(candidateCounts[world] > limits.x, contactCounts[world] > limits.y,
+                overflow, count != 0u && !overflow, narrowphaseStatus[world]);
+            islandStepStatus[world] = status;
+        }
+        integratedWorldStatus = status;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (workgroupUniformLoad(integratedWorldStatus) != 0u)
+        return;
+    const ModelDimensions size = model[0];
+    for (uint joint = lane; joint < size.state.w; joint += 64u)
+        advanceActivePosition<true>(joint, world, size);
 }
 
 [shader("compute")]

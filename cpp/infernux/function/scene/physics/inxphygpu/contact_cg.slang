@@ -5,7 +5,7 @@
 
 #include "contact_solve_common.slang"
 #include "constraint_transpose.slang"
-#include "convex_status.slang"
+#include "contact_step_status.slang"
 #include "small_mass.slang"
 #include "model.slang"
 #include "tree_activity.slang"
@@ -213,40 +213,30 @@ void prepare_contact_solve_dispatches(uint lane : SV_GroupIndex)
     }
 }
 
-void finishContactStep<let RetainFailure : bool, let Islands : bool>(uint world)
+void finishContactStep<let RetainFailure : bool>(uint world)
 {
     if (RetainFailure && contactStepStatus[world] != 0u)
         return;
     const uint progress = worlds[world].progress.y;
-    const uint candidates = candidateCount[world] > cgOptions[1].x ? 1u : 0u;
-    const uint contactsOverflow = contactCounts[world] > settings[0].y ? 2u : 0u;
-    const uint constraintsOverflow = progress == CapacityExceeded ? 4u : 0u;
-    const bool incomplete = Islands && remainingIslands[world].load() != 0u;
-    const uint invalid = progress == InvalidFactor || progress == Running || incomplete ? 8u : 0u;
-    const uint workspaceOverflow = (narrowphaseStatus[world] & ConvexCapacityFlags) != 0 ? 16u : 0u;
+    const uint2 limits = contactStepLimits(settings);
     // A bounded solve may integrate its best accepted iterate. Capacity failure cannot.
-    contactStepStatus[world] = candidates | contactsOverflow | constraintsOverflow | invalid | workspaceOverflow;
+    contactStepStatus[world] = contactStepFailure(candidateCount[world] > limits.x,
+        contactCounts[world] > limits.y, progress == CapacityExceeded,
+        progress == InvalidFactor || progress == Running, narrowphaseStatus[world]);
 }
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void finish_contact_step(uint3 id : SV_DispatchThreadID)
 {
-    finishContactStep<false, false>(id.y);
+    finishContactStep<false>(id.y);
 }
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
 {
-    finishContactStep<true, false>(id.y);
-}
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void finish_scene_island_contact_step(uint3 id : SV_DispatchThreadID)
-{
-    finishContactStep<true, true>(id.y);
+    finishContactStep<true>(id.y);
 }
 
 CgWorld beginContactCg<let TraceInactive : bool>(uint world, uint lane)
@@ -897,15 +887,13 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     const uint rowBase = world * limits.z;
     const uint count = rowCounts[2u * world].load();
     const uint columnCount = rowCounts[2u * world + 1u].load();
-    const uint status = count > limits.z || columnCount > limits.w ? CapacityExceeded : Converged;
-    if (lane == 0u)
-        worlds[world] = {uint4(0u, status, count, 0u), float4(0.0), float2(0.0)};
-    if (broadcastCg(status == Converged && count != 0u ? 1u : 0u, lane) == 0u)
+    const bool overflow = count > limits.z || columnCount > limits.w;
+    if (broadcastCg(!overflow && count != 0u ? 1u : 0u, lane) == 0u)
     {
-        for (uint i = lane; status == Converged && i < nv; i += CgWidth)
+        for (uint i = lane; !overflow && i < nv; i += CgWidth)
             acceleration[world * nv + i] = islandSmoothAcceleration[world * nv + i];
         if (lane == 0u)
-            remainingIslands[world].store(0u);
+            remainingIslands[world].store(overflow ? IslandConstraintOverflow : 0u);
         return;
     }
 

@@ -625,6 +625,11 @@ RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpu
     return result;
 }
 
+struct SceneIslandCompletion
+{
+    uint32_t candidates, contacts, narrowphase, remaining;
+};
+
 struct ContactResponse
 {
     uint32_t acceleration;
@@ -637,6 +642,7 @@ struct ContactResponse
     ModelWords worldDefaults;
     std::vector<ComputeWorkDispatch> appendSweptReports;
     uint32_t reportCapacity = 0;
+    std::optional<SceneIslandCompletion> islands;
 };
 
 struct SweptContactReports
@@ -813,7 +819,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     std::vector<ModelWords> config(b.worlds + 3, worldDefaults);
     config[0] = {ng, contacts, rows, columns};
     config[1] = {nb, nv, b.worlds, ellipticCone};
-    config.back() = {swept.capacity, 0, 0, 0};
+    config.back() = {swept.capacity, capacity.candidatesPerWorld, 0, 0};
     const auto settings = b.Shared("constraintSettings", config);
 
     std::vector<ModelWords> topology(uint64_t{ng} + nb);
@@ -977,7 +983,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         b.dispatches.push_back(b.Bind("contact_constraints", seedEntry, nv, seed));
     }
     std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
-                                       {capacity.candidatesPerWorld, substeps, 0, 0},
+                                       {0, substeps, 0, 0},
                                        {},
                                        {}}};
     const auto indirectSlot = localCg ? NoModelIndex : b.Slot(7 * 4, BufferUsageFlags::Indirect);
@@ -1005,7 +1011,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         }
     }
     const auto massTopology = b.Shared("massAdjacency", localCg ? localMassTopology : model.massAdjacency);
-    const auto worldState = b.Slot(across(12));
+    const auto worldState = islandCg ? NoModelIndex : b.Slot(across(12));
     const auto gradient = localCg ? NoModelIndex : b.Zero("contactGradient", across(nv));
     const auto preconditioned = localCg ? NoModelIndex : b.Zero("preconditionedContactGradient", across(nv));
     const auto products = b.Zero("contactMassProducts", across(2 * uint64_t{nv}));
@@ -1031,7 +1037,6 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {4, columnStore, R},
                {8, acceleration, W},
                {11, massTopology, R},
-               {16, worldState, W, true},
                {33, islandWork, RW},
                {34, remainingIslands, RW},
                {35, dyn.bodyModel, R},
@@ -1219,21 +1224,20 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             }
         }
     }
-    std::vector<Use> finish{{0, settings, R},
-                            {1, opt, R},
-                            {16, worldState, R},
-                            {25, stream.candidateCounts, R},
-                            {26, stream.counts, R},
-                            {27, status, wake.control ? RW : W, !wake.control && !contactReports},
-                            {30, stream.narrowphaseStatus, R}};
-    if (islandCg)
-        finish.push_back({34, remainingIslands, R});
-    const auto *finishEntry = islandCg       ? "finish_scene_island_contact_step"
-                              : wake.control ? "finish_scene_contact_step"
-                                             : "finish_contact_step";
-    b.dispatches.push_back(b.Bind("contact_cg", finishEntry, 1, finish));
-    ContactResponse response{acceleration,    status,   contactTopology, NoModelIndex, {},
-                             jointParameters, settings, worldDefaults,   {},           0};
+    ContactResponse response{
+        acceleration, status, contactTopology, NoModelIndex, {}, jointParameters, settings, worldDefaults, {}, 0, {}};
+    if (islandCg) {
+        response.islands =
+            SceneIslandCompletion{stream.candidateCounts, stream.counts, stream.narrowphaseStatus, remainingIslands};
+    } else {
+        b.Add("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1,
+              {{0, settings, R},
+               {16, worldState, R},
+               {25, stream.candidateCounts, R},
+               {26, stream.counts, R},
+               {27, status, wake.control ? RW : W, !wake.control && !contactReports},
+               {30, stream.narrowphaseStatus, R}});
+    }
     if (contactReports) {
         const auto reportCapacity = uint64_t{contacts} + swept.capacity;
         const auto output =
@@ -1970,8 +1974,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                            {2, stepSizes, R},
                                            {4, velocities, sceneDynamics ? RW : R},
                                            {5, positions, RW}};
-        if (response)
-            integratePosition.push_back({15, response->status, R});
         if (sceneDynamics) {
             integratePosition.push_back({3, acceleration, R});
             integratePosition.push_back({6, warmstart, W, !response});
@@ -1987,9 +1989,21 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         }};
         if (controlSlots)
             integratePosition.push_back({19, controlSlots->activity, R});
-        const auto *entry = positionEntries[2 * controlSlots.has_value() + sceneDynamics][response.has_value()];
-        if (nj != 0)
+        if (response && response->islands) {
+            const auto &islands = *response->islands;
+            integratePosition.insert(integratePosition.end(), {{20, response->status, RW},
+                                                               {21, response->settings, R},
+                                                               {22, islands.candidates, R},
+                                                               {23, islands.contacts, R},
+                                                               {24, islands.narrowphase, R},
+                                                               {25, islands.remaining, R}});
+            b.dispatches.push_back(b.Bind("euler", "finish_and_advance_scene_islands", 1, integratePosition, true));
+        } else if (nj != 0) {
+            if (response)
+                integratePosition.push_back({15, response->status, R});
+            const auto *entry = positionEntries[2 * controlSlots.has_value() + sceneDynamics][response.has_value()];
             b.dispatches.push_back(b.Bind("euler", entry, nj, integratePosition));
+        }
         if (ccdImpactCapacity != 0)
             AddSceneContinuousCollision(b, model, *collision, *particleGeometry, *contactSlots, *solver,
                                         ccdImpactCapacity, stepSizes, dimensions, bodies, pose, positions, velocities,
