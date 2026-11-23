@@ -12,10 +12,11 @@
 #include "solver_worlds.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
+#include "linear_dispatch.slang"
+#include "contact_row_dispatch.slang"
 
-static const uint NegativeJacobian = 0x80000000u;
 static const uint ContactTileSize = 256;
-static const uint ContactRowGroupSize = 64;
+static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 
 [[vk::binding(1, 0)]] StructuredBuffer<Contact> contacts;
 [[vk::binding(2, 0)]] RWStructuredBuffer<Atomic<uint>> contactCount;
@@ -45,9 +46,10 @@ struct ContactOrderKey
 groupshared ContactOrderKey contactKeys[ContactTileSize];
 groupshared uint activeContacts;
 groupshared uint2 contactRowScan[2][ContactRowGroupSize];
+groupshared uint reservedTileStart;
 
 // settings[0] holds geometry count and per-world contact, row and column capacities.
-// settings[1] holds body count, DOF count, worker count and cone/reference flags.
+// settings[1] holds the body and DOF counts and the cone/reference flags.
 // The remaining records hold each world's timestep and inverse square root of impratio as float bits.
 // topology stores one geom-to-body record per geom, then body records with last DOF of the welded body,
 // root body, translational inverse weight as float bits and subtree body count.
@@ -176,20 +178,6 @@ uint contactColumnCount(uint a, uint b)
     return width;
 }
 
-void writeContactColumns(uint first, uint second, uint base, uint width)
-{
-    for (uint i = 0; i < width; ++i)
-    {
-        const uint next = nextContactDof(first, second);
-        const bool negative = next == first;
-        columns[base + i] = {next | (negative ? NegativeJacobian : 0u), 0.0};
-        if (negative)
-            first = dofs[first].indices.y;
-        else
-            second = dofs[second].indices.y;
-    }
-}
-
 void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
 {
     const uint4 limits = settings[0];
@@ -247,15 +235,27 @@ void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
             const bool accepted = height != 0 && all(finish <= limits.zw);
             const uint2 block = finish - size;
             reservations[index] = accepted ? uint4(block.x, height, block.y, width) : uint4(0u);
-            if (accepted)
-                writeContactColumns(firstDof, secondDof, world * limits.w + block.y, width);
         }
     }
+    const uint tiles = count / ContactRowGroupSize + uint(count % ContactRowGroupSize != 0);
     if (lane == 0)
     {
         rowCounts[2 * world].store(totals.x);
         rowCounts[2 * world + 1].store(totals.y);
+        reservedTileStart = NoIndex;
+        if (totals.x != 0)
+        {
+            const uint firstTile = contactRowTileCount[0].add(tiles);
+            const uint4 grid = linearGroupDispatch(firstTile + tiles);
+            contactRowGrid[0].max(grid.x);
+            contactRowGrid[1].max(grid.y);
+            reservedTileStart = firstTile;
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (reservedTileStart != NoIndex)
+        for (uint tile = lane; tile < tiles; tile += ContactRowGroupSize)
+            contactRowTiles[reservedTileStart + tile] = base + tile * ContactRowGroupSize;
 }
 
 [shader("compute")]
@@ -317,139 +317,132 @@ SpatialMotion contactPrescribedMotion(uint geometry, uint world, uint step, floa
     return spatial(float3(0.0), float3(0.0));
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void project_contact_rows(uint3 id : SV_DispatchThreadID)
+void buildContactRows<let Prescribed : bool>(uint3 group, uint lane)
 {
+    const uint tile = linearWorkIndex<1>(group);
+    if (tile >= contactRowTileCount[0].load())
+        return;
     const uint4 limits = settings[0];
     const uint4 config = settings[1];
-    const uint count = min(contactCount[id.y].load(), limits.y);
-    const uint bodyBase = id.y * config.x;
-    const uint dofBase = id.y * config.y;
-    const bool elliptic = (config.w & EllipticCone) != 0;
-    for (uint i = id.x; id.x < config.z && i < count; i += config.z)
-    {
-        const uint index = id.y * limits.y + i;
-        const uint4 span = reservations[index];
-        if (span.y == 0)
-            continue;
-        const Contact contact = contacts[index];
-        const float3 offsetA = contact.positionDistance.xyz -
-                               subtreeCom[bodyBase + contactBody(contact.geometry.x).y].xyz;
-        const float3 offsetB = contact.positionDistance.xyz -
-                               subtreeCom[bodyBase + contactBody(contact.geometry.y).y].xyz;
-        const uint base = id.y * limits.w + span.z;
-        for (uint j = 0; j < span.w; ++j)
-        {
-            const uint encoded = columns[base + j].dof;
-            const uint dof = encoded & ~NegativeJacobian;
-            const bool negative = (encoded & NegativeJacobian) != 0;
-            const SpatialMotion coordinate = centeredDof[dofBase + dof];
-            const float sign = negative ? -1.0 : 1.0;
-            const float3 angular = sign * coordinate.angular.xyz;
-            const float3 linear = sign * coordinate.linear.xyz + cross(angular, negative ? offsetA : offsetB);
-            for (uint row = 0; row < span.y; ++row)
-                columns[base + row * span.w + j] = {dof, contactRowVelocity(contact, row, span.y, elliptic, linear, angular)};
-        }
-    }
-}
+    const uint first = contactRowTiles[tile];
+    const uint worldIndex = first / limits.y;
+    const uint i = first % limits.y + lane;
+    if (i >= min(contactCount[worldIndex].load(), limits.y))
+        return;
+    const uint index = first + lane;
+    const uint4 span = reservations[index];
+    if (span.y == 0)
+        return;
 
-void finishContactRows<let Prescribed : bool>(uint3 id)
-{
-    const uint4 limits = settings[0];
-    const uint4 config = settings[1];
-    const float2 world = asfloat(settings[2 + id.y].xy);
-    const uint count = min(contactCount[id.y].load(), limits.y);
+    const float2 world = asfloat(settings[2 + worldIndex].xy);
     const bool elliptic = (config.w & EllipticCone) != 0;
     const bool unclamped = (config.w & (UnclampedReference | DiscreteConstraints)) != 0;
-    for (uint i = id.x; id.x < config.z && i < count; i += config.z)
-    {
-        const uint index = id.y * limits.y + i;
-        const uint4 span = reservations[index];
-        if (span.y == 0)
-            continue;
-        const Contact contact = contacts[index];
-        float weight = asfloat(contactBody(contact.geometry.x).z) + asfloat(contactBody(contact.geometry.y).z);
-        const float ratio = world.y * world.y;
-        const float friction = contact.friction.x;
-        if (!elliptic && span.y > 1)
-            weight = (weight + friction * friction * weight) * 2.0 * friction * friction * ratio;
+    const Contact contact = contacts[index];
+    const uint4 bodyA = contactBody(contact.geometry.x);
+    const uint4 bodyB = contactBody(contact.geometry.y);
+    float weight = asfloat(bodyA.z) + asfloat(bodyB.z);
+    const float ratio = world.y * world.y;
+    const float friction = contact.friction.x;
+    if (!elliptic && span.y > 1)
+        weight = (weight + friction * friction * weight) * 2.0 * friction * friction * ratio;
 
-        const float position = contact.positionDistance.w - contact.normalMargin.w;
-        const float3 kbi = impedanceParameters(contact.reference.xy, contact.impedance, contact.extra.x, position,
-                                               world.x, unclamped);
-        const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, config.w, contact.reference.x);
-        const float2 frictionReference = any(contact.reference.zw != float2(0.0)) ?
-                                            contact.reference.zw : contact.reference.xy;
-        const float tangentialDamping = impedanceParameters(frictionReference, contact.impedance, contact.extra.x,
-                                                            position, world.x, unclamped).y;
-        const float tangentialFactor = (config.w & DiscreteConstraints) != 0 ? 1.0 + world.x * tangentialDamping : 1.0;
-        const uint base = id.y * limits.w + span.z;
-        const uint dofBase = id.y * config.y;
-        float3 prescribedLinear = float3(0.0);
-        float3 prescribedAngular = float3(0.0);
-        if (Prescribed)
-        {
-            const uint step = fixedSteps[id.y] + 1u;
-            const float3 point = contact.positionDistance.xyz;
-            const SpatialMotion a = contactPrescribedMotion(contact.geometry.x, id.y, step, point);
-            const SpatialMotion b = contactPrescribedMotion(contact.geometry.y, id.y, step, point);
-            prescribedLinear = b.linear.xyz - a.linear.xyz;
-            prescribedAngular = b.angular.xyz - a.angular.xyz;
-        }
+    const float position = contact.positionDistance.w - contact.normalMargin.w;
+    const float3 kbi = impedanceParameters(contact.reference.xy, contact.impedance, contact.extra.x, position,
+                                           world.x, unclamped);
+    const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, config.w, contact.reference.x);
+    const float2 frictionReference = any(contact.reference.zw != float2(0.0)) ?
+                                        contact.reference.zw : contact.reference.xy;
+    const float tangentialDamping = impedanceParameters(frictionReference, contact.impedance, contact.extra.x,
+                                                        position, world.x, unclamped).y;
+    const float tangentialFactor = (config.w & DiscreteConstraints) != 0 ? 1.0 + world.x * tangentialDamping : 1.0;
+    const uint base = worldIndex * limits.w + span.z;
+    const uint dofBase = worldIndex * config.y;
+    float3 prescribedLinear = float3(0.0);
+    float3 prescribedAngular = float3(0.0);
+    if (Prescribed)
+    {
+        const uint step = fixedSteps[worldIndex] + 1u;
+        const float3 point = contact.positionDistance.xyz;
+        const SpatialMotion a = contactPrescribedMotion(contact.geometry.x, worldIndex, step, point);
+        const SpatialMotion b = contactPrescribedMotion(contact.geometry.y, worldIndex, step, point);
+        prescribedLinear = b.linear.xyz - a.linear.xyz;
+        prescribedAngular = b.angular.xyz - a.angular.xyz;
+    }
+    precise float velocities[MaxContactRows];
+    for (uint row = 0; row < span.y; ++row)
+        velocities[row] = Prescribed ? contactRowVelocity(contact, row, span.y, elliptic, prescribedLinear,
+                                                           prescribedAngular) : 0.0;
+    const uint bodyBase = worldIndex * config.x;
+    const float3 offsetA = contact.positionDistance.xyz - subtreeCom[bodyBase + bodyA.y].xyz;
+    const float3 offsetB = contact.positionDistance.xyz - subtreeCom[bodyBase + bodyB.y].xyz;
+    uint firstDof = bodyA.x;
+    uint secondDof = bodyB.x;
+    for (uint j = 0; j < span.w; ++j)
+    {
+        const uint dof = nextContactDof(firstDof, secondDof);
+        const bool negative = dof == firstDof;
+        const SpatialMotion coordinate = centeredDof[dofBase + dof];
+        const float sign = negative ? -1.0 : 1.0;
+        const float3 angular = sign * coordinate.angular.xyz;
+        const float3 linear = sign * coordinate.linear.xyz + cross(angular, negative ? offsetA : offsetB);
+        const float speed = qvel[dofBase + dof];
         for (uint row = 0; row < span.y; ++row)
         {
-            float velocity = Prescribed ? contactRowVelocity(contact, row, span.y, elliptic, prescribedLinear,
-                                                              prescribedAngular) : 0.0;
-            const uint columnStart = base + row * span.w;
-            for (uint j = 0; j < span.w; ++j)
-            {
-                const ConstraintColumn column = columns[columnStart + j];
-                velocity += column.value * qvel[dofBase + column.dof];
-            }
-            float d = response.x;
-            float acceleration = constraintAcceleration(response, position, velocity, 0.0);
-            if (elliptic && row > 0)
-            {
-                const float mu = contactFriction(contact, row - 1);
-                const float scale = row == 1 ? ratio : ratio * friction * friction / (mu * mu);
-                d /= scale;
-                acceleration = -tangentialDamping * velocity / tangentialFactor;
-            }
-            else if (elliptic && contact.extra.z > 0.0 && velocity < -contact.extra.w)
-            {
-                // Restitution targets a separating velocity. The incoming speed
-                // is sampled before applying this step's accelerations.
-                d = constraintDiagonal(weight, MaxImpedance);
-                acceleration = -(1.0 + contact.extra.z) * velocity / world.x;
-            }
-            else if (contact.tangentAdhesion.w != 0.0)
-                acceleration += contact.tangentAdhesion.w / (d * (elliptic ? 1 : span.y));
-
-            ConstraintRow result;
-            result.layout = uint4(span.z + row * span.w, span.w, i, row);
-            result.state = float4(elliptic && row > 0 ? contact.normalMargin.w : contact.positionDistance.w,
-                                  contact.normalMargin.w, velocity, acceleration);
-            result.diagonal = d;
-            result.frictionLoss = 0.0;
-            result.kind = ContactRow;
-            rows[id.y * limits.z + span.x + row] = result;
+            const float value = contactRowVelocity(contact, row, span.y, elliptic, linear, angular);
+            columns[base + row * span.w + j] = {dof, value};
+            velocities[row] += value * speed;
         }
+        if (negative)
+            firstDof = dofs[dof].indices.y;
+        else
+            secondDof = dofs[dof].indices.y;
+    }
+
+    for (uint row = 0; row < span.y; ++row)
+    {
+        const float velocity = velocities[row];
+        float d = response.x;
+        float acceleration = constraintAcceleration(response, position, velocity, 0.0);
+        if (elliptic && row > 0)
+        {
+            const float mu = contactFriction(contact, row - 1);
+            const float scale = row == 1 ? ratio : ratio * friction * friction / (mu * mu);
+            d /= scale;
+            acceleration = -tangentialDamping * velocity / tangentialFactor;
+        }
+        else if (elliptic && contact.extra.z > 0.0 && velocity < -contact.extra.w)
+        {
+            // Restitution targets a separating velocity. The incoming speed
+            // is sampled before applying this step's accelerations.
+            d = constraintDiagonal(weight, MaxImpedance);
+            acceleration = -(1.0 + contact.extra.z) * velocity / world.x;
+        }
+        else if (contact.tangentAdhesion.w != 0.0)
+            acceleration += contact.tangentAdhesion.w / (d * (elliptic ? 1 : span.y));
+
+        ConstraintRow result;
+        result.layout = uint4(span.z + row * span.w, span.w, i, row);
+        result.state = float4(elliptic && row > 0 ? contact.normalMargin.w : contact.positionDistance.w,
+                              contact.normalMargin.w, velocity, acceleration);
+        result.diagonal = d;
+        result.frictionLoss = 0.0;
+        result.kind = ContactRow;
+        rows[worldIndex * limits.z + span.x + row] = result;
     }
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void finish_contact_rows(uint3 id : SV_DispatchThreadID)
+[numthreads(ContactRowGroupSize, 1, 1)]
+void build_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    finishContactRows<false>(id);
+    buildContactRows<false>(group, lane);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void finish_controlled_contact_rows(uint3 id : SV_DispatchThreadID)
+[numthreads(ContactRowGroupSize, 1, 1)]
+void build_controlled_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    finishContactRows<true>(id);
+    buildContactRows<true>(group, lane);
 }
 
 uint activeConstraintRows(uint world, uint4 limits)

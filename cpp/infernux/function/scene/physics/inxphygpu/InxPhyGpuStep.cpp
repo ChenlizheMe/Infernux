@@ -245,6 +245,8 @@ struct ContactSlots
     uint32_t narrowphaseStatus;
     uint32_t pairRules;
     uint32_t materials;
+    uint32_t rowGrid;
+    uint32_t rowTileCount;
 };
 
 struct GeometrySlots
@@ -346,9 +348,11 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto arguments = b.Slot(8, BufferUsageFlags::Indirect);
     const auto spans = b.Slot(uint64_t{b.worlds} + 1);
     const auto status = b.Slot(b.worlds);
+    const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
+    const auto rowTileCount = b.Slot(1);
     b.Add("primitive_contacts", "prepare_narrowphase", 1,
           {{0, settings, R}, {4, spans, W, true}, {7, counts, W, true}, {8, arguments, W, true},
-           {9, pairCounts, R}, {10, status, W, true}});
+           {9, pairCounts, R}, {10, status, W, true}, {26, rowGrid, W, true}, {27, rowTileCount, W, true}});
     b.dispatches.back().groupCountY = 1;
     auto narrow = b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
                              {{0, settings, R},
@@ -396,7 +400,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         if (collision.triangleMeshes)
             narrowphase("triangle_mesh_contacts", "collide_triangle_mesh");
     }
-    return {pairCounts, counts, contacts, status, rules, materials};
+    return {pairCounts, counts, contacts, status, rules, materials, rowGrid, rowTileCount};
 }
 
 struct BodyControlSlots
@@ -826,44 +830,29 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
             std::swap(order, merged);
         }
     }
+    const bool buildWithPrescribedMotion = dyn.prescribedMotion != NoModelIndex;
+    const auto *buildEntry = buildWithPrescribedMotion ? "build_controlled_contact_rows" : "build_contact_rows";
+    const auto rowGroupSize = b.Resolve("contact_constraints", buildEntry).second.workgroupSize[0];
+    const auto rowTiles = b.Zero("contactRowTiles", across((contacts - 1) / rowGroupSize + 1));
     std::vector<Use> reserve{{0, settings, R},        {1, stream.records, R}, {2, stream.counts, R},
                              {3, contactTopology, R}, {4, dyn.dofs, R},       {5, counters, W, true},
-                             {6, reservations, W},    {8, columnStore, W},    {20, order, R}};
+                             {6, reservations, W},    {20, order, R},        {26, stream.rowGrid, RW},
+                             {27, stream.rowTileCount, RW}, {28, rowTiles, W}};
     if (wake.control)
         reserve.push_back({25, wake.control->activity, R});
     b.dispatches.push_back(b.Bind("contact_constraints",
                                   wake.control ? "reserve_scene_contact_rows" : "reserve_contact_rows", 1, reserve));
-    b.Add("contact_constraints", "project_contact_rows", contacts,
-          {{0, settings, R},
-           {1, stream.records, R},
-           {2, stream.counts, R},
-           {3, contactTopology, R},
-           {6, reservations, R},
-           {8, columnStore, RW},
-           {9, dyn.centeredDof, R},
-           {10, dyn.subtreeCom, R}});
-    if (dyn.prescribedMotion == NoModelIndex)
-        b.Add("contact_constraints", "finish_contact_rows", contacts,
-              {{0, settings, R},
-               {1, stream.records, R},
-               {2, stream.counts, R},
-               {3, contactTopology, R},
-               {6, reservations, R},
-               {7, rowStore, W},
-               {8, columnStore, R},
-               {11, dyn.velocities, R}});
-    else
-        b.Add("contact_constraints", "finish_controlled_contact_rows", contacts,
-              {{0, settings, R},
-               {1, stream.records, R},
-               {2, stream.counts, R},
-               {3, contactTopology, R},
-               {6, reservations, R},
-               {7, rowStore, W},
-               {8, columnStore, R},
-               {11, dyn.velocities, R},
-               {18, dyn.prescribedMotion, R},
-               {19, dyn.fixedSteps, R}});
+    std::vector<Use> buildRows{{0, settings, R},         {1, stream.records, R},   {2, stream.counts, R},
+                               {3, contactTopology, R}, {4, dyn.dofs, R},        {6, reservations, R},
+                               {7, rowStore, W},        {8, columnStore, W},      {9, dyn.centeredDof, R},
+                               {10, dyn.subtreeCom, R},  {11, dyn.velocities, R},  {27, stream.rowTileCount, R},
+                               {28, rowTiles, R}};
+    if (buildWithPrescribedMotion)
+        buildRows.insert(buildRows.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
+    auto contactRows = b.Bind("contact_constraints", buildEntry, 1, buildRows);
+    contactRows.groupCountY = 1;
+    contactRows.indirectArguments = ComputeWorkRange{stream.rowGrid, 0, ComputeIndirectArguments::ByteSize};
+    b.dispatches.push_back(std::move(contactRows));
     uint32_t jointParameters = NoModelIndex;
     if (!model.sceneJoints.empty()) {
         const auto jointCount = model.sceneJoints[0][0];

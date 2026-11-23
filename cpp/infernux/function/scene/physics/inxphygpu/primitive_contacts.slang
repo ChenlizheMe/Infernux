@@ -6,6 +6,7 @@
 #include "collision_geometry.slang"
 #include "contact_publish.slang"
 #include "linear_dispatch.slang"
+#include "contact_row_dispatch.slang"
 
 struct PrimitivePoint
 {
@@ -202,6 +203,11 @@ void prepare_narrowphase(uint lane : SV_GroupIndex)
     if (lane == 0)
     {
         candidateOffsets[0] = 0;
+        contactRowTileCount[0].store(0);
+        contactRowGrid[0].store(0);
+        contactRowGrid[1].store(1);
+        contactRowGrid[2].store(1);
+        contactRowGrid[3].store(0);
         const uint pairs = candidateSums[PrimitiveCollisionThreads - 1];
         narrowphaseDispatches[0] = linearDispatch<PrimitiveCollisionThreads>(pairs);
         narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, contactSettings[0].w));
