@@ -217,6 +217,7 @@ struct InxPhyGpuSceneModel
 [[nodiscard]] InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneActor> &actors,
                                                            const std::vector<InxPhyGpuSceneJoint> &joints,
                                                            const PhysicsColliderPairs &ignoredColliders,
-                                                           float contactDistance);
+                                                           float contactDistance,
+                                                           InxPhyGpuWorldInitialState &initial);
 
 } // namespace infernux::physics::inxphygpu

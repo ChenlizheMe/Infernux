@@ -4026,9 +4026,11 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
         jointIds.push_back(id);
     }
 
+    auto initial = std::make_shared<InxPhyGpuWorldInitialState>();
     setup->model = std::make_shared<InxPhyGpuSceneModel>(
         BuildInxPhyGpuSceneModel(actors, joints, *CaptureColliderPairs(domain, true),
-                               EngineConfig::Get().physicsSpeculativeContactDistance));
+                                 EngineConfig::Get().physicsSpeculativeContactDistance, *initial));
+    registration.initial = std::move(initial);
     for (uint32_t index = 0; index < jointIds.size(); ++index) {
         const auto &joint = setup->model->jointBindings[index];
         if (joint.row == NoModelIndex)

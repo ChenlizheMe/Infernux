@@ -89,8 +89,9 @@ template <class Dispatch> void LinearGrid(Dispatch &dispatch)
 class StepBuilder
 {
   public:
-    StepBuilder(ComputeHost &host, ShaderCodeTarget target, uint32_t worlds)
-        : worlds(worlds), host(host), target(target)
+    StepBuilder(ComputeHost &host, ShaderCodeTarget target, uint32_t worlds,
+                const std::vector<const InxPhyGpuWorldInitialState *> *initialWorlds = nullptr)
+        : worlds(worlds), host(host), target(target), initialWorlds(initialWorlds)
     {
     }
 
@@ -119,6 +120,27 @@ class StepBuilder
             const auto rowBytes = rowWords * sizeof(uint32_t);
             for (uint32_t index = 0; index < rows; ++index)
                 std::memcpy(value.data.data() + index * rowBytes, row, rowBytes);
+        }
+        return slot;
+    }
+
+    template <class T>
+    uint32_t SeedWorlds(std::string name, uint64_t rowCount, const InxPhyGpuWorldInitialState &defaults,
+                        std::vector<T> InxPhyGpuWorldInitialState::*field)
+    {
+        static_assert(sizeof(T) % sizeof(uint32_t) == 0);
+        const auto rowWords = rowCount * (sizeof(T) / sizeof(uint32_t));
+        if (!initialWorlds || rowCount == 0) {
+            const auto &values = defaults.*field;
+            return Seed(std::move(name), rowWords, values.empty() ? nullptr : values.data(), worlds);
+        }
+        const auto slot = Seed(std::move(name), rowWords, nullptr, worlds);
+        auto &upload = initial.back().data;
+        const auto rowBytes = rowCount * sizeof(T);
+        for (uint32_t world = 0; world < worlds; ++world) {
+            const auto &values = (*initialWorlds)[world]->*field;
+            if (!values.empty())
+                std::memcpy(upload.data() + world * rowBytes, values.data(), rowBytes);
         }
         return slot;
     }
@@ -242,6 +264,7 @@ class StepBuilder
   private:
     ComputeHost &host;
     ShaderCodeTarget target;
+    const std::vector<const InxPhyGpuWorldInitialState *> *initialWorlds;
     std::array<std::unordered_map<std::string_view, ShaderTargetCode>, 2> programs;
     std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
 };
@@ -503,14 +526,14 @@ BodyControlSlots BindBodyControls(StepBuilder &b, const InxPhyGpuModel &model, u
 {
     if (capacity > MaxBodyCommands)
         throw std::length_error("inxphygpu body commands exceed the shader address space");
-    const auto prescribedRows = uint64_t{model.dimensions.layout[1]} + model.initialStaticPoses.size();
+    const auto prescribedRows = uint64_t{model.dimensions.layout[1]} + model.bodies.front().dofs[3];
     const ModelWords awake{0, NoModelIndex, 0, 0};
     return {b.Slot(4 * (uint64_t{capacity} + 1), BufferUsageFlags::TransferDestination),
             b.Slot(12 * uint64_t{capacity}, BufferUsageFlags::TransferDestination),
             b.Zero("commandedForce", uint64_t{model.dimensions.state[1]} * b.worlds),
             b.Slot(SavedMotionWords * uint64_t{capacity}),
-            b.Seed("prescribedMotion", 12 * std::max(uint64_t{1}, prescribedRows),
-                   model.initialKinematicMotion.empty() ? nullptr : model.initialKinematicMotion.data(), b.worlds),
+            b.SeedWorlds("prescribedMotion", std::max(uint64_t{1}, prescribedRows), model.initial,
+                         &InxPhyGpuWorldInitialState::kinematicMotion),
             b.Zero("acceptedFixedSteps", uint64_t{b.worlds} + uint32_t(multiple)),
             b.Seed("bodyActivity", awake.size(), awake.data(), b.worlds * model.dimensions.state[2]),
             b.Zero("pendingWrenches", 6 * uint64_t{b.worlds} * model.dimensions.state[2])};
@@ -784,7 +807,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                    uint32_t factors, bool contactReports, uint32_t substeps, uint32_t maxStorageBuffers,
                                    const SceneWakeWork &wake, uint32_t sceneJoints,
                                    const std::vector<InxPhyGpuStateHandoff::PoseTarget> &poseTargets,
-                                   SweptContactReports swept)
+                                   SweptContactReports swept, bool independentScene)
 {
     const auto nv = model.dimensions.state[1];
     const auto nb = model.dimensions.state[2];
@@ -835,7 +858,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         const auto &record = model.bodies[body];
         const auto lastDof =
             record.dofs[1] != 0 ? record.dofs[0] + record.dofs[1] - 1 : topology[ng + record.hierarchy[0]][0];
-        topology[ng + body] = {lastDof, record.subtree[0], 0, record.subtree[1]};
+        // For a free body the translational inverse mass at its COM is independent of world pose.
+        const auto weight = independentScene && record.dofs[1] != 0 ? FloatWord(1.0f / record.inertiaMass[3]) : 0u;
+        topology[ng + body] = {lastDof, record.subtree[0], weight, record.subtree[1]};
     }
     const auto contactTopology = b.Shared("contactTopology", topology);
     const auto across = [count = b.worlds](uint64_t words) { return words * count; };
@@ -1597,7 +1622,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                            InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver *solver,
                                            InxPhyGpuRayBatchLayout rayLayout, uint32_t bodyCommandCapacity,
                                            bool contactReports, uint32_t substeps, const InxPhyGpuStateHandoff &handoff,
-                                           InxPhyGpuSleepSettings sleep)
+                                           InxPhyGpuSleepSettings sleep,
+                                           const std::vector<const InxPhyGpuWorldInitialState *> &initialWorlds)
 {
     if (worlds == 0)
         throw std::invalid_argument("inxphygpu step requires a world");
@@ -1605,14 +1631,17 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         throw std::invalid_argument("inxphygpu fixed substeps require a controlled step layout");
 
     const auto [nq, nv, nb, nj] = model.dimensions.state;
-    if (!model.initialVelocities.empty() && model.initialVelocities.size() != nv)
+    if (!model.initial.velocities.empty() && model.initial.velocities.size() != nv)
         throw std::invalid_argument("inxphygpu initial velocities must match the model degrees of freedom");
+    const bool independentScene = !initialWorlds.empty();
+    if (independentScene && (initialWorlds.size() != worlds || bodyCommandCapacity == 0))
+        throw std::invalid_argument("inxphygpu scene initial states require one row per controlled world");
     const auto nm = model.dimensions.layout[1];
-    const auto ns = model.initialStaticPoses.size();
+    const auto ns = model.bodies.front().dofs[3];
     const auto branches = model.dimensions.layout[2];
     const auto packedMass = model.dimensions.layout[3];
     const auto worldWords = [worlds](uint64_t words) { return words * worlds; };
-    StepBuilder b(host, target, worlds);
+    StepBuilder b(host, target, worlds, independentScene ? &initialWorlds : nullptr);
     const auto dimensions = b.Seed("model", 8, &model.dimensions, 1, BufferUsageFlags::Uniform);
     const auto sceneJointDescriptors =
         model.sceneJoints.empty() ? NoModelIndex : b.Shared("sceneJoints", model.sceneJoints);
@@ -1622,9 +1651,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     const auto fixedSizes = multiple ? b.Seed("fixedTimestep", 1, &timestep, worlds) : stepSizes;
     uint32_t gravitySlot = NoModelIndex;
     const auto clocks = b.Seed("time", 1, nullptr, worlds);
-    const auto positions = b.Seed("qpos", nq, model.initialPositions.data(), worlds);
-    const auto velocities =
-        b.Seed("qvel", nv, model.initialVelocities.empty() ? nullptr : model.initialVelocities.data(), worlds);
+    const auto positions = b.SeedWorlds("qpos", nq, model.initial, &InxPhyGpuWorldInitialState::positions);
+    const auto velocities = b.SeedWorlds("qvel", nv, model.initial, &InxPhyGpuWorldInitialState::velocities);
     const auto applied = b.Seed("appliedForce", nv, nullptr, worlds);
     const bool sceneDynamics = !model.sceneBodyMotion.empty();
     const auto sceneMotion = sceneDynamics ? b.Shared("sceneBodyMotion", model.sceneBodyMotion) : NoModelIndex;
@@ -1685,9 +1713,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         joints = b.Shared("joints", model.joints);
         leaves = b.Shared("branches", model.branches);
         mocap = nm == 0 ? b.Seed("kinematicPoses", 8, nullptr)
-                        : b.Seed("kinematicPoses", uint64_t{8} * nm, model.initialKinematicPoses.data(), worlds);
+                        : b.SeedWorlds("kinematicPoses", nm, model.initial,
+                                       &InxPhyGpuWorldInitialState::kinematicPoses);
         staticPoses = ns == 0 ? b.Seed("staticPoses", 8, nullptr)
-                              : b.Seed("staticPoses", uint64_t{8} * ns, model.initialStaticPoses.data(), worlds);
+                              : b.SeedWorlds("staticPoses", ns, model.initial, &InxPhyGpuWorldInitialState::staticPoses);
         std::vector<ModelPose> initialBodies(nb);
         pose = b.Seed("bodyPose", uint64_t{8} * nb, initialBodies.data(), worlds);
         jointPose = b.Slot(worldWords(uint64_t{8} * nj));
@@ -1927,7 +1956,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             response = AddContactResponse(b, model, *contactSlots, capacity, *solver, substepDt, dynamics, massSolves,
                                           factors, contactReports, substeps,
                                           host.device.GetCapabilities().limits.maxStorageBuffersPerStage, wake,
-                                          sceneJointDescriptors, handoff.poseTargets, swept);
+                                          sceneJointDescriptors, handoff.poseTargets, swept, independentScene);
+        } else if (controlSlots) {
+            AddSceneWakeWork(b, model, dynamics, wake);
+        }
+        if (response && !independentScene) {
             reference = {dimensions, dofs, mass, centeredDof, inertialFrame, subtreeCom, response->topology};
             const std::array singleWorld{positions,
                                          pose,
@@ -1956,8 +1989,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             initializeFrom(kinematicsPass);
             for (size_t pass = beginInertia; pass < endInertia; ++pass)
                 initializeFrom(pass);
-        } else if (controlSlots) {
-            AddSceneWakeWork(b, model, dynamics, wake);
         }
         const auto acceleration = response ? response->acceleration : solved;
         if (!sceneDynamics) {

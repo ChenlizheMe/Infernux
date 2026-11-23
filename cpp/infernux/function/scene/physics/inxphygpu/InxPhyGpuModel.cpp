@@ -45,23 +45,23 @@ ModelVector WithW(const std::array<float, 3> &xyz, float w)
 void AppendJoint(InxPhyGpuModel &model, const ModelJointDefinition &joint, uint32_t body, uint32_t &parentDof,
                  uint32_t &massSize)
 {
-    const uint32_t position = Count(model.initialPositions);
+    const uint32_t position = Count(model.initial.positions);
     uint32_t width = 1;
     switch (joint.type) {
     case ModelJointType::Free: {
         const auto &pose = model.bodies[body].pose;
-        model.initialPositions.insert(model.initialPositions.end(), pose.position.begin(), pose.position.begin() + 3);
-        model.initialPositions.insert(model.initialPositions.end(), pose.rotation.begin(), pose.rotation.end());
+        model.initial.positions.insert(model.initial.positions.end(), pose.position.begin(), pose.position.begin() + 3);
+        model.initial.positions.insert(model.initial.positions.end(), pose.rotation.begin(), pose.rotation.end());
         width = 6;
         break;
     }
     case ModelJointType::Ball:
-        model.initialPositions.insert(model.initialPositions.end(), {1.0f, 0.0f, 0.0f, 0.0f});
+        model.initial.positions.insert(model.initial.positions.end(), {1.0f, 0.0f, 0.0f, 0.0f});
         width = 3;
         break;
     case ModelJointType::Slide:
     case ModelJointType::Hinge:
-        model.initialPositions.push_back(joint.reference);
+        model.initial.positions.push_back(joint.reference);
         break;
     }
 
@@ -249,7 +249,7 @@ InxPhyGpuModel BuildInxPhyGpuModel(const std::vector<ModelBodyDefinition> &bodie
             throw std::invalid_argument("inxphygpu model editable static body must be a massless, jointless root");
         ModelBody &body = model.bodies.emplace_back();
         body.hierarchy = {parent, authored.joints.empty() ? NoModelIndex : Count(model.joints), Count(authored.joints),
-                          authored.kinematic ? Count(model.initialKinematicPoses) : NoModelIndex};
+                          authored.kinematic ? Count(model.initial.kinematicPoses) : NoModelIndex};
         body.subtree = {parent == 0 ? row : model.bodies[parent].subtree[0], 1, NoModelIndex, 0};
         body.pose = authored.pose;
         body.inertiaPose = authored.inertiaPose;
@@ -265,19 +265,19 @@ InxPhyGpuModel BuildInxPhyGpuModel(const std::vector<ModelBodyDefinition> &bodie
         const uint32_t dofCount = Count(model.dofs) - firstDof;
         body.dofs = {dofCount == 0 ? NoModelIndex : firstDof, dofCount, 0, 0};
         if (authored.editableStatic) {
-            model.initialStaticPoses.push_back(authored.pose);
-            body.dofs[2] = Count(model.initialStaticPoses); // Zero denotes no editable static pose.
+            model.initial.staticPoses.push_back(authored.pose);
+            body.dofs[2] = Count(model.initial.staticPoses); // Zero denotes no editable static pose.
         }
         ancestorDof.push_back(lastDof);
         if (authored.kinematic)
-            model.initialKinematicPoses.push_back(authored.pose);
+            model.initial.kinematicPoses.push_back(authored.pose);
         if (children[source].empty())
             leaves.push_back(row);
         pending.insert(pending.end(), children[source].rbegin(), children[source].rend());
     }
     if (model.bodies.size() != bodies.size() + 1)
         throw std::invalid_argument("inxphygpu model body hierarchy contains a cycle");
-    model.bodies[0].dofs[3] = Count(model.initialStaticPoses);
+    model.bodies[0].dofs[3] = Count(model.initial.staticPoses);
     for (uint32_t row = Count(model.bodies) - 1; row != 0; --row) {
         const auto &body = model.bodies[row];
         auto &parent = model.bodies[body.hierarchy[0]];
@@ -293,9 +293,9 @@ InxPhyGpuModel BuildInxPhyGpuModel(const std::vector<ModelBodyDefinition> &bodie
     BuildBranches(model, leaves);
     BuildMassAdjacency(model);
     model.massFactors = BuildMassFactors(model, massSize, false);
-    model.dimensions.state = {Count(model.initialPositions), Count(model.dofs), Count(model.bodies),
+    model.dimensions.state = {Count(model.initial.positions), Count(model.dofs), Count(model.bodies),
                               Count(model.joints)};
-    model.dimensions.layout = {Count(model.geometries), Count(model.initialKinematicPoses), Count(leaves), massSize};
+    model.dimensions.layout = {Count(model.geometries), Count(model.initial.kinematicPoses), Count(leaves), massSize};
     return model;
 }
 

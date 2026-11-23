@@ -483,7 +483,8 @@ InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author)
 
 InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneActor> &actors,
                                              const std::vector<InxPhyGpuSceneJoint> &joints,
-                                             const PhysicsColliderPairs &ignoredColliders, float contactDistance)
+                                             const PhysicsColliderPairs &ignoredColliders, float contactDistance,
+                                             InxPhyGpuWorldInitialState &initial)
 {
     InxPhyGpuSceneModel result;
     std::vector<ModelBodyDefinition> bodies;
@@ -573,8 +574,8 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         pairs.push_back({a, b, {}, -1, true});
     result.collision = BuildInxPhyGpuCollisionModel(result.model, collision, std::move(pairs));
     result.bodies.reserve(actors.size());
-    auto &initial = result.model.initialVelocities;
-    initial.resize(result.model.dofs.size());
+    initial = std::move(result.model.initial);
+    initial.velocities.resize(result.model.dofs.size());
     auto &motion = result.model.sceneBodyMotion;
     auto &continuous = result.model.sceneContinuousCollision;
     if (std::any_of(actors.begin(), actors.end(),
@@ -592,6 +593,8 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         const auto &actor = actors[index];
         const auto row = result.model.bodyRows[index];
         auto &body = result.model.bodies[row];
+        // Independent scene bodies take their world poses from qpos or a driven pose row.
+        body.pose = {};
         body.subtree[3] = actor.frozenAxes;
         if (actor.mass) {
             const auto bounds = actor.shape->GetLocalBounds();
@@ -624,9 +627,9 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         spin = clampSpeed(spin, actor.motion.maxAngularVelocity);
         speed = clampSpeed(speed, actor.motion.maxLinearVelocity);
         if (actor.kinematic) {
-            auto &prescribed = result.model.initialKinematicMotion;
+            auto &prescribed = initial.kinematicMotion;
             if (prescribed.empty())
-                prescribed.resize(result.model.initialKinematicPoses.size() + result.model.initialStaticPoses.size());
+                prescribed.resize(initial.kinematicPoses.size() + initial.staticPoses.size());
             prescribed[body.hierarchy[3]] = {ModelVector{speed.x, speed.y, speed.z, 1.0f}, Point(spin),
                                              Point(actor.position + center)};
             continue;
@@ -634,8 +637,8 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         const auto linear = speed - glm::cross(spin, center);
         const auto angular = glm::inverse(actor.rotation) * spin;
         for (uint32_t axis = 0; axis < 3; ++axis) {
-            initial[qvel + axis] = linear[axis];
-            initial[qvel + axis + 3] = angular[axis];
+            initial.velocities[qvel + axis] = linear[axis];
+            initial.velocities[qvel + axis + 3] = angular[axis];
         }
     }
     return result;
@@ -666,14 +669,12 @@ bool InxPhyGpuSceneModel::Matches(const InxPhyGpuSceneModel &other) const
     if (a.dimensions.state != b.dimensions.state || a.dimensions.layout != b.dimensions.layout ||
         !SameModelRows<9>(a.bodies, b.bodies) || !SameModelRows<3>(a.joints, b.joints) ||
         !SameModelRows<3>(a.geometries, b.geometries) || !SameModelRows<2>(a.dofs, b.dofs) ||
-        std::tie(a.bodyRows, a.branches, a.massAdjacency, a.initialPositions, a.initialVelocities,
-                 a.initialKinematicMotion, a.sceneContinuousCollision, a.sceneJoints, a.initialSceneJointParameters) !=
-            std::tie(b.bodyRows, b.branches, b.massAdjacency, b.initialPositions, b.initialVelocities,
-                     b.initialKinematicMotion, b.sceneContinuousCollision, b.sceneJoints, b.initialSceneJointParameters) ||
+        std::tie(a.bodyRows, a.branches, a.massAdjacency, a.sceneContinuousCollision, a.sceneJoints,
+                 a.initialSceneJointParameters) !=
+            std::tie(b.bodyRows, b.branches, b.massAdjacency, b.sceneContinuousCollision, b.sceneJoints,
+                     b.initialSceneJointParameters) ||
         std::tie(ma.layout, ma.smallBlocks, ma.tiledBlocks, ma.tileElements, ma.sparseBlockCount, ma.sparseTopology) !=
             std::tie(mb.layout, mb.smallBlocks, mb.tiledBlocks, mb.tileElements, mb.sparseBlockCount, mb.sparseTopology) ||
-        !SameModelRows<2>(a.initialKinematicPoses, b.initialKinematicPoses) ||
-        !SameModelRows<2>(a.initialStaticPoses, b.initialStaticPoses) ||
         !SameModelRows<1>(a.sceneBodyMotion, b.sceneBodyMotion))
         return false;
     const auto &ca = collision;

@@ -451,7 +451,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         throw std::invalid_argument("inxphygpu predecessor table must follow the destination world order");
     const auto predecessor = [&](size_t world) { return predecessors.empty() ? nullptr : predecessors[world]; };
     auto layout = std::make_shared<InxPhyGpuSceneLayout>();
-    layout->hasKinematicBodies = !scene.model.initialKinematicPoses.empty();
+    layout->hasKinematicBodies = scene.model.dimensions.layout[1] != 0;
     layout->worlds.reserve(worlds.size());
     layout->worldRows.reserve(worlds.size());
     m_acceptedWorlds.reserve(worlds.size());
@@ -517,7 +517,11 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                                        geometry.collider.trigger});
     }
     std::set<std::pair<uint32_t, uint32_t>> kinematicVelocities;
+    std::vector<const InxPhyGpuWorldInitialState *> initialWorlds;
+    initialWorlds.reserve(worlds.size());
     for (auto &source : worlds) {
+        initialWorlds.push_back(source.initial.get());
+        const auto &initialMotion = source.initial->kinematicMotion;
         const auto worldRow = static_cast<uint32_t>(layout->worlds.size());
         if (source.bodies.size() != scene.bodies.size() || !layout->worldRows.emplace(source.worldId, worldRow).second)
             throw std::invalid_argument("inxphygpu scene world does not match its shared model");
@@ -532,8 +536,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             if (!binding.surfaces.empty() && binding.surfaces.size() != authored.surfaceCount)
                 throw std::invalid_argument("inxphygpu scene collider identities must match the shared model");
             world.bodies[row] = std::move(binding);
-            if (!scene.model.initialKinematicMotion.empty() && layout->CanDrive(row, false) &&
-                scene.model.initialKinematicMotion[scene.model.bodies[row].hierarchy[3]][0][3] != 0.0f)
+            if (!initialMotion.empty() && layout->CanDrive(row, false) &&
+                initialMotion[scene.model.bodies[row].hierarchy[3]][0][3] != 0.0f)
                 kinematicVelocities.emplace(worldRow, row);
         }
         world.joints.reserve(source.joints.size());
@@ -666,7 +670,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     auto prepared = InxPhyGpuStep::Build(m_host, target, scene.model, worldCount,
                                          timestep, gravity, &scene.collision, collisionCapacity, &solver, rayLayout,
                                          commandCapacity, contactReports, substeps, handoff,
-                                         {config.physicsTimeBeforeSleep, config.physicsPointVelocitySleepThreshold});
+                                         {config.physicsTimeBeforeSleep, config.physicsPointVelocitySleepThreshold},
+                                         initialWorlds);
     if (!prepared.step)
         throw std::runtime_error("Could not allocate the inxphygpu scene world layout");
     m_step = std::move(prepared.step);

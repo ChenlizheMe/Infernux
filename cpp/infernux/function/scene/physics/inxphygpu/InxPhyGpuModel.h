@@ -156,6 +156,16 @@ struct ModelMassFactors
     std::vector<uint32_t> sparseTopology;
 };
 
+struct InxPhyGpuWorldInitialState
+{
+    std::vector<float> positions;
+    std::vector<float> velocities;
+    std::vector<ModelPose> kinematicPoses;
+    // Rows mirror PrescribedMotion: linear/mode, angular, and COM/accepted step.
+    std::vector<std::array<ModelVector, 3>> kinematicMotion;
+    std::vector<ModelPose> staticPoses;
+};
+
 struct InxPhyGpuModel
 {
     ModelDimensions dimensions;
@@ -167,12 +177,7 @@ struct InxPhyGpuModel
     std::vector<uint32_t> branches;
     std::vector<uint32_t> massAdjacency;
     ModelMassFactors massFactors;
-    std::vector<float> initialPositions;
-    std::vector<float> initialVelocities; // Empty initializes all velocity coordinates to zero.
-    std::vector<ModelPose> initialKinematicPoses;
-    // Rows mirror PrescribedMotion: linear/mode, angular, and COM/accepted step.
-    std::vector<std::array<ModelVector, 3>> initialKinematicMotion;
-    std::vector<ModelPose> initialStaticPoses;
+    InxPhyGpuWorldInitialState initial; // Default reference state for standalone models.
     std::vector<ModelRigidMotion> sceneBodyMotion;    // Shared by independent scene bodies in device row order.
     std::vector<ModelWords> sceneContinuousCollision; // Per body: qpos, qvel, mode, inner radius.
     std::vector<ModelWords> sceneJoints;

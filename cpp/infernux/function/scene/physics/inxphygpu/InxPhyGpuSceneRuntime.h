@@ -56,6 +56,7 @@ struct InxPhyGpuRegisteredWorld
     std::vector<InxPhyGpuRegisteredBody> bodies; // Scene model author order.
     std::vector<InxPhyGpuRegisteredJoint> joints{};
     uint64_t simulationEpoch = 0;
+    std::shared_ptr<const InxPhyGpuWorldInitialState> initial;
 };
 
 struct InxPhyGpuSceneSetup
