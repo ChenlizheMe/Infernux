@@ -1180,6 +1180,15 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakePublication(
     return std::exchange(m_publication, std::nullopt);
 }
 
+bool InxPhyGpuSceneRuntime::FixedMotionRequest::operator==(const FixedMotionRequest &other) const
+{
+    return worldId == other.worldId &&
+           std::equal(selections.begin(), selections.end(), other.selections.begin(), other.selections.end(),
+                      [](const auto &a, const auto &b) {
+                          return a == b || (a->fields == b->fields && a->bodies == b->bodies);
+                      });
+}
+
 struct InxPhyGpuSceneRuntime::FixedMotionPlan
 {
     struct Range

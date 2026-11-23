@@ -1331,6 +1331,24 @@ std::shared_ptr<PhysicsGpuRenderJob> PhysicsWorld::CaptureGpuRenderJob(PhysicsDo
     return job;
 }
 
+std::shared_ptr<const PhysicsFixedMotionRows> PhysicsWorld::CaptureGpuViewMotion() const
+{
+    const auto &manager = SceneManager::Instance();
+    if (!manager.m_runtimeFramePublication)
+        return {};
+    std::vector<Transform *> requested;
+    manager.CollectPresentationViewTransforms(requested);
+    const auto dependencies = CollectCpuPoseReads(requested, true);
+    if (dependencies.empty())
+        return {};
+    std::vector<uint32_t> bodies;
+    bodies.reserve(dependencies.size());
+    for (const auto &dependency : dependencies)
+        bodies.push_back(dependency.second->GetBodyId());
+    std::sort(bodies.begin(), bodies.end());
+    return std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{std::move(bodies), PresentationPoseFields});
+}
+
 PhysicsGpuRenderPoses &PhysicsWorld::EnsureGpuRenderPoses()
 {
     if (!m_gpuRenderProgram)
@@ -1411,9 +1429,14 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     const auto fixedTicks = !policy.Requested() && gpuBodyCommands.empty() && edits.empty() && participants.empty() &&
                                     nextFixedMotion.empty()
                                 ? requestedFixedTicks : 1u;
+    auto motion = std::exchange(nextFixedMotion, {});
+    // A view consumes the final accepted pose of the frame. It can share the
+    // final output of a resident window without adding a per-tick barrier.
+    if (auto views = physics.CaptureGpuViewMotion())
+        motion.push_back(std::move(views));
     nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity, input, std::move(policy), std::move(job),
                                                          std::exchange(gpuBodyCommands, {}), std::move(edits),
-                                                         participants, {}, fixedTicks, std::exchange(nextFixedMotion, {})});
+                                                         participants, {}, fixedTicks, std::move(motion)});
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -3439,15 +3462,31 @@ PhysicsWorld::GatherRigidbodyStatesInBounds(const glm::vec3 &minimum, const glm:
 const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain &domain, uint32_t id,
                                                                   PhysicsStateFields fields) const
 {
+    if (domain.stepPending && !domain.stepCompleted)
+        return nullptr;
+    const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
+    const auto covers = [fields](PhysicsStateFields available) {
+        return (static_cast<uint32_t>(fields) & ~static_cast<uint32_t>(available)) == 0;
+    };
     const auto cached = domain.requestedMotion.find(id);
-    const bool preparedPresentation =
-        domain.presentationPoseReadDepth &&
-        domain.presentationPoseReadGeneration == domain.queryGeneration.load(std::memory_order_acquire);
-    if ((!domain.stepPending || domain.stepCompleted) && (preparedPresentation || !HasDomainControl(domain)) &&
-        cached != domain.requestedMotion.end() &&
-        cached->second.generation == domain.queryGeneration.load(std::memory_order_acquire) &&
-        (static_cast<uint32_t>(fields) & ~static_cast<uint32_t>(cached->second.fields)) == 0)
+    const auto &publication = domain.nativeFixedPublication;
+    const bool cachedFields = cached != domain.requestedMotion.end() && cached->second.generation == generation &&
+                              covers(cached->second.fields);
+    const bool fixedFields = publication && covers(publication->observedFields);
+    if ((!cachedFields && !fixedFields) ||
+        (!(domain.presentationPoseReadDepth && domain.presentationPoseReadGeneration == generation) &&
+         HasDomainControl(domain)))
+        return nullptr;
+    if (cachedFields)
         return &cached->second.state;
+    if (const auto observed = publication->ObservedMotion(domain.owner.id)) {
+        const auto [begin, end] = *observed;
+        const auto state = std::lower_bound(begin, end, id, [](const auto &entry, auto bodyId) {
+            return entry.bodyId < bodyId;
+        });
+        if (state != end && state->bodyId == id)
+            return state;
+    }
     return nullptr;
 }
 

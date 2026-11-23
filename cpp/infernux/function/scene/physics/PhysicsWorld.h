@@ -861,6 +861,7 @@ class PhysicsWorld
     void FinishFixed(PhysicsDomain &domain);
     [[nodiscard]] PhysicsContactPublication::Policy CaptureContactPolicy(const PhysicsDomain &domain) const;
     [[nodiscard]] std::shared_ptr<PhysicsGpuRenderJob> CaptureGpuRenderJob(PhysicsDomain &, bool numericalChange) const;
+    [[nodiscard]] std::shared_ptr<const PhysicsFixedMotionRows> CaptureGpuViewMotion() const;
     void RunCpuControl(PhysicsDomain &domain) const;
     void ApplyCpuControl(PhysicsDomain &domain) const;
     void CaptureCpuPoses(PhysicsDomain &domain, bool fixed) const;

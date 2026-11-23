@@ -702,6 +702,7 @@ class SceneManager
     void QueueSkeletonPose(SkeletonInstance *skeleton);
     void PublishSkeletonPoses();
     void CollectPresentationWorldTransforms(std::vector<Transform *> &world) const;
+    void CollectPresentationViewTransforms(std::vector<Transform *> &world) const;
     void CollectPendingSkeletonTransforms(std::vector<Transform *> &bones) const;
 
     /// Publish procedural vertex/bounds changes without rebuilding the

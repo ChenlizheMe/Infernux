@@ -3459,30 +3459,41 @@ void SceneManager::QueueSkeletonPose(SkeletonInstance *skeleton)
     CurrentWorld().render.pendingSkeletonPoses.push_back(skeleton);
 }
 
-void SceneManager::CollectPresentationWorldTransforms(std::vector<Transform *> &result) const
+namespace
+{
+void AppendActivePresentationTransform(std::vector<Transform *> &result, const Component *component)
+{
+    if (component && component->IsEnabled() && component->GetGameObject() &&
+        component->GetGameObject()->IsActiveInHierarchy())
+        result.push_back(component->GetGameObject()->GetTransform());
+}
+} // namespace
+
+void SceneManager::CollectPresentationViewTransforms(std::vector<Transform *> &result) const
 {
     const auto &world = CurrentWorld();
-    const auto append = [&result](const Component *component) {
-        if (component && component->IsEnabled() && component->GetGameObject() &&
-            component->GetGameObject()->IsActiveInHierarchy())
-            result.push_back(component->GetGameObject()->GetTransform());
-    };
     Camera *editor = nullptr;
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     editor = m_editorCamera.GetCamera();
 #endif
     if (world.scenes.active)
         for (auto *camera : world.scenes.active->GetActiveGameCameras(editor))
-            append(camera);
+            AppendActivePresentationTransform(result, camera);
     for (auto *light : world.render.activeLights)
-        append(light);
+        AppendActivePresentationTransform(result, light);
+}
+
+void SceneManager::CollectPresentationWorldTransforms(std::vector<Transform *> &result) const
+{
+    CollectPresentationViewTransforms(result);
+    const auto &world = CurrentWorld();
     for (auto *renderer : world.render.activeMeshRenderers) {
         if (!renderer || !renderer->IsEnabled() || !renderer->GetGameObject()->IsActiveInHierarchy())
             continue;
         if (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry()) {
-            append(renderer);
+            AppendActivePresentationTransform(result, renderer);
             if (const auto *skinned = dynamic_cast<const SkinnedMeshRenderer *>(renderer))
-                append(skinned->GetSkeletonInstance());
+                AppendActivePresentationTransform(result, skinned->GetSkeletonInstance());
         }
     }
 }

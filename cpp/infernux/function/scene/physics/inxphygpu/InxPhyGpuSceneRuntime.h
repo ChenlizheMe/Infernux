@@ -296,10 +296,7 @@ class InxPhyGpuSceneRuntime final
         uint64_t worldId;
         std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> selections;
 
-        bool operator==(const FixedMotionRequest &other) const
-        {
-            return worldId == other.worldId && selections == other.selections;
-        }
+        bool operator==(const FixedMotionRequest &other) const;
     };
     void AppendFixedMotion(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
                            std::vector<FixedMotionRequest> requests, const PhysicsGpuRenderPoses &program);
