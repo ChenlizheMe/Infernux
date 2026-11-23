@@ -843,7 +843,8 @@ class PhysicsWorld
     bool StageInxPhyGpuSetup(PhysicsDomain &domain);
     void AcceptInxPhyGpuGeometry(PhysicsDomain &domain);
     [[nodiscard]] bool HasReadyInxPhyGpuBatch();
-    bool AdvanceReadyInxPhyGpuBatch();
+    enum class GpuSceneBatchProgress { None, Advanced, Settled };
+    GpuSceneBatchProgress AdvanceReadyInxPhyGpuBatch();
     bool DispatchInxPhyGpuFixed();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>

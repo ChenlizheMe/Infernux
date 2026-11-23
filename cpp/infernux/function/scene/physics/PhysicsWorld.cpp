@@ -1466,7 +1466,7 @@ bool PhysicsWorld::HasReadyInxPhyGpuBatch()
     return std::any_of(running.begin(), running.end(), [](const auto &batch) { return batch->Ready(); });
 }
 
-bool PhysicsWorld::AdvanceReadyInxPhyGpuBatch()
+PhysicsWorld::GpuSceneBatchProgress PhysicsWorld::AdvanceReadyInxPhyGpuBatch()
 {
     for (auto entry = m_runningGpuBatches.begin(); entry != m_runningGpuBatches.end();) {
         const auto batch = *entry;
@@ -1483,11 +1483,9 @@ bool PhysicsWorld::AdvanceReadyInxPhyGpuBatch()
         } catch (...) {
             // The admitting World reports the failure at its boundary.
         }
-        if (!batch->InFlight())
-            m_runningGpuBatches.erase(entry);
-        return true;
+        return batch->InFlight() ? GpuSceneBatchProgress::Advanced : GpuSceneBatchProgress::Settled;
     }
-    return false;
+    return GpuSceneBatchProgress::None;
 }
 
 bool PhysicsWorld::DispatchInxPhyGpuFixed()
@@ -1561,6 +1559,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             for (size_t member = 0; member < members.size(); ++member) {
                 auto *domain = members[member];
                 auto &admission = *domain->nativeFixedAdmission;
+                admission.batchRow = static_cast<uint32_t>(member);
                 admission.fixedTicks = fixedTicks;
                 admission.identity.fixedStepIndex += fixedTicks - 1;
                 identities[member] = admission.identity;
@@ -1614,29 +1613,24 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
     const auto &completed = admission.batch->completed;
     if (!completed)
         return false;
-    const auto row = completed->FindAcceptedWorld(admission.identity);
-    if (!row) {
-        const auto &id = admission.identity;
-        const auto attempted = std::find_if(completed->worlds.begin(), completed->worlds.end(), [&](const auto &world) {
-            return world.identity.worldId == id.worldId && world.identity.simulationEpoch == id.simulationEpoch &&
-                   world.attemptedFixedStepIndex == id.fixedStepIndex;
-        });
-        if (attempted != completed->worlds.end()) {
-            completedFixedTicks = attempted->completedTicks;
-            if ((attempted->status & physics::inxphygpu::SceneCcdImpactCapacityExceeded) != 0)
-                throw std::runtime_error("inxphygpu CCD exceeded the scene impact capacity");
-            if ((attempted->status & physics::inxphygpu::SceneCcdUnresolvedSweep) != 0)
-                throw std::runtime_error("inxphygpu CCD sweep did not converge");
-            const auto firstRejected = id.fixedStepIndex - admission.fixedTicks + 1 + completedFixedTicks;
-            throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(firstRejected) +
-                                     " for world " + std::to_string(id.worldId) +
-                                     " with device status " + std::to_string(attempted->status));
-        }
-    }
-    if (!row || completed->worlds[*row].status != 0)
+    const auto &result = completed->worlds.at(admission.batchRow);
+    const auto &id = admission.identity;
+    if (result.identity.worldId != id.worldId || result.identity.simulationEpoch != id.simulationEpoch ||
+        result.attemptedFixedStepIndex != id.fixedStepIndex ||
+        (result.status == 0 && result.identity.fixedStepIndex != id.fixedStepIndex))
         throw std::runtime_error("inxphygpu did not complete the admitted scene fixed step");
-    completedFixedTicks = completed->worlds[*row].completedTicks;
-    completed->PublishContacts(*row, contacts, admission.contacts);
+    completedFixedTicks = result.completedTicks;
+    if (result.status != 0) {
+        if ((result.status & physics::inxphygpu::SceneCcdImpactCapacityExceeded) != 0)
+            throw std::runtime_error("inxphygpu CCD exceeded the scene impact capacity");
+        if ((result.status & physics::inxphygpu::SceneCcdUnresolvedSweep) != 0)
+            throw std::runtime_error("inxphygpu CCD sweep did not converge");
+        const auto firstRejected = id.fixedStepIndex - admission.fixedTicks + 1 + completedFixedTicks;
+        throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(firstRejected) +
+                                 " for world " + std::to_string(id.worldId) +
+                                 " with device status " + std::to_string(result.status));
+    }
+    completed->PublishContacts(admission.batchRow, contacts, admission.contacts);
     auto &physics = PhysicsWorld::Instance();
     physics.AcceptInxPhyGpuGeometry(*this);
     physics.AcceptInxPhyGpuPublication(*this, completed, true, admission.renderJob);

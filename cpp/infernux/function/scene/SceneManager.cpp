@@ -1258,14 +1258,23 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
     if (gpu || !work || !work->IsActive() || !work->IsAccepting() || work->ServiceRemaining() <= 0)
         return false;
     auto &physics = PhysicsWorld::Instance();
-    if (!worldId)
-        return physics.AdvanceReadyInxPhyGpuBatch() || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
+    bool progressed = false;
+    if (!worldId) {
+        using BatchProgress = PhysicsWorld::GpuSceneBatchProgress;
+        const auto batch = physics.AdvanceReadyInxPhyGpuBatch();
+        if (batch == BatchProgress::None)
+            return work->IsLate() && physics.DispatchInxPhyGpuFixed();
+        if (batch == BatchProgress::Advanced || m_runtimeFrameWork != work || !work->IsLate())
+            return true;
+        // The receipt is settled. Resume ready Worlds from the normal
+        // round-robin position in this same late service visit.
+        progressed = true;
+    }
     // Serve the ready members of a native GPU batch in one owner visit. Each
     // member still owns its logical phases and the owner accounts for the
     // whole visit against the current host budget.
     const auto revision = m_publishedWorldOrderRevision;
     const size_t count = m_runtimeWorlds.size();
-    bool progressed = false;
     size_t slot = PublishedWorldSlot(worldId);
     if (slot == count)
         slot = PublishedWorldSlot(m_nextRuntimeWorldId);
@@ -1350,7 +1359,11 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
                 return true;
         }
     }
-    return progressed || (work->IsLate() && physics.DispatchInxPhyGpuFixed());
+    // The visit has finished admitting ready Worlds. Seal their shared batch
+    // now, while this service opportunity still has host budget.
+    const bool dispatched = work->IsLate() && work->IsAccepting() && work->ServiceRemaining() > 0 &&
+                            physics.DispatchInxPhyGpuFixed();
+    return progressed || dispatched;
 }
 
 void SceneManager::SetRuntimeInputCallback(std::function<void()> callback)
