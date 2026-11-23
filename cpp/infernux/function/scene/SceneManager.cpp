@@ -1040,12 +1040,21 @@ void SceneManager::SetRuntimeLifecyclePlan(uint64_t revision, size_t fixedUpdate
     world.lifecycle.runtimeLifecycleLateUpdateCount = lateUpdateCount;
 }
 
-void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork,
-                                                   std::function<bool()> canBatchFixed)
+void SceneManager::SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork)
 {
     m_runtimeFrameBarrier = std::move(callback);
     m_runtimeFrameBarrierTracksWorldWork = trackedWorldWork;
-    m_canBatchRuntimeFixed = std::move(canBatchFixed);
+}
+
+std::shared_ptr<const void> SceneManager::RetainRuntimeTransformConsumer(uint64_t worldId)
+{
+    auto *world = FindRuntimeWorld(worldId);
+    if (!world)
+        throw std::invalid_argument("A compute Transform binding requires a live World");
+    auto &consumers = world->lifecycle.runtimeTransformConsumers;
+    if (!consumers)
+        consumers = std::make_shared<const bool>(true);
+    return consumers;
 }
 
 void SceneManager::SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork)
@@ -1079,16 +1088,20 @@ void SceneManager::EmitRuntimeFrameBarrier(RuntimeFrameBarrier barrier) const
 {
     // Host services and actual Transform publication still observe their
     // barriers outside a script scope, including during Edit and Pause.
-    if (m_runtimeFrameBarrierTracksWorldWork && !CurrentWorld().lifecycle.runtimeLifecycleFrameOpen) {
+    const auto &world = CurrentWorld();
+    if (m_runtimeFrameBarrierTracksWorldWork && !world.lifecycle.runtimeLifecycleFrameOpen) {
         switch (barrier) {
         case RuntimeFrameBarrier::PhysicsToTransform:
+            if (world.lifecycle.HasTransformConsumers())
+                break;
+            return;
         case RuntimeFrameBarrier::RenderExtraction:
         case RuntimeFrameBarrier::RenderGraph:
         case RuntimeFrameBarrier::RenderSubmitted:
         case RuntimeFrameBarrier::RenderPresented:
             break;
         case RuntimeFrameBarrier::SnapshotPublication:
-            if (CurrentWorld().transformPublicationPending)
+            if (world.transformPublicationPending)
                 break;
             return;
         default:
@@ -1137,7 +1150,6 @@ void SceneManager::ClearRuntimeLifecycleCallbacks()
     m_runtimeLifecycleEditorUpdate = nullptr;
     m_runtimeLifecycleEnd = nullptr;
     m_runtimeFrameBarrier = nullptr;
-    m_canBatchRuntimeFixed = nullptr;
     m_runtimeResultConsumer = nullptr;
     m_runtimeFrameBarrierTracksWorldWork = false;
     m_runtimeResultConsumerTracksWorldWork = false;
@@ -1304,6 +1316,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         if (!work->IsLate() || IsRuntimeFrameWaitingForPhysics(*world))
             continue;
         const bool nativeFixed = m_runtimeFrameBarrierTracksWorldWork && m_runtimeResultConsumerTracksWorldWork &&
+                                 !world->lifecycle.HasTransformConsumers() &&
                                  !world->frame.hadRuntimeLifecycleScope &&
                                  !world->lifecycle.runtimeLifecycleWorkAvailable &&
                                  !world->lifecycle.runtimePhysicsPreparationPending &&
@@ -2881,7 +2894,7 @@ uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
         world.frame.hadRuntimeLifecycleScope || lifecycle.runtimeLifecycleWorkAvailable ||
         lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
         (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
-        (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || !m_canBatchRuntimeFixed)))
+        (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || lifecycle.HasTransformConsumers())))
         return 1;
 
     const auto hasFixedObserver = [](Scene *scene) {
@@ -2893,7 +2906,7 @@ uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
     for (const auto &scene : world.scenes.loaded)
         if (hasFixedObserver(scene.get()))
             return 1;
-    if (hasFixedObserver(world.scenes.persistent.get()) || (m_canBatchRuntimeFixed && !m_canBatchRuntimeFixed()))
+    if (hasFixedObserver(world.scenes.persistent.get()))
         return 1;
 
     // Bound the indivisible packet. The GPU scheduler further limits the

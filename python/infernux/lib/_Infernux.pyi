@@ -2144,8 +2144,8 @@ class SceneManager:
         self,
         callback: Callable[[NativeRuntimeFrameBarrier], None],
         tracked_world_work: bool = False,
-        can_batch_fixed: Callable[[], bool] | None = None,
     ) -> None: ...
+    def _retain_runtime_transform_consumer(self, world_id: int) -> object: ...
     def set_runtime_result_consumer_callback(
         self, callback: Callable[[NativeRuntimeFrameBarrier], bool], tracked_world_work: bool = False,
     ) -> None: ...

@@ -284,11 +284,17 @@ class RuntimeWorld final
         bool runtimeResultConsumersPresent = false;
         bool runtimePhysicsPreparationPending = false;
         bool runtimeLifecycleFrameOpen = false;
+        std::shared_ptr<const void> runtimeTransformConsumers;
         uint64_t runtimeLifecyclePlanRevision = 0;
         size_t runtimeLifecycleFixedUpdateCount = 0;
         size_t runtimeLifecycleUpdateCount = 0;
         size_t runtimeLifecycleAnimationUpdateCount = 0;
         size_t runtimeLifecycleLateUpdateCount = 0;
+
+        [[nodiscard]] bool HasTransformConsumers() const noexcept
+        {
+            return runtimeTransformConsumers.use_count() > 1;
+        }
     };
 
     // Explicit authored edits own a display request, independently of logical F.

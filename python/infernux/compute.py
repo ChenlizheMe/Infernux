@@ -39,7 +39,7 @@ _gpu_works = weakref.WeakSet()
 _deferred_prepare_state = threading.local()
 _readbacks = weakref.WeakSet()
 _kernel_declarations = weakref.WeakSet()
-_transform_bindings = weakref.WeakSet()
+_transform_bindings_by_world = weakref.WeakValueDictionary()
 _command_recording = threading.local()
 _buffer_generations = count(1)
 _command_source_ids = count(1)
@@ -2297,7 +2297,17 @@ class TransformBinding:
             cpu = pose.device == "cpu"
             if type(game_object) is GameObject and (cpu or isinstance(pose._native, _Infernux._ComputeBuffer)):
                 self._native_transform_exchange = _Infernux._TransformExchange(object_handle, cpu)
-        _transform_bindings.add(self)
+        from infernux.lib import SceneManager
+        manager = SceneManager.instance()
+        scene = getattr(game_object, "scene", None)
+        world_id = int(getattr(scene, "_runtime_world_id", 0) or manager._current_runtime_world_id)
+        self._world_id = world_id
+        self._transform_consumer = manager._retain_runtime_transform_consumer(world_id)
+        bindings = _transform_bindings_by_world.get(world_id)
+        if bindings is None:
+            bindings = _transform_bindings_by_world[world_id] = weakref.WeakSet()
+        self._world_bindings = bindings
+        bindings.add(self)
 
     @property
     def closed(self) -> bool:
@@ -2437,7 +2447,9 @@ class TransformBinding:
             return
         assert_runtime_owner_thread()
         self._closed = True
-        _transform_bindings.discard(self)
+        self._world_bindings.discard(self)
+        self._world_bindings = None
+        self._transform_consumer = None
         if self._readback is not None:
             self._readback.cancel()
             self._readback = None
@@ -2472,8 +2484,10 @@ def bind_transform(owner, *, pose: Buffer, initial_pose: TransformPose | None = 
         on_transform=on_transform,
     )
     if initial_pose is not None:
+        from infernux.lib import _Infernux
         try:
-            binding._poll()
+            with _Infernux._RuntimeWorldScope(binding._world_id):
+                binding._poll()
         except Exception:
             binding.close()
             raise
@@ -2492,10 +2506,14 @@ def _resolve_bound_transform(object_id: int, object_handle):
 
 def _poll_transform_bindings() -> None:
     """Exchange authored/simulated poses at the physics Transform barrier."""
-    if not _transform_bindings:
+    if not _transform_bindings_by_world:
+        return
+    from infernux.lib import SceneManager
+    bindings = _transform_bindings_by_world.get(int(SceneManager.instance()._current_runtime_world_id))
+    if not bindings:
         return
     with _record_commands():
-        bindings = tuple(_transform_bindings)
+        bindings = tuple(bindings)
         index = 0
         while index < len(bindings):
             binding = bindings[index]
@@ -2504,6 +2522,13 @@ def _poll_transform_bindings() -> None:
                 index += 1
             else:
                 index = _advance_transform_bindings(bindings, index)
+
+
+def _close_world_transform_bindings(world_id: int) -> None:
+    bindings = _transform_bindings_by_world.get(world_id)
+    if bindings:
+        for binding in tuple(bindings):
+            binding.close()
 
 
 @_automatic_cost
@@ -3144,8 +3169,8 @@ def _release_engine_resources() -> None:
     # those leases independently of component object lifetime.
     for readback in tuple(_readbacks):
         readback.cancel()
-    for binding in tuple(_transform_bindings):
-        binding.close()
+    for world_id in tuple(_transform_bindings_by_world):
+        _close_world_transform_bindings(world_id)
     for work in tuple(_gpu_works):
         work.close()
     for declaration in tuple(_kernel_declarations):

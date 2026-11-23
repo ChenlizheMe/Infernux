@@ -51,6 +51,8 @@ class RuntimeWorldHost(WorkRuntime):
                 domain.begin_retirement()
                 with engine._world_preparation_lock:
                     engine._pending_world_preparations.discard(int(identity))
+            from infernux.compute import _close_world_transform_bindings
+            _close_world_transform_bindings(int(identity))
             for consumer in tuple(engine._result_consumers):
                 if consumer._world_id == int(identity):
                     consumer.cancel()
@@ -126,14 +128,7 @@ class RuntimeWorldHost(WorkRuntime):
                 return None
             return engine._consume_runtime_frame_barrier(RuntimeFrameBarrier.from_native(barrier))
 
-        def _can_batch_fixed():
-            from infernux.compute import _transform_bindings
-
-            return not _transform_bindings
-
-        scene_manager.set_runtime_frame_barrier_callback(
-            _consume_native_barrier, tracked_world_work=True, can_batch_fixed=_can_batch_fixed,
-        )
+        scene_manager.set_runtime_frame_barrier_callback(_consume_native_barrier, tracked_world_work=True)
         def _consume_results(barrier):
             engine = engine_ref()
             if engine is None:

@@ -16,6 +16,7 @@
 #include "function/scene/Transform.h"
 #include "function/scene/physics/PhysicsWorld.h"
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <pybind11/functional.h>
 #include <stdexcept>
@@ -613,13 +614,19 @@ void BindSceneManager(py::module_ &m)
             py::arg("editor_update"), py::arg("end_frame"), "Install the shared Editor/Player runtime lifecycle bridge")
         .def(
             "set_runtime_frame_barrier_callback",
-            [](SceneManager &manager, py::object callback, bool trackedWorldWork, py::object canBatchFixed) {
+            [](SceneManager &manager, py::object callback, bool trackedWorldWork) {
                 manager.SetRuntimeFrameBarrierCallback(
-                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork,
-                    BindFrameCallback<bool>(std::move(canBatchFixed)));
+                    BindFrameCallback<void, SceneManager::RuntimeFrameBarrier>(std::move(callback)), trackedWorldWork);
             },
-            py::arg("callback"), py::arg("tracked_world_work") = false, py::arg("can_batch_fixed") = py::none(),
+            py::arg("callback"), py::arg("tracked_world_work") = false,
             "Install the native runtime frame barrier bridge")
+        .def("_retain_runtime_transform_consumer", [](SceneManager &manager, uint64_t worldId) {
+            using Consumer = std::shared_ptr<const void>;
+            auto consumer = std::make_unique<Consumer>(manager.RetainRuntimeTransformConsumer(worldId));
+            py::capsule owner(consumer.get(), [](void *value) { delete static_cast<Consumer *>(value); });
+            consumer.release();
+            return owner;
+        })
         .def(
             "set_runtime_result_consumer_callback",
             [](SceneManager &manager, py::object callback, bool trackedWorldWork) {

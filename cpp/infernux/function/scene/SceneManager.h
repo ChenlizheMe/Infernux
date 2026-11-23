@@ -630,8 +630,9 @@ class SceneManager
                                       RuntimeLifecyclePhaseCallback fixedUpdate, RuntimeLifecyclePhaseCallback update,
                                       RuntimeLifecyclePhaseCallback lateUpdate,
                                       RuntimeLifecyclePhaseCallback editorUpdate, RuntimeLifecycleEndCallback endFrame);
-    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork = false,
-                                        std::function<bool()> canBatchFixed = {});
+    void SetRuntimeFrameBarrierCallback(RuntimeFrameBarrierCallback callback, bool trackedWorldWork = false);
+    /// Keep physics-to-Transform observations active for the lifetime of a compute binding.
+    [[nodiscard]] std::shared_ptr<const void> RetainRuntimeTransformConsumer(uint64_t worldId);
     void SetRuntimeResultConsumerCallback(RuntimeResultConsumerCallback callback, bool trackedWorldWork = false);
     void SetRuntimeResultConsumersPresent(bool present) noexcept
     {
@@ -861,7 +862,6 @@ class SceneManager
     RuntimeFrameBarrierCallback m_runtimeFrameBarrier;
     RuntimeResultConsumerCallback m_runtimeResultConsumer;
     bool m_runtimeFrameBarrierTracksWorldWork = false;
-    std::function<bool()> m_canBatchRuntimeFixed;
     bool m_runtimeResultConsumerTracksWorldWork = false;
     bool m_runtimeLifecycleSchedulerEnabled = false;
     FrameProfile m_lastFrameProfile;
