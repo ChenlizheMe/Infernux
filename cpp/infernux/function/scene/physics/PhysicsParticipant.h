@@ -118,11 +118,10 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
         std::function<void()> accepted;
     };
     /// Lower one GPU-only stage without changing its bound state or private
-    /// scratch identities. A runtime slot supplies immutable per-round ports;
-    /// writable/aliased runtime ports decline before preparing any GPU work.
+    /// scratch identities. Each fixed stage has its own read-only runtime ports.
     [[nodiscard]] std::optional<PreparedStage> PrepareGpuStage(PhysicsParticipantStage,
                                                                const PhysicsParticipantStageInputs &, const Prefix &,
-                                                               std::optional<uint32_t> runtimeSlot = std::nullopt);
+                                                               uint32_t runtimeSlot);
 
     struct DeviceRigidExchange
     {
@@ -157,16 +156,17 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
     ControlPayloads m_pendingControls, m_initialControls;
     struct BoundStage
     {
-        BoundStage(std::shared_ptr<rhi::ComputeWorkInstance> instance, const rhi::ComputeBuffer *step);
+        explicit BoundStage(std::shared_ptr<rhi::ComputeWorkInstance> instance);
         std::shared_ptr<rhi::ComputeWorkInstance> work;
-        bool usesStep = false, usesIndices = false, writesStep = false;
+        bool usesStep = false, usesIndices = false;
     };
     std::map<std::string, BoundStage> m_instances;
-    std::optional<PhysicsParticipantStep> m_uploadedStep;
     std::shared_ptr<rhi::ComputeBuffer> m_step, m_indices, m_rigidMotion;
     struct BatchRuntime
     {
         std::shared_ptr<rhi::ComputeBuffer> step, indices;
+        std::optional<PhysicsParticipantStep> timing;
+        std::optional<PhysicsParticipantIndices> stageIndices;
     };
     std::vector<BatchRuntime> m_batchRuntime;
     uint32_t m_rigidMotionSlot = UINT32_MAX, m_rigidImpulseSlot = UINT32_MAX;

@@ -501,8 +501,7 @@ PhysicsParticipant::Inputs(const rhi::ComputeWorkRecipe &recipe, bool initialize
             result.emplace(name, storage);
     return result;
 }
-PhysicsParticipant::BoundStage::BoundStage(std::shared_ptr<rhi::ComputeWorkInstance> instance,
-                                           const rhi::ComputeBuffer *step)
+PhysicsParticipant::BoundStage::BoundStage(std::shared_ptr<rhi::ComputeWorkInstance> instance)
     : work(std::move(instance))
 {
     const auto &recipe = work->GetRecipe();
@@ -510,19 +509,9 @@ PhysicsParticipant::BoundStage::BoundStage(std::shared_ptr<rhi::ComputeWorkInsta
         usesStep |= port.input && port.name == "step";
         usesIndices |= port.input && port.name == "indices";
     }
-    if (step)
-        for (const auto &dispatch : recipe.GetDispatches())
-            for (const auto &binding : dispatch.bindings)
-                if (binding.access != rhi::ComputeBufferAccess::Read &&
-                    work->GetBuffers()[binding.range.slot].get() == step) {
-                    writesStep = true;
-                    return;
-                }
 }
 bool PhysicsParticipant::BindInstances()
 {
-    if (m_batchRuntime.empty())
-        m_batchRuntime.resize(4);
     auto &host = m_recipes.at("initialize")->GetHost();
     for (auto &[name, state] : m_exchangeStates) {
         const auto peer = state.owner.lock();
@@ -587,7 +576,7 @@ bool PhysicsParticipant::BindInstances()
         for (const auto &port : instance->GetRecipe().GetPorts())
             if (!port.input)
                 m_state.emplace(port.name, instance->GetBuffers().at(port.range.slot));
-        m_instances.try_emplace("initialize", std::move(instance), m_step.get());
+        m_instances.try_emplace("initialize", std::move(instance));
     }
     for (const auto &[name, recipe] : m_recipes) {
         if (m_instances.count(name))
@@ -595,7 +584,7 @@ bool PhysicsParticipant::BindInstances()
         auto instance = recipe->Instantiate(Bindings(Inputs(*recipe, false)));
         if (!instance)
             return false;
-        m_instances.try_emplace(name, std::move(instance), m_step.get());
+        m_instances.try_emplace(name, std::move(instance));
     }
     return true;
 }
@@ -628,45 +617,32 @@ PhysicsGpuWork PhysicsParticipant::PrepareInitialize()
 }
 std::optional<PhysicsParticipant::PreparedStage>
 PhysicsParticipant::PrepareGpuStage(PhysicsParticipantStage stage, const PhysicsParticipantStageInputs &inputs,
-                                    const Prefix &prefix, std::optional<uint32_t> runtimeSlot)
+                                    const Prefix &prefix, uint32_t runtimeSlot)
 {
     PreparedStage result;
     result.host = &m_recipes.at("initialize")->GetHost();
     const auto found = m_instances.find(StageName(stage));
-    const auto *bound = found != m_instances.end() ? &found->second : nullptr;
-    const auto &timing = inputs.timing;
-    const bool uploadStep = bound && bound->usesStep &&
-                            (!m_uploadedStep || m_uploadedStep->substepDeltaTime != timing.substepDeltaTime ||
-                             m_uploadedStep->fixedDeltaTime != timing.fixedDeltaTime);
-    if (bound)
-        bound->work->AppendDispatches(result.dispatches);
-    auto step = m_step, indices = m_indices;
-    BatchRuntime runtime;
-    if (runtimeSlot && bound) {
-        const auto &recipe = bound->work->GetRecipe();
+    if (found != m_instances.end()) {
+        const auto &work = *found->second.work;
+        const auto &recipe = work.GetRecipe();
+        work.AppendDispatches(result.dispatches);
+        // Each stage's values are reused after its writer is accepted. The
+        // private allocation can have outstanding readers on the compute queue.
+        BatchRuntime runtime = runtimeSlot < m_batchRuntime.size() ? m_batchRuntime[runtimeSlot] : BatchRuntime{};
         for (const auto &port : recipe.GetPorts()) {
             if (!port.input || (port.name != "step" && port.name != "indices"))
                 continue;
-            // Splitting a writable or otherwise named runtime allocation would
-            // change an observable state/input identity. Keep the ordinary path.
             for (const auto &other : recipe.GetPorts())
                 if (&other != &port && other.range.slot == port.range.slot)
                     return std::nullopt;
-            const auto &original = bound->work->GetBuffers().at(port.range.slot);
+            const auto &original = work.GetBuffers().at(port.range.slot);
             for (const auto &dispatch : result.dispatches)
                 for (size_t i = 0; i < dispatch.buffers.size(); ++i)
                     if (dispatch.buffers[i] == original && dispatch.bufferAccesses[i] != rhi::ComputeBufferAccess::Read)
                         return std::nullopt;
-        }
-        // New snapshots remain local until acceptance. A declined/contracted
-        // optional packet must not retain newly allocated residency debt.
-        if (*runtimeSlot < m_batchRuntime.size())
-            runtime = m_batchRuntime[*runtimeSlot];
-        for (const auto usesIndices : {false, true}) {
-            if (!(usesIndices ? bound->usesIndices : bound->usesStep))
-                continue;
-            auto &storage = usesIndices ? runtime.indices : runtime.step;
-            const auto &original = usesIndices ? m_indices : m_step;
+
+            const bool indices = port.name == "indices";
+            auto &storage = indices ? runtime.indices : runtime.step;
             if (!storage)
                 storage = rhi::ComputeBuffer::TryCreatePrivate(*result.host, original->GetDesc());
             if (!storage)
@@ -678,29 +654,27 @@ PhysicsParticipant::PrepareGpuStage(PhysicsParticipantStage stage, const Physics
                 if (dispatch.indirectArguments && dispatch.indirectArguments->buffer == original)
                     dispatch.indirectArguments->buffer = storage;
             }
-            (usesIndices ? indices : step) = storage;
+            const auto upload = [&](auto &accepted, const auto &value) {
+                if (accepted && std::memcmp(&*accepted, &value, sizeof(value)) == 0)
+                    return;
+                result.updates.push_back({storage, 0, Bytes(value)});
+                accepted = value;
+            };
+            if (indices)
+                upload(runtime.stageIndices, StageIndices(stage, inputs, prefix.count));
+            else
+                upload(runtime.timing, inputs.timing);
         }
+        if (!result.updates.empty())
+            result.accepted = [self = shared_from_this(), runtimeSlot, runtime = std::move(runtime)]() mutable {
+                if (runtimeSlot >= self->m_batchRuntime.size())
+                    self->m_batchRuntime.resize(size_t{runtimeSlot} + 1);
+                self->m_batchRuntime[runtimeSlot] = std::move(runtime);
+            };
     }
-    if (bound && bound->usesStep && (runtimeSlot || uploadStep))
-        result.updates.push_back({step, 0, Bytes(timing)});
-    if (bound && bound->usesIndices)
-        result.updates.push_back({indices, 0, Bytes(StageIndices(stage, inputs, prefix.count))});
     if (stage == PhysicsParticipantStage::Predict && inputs.substep == 0)
         for (const auto &[control, value] : prefix.controls)
             result.updates.push_back({m_controlStorage.at(control), 0, *value});
-    if (bound && (runtimeSlot || uploadStep || bound->writesStep)) {
-        const auto resident = runtimeSlot || bound->writesStep ? std::nullopt : std::optional(timing);
-        const bool changeStep = bound->usesStep && (runtimeSlot || uploadStep || bound->writesStep);
-        result.accepted = [self = shared_from_this(), resident, changeStep, runtimeSlot, runtime] {
-            if (runtimeSlot) {
-                if (*runtimeSlot >= self->m_batchRuntime.size())
-                    self->m_batchRuntime.resize(size_t{*runtimeSlot} + 1);
-                self->m_batchRuntime[*runtimeSlot] = runtime;
-            }
-            if (changeStep)
-                self->m_uploadedStep = resident;
-        };
-    }
     return result;
 }
 
