@@ -370,7 +370,12 @@ class Engine(RuntimeWorldHost):
                 if not _PLAYER_MODE and play_mode_manager is not None:
                     play_mode_manager.process_pending_step()
 
-        self._engine._set_runtime_frame_callbacks(_pre_scene_tick, _prepare_runtime_frame)
+        def _observe_paused_step():
+            manager = getattr(engine_ref(), "_play_mode_manager", None)
+            return manager is not None and manager._observe_pending_step()
+
+        self._engine._set_runtime_frame_callbacks(_pre_scene_tick, _prepare_runtime_frame,
+                                                  None if _PLAYER_MODE else _observe_paused_step)
 
         self._install_runtime_world_callbacks()
 

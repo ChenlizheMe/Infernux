@@ -50,7 +50,8 @@ def test_authoring_queue_drains_before_native_frame_and_reload(monkeypatch):
     engine = _SchedulerEngine.__new__(_SchedulerEngine)
     engine._mode = engine_module.RuntimeMode.Graphical
     engine._engine = SimpleNamespace(
-        _set_runtime_frame_callbacks=lambda pre_scene, _prepare: callbacks.update(pre_scene=pre_scene),
+        _set_runtime_frame_callbacks=lambda pre_scene, _prepare, _observe_step=None: callbacks.update(
+            pre_scene=pre_scene),
         _set_runtime_world_retirement_callbacks=lambda *_args: None,
     )
     engine._cpu_range_tasks = set()

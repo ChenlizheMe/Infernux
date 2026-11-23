@@ -2455,6 +2455,7 @@ std::optional<SceneManager::RuntimeStepGroup> SceneManager::RequestPausedRuntime
         group.members.push_back({world.id, simulation.simulationEpoch, world.frame.generation + 1, clock.frameCount + 1});
     }
     RequestRuntimeSteps(requests);
+    m_pausedStepObservationPending = !group.members.empty();
     return group;
 }
 

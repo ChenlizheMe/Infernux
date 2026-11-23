@@ -1165,27 +1165,36 @@ class PlayModeManager(PlayModeSerializationMixin):
         self._step_deltas.append(delta)
         return True
 
+    def _observe_pending_step(self, manager=None) -> bool:
+        """Return whether an admitted group still needs a completion observation."""
+        if self._state != PlayModeState.PAUSED:
+            self._step_completion = None
+        if self._step_completion is None:
+            return False
+        if manager is None:
+            manager = self._get_scene_manager()
+        if manager is None:
+            return True
+        from infernux.lib._Infernux import _RuntimeStepStatus
+        status = manager._observe_paused_runtime_step(self._step_completion)
+        if status == _RuntimeStepStatus.Pending:
+            return True
+        if status == _RuntimeStepStatus.Completed:
+            self._step_sequence += 1
+        else:
+            Debug.log_warning("Paused group Step cancelled because a member left its admitted Play frame")
+        self._step_completion = None
+        return False
+
     def process_pending_step(self) -> bool:
-        """Admit one paused group command; count only all-member completion."""
+        """Admit one paused group command at the owner safe point."""
         if self._state != PlayModeState.PAUSED:
             self._step_completion = None
             return False
         if not self._step_deltas and self._step_completion is None:
             return False
         manager = self._get_scene_manager()
-        if manager is None:
-            return False
-        if self._step_completion is not None:
-            from infernux.lib._Infernux import _RuntimeStepStatus
-            status = manager._observe_paused_runtime_step(self._step_completion)
-            if status == _RuntimeStepStatus.Pending:
-                return False
-            if status == _RuntimeStepStatus.Completed:
-                self._step_sequence += 1
-            else:
-                Debug.log_warning("Paused group Step cancelled because a member left its admitted Play frame")
-            self._step_completion = None
-        if not self._step_deltas:
+        if manager is None or self._observe_pending_step(manager) or not self._step_deltas:
             return False
         # An explicit duration belongs to the group command, including retries.
         group = manager._request_paused_runtime_step(self._step_deltas[0])

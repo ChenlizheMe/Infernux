@@ -715,6 +715,11 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         m_renderer->RequestFullSpeedFrame();
     const double lateWorkMs =
         samplePerformanceFrame ? std::chrono::duration<double, std::milli>(Clock::now() - lateStart).count() : 0.0;
+    auto &sceneManager = SceneManager::Instance();
+    if (sceneManager.NeedsPausedStepObservation()) {
+        auto observe = m_observePausedStep;
+        sceneManager.SetPausedStepObservationPending(observe && observe());
+    }
     if (auto callback = m_endFrameCallback)
         callback(foregroundReady && !m_exitRequested.load(std::memory_order_acquire));
     m_frameWork.EndOpportunity(hostIntervalNs, pending ? result.presentationHostWaitNs : 0);
@@ -728,10 +733,12 @@ void Infernux::SetPreSceneUpdateCallback(std::function<void(float)> callback)
     m_preSceneUpdateCallback = std::move(callback);
 }
 
-void Infernux::SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork)
+void Infernux::SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork,
+                                        std::function<bool()> observePausedStep)
 {
     m_runtimeBeforeWork = std::move(beforeWork);
     m_runtimeAfterWork = std::move(afterWork);
+    m_observePausedStep = std::move(observePausedStep);
 }
 
 void Infernux::BeginRuntimeFrame(float deltaTime)
@@ -910,6 +917,7 @@ void Infernux::Cleanup()
     m_endFrameCallback = nullptr;
     m_runtimeBeforeWork = nullptr;
     m_runtimeAfterWork = nullptr;
+    m_observePausedStep = nullptr;
 
     if (!m_ownsRuntimeServices) {
         // Construction alone creates no global lifetime. In particular an

@@ -1777,9 +1777,11 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             "Set a Python callback invoked before scene Update in graphical and headless modes.")
         .def_property_readonly("frame_work", &Infernux::GetFrameWorkOwner, py::return_value_policy::reference_internal)
         .def("_advance_required_work", &Infernux::AdvanceRequiredWork)
-        .def("_set_runtime_frame_callbacks", [](Infernux &self, py::object before, py::object after) {
+        .def("_set_runtime_frame_callbacks", [](Infernux &self, py::object before, py::object after,
+                                                py::object pausedStepObservation) {
             std::function<void(float)> beforeWork;
             std::function<void()> afterWork;
+            std::function<bool()> observePausedStep;
             if (!before.is_none()) {
                 auto callback = std::make_shared<PythonCallback>(std::move(before));
                 beforeWork = [callback](float delta) {
@@ -1794,8 +1796,15 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     callback->function();
                 };
             }
-            self.SetRuntimeFrameCallbacks(std::move(beforeWork), std::move(afterWork));
-        }, py::arg("before"), py::arg("after"))
+            if (!pausedStepObservation.is_none()) {
+                auto callback = std::make_shared<PythonCallback>(std::move(pausedStepObservation));
+                observePausedStep = [callback] {
+                    py::gil_scoped_acquire acquire;
+                    return callback->function().cast<bool>();
+                };
+            }
+            self.SetRuntimeFrameCallbacks(std::move(beforeWork), std::move(afterWork), std::move(observePausedStep));
+        }, py::arg("before"), py::arg("after"), py::arg("paused_step_observation") = py::none())
         .def(
             "set_end_frame_callback",
             [](Infernux &self, py::object callback) {
@@ -1932,7 +1941,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 // py::function from a GIL-free scope.
                 self.SetPreSceneUpdateCallback(nullptr);
                   self.SetEndFrameCallback(nullptr);
-                self.SetRuntimeFrameCallbacks(nullptr, nullptr);
+                  self.SetRuntimeFrameCallbacks(nullptr, nullptr, nullptr);
                 self.GetFrameWorkOwner().ClearSources();
                 if (auto *renderer = self.GetRenderer()) {
                     renderer->SetPreGuiCallback(nullptr);

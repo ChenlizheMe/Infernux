@@ -95,7 +95,8 @@ class Infernux
     void Tick(float deltaTime);
     void SetPreSceneUpdateCallback(std::function<void(float)> callback);
     void SetEndFrameCallback(std::function<void(bool)> callback);
-    void SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork);
+    void SetRuntimeFrameCallbacks(std::function<void(float)> beforeWork, std::function<void()> afterWork,
+                                  std::function<bool()> observePausedStep);
     [[nodiscard]] FrameWorkOwner &GetFrameWorkOwner() noexcept
     {
         return m_frameWork;
@@ -726,6 +727,7 @@ class Infernux
     std::function<void(bool)> m_endFrameCallback;
     std::function<void(float)> m_runtimeBeforeWork;
     std::function<void()> m_runtimeAfterWork;
+    std::function<bool()> m_observePausedStep;
     FrameWorkOwner m_frameWork;
     uint64_t m_submittedRenderFrames = 0;
     PresentationReceipt m_lastPresentation;

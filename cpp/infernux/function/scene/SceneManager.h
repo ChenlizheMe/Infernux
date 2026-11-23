@@ -495,6 +495,8 @@ class SceneManager
     // group leaves the command queued behind a previously admitted Step.
     [[nodiscard]] std::optional<RuntimeStepGroup> RequestPausedRuntimeStep(std::optional<float> delta);
     [[nodiscard]] RuntimeStepStatus ObservePausedRuntimeStep(const RuntimeStepGroup &group) const;
+    [[nodiscard]] bool NeedsPausedStepObservation() const noexcept { return m_pausedStepObservationPending; }
+    void SetPausedStepObservationPending(bool pending) noexcept { m_pausedStepObservationPending = pending; }
 
     [[nodiscard]] bool IsPaused() const
     {
@@ -830,6 +832,7 @@ class SceneManager
     uint64_t m_nextRuntimeWorldId = 0;
     FrameWorkOwner *m_runtimeFrameWork = nullptr;
     uint64_t m_runtimeFrameSource = 0;
+    bool m_pausedStepObservationPending = false;
     std::function<void()> m_runtimeInput;
     std::function<bool(RuntimeWorld &)> m_runtimeFramePublication;
     std::function<bool(const RuntimeWorld &)> m_canBeginRenderFrame;
