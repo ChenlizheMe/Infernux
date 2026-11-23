@@ -931,7 +931,8 @@ bool MaterialDescriptorManager::UpdateDescriptorBindings(MaterialDescriptorSet &
 
 bool MaterialDescriptorManager::PublishDescriptorReplacement(
     MaterialDescriptorSet &descriptorSet,
-    std::unordered_map<uint32_t, MaterialDescriptorSet::TextureBinding> textureBindings, const InxMaterial *material)
+    std::unordered_map<uint32_t, MaterialDescriptorSet::TextureBinding> textureBindings, bool textureBindingsChanged,
+    const InxMaterial *material)
 {
     if (!m_descriptorManager || descriptorSet.layout == VK_NULL_HANDLE)
         return false;
@@ -969,13 +970,14 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> bufferInfos;
     std::vector<VkDescriptorImageInfo> imageInfos;
-    writes.reserve(descriptorSet.bindings.size());
-    bufferInfos.reserve(descriptorSet.bindings.size());
+    // The texture-index slot can be present in set 0 without a reflected binding.
+    writes.reserve(descriptorSet.bindings.size() + 1);
+    bufferInfos.reserve(descriptorSet.bindings.size() + 1);
     imageInfos.reserve(descriptorSet.bindings.size());
 
     std::unique_ptr<MaterialUBO> replacementTextureIndexUBO;
     std::vector<rhi::ResourceIndex> replacementTextureIndices;
-    if (descriptorSet.usesBindlessTextureABI && descriptorSet.textureIndexUBO) {
+    if (textureBindingsChanged && descriptorSet.textureIndexUBO) {
         replacementTextureIndexUBO = std::make_unique<MaterialUBO>();
         if (!replacementTextureIndexUBO->Create(m_vmaAllocator, m_device, descriptorSet.textureIndexUBO->GetLayout())) {
             m_descriptorManager->Retire(replacement);
@@ -993,17 +995,22 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
         replacementTextureIndexUBO->UpdateTextureIndices(indices);
     }
 
+    // Numeric edits retain the immutable index buffer shared by older sets.
+    const auto *indexUBO = replacementTextureIndexUBO ? replacementTextureIndexUBO.get()
+                                                      : descriptorSet.textureIndexUBO.get();
+    if (indexUBO) {
+        AppendBufferWrite(writes, bufferInfos, replacement.set, ShaderProgram::MaterialTextureIndexBinding,
+                          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {indexUBO->GetBuffer(), 0, indexUBO->GetSize()});
+    }
+
     for (const auto &binding : descriptorSet.bindings) {
         if (binding.set != 0)
             continue;
         if (binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            if (indexUBO && binding.binding == ShaderProgram::MaterialTextureIndexBinding)
+                continue;
             VkDescriptorBufferInfo bufferInfo{};
-            if (descriptorSet.usesBindlessTextureABI && binding.binding == ShaderProgram::MaterialTextureIndexBinding &&
-                replacementTextureIndexUBO) {
-                bufferInfo.buffer = replacementTextureIndexUBO->GetBuffer();
-                bufferInfo.offset = 0;
-                bufferInfo.range = replacementTextureIndexUBO->GetSize();
-            } else if (replacementMaterialUBO && binding.binding == replacementMaterialUBO->GetLayout().binding) {
+            if (replacementMaterialUBO && binding.binding == replacementMaterialUBO->GetLayout().binding) {
                 bufferInfo = {replacementMaterialUBO->GetBuffer(), 0, replacementMaterialUBO->GetSize()};
             } else if (replacementVertexMaterialUBO &&
                        binding.binding == replacementVertexMaterialUBO->GetLayout().binding) {
@@ -1069,34 +1076,16 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
                          textureBinding.sampler);
     }
 
-    if (descriptorSet.usesBindlessTextureABI && replacementTextureIndexUBO &&
-        descriptorSet.bufferBindings.find(ShaderProgram::MaterialTextureIndexBinding) ==
-            descriptorSet.bufferBindings.end()) {
-        VkDescriptorBufferInfo indexBuffer{};
-        indexBuffer.buffer = replacementTextureIndexUBO->GetBuffer();
-        indexBuffer.offset = 0;
-        indexBuffer.range = replacementTextureIndexUBO->GetSize();
-        AppendBufferWrite(writes, bufferInfos, replacement.set, ShaderProgram::MaterialTextureIndexBinding,
-                          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, indexBuffer);
-    }
-
     if (!writes.empty())
         vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
     const vk::DescriptorLease retiredLease = descriptorSet.descriptorLease;
     const VkDescriptorSet retiredSet = descriptorSet.descriptorSet;
     auto retiredTextureBindings = std::move(descriptorSet.textureBindings);
-    auto retiredTextureIndexUBO = std::move(descriptorSet.textureIndexUBO);
     descriptorSet.descriptorLease = replacement;
     descriptorSet.descriptorSet = replacement.set;
     descriptorSet.textureBindings = std::move(textureBindings);
     m_descriptorManager->SetUploadSources(replacement, descriptorSet.GetTextureUploadSources());
-    descriptorSet.textureIndexUBO = std::move(replacementTextureIndexUBO);
-    descriptorSet.bindlessTextureIndices = std::move(replacementTextureIndices);
-    if (descriptorSet.textureIndexUBO) {
-        const auto &ubo = *descriptorSet.textureIndexUBO;
-        descriptorSet.bufferBindings[ShaderProgram::MaterialTextureIndexBinding] = {ubo.GetBuffer(), 0, ubo.GetSize()};
-    }
     m_liveDescriptorHandles.erase(reinterpret_cast<uint64_t>(retiredSet));
     m_liveDescriptorHandles.emplace(reinterpret_cast<uint64_t>(replacement.set), &descriptorSet);
     m_descriptorManager->Retire(retiredLease);
@@ -1110,12 +1099,12 @@ bool MaterialDescriptorManager::PublishDescriptorReplacement(
     };
     publishBuffer(descriptorSet.materialUBO, replacementMaterialUBO);
     publishBuffer(descriptorSet.vertexMaterialUBO, replacementVertexMaterialUBO);
+    if (replacementTextureIndexUBO) {
+        publishBuffer(descriptorSet.textureIndexUBO, replacementTextureIndexUBO);
+        descriptorSet.bindlessTextureIndices = std::move(replacementTextureIndices);
+    }
     if (m_deletionQueue && !retiredTextureBindings.empty()) {
         m_deletionQueue->Retire([bindings = std::move(retiredTextureBindings)]() mutable { bindings.clear(); });
-    }
-    if (m_deletionQueue && retiredTextureIndexUBO) {
-        auto retiredUbo = std::shared_ptr<MaterialUBO>(std::move(retiredTextureIndexUBO));
-        m_deletionQueue->Retire([ubo = std::move(retiredUbo)]() mutable { ubo.reset(); });
     }
     return true;
 }
@@ -1189,7 +1178,8 @@ bool MaterialDescriptorManager::UpdateMaterialProperties(const InxMaterial &mate
     }
 
     if ((updateValues || bindingsChanged) &&
-        !PublishDescriptorReplacement(descriptor, std::move(candidates), updateValues ? &material : nullptr)) {
+        !PublishDescriptorReplacement(descriptor, std::move(candidates), bindingsChanged,
+                                      updateValues ? &material : nullptr)) {
         INXLOG_ERROR("Material publication failed for '", materialName, "'");
         return false;
     }
@@ -1257,7 +1247,7 @@ void MaterialDescriptorManager::BindTexture(const std::string &materialName, uin
 
     auto candidateBindings = descriptorSet.textureBindings;
     candidateBindings[binding] = {imageView, sampler};
-    if (!PublishDescriptorReplacement(descriptorSet, std::move(candidateBindings))) {
+    if (!PublishDescriptorReplacement(descriptorSet, std::move(candidateBindings), true)) {
         INXLOG_ERROR("Texture binding publication failed for material '", materialName,
                      "'; the previous complete descriptor set remains active");
     }

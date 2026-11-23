@@ -309,7 +309,7 @@ class MaterialDescriptorManager
     [[nodiscard]] bool
     PublishDescriptorReplacement(MaterialDescriptorSet &descriptorSet,
                                  std::unordered_map<uint32_t, MaterialDescriptorSet::TextureBinding> textureBindings,
-                                 const InxMaterial *material = nullptr);
+                                 bool textureBindingsChanged, const InxMaterial *material = nullptr);
 
   public:
     /// Bind submission-serial retirement for descriptor-owned buffers.
