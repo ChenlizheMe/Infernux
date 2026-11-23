@@ -11,6 +11,7 @@
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
 #include "tree_activity.slang"
+#include "solver_worlds.slang"
 
 // Header: tree, body, DOF and joint counts.
 // Layout: tree table, body-to-tree table, DOF table and dependency count.
@@ -600,15 +601,18 @@ void checkpoint_scene_activity(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void checkpoint_continuing_scene_activity(uint3 id : SV_DispatchThreadID)
 {
-    checkpointSceneActivity(id);
+    id = solverDispatchId(id);
+    if (id.y != NoIndex)
+        checkpointSceneActivity(id);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void restore_scene_activity(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = sceneDimensions[0].state.z;
-    if (id.x < count && sceneStepStatus[id.y] != 0)
+    if (id.y != NoIndex && id.x < count && sceneStepStatus[id.y] != 0)
     {
         const uint row = id.y * count + id.x;
         sceneActivity[row] = activityCheckpoint[row];

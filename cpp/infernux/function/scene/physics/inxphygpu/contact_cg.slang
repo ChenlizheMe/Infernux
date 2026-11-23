@@ -883,7 +883,9 @@ void sortIslandRows(uint first, uint end)
 [numthreads(64, 1, 1)]
 void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    const uint world = group.y;
+    const uint world = solverDispatchId(group).y;
+    if (world == NoIndex)
+        return;
     const uint blocks = cgOptions[3].x;
     const uint nv = settings[1].y;
     const uint4 limits = settings[0];

@@ -63,9 +63,13 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"mass_solve", true},
     {"acceleration", true},
     {"bias", true},
+    {"body_controls", true},
     {"broadphase", true},
+    {"euler", true},
+    {"fixed_substeps", true},
     {"inertia", true},
     {"position", true},
+    {"sleep", true},
     {"wrench", true},
 };
 

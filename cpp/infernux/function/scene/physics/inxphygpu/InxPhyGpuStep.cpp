@@ -87,7 +87,7 @@ template <class Dispatch> void LinearGrid(Dispatch &dispatch)
 }
 
 constexpr uint32_t FixedWorldBinding = 60;
-constexpr uint32_t PackedWorldBinding = 31;
+constexpr uint32_t PackedWorldBinding = 61;
 
 class StepBuilder
 {
@@ -251,6 +251,12 @@ class StepBuilder
         return slot;
     }
 
+    uint32_t AdmittedScratch(std::string name, uint64_t words)
+    {
+        // Sparse writers leave the unadmitted rows initialized by the scene load.
+        return worlds > 1 ? Zero(std::move(name), words) : Slot(words);
+    }
+
     void ClearOnInitialize(std::string name, uint32_t slot)
     {
         const auto words = slots[slot].allocation.elementCount;
@@ -276,6 +282,12 @@ class StepBuilder
             binding.complete = false;
         bindings.push_back({PackedWorldBinding, admittedRows, R});
         return Bind(module, entry, jobs, bindings, groups, true);
+    }
+
+    ComputeWorkDispatch BindAdmitted(std::string_view module, std::string_view entry, uint32_t jobs,
+                                     std::initializer_list<Use> uses, bool groups = false)
+    {
+        return BindAdmitted<std::initializer_list<Use>>(module, entry, jobs, uses, groups);
     }
 
     void AddAdmitted(std::string_view module, std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses,
@@ -1120,7 +1132,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     }
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (islandCg) {
-        b.Add("contact_cg", "plan_scene_contact_islands", 1,
+        b.AddAdmitted("contact_cg", "plan_scene_contact_islands", 1,
               {{0, settings, R},
                {1, opt, R},
                {2, counters, R},
@@ -1171,7 +1183,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {24, transposeEntries, RW}});
     } else {
         const auto bindActive = [&](std::string_view entry, uint32_t jobs, std::vector<Use> uses) {
-            uses.push_back({31, activeWorlds, R});
+            uses.push_back({PackedWorldBinding, activeWorlds, R});
             return b.Bind("contact_cg", entry, jobs, uses, false, true);
         };
         const auto addActive = [&](std::string_view entry, uint32_t jobs, std::vector<Use> uses,
@@ -2169,7 +2181,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     }
     const auto *clockEntry = response ? (controlSlots ? "advance_contact_controlled_time" : "advance_contact_time")
                                       : (controlSlots ? "advance_controlled_time" : "advance_time");
-    auto clock = b.Bind("euler", clockEntry, 1, clockUses);
+    auto clock = controlSlots ? b.BindAdmitted("euler", clockEntry, 1, clockUses)
+                              : b.Bind("euler", clockEntry, 1, clockUses);
     if (!multiple)
         b.dispatches.push_back(std::move(clock));
 
@@ -2187,15 +2200,15 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto width = uint64_t{nq} + 2 * uint64_t{nv};
         if (worldWords(width) > UINT32_MAX)
             throw std::length_error("inxphygpu fixed step checkpoint exceeds the device address range");
-        const auto backup = b.Slot(worldWords(width));
+        const auto backup = b.AdmittedScratch("fixedStepCheckpoint", worldWords(width));
         const auto rows = static_cast<uint32_t>(width);
-        begin.push_back(b.Dispatch("fixed_substeps", "checkpoint_fixed_step", rows,
+        begin.push_back(b.BindAdmitted("fixed_substeps", "checkpoint_fixed_step", rows,
                                    {{0, dimensions, R},
                                     {1, positions, R},
                                     {2, velocities, R},
                                     {3, warmstart, R},
                                     {4, backup, W, true}}));
-        restore = b.Dispatch("fixed_substeps", "restore_rejected_fixed_step", rows,
+        restore = b.BindAdmitted("fixed_substeps", "restore_rejected_fixed_step", rows,
                              {{0, dimensions, R},
                               {1, positions, W},
                               {2, velocities, W},
@@ -2216,16 +2229,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 rows[row + 1] = body;
         }
         const auto source = b.Shared("kinematicBodyRows", rows);
-        const auto initial = b.Slot(worldWords(20 * uint64_t{nm}));
-        begin.push_back(b.Dispatch("body_controls", "checkpoint_kinematic_state", nm,
+        const auto initial = b.AdmittedScratch("kinematicCheckpoint", worldWords(20 * uint64_t{nm}));
+        begin.push_back(b.BindAdmitted("body_controls", "checkpoint_kinematic_state", nm,
                                    {{0, dimensions, R}, {1, bodies, R}, {7, poses, R},
                                     {12, motion, RW}, {33, initial, W, true}, {FixedWorldBinding, b.worldSelection, R}}));
-        advanceKinematics = b.Dispatch("body_controls", "advance_kinematic_velocity", nm,
+        advanceKinematics = b.BindAdmitted("body_controls", "advance_kinematic_velocity", nm,
                                         {{0, dimensions, R}, {1, bodies, R}, {7, poses, W}, {12, motion, RW},
                                          {15, controlSlots->fixedSteps, R}, {22, fixedSizes, R}, {32, source, R},
                                          {33, initial, R}, {FixedWorldBinding, b.worldSelection, R}});
         if (response)
-            restoreKinematics = b.Dispatch("body_controls", "restore_rejected_kinematic_state", nm,
+            restoreKinematics = b.BindAdmitted("body_controls", "restore_rejected_kinematic_state", nm,
                                             {{0, dimensions, R}, {1, bodies, R}, {7, poses, W},
                                              {10, response->status, R}, {12, motion, W}, {33, initial, R}});
     }
@@ -2240,11 +2253,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                    {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true},
                                     {29, controlSlots->fixedSteps, R}, {41, fixedStatusSlot, W, true},
                                     {42, response->status, W}, {43, fixedWindowStarts, W, true}}));
-        continuingCheckpoint = b.Dispatch("sleep", "checkpoint_continuing_scene_activity", nb,
-                                           {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true}});
+        continuingCheckpoint = b.BindAdmitted("sleep", "checkpoint_continuing_scene_activity", nb,
+                                              {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true}});
         restoreActivity =
-            b.Dispatch("sleep", "restore_scene_activity", nb,
-                       {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
+            b.BindAdmitted("sleep", "restore_scene_activity", nb,
+                           {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
     }
     ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishBodies,
         publishBodiesWithStatus, clearResetWarmstart;
@@ -2609,6 +2622,12 @@ void InxPhyGpuStep::AppendNumericalWork(std::vector<rhi::ComputeDispatchDesc> &d
 {
     const auto first = dispatches.size();
     m_work->AppendDispatches(dispatches);
+    LimitAdmittedDispatches(dispatches, first, worlds);
+}
+
+void InxPhyGpuStep::LimitAdmittedDispatches(std::vector<rhi::ComputeDispatchDesc> &dispatches, size_t first,
+                                           uint32_t worlds) const
+{
     if (worlds == m_controls.worlds)
         return;
     const auto &rows = m_substeps.admittedRows;
@@ -2627,6 +2646,7 @@ const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(Fixe
     if (!block) {
         auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
         AppendFixedWork(dispatches, 0, false, m_controls.streams, cache);
+        LimitAdmittedDispatches(dispatches, 0, cache.worlds);
         auto host = m_work->GetRecipe().GetHost();
         block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
     }
@@ -3224,6 +3244,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         // Snapshot destinations are attached afterwards and can rotate independently.
         blocks.push_back({FixedBlock(cache, false), 1, static_cast<uint32_t>(dispatches.size())});
     } else {
+        const auto firstFixed = dispatches.size();
         dispatches.insert(dispatches.end(), m_substeps.begin.begin(), m_substeps.begin.end());
         const auto &streams = BodyCommandStorage(commands.size());
         const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
@@ -3235,6 +3256,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
             LinearGrid(finish);
             dispatches.push_back(std::move(finish));
         }
+        LimitAdmittedDispatches(dispatches, firstFixed, cache.worlds);
     }
     if (fixedTicks > 1)
         blocks.push_back({FixedBlock(cache, true), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});

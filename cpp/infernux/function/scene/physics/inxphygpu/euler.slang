@@ -10,6 +10,7 @@
 #include "linear_dispatch.slang"
 #include "scene_motion.slang"
 #include "contact_step_status.slang"
+#include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<JointModel> joints;
@@ -331,13 +332,16 @@ void advanceControlledClock(uint world)
 [numthreads(1, 1, 1)]
 void advance_controlled_time(uint3 id : SV_DispatchThreadID)
 {
-    advanceControlledClock(id.y);
+    const uint world = solverDispatchId(id).y;
+    if (world != NoIndex)
+        advanceControlledClock(world);
 }
 
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void advance_contact_controlled_time(uint3 id : SV_DispatchThreadID)
 {
-    if (contactStepStatus[id.y] == 0)
-        advanceControlledClock(id.y);
+    const uint world = solverDispatchId(id).y;
+    if (world != NoIndex && contactStepStatus[world] == 0)
+        advanceControlledClock(world);
 }

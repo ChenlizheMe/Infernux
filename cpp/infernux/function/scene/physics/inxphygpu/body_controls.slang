@@ -6,6 +6,7 @@
 #include "prescribed_motion.slang"
 #include "linear_dispatch.slang"
 #include "scene_motion.slang"
+#include "solver_worlds.slang"
 
 static const uint SetPosition = 0;
 static const uint SetRotation = 1;
@@ -445,8 +446,9 @@ void writeCommandedPose(uint world, BodyModel body, ModelDimensions size, Pose s
 [numthreads(64, 1, 1)]
 void checkpoint_kinematic_state(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model;
-    if (id.x >= size.layout.y)
+    if (id.y == NoIndex || id.x >= size.layout.y)
         return;
     const uint row = id.y * size.layout.y + id.x;
     const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;
@@ -463,8 +465,9 @@ void checkpoint_kinematic_state(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void advance_kinematic_velocity(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model;
-    if (id.x >= size.layout.y || !fixedWorldEnabled(id.y))
+    if (id.y == NoIndex || id.x >= size.layout.y || !fixedWorldEnabled(id.y))
         return;
     const uint row = id.y * size.layout.y + id.x;
     const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;
@@ -494,8 +497,9 @@ void advance_kinematic_velocity(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void restore_rejected_kinematic_state(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model;
-    if (id.x >= size.layout.y || status[id.y] == 0u)
+    if (id.y == NoIndex || id.x >= size.layout.y || status[id.y] == 0u)
         return;
     const uint row = id.y * size.layout.y + id.x;
     mocap[row] = kinematicStart[row].pose;

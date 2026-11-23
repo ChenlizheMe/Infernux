@@ -486,6 +486,8 @@ class InxPhyGpuStep
                          const BodyCommandStreams &streams, FixedBlocks &cache, std::vector<SubstepStages> stages = {},
                          std::vector<rhi::ComputeDispatchBlockUse> *blocks = nullptr) const;
     void AppendNumericalWork(std::vector<rhi::ComputeDispatchDesc> &dispatches, uint32_t worlds) const;
+    void LimitAdmittedDispatches(std::vector<rhi::ComputeDispatchDesc> &dispatches, size_t first,
+                                 uint32_t worlds) const;
     [[nodiscard]] std::vector<SubstepStages> PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork>,
                                                                 std::vector<InxPhyGpuBodyCommand> &,
                                                                 std::vector<rhi::ComputeBufferUpdate> &) const;

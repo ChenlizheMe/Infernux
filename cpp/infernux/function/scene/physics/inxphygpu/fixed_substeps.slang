@@ -3,6 +3,7 @@
 
 #include "model.slang"
 #include "fixed_world_selection.slang"
+#include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float> qpos;
@@ -70,6 +71,9 @@ void advance_substep()
 [numthreads(64, 1, 1)]
 void checkpoint_fixed_step(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
+    if (id.y == NoIndex)
+        return;
     const uint2 width = model[0].state.xy;
     const uint stride = width.x + 2u * width.y;
     const uint base = id.y * stride;
@@ -87,7 +91,8 @@ void checkpoint_fixed_step(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void restore_rejected_fixed_step(uint3 id : SV_DispatchThreadID)
 {
-    if (status[id.y] == 0u)
+    id = solverDispatchId(id);
+    if (id.y == NoIndex || status[id.y] == 0u)
         return;
     const uint2 width = model[0].state.xy;
     const uint stride = width.x + 2u * width.y;
