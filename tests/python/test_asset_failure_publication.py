@@ -188,9 +188,11 @@ class BrokenFullscreen(shader.fullscreen):
 
     class Host(RenderPipelineCallback):
         accepted = None
+        graph_rejection = ""
 
         def render(self, context, view):
             self.accepted = context.render_with_graph(description)
+            self.graph_rejection = context._graph_rejection
 
     host = Host()
     panel = ConsolePanel()
@@ -212,6 +214,7 @@ class BrokenFullscreen(shader.fullscreen):
         assert host.accepted is False
         cause = database.get_import_error(imported.guid)
         assert f"{source.name}:7:" in cause and "no overload" in cause
+        assert cause in host.graph_rejection
         diagnostic, = (entry["message"] for entry in panel._get_visible_log_snapshot(100)
                        if "Render graph 'Cold fullscreen compile'" in entry["message"])
         assert cause in diagnostic
@@ -221,6 +224,7 @@ class BrokenFullscreen(shader.fullscreen):
         assert database.reimport_asset(str(source))
         tick_until(lambda: host.accepted and engine._game_screen_status(world)["completed_sequence"] > sequence)
         assert not database.get_import_error(imported.guid)
+        assert not host.graph_rejection
     finally:
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)

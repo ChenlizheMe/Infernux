@@ -209,6 +209,10 @@ class ScriptableRenderContext
         return m_cachedCameraView;
     }
     CullingResults &Cull();
+    [[nodiscard]] const std::string &GetGraphRejection() const noexcept
+    {
+        return m_graphRejection;
+    }
     /// Select a legal omission before any view/UI work is captured.
     void SkipView()
     {
@@ -346,6 +350,7 @@ class ScriptableRenderContext
     bool m_hasCullData = false;
     CullingResults m_cachedCullingResults; ///< Cached for repeated Cull() calls
     bool m_submitted = false;
+    std::string m_graphRejection;
     std::shared_ptr<RenderViewPlan> m_recordedPlan;
     bool m_captureCompletedWorld = false;
     std::optional<WorldExecutionScope> m_captureWorldScope;

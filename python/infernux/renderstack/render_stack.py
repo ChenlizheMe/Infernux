@@ -731,7 +731,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
                 context=self,
             ))
 
-    def _reject_graph_publication(self, description) -> None:
+    def _reject_graph_publication(self, description, diagnostic: str) -> None:
         """Latch a native refusal without reapplying a historical graph."""
         from infernux.renderstack.render_effect_compiler import RenderEffectArtifactRegistry
 
@@ -746,6 +746,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             f"Pipeline graph publication rejected: native graph rejected '{description.name}' "
             f"(source_revision={description.source_revision}). This view was not submitted."
         )
+        if diagnostic:
+            state.pipeline_error += f"\n{diagnostic}"
         self._publish_pipeline_diagnostic()
 
     def invalidate_graph(self) -> None:
@@ -1016,7 +1018,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
                 return
 
             if not context.apply_graph(state.description):
-                self._reject_graph_publication(state.description)
+                self._reject_graph_publication(state.description, context._graph_rejection)
                 return
             if not state.build_failed:
                 state.pipeline_error = ""
@@ -1025,7 +1027,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             context.submit_culling(culling)
         elif state.description is not None:
             if not context.render_with_graph(state.description, updates):
-                self._reject_graph_publication(state.description)
+                self._reject_graph_publication(state.description, context._graph_rejection)
                 return
 
     def _collect_effect_parameter_updates(self, context, *, force=False):

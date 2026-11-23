@@ -17,6 +17,7 @@ class PublicationContext:
         self.output_samples = samples
         self.applied = []
         self.reject = None
+        self._graph_rejection = ""
         self.current_revision = None
         self.submitted = 0
 
@@ -193,11 +194,13 @@ def test_valid_probe_does_not_hide_native_publication_rejection(
     monkeypatch.setattr(stack, "build_graph", build)
     context = PublicationContext()
     context.reject = candidate
+    context._graph_rejection = "BrokenFullscreen.frag.py:7: unsupported color output"
     stack.render(context, object())
     assert state.description is None
     assert context.submitted == 0
     stack._build_full_topology_probe()
     assert "native graph rejected" in " ".join(stack.effect_compile_errors)
+    assert context._graph_rejection in " ".join(stack.effect_compile_errors)
     assert panel.get_error_count() == 1
     for _ in range(3):
         stack.render(context, object())

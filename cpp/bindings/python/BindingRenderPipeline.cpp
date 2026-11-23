@@ -183,6 +183,7 @@ void RegisterRenderPipelineBindings(py::module_ &m)
              "Cull this context's retained RenderView") // RenderGraph-driven API
         .def("apply_graph", &ScriptableRenderContext::ApplyGraph, py::arg("description"),
              "Apply a Python-defined RenderGraph topology to the scene render graph")
+        .def_property_readonly("_graph_rejection", &ScriptableRenderContext::GetGraphRejection)
         .def("update_parameter_blocks", &ScriptableRenderContext::UpdateParameterBlocks, py::arg("updates"),
              "Upload changed graph parameter blocks without rebuilding topology")
         .def_property_readonly("graph_instance_id", &ScriptableRenderContext::GetGraphInstanceId,

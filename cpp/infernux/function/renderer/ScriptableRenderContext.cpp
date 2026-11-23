@@ -67,6 +67,7 @@ void ScriptableRenderContext::SetupCameraProperties()
 
 bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
 {
+    m_graphRejection.clear();
     try {
         if (!m_recordedPlan)
             return m_execution->apply(*this, desc);
@@ -74,7 +75,8 @@ bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
             AcquireRenderGraphPublication(desc, m_captureServices.prepareMaterial, m_captureServices.acquireProgram);
         return true;
     } catch (const ShaderProgramSelectionError &error) {
-        INXLOG_ERROR("Render graph '", desc.name, "' could not acquire a shader program: ", error.what());
+        m_graphRejection = error.what();
+        INXLOG_ERROR("Render graph '", desc.name, "' could not acquire a shader program: ", m_graphRejection);
         return false;
     }
 }
