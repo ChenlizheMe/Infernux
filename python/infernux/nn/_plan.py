@@ -1564,8 +1564,6 @@ class Plan:
             raise ValueError("input shape/device/gradient requirements differ from capture; call recompile()")
         if managed and any(x._run is not None or x._loss is not None for x in inputs):
             raise ValueError("managed model inputs require leaf or detached Tensors")
-        if managed and self._has_authored_slang:
-            raise NotImplementedError("SlangUnary supports ordinary GPU execution; managed execution requires a bounded cost contract")
         _check_storage((*(x._data for x in inputs), *(self.root._state if state is None else state)))
 
     def _bind_forward(self, inputs, *, state, retain_for_backward=True, managed=False,

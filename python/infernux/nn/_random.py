@@ -71,12 +71,15 @@ def _shape(size):
 
 
 def _uniform(shape, lower, upper, device, *, parameter=False):
+    from infernux._work import prepare
     from ._tensor import Tensor, Parameter, _empty
     from . import _primitives as p
     values = _empty(shape, device)
     try:
         params = (values, *_default.reserve(math.prod(shape)))
-        program = p.prepare(p.random_uniform, params, _SCALE=float(upper-lower), _SHIFT=float(lower))
+        # Eager initialization dispatches here. It must not also queue a cold
+        # specialization using the temporary output wrapper.
+        program = prepare(p.random_uniform, params, _SCALE=float(upper-lower), _SHIFT=float(lower))
         with p.stage(device, (program,)):
             p.run(program, *params)
         result_type = Parameter if parameter else Tensor

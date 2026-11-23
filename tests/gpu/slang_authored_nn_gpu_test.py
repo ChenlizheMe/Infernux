@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 from unittest.mock import patch
 
 import numpy as np
@@ -101,6 +102,69 @@ def check_directional_derivative(model):
     np.testing.assert_allclose(tangent.cpu().numpy(), derivative, rtol=1e-4, atol=5e-6)
 
 
+def complete_request(engine, request):
+    for _ in range(300):
+        if request.done:
+            break
+        engine.tick(1. / 60.)
+        sleep(.001)
+    assert request.status == "published", (request.reason, request.metrics)
+    return request.result
+
+
+def check_managed_inference(engine, model):
+    @nn.program
+    def predict(x):
+        return model(x).detach()
+
+    values = np.linspace(-.5, 1., 131, dtype=np.float32).reshape(-1, 1)
+    x = nn.tensor(values, device="gpu", requires_grad=True)
+    predict.prepare(x)
+    previous_budget = engine.work_budget
+    engine.work_budget = nn.Budget(range_terms=1)
+    try:
+        with np.testing.assert_raises_regex(inx.compute.ComputeCapabilityError, "range_terms"):
+            predict.submit(x)
+    finally:
+        engine.work_budget = previous_budget
+    request = predict.submit(x, result_device="cpu", finish_within_frames=300)
+    latent = WEIGHT * values + BIAS
+    np.testing.assert_allclose(complete_request(engine, request).numpy(), latent**3 + .25 * np.sin(latent**2),
+                               atol=5e-6)
+
+
+def check_managed_training(engine):
+    rate = .02
+
+    @nn.program
+    def train(x, target):
+        optimizer.zero_grad()
+        loss = nn.functional.mse_loss(model(x), target)
+        loss.backward()
+        optimizer.step()
+        return loss.detach()
+
+    values = np.array([-.5, .25, 1.], dtype=np.float32).reshape(-1, 1)
+    x = nn.tensor(values, device="gpu")
+    target = nn.zeros_like(x)
+    with inx.compute.defer_prepares() as pending:
+        model = nn.Sequential(nn.Linear(1, 1, device="gpu"), nn.SlangUnary(SOURCE, entry_point="bend"))
+        model.load_state_dict({"0.weight": nn.tensor([[WEIGHT]]), "0.bias": nn.tensor([BIAS])})
+        optimizer = nn.optim.SGD(model.parameters(), lr=rate)
+        train.prepare(x, target)
+    for declaration, params, mode, gradients in pending:
+        inx.compute.prepare(declaration, params, autodiff_mode=mode, gradient_parameters=gradients)
+    request = train.submit(x, target, result_device="cpu", finish_within_frames=300)
+    loss = complete_request(engine, request).numpy()
+    latent = WEIGHT * values + BIAS
+    expected = latent**3 + .25 * np.sin(latent**2)
+    pull = 2. * expected * (3. * latent**2 + .5 * latent * np.cos(latent**2)) / len(values)
+    np.testing.assert_allclose(loss, np.mean(expected**2), atol=5e-6)
+    weight, bias = model.parameters()
+    np.testing.assert_allclose(weight.detach().cpu().numpy(), [[WEIGHT - rate * np.sum(values * pull)]], atol=5e-6)
+    np.testing.assert_allclose(bias.detach().cpu().numpy(), [BIAS - rate * np.sum(pull)], atol=5e-6)
+
+
 def main():
     with TemporaryDirectory(prefix="infernux-authored-nn-") as directory:
         project = Path(directory)
@@ -144,6 +208,7 @@ def main():
                 baked_model = nn.load(baked, device="gpu")
                 check_gradients(baked_model)
                 check_directional_derivative(baked_model)
+                check_managed_inference(engine, baked_model)
 
             parallel = _Parallel()
             check_distinct_definitions(parallel)
@@ -151,6 +216,7 @@ def main():
             nn.bake(parallel, parallel_baked)
             with patch.object(slang, "compile_kernel", side_effect=AssertionError("baked code asked for compilation")):
                 check_distinct_definitions(nn.load(parallel_baked, device="gpu"))
+            check_managed_training(engine)
 
             cpu = nn.tensor([1.])
             with np.testing.assert_raises_regex(inx.compute.ComputeCapabilityError, "requires a GPU tensor"):
@@ -159,7 +225,8 @@ def main():
                 nn.SlangUnary("StructuredBuffer<float> table;\n"
                               "[Differentiable] public float forward(float x) { return x + table[0]; }")(
                                   nn.tensor([1.], device="gpu"))
-            print("Authored Slang NN forward/JVP/VJP and portable/baked INM passed", flush=True)
+            print("Authored Slang NN forward/JVP/VJP, managed inference/training and portable/baked INM passed",
+                  flush=True)
         finally:
             inx.compute._release_engine_resources()
             engine.get_native_engine().cleanup()

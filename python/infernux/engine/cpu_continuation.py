@@ -1862,6 +1862,14 @@ class CpuWorkOwner:
                 or any(entry.artifact is None or entry.host is None or not entry.tasks
                        or int(entry.host.identity) != int(host.identity) for entry in entries.values())):
             raise RuntimeError("cold prepare with the active host before releasing GPU work")
+        for entry in entries.values():
+            contract = entry.artifact.continuation
+            if contract.cost_source != "authored_scalar_slang":
+                continue
+            if contract.operation_cost <= 0:
+                raise NotImplementedError("managed SlangUnary requires acyclic device code with a bounded cost contract")
+            if contract.operation_cost > self.budget.range_terms:
+                raise compute.ComputeCapabilityError("managed SlangUnary exceeds the per-row range_terms limit")
         if any(int(value._native.last_write_serial) == 0 or not value._native.has_initialized_range(
                 value._byte_offset, value.nbytes) for value in sources):
             raise ValueError("GPU inputs, parameters and gradients require an accepted producer for their complete logical range")

@@ -201,6 +201,8 @@ def prepare_kernel(function, params, *, target="spirv", receiver_fields=None, au
         identity["libraries"] = library_identity
     if plan.author_schema:
         identity["author_schema"] = plan.author_schema
+    if _scalar_slang is not None:
+        identity["scalar_dispatch_cost"] = 1
     if item.library_calls:
         plan.lowering.source_ranges.extend(graph.ranges())
     plan.artifact_key = hashlib.blake2b(json.dumps(identity, sort_keys=True).encode(), digest_size=16).hexdigest()
@@ -245,8 +247,8 @@ public float directional(float x, float dx) {{
     plan.source_locations += ({"role": "library", "path": path, "function": entry_point, "line": 1, "column": 1},)
     plan.source_locations += tuple({"role": "library", "path": origin, "line": 1, "column": 1}
                                    for _, origin, _ in modules)
-    # The buffers still obey the row-address contract. The Slang body has no
-    # bounded service-cost estimate for managed scheduling.
+    # The row-address contract holds before linking. Cost is determined from
+    # the emitted body, including library calls and generated derivatives.
     plan.continuation = replace(plan.continuation, operation_cost=0, cost_source="authored_scalar_slang")
 
 
@@ -873,6 +875,12 @@ def _artifact(compiled, emitter, plan, params, *, resource_free=False):
     numerical = {(0, binding["binding"]) for binding in bindings}
     if resource_free and active != numerical:
         raise TypeError("NN Slang functions must be resource-free scalar operations")
+    continuation = plan.continuation
+    if resource_free:
+        from .slang_cost import scalar_dispatch_cost
+
+        continuation = replace(continuation, operation_cost=scalar_dispatch_cost(
+            compiled["target"], entry["code"], entry["name"]))
     if active - numerical:
         metadata["graph_metadata"] = base64.b64encode(compiled["graph_metadata"]).decode("ascii")
     if plan.work_item.count_parameter is not None:
@@ -887,7 +895,7 @@ def _artifact(compiled, emitter, plan, params, *, resource_free=False):
             "shader_float32_preserve": compiled["target"] == "spirv",
         },
         diagnostic_locations=locations,
-        continuation=plan.continuation, fast_math=WORK_ITEM_FAST_MATH, autodiff_mode=plan.autodiff_mode,
+        continuation=continuation, fast_math=WORK_ITEM_FAST_MATH, autodiff_mode=plan.autodiff_mode,
         gradient_parameters=plan.gradient_parameters, identity=plan.artifact_key)
 
 

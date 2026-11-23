@@ -58,9 +58,31 @@ def test_nn_shaderlib_freezes_transitive_source_and_compiles_supported_derivativ
                 autodiff_mode=mode, gradient_parameters=(0, 1) if mode == 'reverse' else (),
                 _scalar_slang=original)
             assert artifact.target == target and artifact.tasks
+            assert 0 < artifact.continuation.operation_cost <= 1024
         tangent = slang.compile_kernel(primitive.add, (descriptor,) * 3, target=target,
                                        _scalar_slang=original, _scalar_slang_jvp=True)
         assert tangent.target == target and tangent.tasks
+        assert 0 < tangent.continuation.operation_cost <= 1024
+
+
+@pytest.mark.parametrize("target", ["spirv", "wgsl"])
+def test_nn_managed_cost_does_not_admit_unproven_loops(tmp_path, target):
+    model = nn.SlangUnary("""
+    [Differentiable]
+    public float forward(float x) {
+        float y = x;
+        [MaxIters(16)]
+        for (int i = 0; i < int(x); ++i)
+            y = sin(y) + 0.5;
+        return y;
+    }
+    """)
+    descriptor = _gpu_buffer_descriptor((17,), np.float32)
+    with using_project_root(tmp_path):
+        artifact = slang.compile_kernel(primitive.copy_values, (descriptor, descriptor), target=target,
+                                        _scalar_slang=model.options)
+    assert artifact.tasks and artifact.continuation.eligible
+    assert artifact.continuation.operation_cost == 0
 
 
 @pytest.mark.parametrize('source,line,code', [

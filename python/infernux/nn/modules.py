@@ -519,6 +519,8 @@ class SlangUnary(_Activation):
     closure. The source and its libraries are captured when this module is
     created and travel with the fixed model definition. Ordinary forward,
     first-order backward and ``autograd.jvp`` share the existing GPU Work.
+    Managed submissions require emitted device code with bounded per-element
+    work and independent invocations.
     A ``compute.library(...)`` reference selects the same typed float function
     used by Shader and Compute; ``entry_point`` names its exported function.
     """
