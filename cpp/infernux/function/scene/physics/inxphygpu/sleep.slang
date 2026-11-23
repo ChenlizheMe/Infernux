@@ -49,7 +49,6 @@
 [[vk::binding(29, 0)]] StructuredBuffer<uint> sceneFixedSteps;
 [[vk::binding(30, 0)]] StructuredBuffer<PrescribedMotion> scenePrescribed;
 [[vk::binding(31, 0)]] StructuredBuffer<uint4> sceneJointModels;
-[[vk::binding(32, 0)]] RWStructuredBuffer<SceneBodyActivity> activityCheckpoint;
 [[vk::binding(33, 0)]] StructuredBuffer<uint> sceneStepStatus;
 [[vk::binding(34, 0)]] RWStructuredBuffer<SceneBodyActivity> sceneActivity;
 [[vk::binding(35, 0)]] StructuredBuffer<float2> sceneSleepSettings;
@@ -58,9 +57,6 @@
 [[vk::binding(38, 0)]] StructuredBuffer<float> scenePositions;
 [[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
 [[vk::binding(40, 0)]] RWStructuredBuffer<float> sceneSmoothForce;
-[[vk::binding(41, 0)]] RWStructuredBuffer<uint> fixedSummary;
-[[vk::binding(42, 0)]] RWStructuredBuffer<uint> fixedWindowStatus;
-[[vk::binding(43, 0)]] RWStructuredBuffer<uint> fixedWindowStarts;
 
 uint4 treeRange(uint tree)
 {
@@ -637,50 +633,4 @@ void finish_scene_sleep(uint3 id : SV_DispatchThreadID)
 void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
 {
     finishSceneSleep<true>(id);
-}
-
-void checkpointSceneActivity(uint3 id)
-{
-    const uint count = sceneDimensions[0].state.z;
-    if (id.x < count)
-    {
-        const uint row = id.y * count + id.x;
-        activityCheckpoint[row] = sceneActivity[row];
-    }
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void checkpoint_scene_activity(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x == 0)
-    {
-        fixedWindowStatus[id.y] = 0u;
-        fixedWindowStarts[id.y] = sceneFixedSteps[id.y];
-        if (id.y == 0)
-            fixedSummary[0] = 0u;
-    }
-    checkpointSceneActivity(id);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void checkpoint_continuing_scene_activity(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    if (id.y != NoIndex)
-        checkpointSceneActivity(id);
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void restore_scene_activity(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    const uint count = sceneDimensions[0].state.z;
-    if (id.y != NoIndex && id.x < count && sceneStepStatus[id.y] != 0)
-    {
-        const uint row = id.y * count + id.x;
-        sceneActivity[row] = activityCheckpoint[row];
-    }
 }

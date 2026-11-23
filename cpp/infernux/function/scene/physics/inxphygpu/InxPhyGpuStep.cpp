@@ -2287,8 +2287,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         b.dispatches.push_back(std::move(clock));
 
     std::vector<ComputeWorkDispatch> begin;
-    ComputeWorkDispatch advance, restore, restoreActivity, continuingCheckpoint, drive, advanceKinematics,
-        restoreKinematics;
+    ComputeWorkDispatch advance, restore, continuingCheckpoint, drive, advanceKinematics, restoreKinematics;
     if (multiple) {
         const auto place = controlSlots->fixedSteps;
         begin.push_back(b.Dispatch("fixed_substeps", "begin_substeps", 1, {{5, place, RW}}));
@@ -2296,27 +2295,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         advance = b.Dispatch("fixed_substeps", "advance_substep", 1, {{5, place, RW}});
         advance.groupCountY = 1;
     }
-    if (response && (multiple || ccdImpactCapacity != 0)) {
-        const auto width = uint64_t{nq} + 2 * uint64_t{nv};
-        if (worldWords(width) > UINT32_MAX)
-            throw std::length_error("inxphygpu fixed step checkpoint exceeds the device address range");
-        const auto backup = b.AdmittedScratch("fixedStepCheckpoint", worldWords(width));
-        const auto rows = static_cast<uint32_t>(width);
-        begin.push_back(b.BindAdmitted("fixed_substeps", "checkpoint_fixed_step", rows,
-                                   {{0, dimensions, R},
-                                    {1, positions, R},
-                                    {2, velocities, R},
-                                    {3, warmstart, R},
-                                    {4, backup, W, true}}));
-        restore = b.BindAdmitted("fixed_substeps", "restore_rejected_fixed_step", rows,
-                             {{0, dimensions, R},
-                              {1, positions, W},
-                              {2, velocities, W},
-                              {3, warmstart, W},
-                              {4, backup, R},
-                              {6, response->status, R}});
-    }
-
     if (controlSlots && nm != 0) {
         const auto bodies = kinematics.bodies;
         const auto poses = kinematics.mocap;
@@ -2345,19 +2323,37 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
 
     uint32_t fixedStatusSlot = NoModelIndex, fixedWindowStarts = NoModelIndex;
     if (response && controlSlots) {
-        const auto backup = b.Slot(worldWords(4 * uint64_t{nb}));
+        const auto previousActivity = b.Slot(worldWords(4 * uint64_t{nb}));
         const auto activity = controlSlots->activity;
         fixedStatusSlot = b.Slot(1, BufferUsageFlags::TransferSource);
         fixedWindowStarts = b.Slot(worlds);
-        begin.push_back(b.Dispatch("sleep", "checkpoint_scene_activity", nb,
-                                   {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true},
-                                    {29, controlSlots->fixedSteps, R}, {41, fixedStatusSlot, W, true},
-                                    {42, response->status, W}, {43, fixedWindowStarts, W, true}}));
-        continuingCheckpoint = b.BindAdmitted("sleep", "checkpoint_continuing_scene_activity", nb,
-                                              {{34, activity, R}, {27, dimensions, R}, {32, backup, W, true}});
-        restoreActivity =
-            b.BindAdmitted("sleep", "restore_scene_activity", nb,
-                           {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
+        std::vector<Use> checkpoint{{0, dimensions, R}, {9, activity, R}, {10, previousActivity, W, true}};
+        std::vector<Use> rollback{{0, dimensions, R}, {6, response->status, R},
+                                  {9, activity, RW}, {10, previousActivity, R}};
+        const bool includeMotion = multiple || ccdImpactCapacity != 0;
+        uint32_t rows = nb;
+        if (includeMotion) {
+            const auto width = uint64_t{nq} + 2 * uint64_t{nv};
+            if (worldWords(width) > UINT32_MAX)
+                throw std::length_error("inxphygpu fixed step checkpoint exceeds the device address range");
+            const auto previousMotion = b.AdmittedScratch("fixedStepCheckpoint", worldWords(width));
+            rows = std::max(nb, static_cast<uint32_t>(width));
+            checkpoint.insert(checkpoint.end(), {{1, positions, R}, {2, velocities, R}, {3, warmstart, R},
+                                                  {4, previousMotion, W, worlds == 1}});
+            rollback.insert(rollback.end(), {{1, positions, W}, {2, velocities, W}, {3, warmstart, W},
+                                              {4, previousMotion, R}});
+        }
+        continuingCheckpoint = b.BindAdmitted("fixed_substeps", includeMotion ? "checkpoint_next_scene_fixed_motion"
+                                                                               : "checkpoint_next_scene_fixed_activity",
+                                              rows, checkpoint);
+        checkpoint.insert(checkpoint.end(), {{5, controlSlots->fixedSteps, R}, {6, response->status, W},
+                                             {11, fixedStatusSlot, W, true}, {12, fixedWindowStarts, W, true}});
+        if (includeMotion)
+            checkpoint.push_back({FixedWorldBinding, b.worldSelection, R});
+        begin.push_back(b.Bind("fixed_substeps", includeMotion ? "checkpoint_scene_fixed_motion"
+                                                              : "checkpoint_scene_fixed_activity", rows, checkpoint));
+        restore = b.BindAdmitted("fixed_substeps", includeMotion ? "restore_scene_fixed_motion"
+                                                                : "restore_scene_fixed_activity", rows, rollback);
     }
     ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishBodies,
         publishBodiesWithStatus, clearResetWarmstart;
@@ -2672,8 +2668,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     schedule.continueWindow = schedule.begin;
     if (continuingCheckpoint.kernel)
         schedule.continueWindow.back() = BindDispatch(std::move(continuingCheckpoint), buffers);
-    if (restoreActivity.kernel)
-        schedule.restoreActivity = BindDispatch(std::move(restoreActivity), buffers);
     if (restore.kernel)
         schedule.restore = BindDispatch(std::move(restore), buffers);
     if (advanceKinematics.kernel)
@@ -2858,8 +2852,6 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     }
     if (m_substeps.restore.kernel)
         dispatches.push_back(m_substeps.restore);
-    if (m_substeps.restoreActivity.kernel)
-        dispatches.push_back(m_substeps.restoreActivity);
     if (m_substeps.restoreKinematics.kernel)
         dispatches.push_back(m_substeps.restoreKinematics);
     if (m_substeps.clock.kernel)

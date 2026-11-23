@@ -468,7 +468,7 @@ class InxPhyGpuStep
         std::shared_ptr<rhi::ComputeBuffer> admittedRows;
         std::vector<rhi::ComputeDispatchDesc> begin;
         std::vector<rhi::ComputeDispatchDesc> continueWindow;
-        rhi::ComputeDispatchDesc drive, advance, restore, restoreActivity, clock;
+        rhi::ComputeDispatchDesc drive, advance, restore, clock;
         rhi::ComputeDispatchDesc advanceKinematics, restoreKinematics;
     };
     struct FixedInputs

@@ -4,6 +4,7 @@
 #include "model.slang"
 #include "fixed_world_selection.slang"
 #include "solver_worlds.slang"
+#include "scene_motion.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float> qpos;
@@ -14,6 +15,10 @@
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> status;
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint> admittedWorldRows;
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> admittedCandidateCounts;
+[[vk::binding(9, 0)]] RWStructuredBuffer<SceneBodyActivity> activity;
+[[vk::binding(10, 0)]] RWStructuredBuffer<SceneBodyActivity> previousActivity;
+[[vk::binding(11, 0)]] RWStructuredBuffer<uint> fixedSummary;
+[[vk::binding(12, 0)]] RWStructuredBuffer<uint> fixedWindowStarts;
 
 void planFixedWorlds<let Collision : bool>()
 {
@@ -67,14 +72,8 @@ void advance_substep()
     fixedSteps[row] += 1u;
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void checkpoint_fixed_step(uint3 id : SV_DispatchThreadID)
+void checkpointMotion(uint3 id, uint2 width)
 {
-    id = solverDispatchId(id);
-    if (id.y == NoIndex)
-        return;
-    const uint2 width = model[0].state.xy;
     const uint stride = width.x + 2u * width.y;
     const uint base = id.y * stride;
     if (id.x < width.x)
@@ -87,14 +86,8 @@ void checkpoint_fixed_step(uint3 id : SV_DispatchThreadID)
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void restore_rejected_fixed_step(uint3 id : SV_DispatchThreadID)
+void restoreMotion(uint3 id, uint2 width)
 {
-    id = solverDispatchId(id);
-    if (id.y == NoIndex || status[id.y] == 0u)
-        return;
-    const uint2 width = model[0].state.xy;
     const uint stride = width.x + 2u * width.y;
     const uint base = id.y * stride;
     if (id.x < width.x)
@@ -108,4 +101,90 @@ void restore_rejected_fixed_step(uint3 id : SV_DispatchThreadID)
         else
             warmstart[dof + row - width.y] = previous[base + id.x];
     }
+}
+
+void checkpointSceneFixed<let Motion : bool, let FirstTick : bool>(uint3 id)
+{
+    if (FirstTick)
+    {
+        // Start the summary and record the base ordinal for every layout row.
+        if (id.x == 0u)
+        {
+            status[id.y] = 0u;
+            fixedWindowStarts[id.y] = fixedSteps[id.y];
+            if (id.y == 0u)
+                fixedSummary[0] = 0u;
+        }
+    }
+    else
+    {
+        id = solverDispatchId(id);
+        if (id.y == NoIndex)
+            return;
+    }
+    const uint3 width = model[0].state.xyz;
+    if (id.x < width.z)
+    {
+        const uint row = id.y * width.z + id.x;
+        previousActivity[row] = activity[row];
+    }
+    if (Motion && (!FirstTick || fixedWorldEnabled(id.y)))
+        checkpointMotion(id, width.xy);
+}
+
+void restoreSceneFixed<let Motion : bool>(uint3 id)
+{
+    id = solverDispatchId(id);
+    if (id.y == NoIndex || status[id.y] == 0u)
+        return;
+    const uint3 width = model[0].state.xyz;
+    if (id.x < width.z)
+    {
+        const uint row = id.y * width.z + id.x;
+        activity[row] = previousActivity[row];
+    }
+    if (Motion)
+        restoreMotion(id, width.xy);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_scene_fixed_activity(uint3 id : SV_DispatchThreadID)
+{
+    checkpointSceneFixed<false, true>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_scene_fixed_motion(uint3 id : SV_DispatchThreadID)
+{
+    checkpointSceneFixed<true, true>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_next_scene_fixed_activity(uint3 id : SV_DispatchThreadID)
+{
+    checkpointSceneFixed<false, false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_next_scene_fixed_motion(uint3 id : SV_DispatchThreadID)
+{
+    checkpointSceneFixed<true, false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void restore_scene_fixed_activity(uint3 id : SV_DispatchThreadID)
+{
+    restoreSceneFixed<false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void restore_scene_fixed_motion(uint3 id : SV_DispatchThreadID)
+{
+    restoreSceneFixed<true>(id);
 }
