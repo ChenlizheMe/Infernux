@@ -17,9 +17,6 @@
 [[vk::binding(9, 0)]] RWStructuredBuffer<SpatialMotion> biasAcceleration;
 [[vk::binding(10, 0)]] StructuredBuffer<SpatialInertia> centeredInertia;
 [[vk::binding(11, 0)]] RWStructuredBuffer<SpatialMotion> bodyForce;
-[[vk::binding(12, 0)]] RWStructuredBuffer<SpatialMotion> subtreeForce;
-[[vk::binding(13, 0)]] StructuredBuffer<DofModel> dofs;
-[[vk::binding(14, 0)]] RWStructuredBuffer<float> qfrcBias;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -118,43 +115,4 @@ void bias_force_body(uint3 id : SV_DispatchThreadID)
     SpatialMotion force = inertiaTimesMotion(inertia, biasAcceleration[index]);
     addMotion(force, motionCrossForce(velocity, inertiaTimesMotion(inertia, velocity)), 1.0);
     bodyForce[index] = force;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void bias_force_subtree(uint3 id : SV_DispatchThreadID)
-{
-    const uint count = model[0].state.z;
-    if (id.x == 0 || id.x >= count)
-        return;
-    const uint base = id.y * count;
-    SpatialMotion sum = bodyForce[base + id.x];
-    const uint end = id.x + bodies[id.x].subtree.y;
-    for (uint child = id.x + 1; child < end; ++child)
-        addMotion(sum, bodyForce[base + child], 1.0);
-    subtreeForce[base + id.x] = sum;
-}
-
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void bias_force_world(uint3 id : SV_DispatchThreadID)
-{
-    const uint count = model[0].state.z;
-    const uint base = id.y * count;
-    SpatialMotion sum = spatial(float3(0.0), float3(0.0));
-    for (uint root = 1; root < count; root += bodies[root].subtree.y)
-        addMotion(sum, subtreeForce[base + root], 1.0);
-    subtreeForce[base] = sum;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void project_bias(uint3 id : SV_DispatchThreadID)
-{
-    const ModelDimensions size = model[0];
-    if (id.x >= size.state.y)
-        return;
-    const uint dof = id.y * size.state.y + id.x;
-    const uint body = id.y * size.state.z + dofs[id.x].indices.x;
-    qfrcBias[dof] = spatialDot(centeredDof[dof], subtreeForce[body]);
 }

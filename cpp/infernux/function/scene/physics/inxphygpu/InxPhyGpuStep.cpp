@@ -1656,8 +1656,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto centeredDofDot = b.Slot(worldWords(uint64_t{8} * nv));
         const auto biasAcceleration = b.Slot(worldWords(uint64_t{8} * nb));
         const auto bodyForce = b.Slot(worldWords(uint64_t{8} * nb));
-        const auto subtreeForce = b.Seed("subtreeForce", uint64_t{8} * nb, nullptr, worlds);
-        const auto bias = b.Slot(worldWords(nv));
         const auto force = b.Slot(worldWords(nv));
         const auto solved = b.Seed("acceleration", nv, nullptr, worlds);
         warmstart = (contactSlots && solver) || controlSlots ? b.Zero("warmstartAcceleration", worldWords(nv))
@@ -1708,11 +1706,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                {9, biasAcceleration, R},
                {10, inertia, R},
                {11, bodyForce, W, true}});
-        b.Add("bias", "bias_force_subtree", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {11, bodyForce, R}, {12, subtreeForce, W}});
-        b.Add("bias", "bias_force_world", 1, {{0, dimensions, R}, {1, bodies, R}, {12, subtreeForce, RW}});
-        b.Add("bias", "project_bias", nv,
-              {{0, dimensions, R}, {5, centeredDof, R}, {12, subtreeForce, R}, {13, dofs, R}, {14, bias, W, true}});
         auto passiveForce = zeroForce;
         if (std::any_of(model.bodies.begin(), model.bodies.end(),
                         [](const auto &body) { return body.subtreeMass[1] != 0.0f; })) {
@@ -1727,13 +1720,15 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                    {8, centeredDof, R},
                    {12, passiveForce, W, true}});
         }
-        b.Add("acceleration", "assemble_smooth_force", nv,
+        b.Add("acceleration", "assemble_smooth_force", nb,
               {{0, dimensions, R},
                {1, passiveForce, R},
-               {2, bias, R},
+               {2, bodyForce, R},
                {3, controlSlots ? controlSlots->force : zeroForce, R},
                {4, applied, R},
-               {5, force, W, true}});
+               {5, force, W, true},
+               {6, bodies, R},
+               {12, centeredDof, R}});
 
         const auto &factor = model.massFactors;
         const auto layout = b.Seed("factorLayout", 4, &factor.layout);

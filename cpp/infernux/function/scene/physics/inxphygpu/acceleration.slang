@@ -8,26 +8,41 @@
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<float> qfrcPassive;
-[[vk::binding(2, 0)]] StructuredBuffer<float> qfrcBias;
+[[vk::binding(2, 0)]] StructuredBuffer<SpatialMotion> bodyForce;
 [[vk::binding(3, 0)]] StructuredBuffer<float> qfrcActuator;
 [[vk::binding(4, 0)]] StructuredBuffer<float> qfrcApplied;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float> qfrcSmooth;
-[[vk::binding(6, 0)]] StructuredBuffer<BodyModel> sceneBodies;
+[[vk::binding(6, 0)]] StructuredBuffer<BodyModel> bodies;
 [[vk::binding(7, 0)]] StructuredBuffer<Pose> scenePoses;
 [[vk::binding(8, 0)]] StructuredBuffer<float> sceneVelocity;
 [[vk::binding(9, 0)]] RWStructuredBuffer<float> sceneAcceleration;
 [[vk::binding(10, 0)]] StructuredBuffer<float> sceneTimestep;
 [[vk::binding(11, 0)]] StructuredBuffer<SceneRigidMotion> sceneMotion;
+[[vk::binding(12, 0)]] StructuredBuffer<SpatialMotion> centeredDof;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void assemble_smooth_force(uint3 id : SV_DispatchThreadID)
 {
-    const uint nv = model[0].state.y;
-    if (id.x >= nv)
+    const ModelDimensions size = model[0];
+    if (id.x >= size.state.z)
         return;
-    const uint index = id.y * nv + id.x;
-    qfrcSmooth[index] = qfrcPassive[index] - qfrcBias[index] + qfrcActuator[index] + qfrcApplied[index];
+    const BodyModel body = bodies[id.x];
+    if (body.dofs.y == 0)
+        return;
+    // The model owns one disjoint DOF span per body. Welded descendants
+    // contribute their forces through the owning body's contiguous subtree.
+    const uint firstBody = id.y * size.state.z + id.x;
+    SpatialMotion subtree = bodyForce[firstBody];
+    for (uint child = 1; child < body.subtree.y; ++child)
+        addMotion(subtree, bodyForce[firstBody + child], 1.0);
+    const uint firstDof = id.y * size.state.y + body.dofs.x;
+    for (uint offset = 0; offset < body.dofs.y; ++offset)
+    {
+        const uint dof = firstDof + offset;
+        const float bias = spatialDot(centeredDof[dof], subtree);
+        qfrcSmooth[dof] = qfrcPassive[dof] - bias + qfrcActuator[dof] + qfrcApplied[dof];
+    }
 }
 
 [shader("compute")]
@@ -37,7 +52,7 @@ void damp_scene_free_motion(uint3 id : SV_DispatchThreadID)
     const ModelDimensions size = model[0];
     if (id.x >= size.state.z)
         return;
-    const BodyModel body = sceneBodies[id.x];
+    const BodyModel body = bodies[id.x];
     if (body.dofs.y == 0)
         return;
 
