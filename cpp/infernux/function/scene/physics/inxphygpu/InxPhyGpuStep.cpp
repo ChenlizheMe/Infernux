@@ -1650,7 +1650,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto subtreeCom = b.Seed("subtreeCom", uint64_t{4} * nb, nullptr, worlds);
         const auto inertia = b.Slot(worldWords(uint64_t{12} * nb));
         const auto centeredDof = b.Slot(worldWords(uint64_t{8} * nv));
-        const auto composite = b.Slot(worldWords(uint64_t{12} * nb));
         const auto mass = b.Slot(worldWords(packedMass));
         const auto bodyVelocity = b.Slot(worldWords(uint64_t{8} * nb));
         const auto centeredDofDot = b.Slot(worldWords(uint64_t{8} * nv));
@@ -1678,10 +1677,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                {6, pose, R},
                {7, jointPose, R},
                {8, centeredDof, W, true}});
-        b.Add("inertia", "crb_subtree", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {9, composite, W, true}});
-        b.Add("inertia", "assemble_mass", nv,
-              {{0, dimensions, R}, {8, centeredDof, R}, {9, composite, R}, {10, dofs, R}, {11, mass, W, true}});
+        b.Add("inertia", "assemble_mass", nb,
+              {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
+               {11, mass, W, true}});
         const auto endInertia = b.dispatches.size();
         b.Add("bias", "comvel_branch", branches,
               {{0, dimensions, R},
@@ -1838,7 +1836,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                          subtreeCom,
                                          inertia,
                                          centeredDof,
-                                         composite,
                                          mass,
                                          nm == 0 ? NoModelIndex : mocap,
                                          ns == 0 ? NoModelIndex : staticPoses};

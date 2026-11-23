@@ -113,49 +113,61 @@ void cdof(uint3 id : SV_DispatchThreadID)
         centeredDof[first] = spatial(pose.axis.xyz, cross(pose.axis.xyz, offset));
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void crb_subtree(uint3 id : SV_DispatchThreadID)
+void assembleMass<let StoreComposite : bool>(uint3 id)
 {
-    const uint count = model[0].state.z;
-    if (id.x >= count)
+    const ModelDimensions size = model[0];
+    if (id.x >= size.state.z)
         return;
-    const uint base = id.y * count;
-    SpatialInertia value = centeredInertia[base + id.x];
-    if (id.x != 0)
+    const BodyModel body = bodies[id.x];
+    if (!StoreComposite && body.dofs.y == 0)
+        return;
+
+    const uint firstBody = id.y * size.state.z + id.x;
+    SpatialInertia value = centeredInertia[firstBody];
+    // World row zero keeps its own inertia. Moving bodies include every
+    // descendant, including welded bodies without a DOF span of their own.
+    const uint subtreeSize = id.x == 0 ? 1 : body.subtree.y;
+    for (uint child = 1; child < subtreeSize; ++child)
     {
-        const uint end = id.x + bodies[id.x].subtree.y;
-        for (uint child = id.x + 1; child < end; ++child)
+        const SpatialInertia next = centeredInertia[firstBody + child];
+        value.rotation += next.rotation;
+        value.products += next.products;
+        value.firstMomentMass += next.firstMomentMass;
+    }
+    if (StoreComposite)
+        compositeInertia[firstBody] = value;
+
+    const uint dofBase = id.y * size.state.y;
+    const uint massBase = id.y * size.layout.w;
+    for (uint i = 0; i < body.dofs.y; ++i)
+    {
+        const uint index = body.dofs.x + i;
+        const DofModel dof = dofs[index];
+        const uint row = massBase + dof.indices.z;
+        const SpatialMotion coordinate = centeredDof[dofBase + index];
+        const SpatialMotion response = inertiaTimesMotion(value, coordinate);
+        uint offset = dof.indices.w - 1;
+        massMatrix[row + offset] = dof.armature + spatialDot(coordinate, response);
+        uint parent = dof.indices.y;
+        while (offset != 0 && parent != NoIndex)
         {
-            const SpatialInertia next = centeredInertia[base + child];
-            value.rotation += next.rotation;
-            value.products += next.products;
-            value.firstMomentMass += next.firstMomentMass;
+            --offset;
+            massMatrix[row + offset] = spatialDot(centeredDof[dofBase + parent], response);
+            parent = dofs[parent].indices.y;
         }
     }
-    compositeInertia[base + id.x] = value;
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void assemble_mass(uint3 id : SV_DispatchThreadID)
 {
-    const ModelDimensions size = model[0];
-    if (id.x >= size.state.y)
-        return;
-    const uint base = id.y * size.state.y;
-    const DofModel dof = dofs[id.x];
-    const uint row = id.y * size.layout.w + dof.indices.z;
-    const SpatialMotion coordinate = centeredDof[base + id.x];
-    const SpatialMotion response = inertiaTimesMotion(compositeInertia[id.y * size.state.z + dof.indices.x],
-                                                     coordinate);
-    uint offset = dof.indices.w - 1;
-    massMatrix[row + offset] = dof.armature + spatialDot(coordinate, response);
-    uint parent = dof.indices.y;
-    while (offset != 0 && parent != NoIndex)
-    {
-        --offset;
-        massMatrix[row + offset] = spatialDot(centeredDof[base + parent], response);
-        parent = dofs[parent].indices.y;
-    }
+    assembleMass<false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void assemble_mass_and_composite(uint3 id : SV_DispatchThreadID)
+{
+    assembleMass<true>(id);
 }
