@@ -34,6 +34,8 @@ static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 [[vk::binding(20, 0)]] RWStructuredBuffer<uint> contactOrder;
 [[vk::binding(22, 0)]] StructuredBuffer<uint> contactMergeLevel;
 [[vk::binding(25, 0)]] StructuredBuffer<SceneBodyActivity> sceneActivity;
+[[vk::binding(40, 0)]] RWStructuredBuffer<Atomic<uint>> contactIslandCounts;
+[[vk::binding(41, 0)]] RWStructuredBuffer<uint4> contactIslandDispatch;
 [[vk::binding(43, 0)]] RWStructuredBuffer<uint4> contactWorkGrids;
 
 struct ContactOrderKey
@@ -92,9 +94,7 @@ uint groupContactCount(uint world, uint lane, uint capacity)
     }
 }
 
-[shader("compute")]
-[numthreads(ContactWorkGroupSize, 1, 1)]
-void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void planContactWork(uint3 group, uint lane)
 {
     const uint capacity = settings[0].y;
     const uint worlds = settings[1].z;
@@ -133,6 +133,27 @@ void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         contactWorkOffsets[base] = 0;
         contactWorkGrids[phase] = linearGroupDispatch(workScan[read][ContactWorkGroupSize - 1]);
     }
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    planContactWork(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void plan_scene_island_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (group.x == 0u && lane == 0u)
+    {
+        contactIslandCounts[settings[1].z].store(0u);
+        contactIslandCounts[settings[1].z + 1u].store(0u);
+        contactIslandDispatch[0] = uint4(0u, 1u, 1u, 0u);
+        contactIslandDispatch[1] = uint4(0u, 1u, 1u, 0u);
+    }
+    planContactWork(group, lane);
 }
 
 uint3 resolveSortTile(uint3 group, uint capacity)

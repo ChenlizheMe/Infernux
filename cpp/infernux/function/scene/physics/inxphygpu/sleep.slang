@@ -9,14 +9,7 @@
 #include "contact_work.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
-
-struct TreeActivity
-{
-    Atomic<uint> wakeParent;
-    Atomic<uint> islandParent;
-    Atomic<uint> wakeAge;
-    Atomic<uint> quietAge;
-};
+#include "tree_activity.slang"
 
 // Header: tree, body, DOF and joint counts.
 // Layout: tree table, body-to-tree table, DOF table and dependency count.

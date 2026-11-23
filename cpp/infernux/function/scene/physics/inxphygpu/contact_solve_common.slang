@@ -45,14 +45,14 @@ struct CgWorld
 groupshared float4 cgReduction[CgWidth];
 groupshared uint uniformStatus;
 
-float4 reduceCg(float4 partial, uint lane)
+float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
 {
     cgReduction[lane] = partial;
     GroupMemoryBarrierWithGroupSync();
-    for (uint width = CgWidth / 2; width > 0; width >>= 1)
+    for (uint stride = width / 2; stride > 0; stride >>= 1)
     {
-        if (lane < width)
-            cgReduction[lane] += cgReduction[lane + width];
+        if (lane < stride)
+            cgReduction[lane] += cgReduction[lane + stride];
         GroupMemoryBarrierWithGroupSync();
     }
     const float4 sum = cgReduction[0];
