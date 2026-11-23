@@ -9,3 +9,13 @@ bool fixedWorldEnabled(uint world)
 {
     return fixedWorldSelection[world] != 0u;
 }
+
+// Packed fixed dispatches already select their worlds through solverDispatchId.
+bool fixedDispatchWorldEnabled(uint world)
+{
+#ifdef INX_AWAKE_SOLVER_WORLDS
+    return world != 0xffffffffu;
+#else
+    return fixedWorldEnabled(world);
+#endif
+}

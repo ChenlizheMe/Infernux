@@ -237,8 +237,9 @@ void finish_contact_step(uint3 id : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
 {
-    if (fixedWorldEnabled(id.y))
-        finishContactStep<true>(id.y);
+    const uint world = solverDispatchId(id).y;
+    if (fixedDispatchWorldEnabled(world))
+        finishContactStep<true>(world);
 }
 
 CgWorld beginContactCg<let TraceInactive : bool>(uint world, uint lane)

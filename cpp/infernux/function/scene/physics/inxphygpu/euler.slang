@@ -212,7 +212,8 @@ bool sceneBodySleeps(uint world, uint body)
 
 void advanceControlledVelocity<let Contact : bool>(uint3 id)
 {
-    if (id.x >= model[0].state.y || !fixedWorldEnabled(id.y) || (Contact && contactStepStatus[id.y] != 0))
+    id = solverDispatchId(id);
+    if (id.x >= model[0].state.y || !fixedDispatchWorldEnabled(id.y) || (Contact && contactStepStatus[id.y] != 0))
         return;
     if (sceneBodySleeps(id.y, dofs[id.x].indices.x))
         qaccWarmstart[id.y * model[0].state.y + id.x] = 0.0;
@@ -238,8 +239,9 @@ void advanceActivePosition<let Scene : bool>(uint jointIndex, uint world, ModelD
 
 void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x < size.state.w && fixedWorldEnabled(id.y) && (!Contact || contactStepStatus[id.y] == 0u))
+    if (id.x < size.state.w && fixedDispatchWorldEnabled(id.y) && (!Contact || contactStepStatus[id.y] == 0u))
         advanceActivePosition<Scene>(id.x, id.y, size);
 }
 
@@ -247,10 +249,10 @@ void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
 [numthreads(64, 1, 1)]
 void finish_and_advance_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    const uint world = group.y;
+    const uint world = solverDispatchId(group).y;
     if (lane == 0u)
     {
-        uint status = fixedWorldEnabled(world) ? islandStepStatus[world] : 1u;
+        uint status = fixedDispatchWorldEnabled(world) ? islandStepStatus[world] : 1u;
         if (status == 0u)
         {
             const uint count = remainingIslands[world];
@@ -322,8 +324,6 @@ void advance_contact_time(uint3 id : SV_DispatchThreadID)
 
 void advanceControlledClock(uint world)
 {
-    if (!fixedWorldEnabled(world))
-        return;
     time[world] += timestep[world];
     fixedSteps[world] += 1u;
 }
@@ -333,7 +333,7 @@ void advanceControlledClock(uint world)
 void advance_controlled_time(uint3 id : SV_DispatchThreadID)
 {
     const uint world = solverDispatchId(id).y;
-    if (world != NoIndex)
+    if (fixedDispatchWorldEnabled(world))
         advanceControlledClock(world);
 }
 
@@ -342,6 +342,6 @@ void advance_controlled_time(uint3 id : SV_DispatchThreadID)
 void advance_contact_controlled_time(uint3 id : SV_DispatchThreadID)
 {
     const uint world = solverDispatchId(id).y;
-    if (world != NoIndex && contactStepStatus[world] == 0)
+    if (fixedDispatchWorldEnabled(world) && contactStepStatus[world] == 0)
         advanceControlledClock(world);
 }

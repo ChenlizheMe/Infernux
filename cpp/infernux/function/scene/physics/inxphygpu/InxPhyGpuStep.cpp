@@ -297,6 +297,14 @@ class StepBuilder
             dispatches.push_back(BindAdmitted(module, entry, jobs, uses, groups));
     }
 
+    ComputeWorkDispatch BindSelected(std::string_view module, std::string_view entry, uint32_t jobs,
+                                     std::vector<Use> uses, bool groups = false)
+    {
+        if (worlds == 1)
+            uses.push_back({FixedWorldBinding, worldSelection, R});
+        return BindAdmitted(module, entry, jobs, uses, groups);
+    }
+
     ComputeWorkDispatch PrepareWorldRows(uint32_t candidateCounts)
     {
         if (admittedRows == NoModelIndex)
@@ -844,9 +852,9 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
     const auto nb = model.dimensions.state[2];
     const auto state = work.control->activity;
     const auto groups = work.groups;
-    b.Add("sleep", "begin_scene_wakes", nb,
-          {{34, state, RW}, {2, groups, RW}, {5, work.applied, R}, {27, dyn.motionModel, R},
-           {28, dyn.bodyModel, R}, {FixedWorldBinding, b.worldSelection, R}});
+    b.dispatches.push_back(b.BindSelected(
+        "sleep", "begin_scene_wakes", nb,
+        {{34, state, RW}, {2, groups, RW}, {5, work.applied, R}, {27, dyn.motionModel, R}, {28, dyn.bodyModel, R}}));
     if (stream) {
         std::vector<Use> edges{{34, state, R},
                                {2, groups, RW},
@@ -862,21 +870,20 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
         b.dispatches.push_back(std::move(contacts));
         if (joints != NoModelIndex) {
             edges.push_back({31, joints, R});
-            edges.push_back({FixedWorldBinding, b.worldSelection, R});
-            b.dispatches.push_back(b.Bind("sleep", "link_scene_joint_wakes", model.sceneJoints[0][0], edges));
+            b.dispatches.push_back(
+                b.BindSelected("sleep", "link_scene_joint_wakes", model.sceneJoints[0][0], std::move(edges)));
         }
     }
-    b.Add("sleep", "collect_scene_wakes", nb,
-          {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}, {FixedWorldBinding, b.worldSelection, R}});
-    b.Add("sleep", "resolve_scene_wakes", nb,
-          {{34, state, RW},
-           {2, groups, RW},
-           {4, dyn.smoothAcceleration, RW},
-           {22, dyn.warmstart, RW},
-           {27, dyn.motionModel, R},
-           {28, dyn.bodyModel, R},
-           {40, dyn.smoothForce, RW},
-           {FixedWorldBinding, b.worldSelection, R}});
+    b.dispatches.push_back(b.BindSelected("sleep", "collect_scene_wakes", nb,
+                                         {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}}));
+    b.dispatches.push_back(b.BindSelected("sleep", "resolve_scene_wakes", nb,
+                                         {{34, state, RW},
+                                          {2, groups, RW},
+                                          {4, dyn.smoothAcceleration, RW},
+                                          {22, dyn.warmstart, RW},
+                                          {27, dyn.motionModel, R},
+                                          {28, dyn.bodyModel, R},
+                                          {40, dyn.smoothForce, RW}}));
 }
 
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
@@ -1341,10 +1348,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                               {26, stream.counts, R},
                               {27, status, wake.control ? RW : W, !wake.control && !contactReports},
                               {30, stream.narrowphaseStatus, R}};
-        if (wake.control)
-            uses.push_back({FixedWorldBinding, b.worldSelection, R});
-        b.dispatches.push_back(
-            b.Bind("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1, uses));
+        b.dispatches.push_back(wake.control ? b.BindSelected("contact_cg", "finish_scene_contact_step", 1,
+                                                            std::move(uses))
+                                            : b.Bind("contact_cg", "finish_contact_step", 1, uses));
     }
     if (contactReports) {
         const auto reportCapacity = uint64_t{contacts} + swept.capacity;
@@ -2119,12 +2125,12 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             if (controlSlots) {
                 integrateVelocity.push_back({9, dofs, R});
                 integrateVelocity.push_back({19, controlSlots->activity, R});
-                integrateVelocity.push_back({FixedWorldBinding, b.worldSelection, R});
             }
             const auto *entry = controlSlots
                                     ? (response ? "advance_controlled_contact_velocity" : "advance_controlled_velocity")
                                     : (response ? "advance_contact_velocity" : "advance_velocity");
-            b.dispatches.push_back(b.Bind("euler", entry, nv, integrateVelocity));
+            b.dispatches.push_back(controlSlots ? b.BindSelected("euler", entry, nv, std::move(integrateVelocity))
+                                                : b.Bind("euler", entry, nv, integrateVelocity));
         }
         std::vector<Use> integratePosition{{0, dimensions, R},
                                            {1, joints, R},
@@ -2144,10 +2150,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             {"advance_controlled_position", "advance_controlled_contact_position"},
             {"advance_controlled_scene_position", "advance_controlled_scene_contact_position"},
         }};
-        if (controlSlots) {
+        if (controlSlots)
             integratePosition.push_back({19, controlSlots->activity, R});
-            integratePosition.push_back({FixedWorldBinding, b.worldSelection, R});
-        }
         if (response && response->islands) {
             const auto &islands = *response->islands;
             integratePosition.insert(integratePosition.end(), {{20, response->status, RW},
@@ -2156,12 +2160,14 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                                {23, islands.contacts, R},
                                                                {24, islands.narrowphase, R},
                                                                {25, islands.remaining, R}});
-            b.dispatches.push_back(b.Bind("euler", "finish_and_advance_scene_islands", 1, integratePosition, true));
+            b.dispatches.push_back(
+                b.BindSelected("euler", "finish_and_advance_scene_islands", 1, std::move(integratePosition), true));
         } else if (nj != 0) {
             if (response)
                 integratePosition.push_back({15, response->status, R});
             const auto *entry = positionEntries[2 * controlSlots.has_value() + sceneDynamics][response.has_value()];
-            b.dispatches.push_back(b.Bind("euler", entry, nj, integratePosition));
+            b.dispatches.push_back(controlSlots ? b.BindSelected("euler", entry, nj, std::move(integratePosition))
+                                                : b.Bind("euler", entry, nj, integratePosition));
         }
         if (ccdImpactCapacity != 0)
             AddSceneContinuousCollision(b, model, *collision, *particleGeometry, *contactSlots, *solver,
@@ -2173,38 +2179,36 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 throw std::invalid_argument("inxphygpu sleep requires positive quiet time and nonnegative point speed");
             const float parameters[2]{sleep.quietTime, sleep.pointVelocity};
             const auto settings = b.Seed("sceneSleepSettings", 2, parameters, worlds);
-            b.Add("sleep", "measure_scene_quiet", nb,
-                  {{2, groups, RW},
-                   {3, velocities, R},
-                   {5, applied, R},
-                   {27, dimensions, R},
-                   {28, bodies, R},
-                   {34, controlSlots->activity, RW},
-                   {35, settings, R},
-                   {36, controlSlots->force, R},
-                   {37, stepSizes, R},
-                   {38, positions, R},
-                   {39, joints, R},
-                   {FixedWorldBinding, b.worldSelection, R}});
+            b.dispatches.push_back(b.BindSelected("sleep", "measure_scene_quiet", nb,
+                                                 {{2, groups, RW},
+                                                  {3, velocities, R},
+                                                  {5, applied, R},
+                                                  {27, dimensions, R},
+                                                  {28, bodies, R},
+                                                  {34, controlSlots->activity, RW},
+                                                  {35, settings, R},
+                                                  {36, controlSlots->force, R},
+                                                  {37, stepSizes, R},
+                                                  {38, positions, R},
+                                                  {39, joints, R}}));
             std::vector<Use> finish{{2, groups, RW},     {3, velocities, RW}, {22, warmstart, RW},
                                     {27, dimensions, R}, {28, bodies, R},     {34, controlSlots->activity, RW},
-                                    {35, settings, R},     {FixedWorldBinding, b.worldSelection, R}};
+                                    {35, settings, R}};
             if (response)
                 finish.push_back({33, response->status, R});
             b.dispatches.push_back(
-                b.Bind("sleep", response ? "finish_scene_contact_sleep" : "finish_scene_sleep", nb, finish));
+                b.BindSelected("sleep", response ? "finish_scene_contact_sleep" : "finish_scene_sleep", nb,
+                               std::move(finish)));
         }
     }
     std::vector<Use> clockUses{{2, fixedSizes, R}, {7, clocks, RW}};
     if (response)
         clockUses.push_back({15, response->status, R});
-    if (controlSlots) {
+    if (controlSlots)
         clockUses.push_back({16, controlSlots->fixedSteps, RW});
-        clockUses.push_back({FixedWorldBinding, b.worldSelection, R});
-    }
     const auto *clockEntry = response ? (controlSlots ? "advance_contact_controlled_time" : "advance_contact_time")
                                       : (controlSlots ? "advance_controlled_time" : "advance_time");
-    auto clock = controlSlots ? b.BindAdmitted("euler", clockEntry, 1, clockUses)
+    auto clock = controlSlots ? b.BindSelected("euler", clockEntry, 1, std::move(clockUses))
                               : b.Bind("euler", clockEntry, 1, clockUses);
     if (!multiple)
         b.dispatches.push_back(std::move(clock));
