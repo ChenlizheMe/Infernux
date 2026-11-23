@@ -101,6 +101,8 @@ struct InxPhyGpuCollisionShape
     ModelWords type;
 };
 
+inline constexpr uint32_t InxPhyGpuSweepTileWidth = 64;
+
 struct InxPhyGpuCollisionModel
 {
     std::vector<InxPhyGpuLocalBound> bounds;
@@ -113,6 +115,7 @@ struct InxPhyGpuCollisionModel
     bool convexPairs = false;
     bool heightfields = false;
     bool triangleMeshes = false;
+    bool hasCandidatePairs = true;
 };
 
 /// Build rows in the same geometry order as model.geometries. Pair overrides can arrive in any order.

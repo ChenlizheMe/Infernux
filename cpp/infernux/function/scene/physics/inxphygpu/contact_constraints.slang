@@ -142,18 +142,48 @@ void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     planContactWork(group, lane);
 }
 
+void resetIslandWork(uint worlds)
+{
+    contactIslandCounts[worlds].store(0u);
+    contactIslandCounts[worlds + 1u].store(0u);
+    contactIslandDispatch[0] = uint4(0u, 1u, 1u, 0u);
+    contactIslandDispatch[1] = uint4(0u, 1u, 1u, 0u);
+}
+
 [shader("compute")]
 [numthreads(ContactWorkGroupSize, 1, 1)]
 void plan_scene_island_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     if (group.x == 0u && lane == 0u)
-    {
-        contactIslandCounts[settings[1].z].store(0u);
-        contactIslandCounts[settings[1].z + 1u].store(0u);
-        contactIslandDispatch[0] = uint4(0u, 1u, 1u, 0u);
-        contactIslandDispatch[1] = uint4(0u, 1u, 1u, 0u);
-    }
+        resetIslandWork(settings[1].z);
     planContactWork(group, lane);
+}
+
+void resetConstraintRows(uint world, uint worlds)
+{
+    if (world < worlds)
+    {
+        rowCounts[2u * world].store(0u);
+        rowCounts[2u * world + 1u].store(0u);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void reset_constraint_rows(uint3 id : SV_DispatchThreadID)
+{
+    resetConstraintRows(linearWorkIndex<64>(id), settings[1].z);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void reset_island_constraint_rows(uint3 id : SV_DispatchThreadID)
+{
+    const uint world = linearWorkIndex<64>(id);
+    const uint worlds = settings[1].z;
+    resetConstraintRows(world, worlds);
+    if (world == 0u)
+        resetIslandWork(worlds);
 }
 
 uint3 resolveSortTile(uint3 group, uint capacity)

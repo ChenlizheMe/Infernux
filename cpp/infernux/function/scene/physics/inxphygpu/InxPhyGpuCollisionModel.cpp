@@ -244,6 +244,7 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
     result.pairRules.reserve(result.pairRules.size() + pairs.size());
     ConvexData convex(count);
     uint32_t boxCount = 0, cylinderCount = 0;
+    uint32_t allTypes = 0, allAffinities = 0, dynamicTypes = 0, dynamicAffinities = 0;
     bool hasCapsule = false;
     for (uint32_t geom = 0; geom < count; ++geom) {
         const auto &source = geometries[geom];
@@ -293,6 +294,12 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
         result.materials.push_back(material);
         const uint32_t flags = uint32_t(model.bodies[weld].dofs[1] != 0) | (uint32_t(source.trigger) << 1);
         result.pairRules[geom] = {weld, weldParent, flags, 0};
+        allTypes |= collisionType;
+        allAffinities |= collisionAffinity;
+        if (flags & 1u) {
+            dynamicTypes |= collisionType;
+            dynamicAffinities |= collisionAffinity;
+        }
         const bool isStatic = (flags & 1) == 0 && model.bodies[weld].hierarchy[3] == NoModelIndex;
         const uint32_t rayFlags = uint32_t(isStatic) | (uint32_t(source.trigger) << 1);
         result.rayGeometry.push_back({body, collisionType, rayFlags, source.subShape});
@@ -337,6 +344,39 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
         }
     }
     result.pairRules[count][3] = static_cast<uint32_t>(result.pairRules.size());
+    const bool explicitCandidates = std::any_of(pairs.begin(), pairs.end(), [](const auto &pair) {
+        return pair.material.has_value() || pair.sensor >= 0;
+    });
+    const bool compatibleLayers = ((dynamicTypes & allAffinities) | (allTypes & dynamicAffinities)) != 0;
+    result.hasCandidatePairs = explicitCandidates || compatibleLayers;
+    // The same population that fits the device's single sweep tile can be
+    // checked against its immutable filters at cook time. Large models keep
+    // the device sweep and never enumerate a quadratic table here.
+    if (compatibleLayers && !explicitCandidates && count <= InxPhyGpuSweepTileWidth) {
+        result.hasCandidatePairs = false;
+        auto nextOverride = pairs.begin();
+        for (uint32_t a = 0; a < count && !result.hasCandidatePairs; ++a) {
+            const auto &one = result.bounds[a].geometry;
+            const auto &ruleA = result.pairRules[a];
+            for (uint32_t b = a + 1; b < count; ++b) {
+                const bool explicitPair = nextOverride != pairs.end() && nextOverride->firstGeometry == a &&
+                                          nextOverride->secondGeometry == b;
+                const bool suppressed = explicitPair && (nextOverride++)->suppressContact;
+                const auto &two = result.bounds[b].geometry;
+                const auto &ruleB = result.pairRules[b];
+                const bool mask = ((one[2] & two[3]) | (two[2] & one[3])) != 0;
+                const bool connected = filterConnectedBodies && ruleA[0] != 0 && ruleB[0] != 0 &&
+                                       (ruleA[0] == ruleB[1] || ruleB[0] == ruleA[1]);
+                const auto flags = ruleA[2] | ruleB[2];
+                // The shader retains a trigger's sensor when an override suppresses its physical pair.
+                if (mask && ruleA[0] != ruleB[0] && (flags & 1u) != 0 && !connected &&
+                    (!suppressed || (flags & 2u) != 0)) {
+                    result.hasCandidatePairs = true;
+                    break;
+                }
+            }
+        }
+    }
     return result;
 }
 

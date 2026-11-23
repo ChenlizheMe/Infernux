@@ -691,9 +691,9 @@ bool InxPhyGpuSceneModel::Matches(const InxPhyGpuSceneModel &other) const
     if (!SameModelRows<4>(ca.bounds, cb.bounds) || !SameModelRows<2>(ca.shapes, cb.shapes) ||
         !SameModelRows<6>(ca.materials, cb.materials) ||
         std::tie(ca.pairRules, ca.rayGeometry, ca.convexData, ca.filterConnectedBodies, ca.convexPairs,
-                 ca.heightfields, ca.triangleMeshes) !=
+                 ca.heightfields, ca.triangleMeshes, ca.hasCandidatePairs) !=
             std::tie(cb.pairRules, cb.rayGeometry, cb.convexData, cb.filterConnectedBodies, cb.convexPairs,
-                     cb.heightfields, cb.triangleMeshes))
+                     cb.heightfields, cb.triangleMeshes, cb.hasCandidatePairs))
         return false;
     return std::equal(bodies.begin(), bodies.end(), other.bodies.begin(), other.bodies.end(),
                       [](const auto &x, const auto &y) {
