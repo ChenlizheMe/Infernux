@@ -78,6 +78,7 @@ struct InxPhyGpuSceneLayout
     std::vector<std::vector<PhysicsGpuBoxAuthor>> boxes;
     std::vector<PhysicsGpuMotionBinding> motion;
     std::vector<Drive> drive;
+    uint32_t jointParameterStride = 0;
 
     [[nodiscard]] RaycastHit ResolveHit(uint32_t world, const InxPhyGpuRayHit &record) const
     {
@@ -172,7 +173,7 @@ void CompleteAuthoredTarget(const PhysicsTargetSource &source, uint8_t channel)
 ModelWords PackPoseTarget(const InxPhyGpuSceneJointBinding &joint, const glm::quat &relative)
 {
     const auto &frame = joint.reference;
-    const auto target =
+    const auto target = frame.captureWorldAnchor ? glm::normalize(relative) :
         glm::normalize(glm::conjugate(frame.connected.orientation) * relative * frame.owner.orientation);
     const ModelVector values{target.w, target.x, target.y, target.z};
     ModelWords words;
@@ -460,6 +461,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     layout->boxes.resize(m_bodyCount);
     layout->motion.reserve(m_bodyCount);
     layout->drive.resize(m_bodyCount);
+    layout->jointParameterStride = static_cast<uint32_t>(scene.model.initialSceneJointParameters.size());
     for (uint32_t row = 0; row < m_bodyCount; ++row) {
         const auto &body = scene.model.bodies[row];
         if (body.dofs[2] != 0)
@@ -561,7 +563,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 throw std::logic_error("inxphygpu cannot rebuild a scene after a rejected project step in its epoch");
             const auto [source, inserted] = sources.emplace(previous, handoff.sources.size());
             if (inserted)
-                handoff.sources.push_back({previous->bodyStates, previous->m_pendingWrenches, {}});
+                handoff.sources.push_back({previous->bodyStates, previous->m_pendingWrenches, {},
+                                           previous->m_jointParameters, {}});
             auto &addresses = handoff.sources[source->second].addresses;
             addresses.push_back(static_cast<uint32_t>(next));
             const auto first = addresses.size();
@@ -582,6 +585,17 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 addresses[first + row] = 5 * (old->second * previous->bodiesPerWorld + *oldRow);
                 if (layout->motion[row].inverseMass != 0.0f &&
                     std::binary_search(previous->m_pendingWrenchRows.begin(), previous->m_pendingWrenchRows.end(),
+            auto &anchorCopies = handoff.sources[source->second].worldAnchorCopies;
+            for (const auto &[id, joint] : layout->worlds[next].joints) {
+                if (joint.worldAnchorOffset == NoModelIndex)
+                    continue;
+                const auto oldJoint = oldWorld.joints.find(id);
+                if (oldJoint != oldWorld.joints.end() && oldJoint->second.worldAnchorOffset != NoModelIndex)
+                    anchorCopies.push_back({old->second * previous->m_layout->jointParameterStride +
+                                               oldJoint->second.worldAnchorOffset,
+                                           static_cast<uint32_t>(next) * layout->jointParameterStride +
+                                               joint.worldAnchorOffset});
+            }
                                        std::pair{old->second, *oldRow}))
                     m_pendingWrenchRows.emplace_back(static_cast<uint32_t>(next), row);
                 if (const auto &priorTargets = previous->m_kinematicTargets) {
@@ -1688,6 +1702,8 @@ void InxPhyGpuSceneRuntime::RetainWrenches(InxPhyGpuFixedPublication &publicatio
 void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet)
 {
     auto result = CapturePublication(packet->GetSubmission());
+    // Anchor rows are assigned once at initialization. Drive updates touch other rows.
+    result.m_jointParameters = m_step->SceneJointParameters();
     result.m_integrated = true;
     if (!m_operation->host && !m_step->CanRejectFixed()) {
         FinishAcceptedFixed(std::move(result), nullptr, *packet);

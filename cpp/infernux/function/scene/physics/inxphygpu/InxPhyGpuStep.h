@@ -320,6 +320,8 @@ struct InxPhyGpuStateHandoff
 class InxPhyGpuStep
 {
   public:
+        std::shared_ptr<rhi::ComputeBuffer> jointParameters;
+        std::vector<std::array<uint32_t, 2>> worldAnchorCopies;
     /// Resident rigid dynamics with optional collision detection and constraint response.
     [[nodiscard]] static PreparedInxPhyGpuStep
     Build(rhi::ComputeHost &host, ShaderCodeTarget target, const InxPhyGpuModel &model, uint32_t worlds, float timestep,
@@ -382,6 +384,10 @@ class InxPhyGpuStep
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareRays(bool publish, std::vector<rhi::ComputeBufferUpdate> updates = {}) const;
 
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &SceneJointParameters() const noexcept
+    {
+        return m_sceneJoints.parameters;
+    }
     /// Query a frozen scene publication. Only the selected world is refit
     /// and only the requested ray prefix is dispatched or read back.
     [[nodiscard]] InxPhyGpuPreparedRayBatch

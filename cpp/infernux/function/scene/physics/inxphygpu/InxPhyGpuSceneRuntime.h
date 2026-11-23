@@ -145,6 +145,7 @@ struct InxPhyGpuFixedPublication
     std::shared_ptr<const InxPhyGpuSceneKinematicTargets> m_kinematicTargets;
     std::vector<std::pair<uint32_t, uint32_t>> m_pendingWrenchRows;
     std::shared_ptr<rhi::ComputeBuffer> m_pendingWrenches;
+    std::shared_ptr<rhi::ComputeBuffer> m_jointParameters;
     std::vector<PhysicsBodyMotionState> m_observedMotion;
     std::vector<std::pair<size_t, size_t>> m_observedMotionRanges;
     bool m_integrated = false;

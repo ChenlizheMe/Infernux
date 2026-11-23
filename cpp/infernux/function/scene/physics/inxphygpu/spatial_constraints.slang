@@ -42,6 +42,9 @@ struct HingeDrive
 [[vk::binding(20, 0)]] StructuredBuffer<uint> motionRequest;
 [[vk::binding(21, 0)]] RWStructuredBuffer<float4> jointMotion;
 [[vk::binding(22, 0)]] StructuredBuffer<uint> sceneLockedBodies;
+[[vk::binding(23, 0)]] RWStructuredBuffer<uint4> anchorParameters;
+[[vk::binding(24, 0)]] StructuredBuffer<uint2> anchorCopies;
+[[vk::binding(25, 0)]] StructuredBuffer<uint4> predecessorParameters;
 
 struct SpatialEndpoint
 {
@@ -112,6 +115,48 @@ SpatialEndpoint publishedEndpoint(uint row, float3 localAnchor, float4 localFram
             mulQuat(rotation, localFrame)};
 }
 
+Pose connectedFrame(uint record, uint parameterBase, uint anchorOffset)
+{
+    if (anchorOffset == NoIndex)
+        return {asfloat(spatialModel[record + 5]), asfloat(spatialModel[record + 7])};
+    const uint row = parameterBase + anchorOffset;
+    return {asfloat(sceneParameters[row]), asfloat(sceneParameters[row + 1])};
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void capture_world_joint_anchors(uint3 id : SV_DispatchThreadID)
+{
+    const uint4 model = spatialModel[0];
+    if (id.x >= model.x)
+        return;
+    const uint record = 1u + SceneJointWords * id.x;
+    const uint offset = spatialModel[record + 9].w;
+    if (offset == NoIndex)
+        return;
+    const uint body = id.y * sceneDimensions[0].state.z + spatialModel[record].y;
+    const float4 rotation = publishedStates[5u * body + 1u];
+    const float3 anchor = publishedStates[5u * body].xyz +
+        rotateVector(asfloat(spatialModel[record + 4].xyz), rotation);
+    const uint row = id.y * model.y + offset;
+    anchorParameters[row] = asuint(float4(anchor, 1.0));
+    anchorParameters[row + 1u] = asuint(normalize(mulQuat(rotation, asfloat(spatialModel[record + 6]))));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void import_world_joint_anchors(uint3 id : SV_DispatchThreadID)
+{
+    const uint index = id.x + id.y * (65535u * 64u);
+    uint count, stride;
+    anchorCopies.GetDimensions(count, stride);
+    if (index >= count)
+        return;
+    const uint2 rows = anchorCopies[index];
+    anchorParameters[rows.y] = predecessorParameters[rows.x];
+    anchorParameters[rows.y + 1u] = predecessorParameters[rows.x + 1u];
+}
+
 // Uses the same bound frames as the solver. The publication retains origin,
 // COM and world-space velocity, so this reads only the addressed endpoints.
 [shader("compute")]
@@ -121,14 +166,15 @@ void read_scene_joint_motion(uint3 id : SV_DispatchThreadID)
     const uint index = id.x + id.y * (65535u * 64u);
     if (index >= motionRequest[0])
         return;
-    const uint record = 1u + SceneJointWords * motionRequest[2u + index];
+    const uint record = 1u + SceneJointWords * motionRequest[3u + index];
     const uint firstBody = motionRequest[1];
     const uint2 bodies = spatialModel[record].yz;
     const SpatialEndpoint a = publishedEndpoint(firstBody + bodies.x, asfloat(spatialModel[record + 4].xyz),
                                                 asfloat(spatialModel[record + 6]));
-    const SpatialEndpoint b = publishedEndpoint(firstBody + bodies.y, asfloat(spatialModel[record + 5].xyz),
-                                                asfloat(spatialModel[record + 7]));
-    const uint kind = spatialModel[record + 9].x;
+    const uint4 joint = spatialModel[record + 9];
+    const Pose frameB = connectedFrame(record, motionRequest[2] * spatialModel[0].y, joint.w);
+    const SpatialEndpoint b = publishedEndpoint(firstBody + bodies.y, frameB.position.xyz, frameB.rotation);
+    const uint kind = joint.x;
     const float4 inverse = conjugateQuaternion(b.orientation);
     const float4 relative = normalize(mulQuat(inverse, a.orientation));
     const float3 separation = a.point - b.point;
@@ -347,13 +393,20 @@ SwingTwistDifferential swingTwistDifferential(float4 rotation, float3 velocity, 
 
 // Match the authored angular frame and cone/pyramid conventions with a device-side
 // Jacobian of the swing-twist coordinates. Limits and motors share the sparse solver.
-float4 angularDriveTarget(uint poseTarget, uint authoredTarget)
+float4 scenePoseTarget(uint slot, bool capturedAnchor, float4 frameA, float4 frameB)
 {
-    const float4 target = asfloat(sceneParameters[poseTarget]);
-    return any(target != 0.0) ? target : asfloat(sceneParameters[authoredTarget]);
+    const float4 target = asfloat(sceneParameters[slot]);
+    if (capturedAnchor && any(target != 0.0))
+        return normalize(mulQuat(mulQuat(conjugateQuaternion(frameB), target), frameA));
+    return target;
 }
 
-AngularRows swingTwistRows(uint record, uint poseTarget, float4 relative, float3 relativeVelocity, float weight,
+float4 angularDriveTarget(float4 poseTarget, uint authoredTarget)
+{
+    return any(poseTarget != 0.0) ? poseTarget : asfloat(sceneParameters[authoredTarget]);
+}
+
+AngularRows swingTwistRows(uint record, float4 poseTarget, float4 relative, float3 relativeVelocity, float weight,
                           float timestep)
 {
     AngularRows result;
@@ -545,7 +598,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
     const uint4 config = settings[1];
     const uint bodyBase = id.y * config.x;
     const uint dofBase = id.y * config.y;
-    const uint3 joint = SceneJoint ? spatialModel[record + 9].xyz : uint3(0u);
+    const uint4 joint = SceneJoint ? spatialModel[record + 9] : uint4(0u, 0u, 0u, NoIndex);
     const uint jointType = joint.x;
     const bool hinge = jointType == SceneHinge;
     const bool slider = jointType == SceneSlider;
@@ -555,11 +608,15 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
     const uint angularRows = span.w - linearRows;
     const uint4 reference = spatialModel[record + 8]; // roots, inverse weights as float bits
     const float4 anchorA = asfloat(spatialModel[record + 4]);
-    const float3 anchorB = asfloat(spatialModel[record + 5].xyz);
+    const float4 orientationA = asfloat(spatialModel[record + 6]);
+    const uint parameterBase = id.y * model.y;
+    Pose frameB = {asfloat(spatialModel[record + 5]), asfloat(spatialModel[record + 7])};
+    if (SceneJoint && joint.w != NoIndex)
+        frameB = connectedFrame(record, parameterBase, joint.w);
     const SpatialEndpoint a = equalityEndpoint(bodyBase, source.y, span.x, reference.x, anchorA.xyz,
-                                               asfloat(spatialModel[record + 6]));
-    const SpatialEndpoint b = equalityEndpoint(bodyBase, source.z, span.y, reference.y, anchorB,
-                                               asfloat(spatialModel[record + 7]));
+                                               orientationA);
+    const SpatialEndpoint b = equalityEndpoint(bodyBase, source.z, span.y, reference.y, frameB.position.xyz,
+                                               frameB.rotation);
     const float4 orientationBInverse = conjugateQuaternion(b.orientation);
     const float4 relative = mulQuat(orientationBInverse, a.orientation);
     const float3 relativeVelocity = rotateVector(a.omega - b.omega, orientationBInverse);
@@ -575,14 +632,14 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
                        (slider ? slideVelocity.z : dot(radial, pointVelocity));
     const ConstraintParameters parameters = {asfloat(spatialModel[record + 2]), asfloat(spatialModel[record + 3])};
     const float timestep = asfloat(settings[2 + id.y].x);
-    const uint parameterBase = id.y * model.y;
     const uint parameterIndex = parameterBase + joint.y;
     AxialRows axial;
     axial.count = 0;
     AngularRows swing;
     swing.count = 0;
     if (swingTwist)
-        swing = swingTwistRows(parameterIndex, parameterBase + joint.z, relative, relativeVelocity,
+        swing = swingTwistRows(parameterIndex, scenePoseTarget(parameterBase + joint.z, joint.w != NoIndex,
+                               orientationA, frameB.rotation), relative, relativeVelocity,
                                asfloat(reference.w), timestep);
     else if (hinge)
     {
@@ -592,7 +649,8 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
                             asfloat(sceneParameters[parameterIndex + 2])};
         if (drive.motor.w > 0.0)
         {
-            const float4 target = asfloat(sceneParameters[parameterBase + joint.z]);
+            const float4 target = scenePoseTarget(parameterBase + joint.z, joint.w != NoIndex,
+                                                 orientationA, frameB.rotation);
             if (any(target != 0.0))
                 drive.motor.x = hingeCoordinate(target);
         }
@@ -851,7 +909,7 @@ float4 twistAboutAxis(float4 q, uint axis)
     return dot(twist, twist) > 0.0 ? normalize(twist) : float4(1.0, 0.0, 0.0, 0.0);
 }
 
-AngularRows sixAngularRows(uint record, uint poseTarget, uint2 modes, float4 rotation, float3 velocity, float weight,
+AngularRows sixAngularRows(uint record, float4 poseTarget, uint2 modes, float4 rotation, float3 velocity, float weight,
                           float timestep)
 {
     AngularRows result;
@@ -921,12 +979,14 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
     const uint4 config = settings[1];
     const uint bodyBase = id.y * config.x;
     const uint dofBase = id.y * config.y;
+    const uint parameterBase = id.y * model.y;
+    const uint3 offsets = spatialModel[record + 9].yzw;
+    const float4 orientationA = asfloat(spatialModel[record + 6]);
+    const Pose frameB = connectedFrame(record, parameterBase, offsets.z);
     const SpatialEndpoint a = equalityEndpoint(bodyBase, source.y, span.x, reference.x,
-                                                asfloat(spatialModel[record + 4].xyz),
-                                                asfloat(spatialModel[record + 6]));
+                                                asfloat(spatialModel[record + 4].xyz), orientationA);
     const SpatialEndpoint b = equalityEndpoint(bodyBase, source.z, span.y, reference.y,
-                                                asfloat(spatialModel[record + 5].xyz),
-                                                asfloat(spatialModel[record + 7]));
+                                                frameB.position.xyz, frameB.rotation);
     const float3 delta = a.point - b.point;
     const float3 deltaVelocity = a.pointVelocity - b.pointVelocity;
     const float3 deltaOmega = a.omega - b.omega;
@@ -934,13 +994,13 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
     const float3 linearVelocity = rotateVector(deltaVelocity - cross(b.omega, delta), inverse);
     const float3 angularVelocity = rotateVector(deltaOmega, inverse);
     const float timestep = asfloat(settings[2 + id.y].x);
-    const uint parameterBase = id.y * model.y;
-    const uint2 offsets = spatialModel[record + 9].yz;
     const uint parameters = parameterBase + offsets.x;
     const uint2 modes = sceneParameters[parameters].xy;
     const AngularRows linear = sixLinearRows(parameters, modes, rotateVector(delta, inverse), linearVelocity,
                                             asfloat(reference.z), timestep);
-    const AngularRows angular = sixAngularRows(parameters, parameterBase + offsets.y, modes,
+    const float4 poseTarget = scenePoseTarget(parameterBase + offsets.y, offsets.z != NoIndex,
+                                             orientationA, frameB.rotation);
+    const AngularRows angular = sixAngularRows(parameters, poseTarget, modes,
                                               mulQuat(inverse, a.orientation), angularVelocity,
                                               asfloat(reference.w), timestep);
     if (linear.count + angular.count == 0)

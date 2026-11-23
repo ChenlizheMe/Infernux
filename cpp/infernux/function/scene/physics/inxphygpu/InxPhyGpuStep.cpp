@@ -2460,6 +2460,26 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     }
     b.initialize.insert(b.initialize.begin() + firstBodyPublication, std::make_move_iterator(handoffPasses.begin()),
                         std::make_move_iterator(handoffPasses.end()));
+    std::vector<std::shared_ptr<rhi::ComputeBuffer>> anchorInputs;
+    if (response && sceneJointDescriptors != NoModelIndex && model.sceneJoints[0][3] != 0) {
+        const auto parameters = response->jointParameters;
+        b.initialize.push_back(b.Dispatch("spatial_constraints", "capture_world_joint_anchors", model.sceneJoints[0][0],
+                                           {{1, sceneJointDescriptors, R}, {16, dimensions, R}, {19, states, R},
+                                            {23, parameters, RW}}));
+        for (const auto &source : handoff.sources) {
+            if (source.worldAnchorCopies.empty())
+                continue;
+            const auto copies = b.Shared("jointAnchorHandoff", source.worldAnchorCopies);
+            auto import = b.Dispatch("spatial_constraints", "import_world_joint_anchors",
+                                     static_cast<uint32_t>(source.worldAnchorCopies.size()),
+                                     {{23, parameters, RW}, {24, copies, R}, {25, positions, R}});
+            import.groupCountY = 1;
+            LinearGrid(import);
+            b.initialize.push_back(std::move(import));
+            anchorInputs.push_back(source.jointParameters);
+        }
+    }
+    const auto firstAnchorImport = b.initialize.size() - anchorInputs.size();
     if (reference)
         InitializeWeights(b, model, *reference);
     std::vector<rhi::ComputeBufferDesc> initializationStorage;
@@ -2493,6 +2513,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         auto &import = initialDispatches[firstBodyPublication + i];
         import.buffers.back() = handoffInputs[i];
         import.proof->reads.back().byteSize = handoffInputs[i]->GetByteSize();
+    }
+    for (size_t i = 0; i < anchorInputs.size(); ++i) {
+        auto &import = initialDispatches[firstAnchorImport + i];
+        import.buffers.back() = anchorInputs[i];
+        import.proof->reads.back().byteSize = anchorInputs[i]->GetByteSize();
     }
     auto initialize = rhi::PrepareComputeBatch(host, std::move(initial), std::move(initialDispatches));
     InxPhyGpuContactStream contacts;
@@ -2585,7 +2610,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     if (sceneJointDescriptors != NoModelIndex) {
         sceneJoints.descriptors = buffers[sceneJointDescriptors];
         if (controlSlots)
-            sceneJoints.motionKernel = b.Kernel("spatial_constraints", "read_scene_joint_motion", {1, 19, 20, 21});
+            sceneJoints.motionKernel = b.Kernel("spatial_constraints", "read_scene_joint_motion", {1, 17, 19, 20, 21});
         if (response) {
             sceneJoints.parameters = buffers[response->jointParameters];
             sceneJoints.stride = static_cast<uint32_t>(model.initialSceneJointParameters.size());
@@ -3613,25 +3638,27 @@ PhysicsGpuJointMotionRead InxPhyGpuStep::PrepareJointMotion(const PhysicsGpuPose
     auto host = m_work->GetRecipe().GetHost();
     using Usage = rhi::BufferUsageFlags;
     auto request = std::make_shared<rhi::ComputeBuffer>(
-        host, rhi::ComputeBufferDesc{uint64_t{count} + 2, rhi::ComputeScalarType::UInt32, 1,
+        host, rhi::ComputeBufferDesc{uint64_t{count} + 3, rhi::ComputeScalarType::UInt32, 1,
                                      Usage::Storage | Usage::TransferDestination});
     auto motion = std::make_shared<rhi::ComputeBuffer>(
         host, rhi::ComputeBufferDesc{resultBytes / sizeof(float), rhi::ComputeScalarType::Float32, 1,
                                      Usage::Storage | Usage::TransferSource});
-    const uint32_t header[]{count, static_cast<uint32_t>(source.firstRow)};
+    const uint32_t header[]{count, static_cast<uint32_t>(source.firstRow),
+                            static_cast<uint32_t>(source.firstRow / source.bodyCount)};
     rhi::ComputeBufferUpdate upload{request, 0, std::vector<uint8_t>(request->GetByteSize())};
     std::memcpy(upload.data.data(), header, sizeof(header));
     std::memcpy(upload.data.data() + sizeof(header), rows.data(), uint64_t{count} * sizeof(uint32_t));
     rhi::ComputeDispatchDesc dispatch;
     dispatch.kernel = m_sceneJoints.motionKernel;
-    dispatch.buffers = {m_sceneJoints.descriptors, source.states, request, motion};
-    dispatch.bufferAccesses = {R, R, R, W};
+    dispatch.buffers = {m_sceneJoints.descriptors, m_sceneJoints.parameters, source.states, request, motion};
+    dispatch.bufferAccesses = {R, R, R, R, W};
     dispatch.groupCountX = (count - 1) / 64 + 1;
     LinearGrid(dispatch);
     dispatch.proof = rhi::ComputeDispatchProof{{{0, 0, m_sceneJoints.descriptors->GetByteSize()},
-                                                {1, source.firstRow * bodyBytes, source.bodyCount * bodyBytes},
-                                                {2, 0, request->GetByteSize()}},
-                                               {{3, 0, resultBytes}},
+                                                {1, 0, m_sceneJoints.parameters->GetByteSize()},
+                                                {2, source.firstRow * bodyBytes, source.bodyCount * bodyBytes},
+                                                {3, 0, request->GetByteSize()}},
+                                               {{4, 0, resultBytes}},
                                                {}};
     std::vector<rhi::ComputeBufferRead> reads;
     if (readback)

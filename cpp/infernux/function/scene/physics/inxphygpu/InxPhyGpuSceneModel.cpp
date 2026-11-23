@@ -151,7 +151,7 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
     std::stable_partition(ordered.begin(), ordered.end(), [&](size_t index) {
         return !std::holds_alternative<SixDOFJointSettings>(joints[index].settings);
     });
-    uint32_t sixCount = 0;
+    uint32_t sixCount = 0, deviceAnchorCount = 0;
     for (const auto index : ordered) {
         const auto &joint = joints[index];
         const auto *hinge = std::get_if<InxPhyGpuSceneHinge>(&joint.settings);
@@ -159,7 +159,8 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
         const auto *distance = std::get_if<InxPhyGpuSceneDistance>(&joint.settings);
         const auto *swing = std::get_if<SwingTwistJointSettings>(&joint.settings);
         const auto *six = std::get_if<SixDOFJointSettings>(&joint.settings);
-        const auto reference = joint.reference ? *joint.reference : CaptureSceneJointReference(actors, joint);
+        auto reference = joint.reference ? *joint.reference : CaptureSceneJointReference(actors, joint);
+        reference.captureWorldAnchor |= joint.captureWorldAnchor;
         const auto a = BindSceneJointEndpoint(model, actors, joint.ownerActor, reference.owner);
         const auto b = BindSceneJointEndpoint(model, actors, joint.connectedActor, reference.connected);
         if (a.body == b.body)
@@ -196,7 +197,7 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
         weights[0] = model.bodies[a.body].subtree[0];
         weights[1] = model.bodies[b.body].subtree[0];
         descriptors.push_back(weights);
-        descriptors.push_back({static_cast<uint32_t>(kind), parameterOffset, 0, 0});
+        descriptors.push_back({static_cast<uint32_t>(kind), parameterOffset, 0, NoModelIndex});
         if (hinge) {
             parameters.push_back(InxPhyGpuJointLimits{hinge->useLimits, hinge->minimum, hinge->maximum}.Pack());
             for (const auto &word : hinge->drive.Pack())
@@ -225,6 +226,14 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
             descriptors.back()[2] = poseTargetOffset;
             parameters.emplace_back();
         }
+        if (reference.captureWorldAnchor) {
+            const auto offset = static_cast<uint32_t>(parameters.size());
+            scene.jointBindings[index].worldAnchorOffset = offset;
+            descriptors.back()[3] = offset;
+            parameters.push_back(Bits(Point(b.anchor)));
+            parameters.push_back(Bits(Pose({}, b.orientation).rotation));
+            ++deviceAnchorCount;
+        }
     }
     const auto count = static_cast<uint32_t>((descriptors.size() - 1) / descriptorWords);
     if (count == 0)
@@ -232,7 +241,7 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
     // The shared scene kernel has a parameter binding even for an all-fixed model.
     if (parameters.empty())
         parameters.emplace_back();
-    descriptors[0] = {count, static_cast<uint32_t>(parameters.size()), sixCount, 0};
+    descriptors[0] = {count, static_cast<uint32_t>(parameters.size()), sixCount, deviceAnchorCount};
     for (size_t row = 2; row < descriptors.size(); row += descriptorWords)
         descriptors[row][2] += static_cast<uint32_t>(descriptors.size());
     descriptors.insert(descriptors.end(), support.begin(), support.end());

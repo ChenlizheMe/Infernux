@@ -147,6 +147,7 @@ struct InxPhyGpuSceneJointReference
 {
     InxPhyGpuSceneJointFrame owner, connected;
     float distance = 0.0f;
+    bool captureWorldAnchor = false;
 };
 
 using InxPhyGpuSceneJointSettings = std::variant<std::monostate, InxPhyGpuSceneHinge, InxPhyGpuSceneSlider,
@@ -177,6 +178,7 @@ struct InxPhyGpuSceneJoint
     InxPhyGpuSceneJointSettings settings;
     std::optional<InxPhyGpuSceneJointReference> reference{};
     glm::vec3 ownerLocalAnchor{0.0f};
+    bool captureWorldAnchor = false;
 };
 
 enum class InxPhyGpuSceneJointKind : uint32_t
@@ -198,6 +200,7 @@ struct InxPhyGpuSceneJointBinding
     InxPhyGpuSceneJointReference reference;
     std::array<uint32_t, 2> dynamicEndpoints{NoModelIndex, NoModelIndex};
     uint32_t poseTargetOffset = NoModelIndex;
+    uint32_t worldAnchorOffset = NoModelIndex;
 };
 
 struct InxPhyGpuSceneModel

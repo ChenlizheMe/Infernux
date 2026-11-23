@@ -4052,7 +4052,7 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
             ownerRow->second, joint.connectedBody == UINT32_MAX ? NoModelIndex : connectedRow->second,
             bakeAnchor(joint.ownerBody, joint.ownerLocalAnchor), joint.enableCollision, joint.settings});
         model.ownerLocalAnchor = joint.ownerLocalAnchor;
-        if (accepted)
+        if (accepted) {
             model.reference = previous->FindJointReference(*accepted, id);
         if (auto *distance = std::get_if<InxPhyGpuSceneDistance>(&model.settings);
             distance && joint.connectedBody != UINT32_MAX)
@@ -4295,6 +4295,9 @@ PhysicsTargetSource PhysicsWorld::QueueGpuBodyCommand(PhysicsDomain &domain, con
         if (batch->records.size() == UINT32_MAX)
             throw std::length_error("GPU physics author command source batch exceeds its index range");
         const auto index = static_cast<uint32_t>(batch->records.size());
+            model.captureWorldAnchor = !model.reference && model.connectedActor == NoModelIndex &&
+                                       !std::holds_alternative<InxPhyGpuSceneDistance>(model.settings);
+        }
         batch->records.push_back(*author);
         source = {batch, index};
     }
