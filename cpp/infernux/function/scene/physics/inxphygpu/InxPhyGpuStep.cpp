@@ -2497,17 +2497,33 @@ const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(bool
     auto &block = m_fixedBlocks[continuing];
     if (!block) {
         auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
-        std::vector<rhi::ComputeReplayRange> replays;
-        AppendFixedWork(dispatches, replays, 0, false, m_controls.streams);
+        AppendFixedWork(dispatches, 0, false, m_controls.streams);
         auto host = m_work->GetRecipe().GetHost();
         block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
     }
     return block;
 }
 
-void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispatches,
-                                    std::vector<rhi::ComputeReplayRange> &replays, uint32_t spans, bool captureContacts,
-                                    const BodyCommandStreams &streams, std::vector<SubstepStages> stages) const
+const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::SolverBlock(SolverPart part) const
+{
+    auto &block = m_solverBlocks[static_cast<size_t>(part)];
+    if (!block) {
+        std::vector<rhi::ComputeDispatchDesc> dispatches;
+        m_work->AppendDispatches(dispatches);
+        if (part == SolverPart::Collision)
+            dispatches.resize(m_substeps.collisionPasses);
+        else if (part == SolverPart::Dynamics)
+            dispatches.erase(dispatches.begin(), dispatches.begin() + m_substeps.collisionPasses);
+        auto host = m_work->GetRecipe().GetHost();
+        block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
+    }
+    return block;
+}
+
+void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispatches, uint32_t spans,
+                                    bool captureContacts, const BodyCommandStreams &streams,
+                                    std::vector<SubstepStages> stages,
+                                    std::vector<rhi::ComputeDispatchBlockUse> *blocks) const
 {
     using Stage = PhysicsParticipantStage;
     auto drive = m_substeps.drive;
@@ -2522,18 +2538,21 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     const auto numericalDispatches = m_work->GetRecipe().GetDispatches().size();
     const bool sweptReporting = reporting && !m_reports.appendSwept.empty();
     const bool advancing = driving || kinematics || reporting;
-    const auto width = numericalDispatches + driving + kinematics + reporting + sweptReporting + advancing;
+    const auto width = (blocks ? 0 : numericalDispatches) + driving + kinematics + reporting + sweptReporting + advancing;
     auto stepWidth = dispatches.size() + m_substeps.count * width + 4;
     for (const auto &substep : stages)
         for (const auto &phase : substep)
             stepWidth += phase.size();
     dispatches.reserve(stepWidth);
-    replays.reserve(m_substeps.count * (stages.empty() ? 1 : 2));
     const auto append = [&](uint32_t substep, Stage stage) {
         auto &phase = stages[substep][static_cast<size_t>(stage)];
         dispatches.insert(dispatches.end(), std::make_move_iterator(phase.begin()),
                           std::make_move_iterator(phase.end()));
     };
+    const auto replay = [&](SolverPart part) {
+        blocks->push_back({SolverBlock(part), 1, static_cast<uint32_t>(dispatches.size())});
+    };
+    const auto middle = m_substeps.collisionPasses;
     for (uint32_t substep = 0; substep < m_substeps.count; ++substep) {
         if (driving)
             dispatches.push_back(drive);
@@ -2541,22 +2560,18 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
             dispatches.push_back(m_substeps.advanceKinematics);
         if (!stages.empty())
             append(substep, Stage::Predict);
-        const auto solve = dispatches.size();
-        m_work->AppendDispatches(dispatches);
-        const auto middle = m_substeps.collisionPasses;
-        if (!stages.empty() && (!stages[substep][static_cast<size_t>(Stage::Prepare)].empty() ||
-                                !stages[substep][static_cast<size_t>(Stage::Exchange)].empty())) {
-            const auto end = dispatches.size();
+        if (!blocks) {
+            m_work->AppendDispatches(dispatches);
+        } else if (!stages.empty() && (!stages[substep][static_cast<size_t>(Stage::Prepare)].empty() ||
+                                       !stages[substep][static_cast<size_t>(Stage::Exchange)].empty())) {
+            if (middle != 0)
+                replay(SolverPart::Collision);
             append(substep, Stage::Prepare);
             append(substep, Stage::Exchange);
-            std::rotate(dispatches.begin() + solve + middle, dispatches.begin() + end, dispatches.end());
-            if (middle != 0)
-                replays.push_back({solve, middle, m_collisionReplay});
             if (middle != numericalDispatches)
-                replays.push_back(
-                    {solve + middle + dispatches.size() - end, numericalDispatches - middle, m_dynamicsReplay});
+                replay(SolverPart::Dynamics);
         } else {
-            replays.push_back({solve, numericalDispatches, m_fixedReplay});
+            replay(SolverPart::Whole);
         }
         if (reporting)
             dispatches.push_back(m_reports.capture[substep]);
@@ -3058,24 +3073,21 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     auto stageWork = PrepareFixedStages(std::move(projectStages), commands, updates);
     if (publication == InxPhyGpuBodyPublication::None && !outputDispatches.empty())
         throw std::invalid_argument("inxphygpu fixed outputs require the final body-state writer");
-    if (commands.empty() && stageWork.empty() && publication == InxPhyGpuBodyPublication::None && !captureContacts)
-        return Prepare(false, std::move(updates));
     const bool resident = commands.empty() && stageWork.empty() && !captureContacts;
-    if (fixedTicks != 1 && (!resident || fixedTicks == 0))
-        throw std::logic_error("inxphygpu consecutive ticks require independent resident physics");
+    if (fixedTicks == 0 || (fixedTicks > 1 && captureContacts))
+        throw std::logic_error("inxphygpu contact observations require a single fixed tick");
+    if (resident && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None)
+        return Prepare(false, std::move(updates));
     std::vector<rhi::ComputeDispatchDesc> dispatches;
-    std::vector<rhi::ComputeReplayRange> replays;
     std::vector<rhi::ComputeDispatchBlockUse> blocks;
     if (resident) {
         // Snapshot destinations are attached afterwards and can rotate independently.
         blocks.push_back({FixedBlock(false)});
-        if (fixedTicks > 1)
-            blocks.push_back({FixedBlock(true), fixedTicks - 1});
     } else {
         dispatches = m_substeps.begin;
         const auto &streams = BodyCommandStorage(commands.size());
         const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
-        AppendFixedWork(dispatches, replays, spanCount, captureContacts, streams, std::move(stageWork));
+        AppendFixedWork(dispatches, spanCount, captureContacts, streams, std::move(stageWork), &blocks);
         if (spanCount != 0) {
             auto finish = m_controls.finish;
             BindBodyCommandStreams(finish, streams, 0, spanCount);
@@ -3084,6 +3096,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
             dispatches.push_back(std::move(finish));
         }
     }
+    if (fixedTicks > 1)
+        blocks.push_back({FixedBlock(true), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
@@ -3095,11 +3109,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     if (captureContacts && m_reports.records)
         outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();
-    auto packet =
-        rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks);
-    if (!replays.empty())
-        packet->SetDispatchReplay(std::move(replays));
-    return packet;
+    return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks);
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareFixedStatusDetails() const

@@ -772,9 +772,13 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         }
     };
     size_t dispatchCount = dispatches.size();
-    for (const auto &[block, repetitions] : blocks) {
+    size_t previousPosition = 0;
+    for (const auto &[block, repetitions, beforeDispatch] : blocks) {
         if (!block || !repetitions || !block->m_host.SharesServicesWith(host))
             throw std::invalid_argument("Compute blocks require their original host and positive repetitions");
+        if (beforeDispatch < previousPosition || beforeDispatch > dispatches.size())
+            throw std::invalid_argument("Compute blocks must follow inline dispatch order");
+        previousPosition = beforeDispatch;
         block->Refresh();
         dispatchCount += block->m_plan.dispatches.size();
     }
@@ -785,21 +789,6 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         if (writtenBuffers.insert(allocation.get()).second)
             result.writtenBuffers.push_back(allocation);
     };
-    for (const auto &[block, repetitions] : blocks) {
-        const auto &plan = block->m_plan;
-        const auto first = result.dispatches.size();
-        result.replayRanges.push_back({first, plan.dispatches.size(), block->m_replay, repetitions});
-        result.valueBlocks.push_back({first, plan.dispatches.size(), block->m_transfer});
-        result.hasIndirect |= plan.hasIndirect;
-        for (const auto &kernel : plan.kernels)
-            useKernel(kernel);
-        for (const auto &allocation : plan.writtenBuffers)
-            markWriter(allocation);
-        for (const auto &dispatch : plan.dispatches) {
-            const bool entersBlock = result.dispatches.size() == first && first != 0;
-            result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock});
-        }
-    }
     for (const auto &dispatch : dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->m_host.SharesServicesWith(host))
             throw std::invalid_argument("Compute batch kernels must belong to its host");
@@ -807,8 +796,8 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
     }
 
     std::unordered_map<ComputeBufferAllocation *, uint8_t> pendingAccesses;
-    bool entersTail = !blocks.empty();
-    for (auto &dispatch : dispatches) {
+    bool followsBlock = false;
+    const auto appendInline = [&](ComputeDispatchDesc &dispatch) {
         auto prepared = dispatch.kernel->CaptureDispatch(
             std::move(dispatch.buffers), std::move(dispatch.bufferAccesses), std::move(dispatch.pushConstants),
             dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ, std::move(dispatch.proof),
@@ -819,7 +808,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             const auto bits = static_cast<uint8_t>(prepared.bufferAccesses[index]);
             currentAccesses[prepared.allocations[index].get()] |= bits;
         }
-        bool barrierBefore = std::exchange(entersTail, false);
+        bool barrierBefore = std::exchange(followsBlock, false);
         for (const auto &[buffer, current] : currentAccesses) {
             const auto found = pendingAccesses.find(buffer);
             if (found == pendingAccesses.end())
@@ -842,7 +831,29 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             markWriter(prepared.allocations[index]);
         }
         result.dispatches.push_back({std::move(prepared), barrierBefore});
+    };
+    size_t next = 0;
+    for (const auto &[block, repetitions, beforeDispatch] : blocks) {
+        for (; next < beforeDispatch; ++next)
+            appendInline(dispatches[next]);
+        const auto &plan = block->m_plan;
+        const auto first = result.dispatches.size();
+        result.replayRanges.push_back({first, plan.dispatches.size(), block->m_replay, repetitions});
+        result.valueBlocks.push_back({first, plan.dispatches.size(), block->m_transfer});
+        result.hasIndirect |= plan.hasIndirect;
+        for (const auto &kernel : plan.kernels)
+            useKernel(kernel);
+        for (const auto &allocation : plan.writtenBuffers)
+            markWriter(allocation);
+        for (const auto &dispatch : plan.dispatches) {
+            const bool entersBlock = result.dispatches.size() == first && first != 0;
+            result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock});
+        }
+        pendingAccesses.clear();
+        followsBlock = true;
     }
+    for (; next < dispatches.size(); ++next)
+        appendInline(dispatches[next]);
     for (const auto &copy : copies) {
         if (!copy.source || !copy.destination || !copy.source->GetHost().SharesServicesWith(host) ||
             !copy.destination->GetHost().SharesServicesWith(host))
@@ -1210,10 +1221,13 @@ PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<Comput
         m_executionSignature.push_back(copy.region.byteSize);
     }
     size_t next = 0;
-    for (const auto &use : blocks) {
-        const auto &block = *use.block;
-        next += block.m_plan.dispatches.size();
+    for (size_t index = 0; index < blocks.size(); ++index) {
+        const auto &range = m_batch->valueBlocks[index];
+        for (; next < range.first; ++next)
+            ComputeKernel::AppendDispatchSignature(m_batch->dispatches[next].work, m_executionSignature);
+        const auto &block = *blocks[index].block;
         m_executionSignature.insert(m_executionSignature.end(), block.m_signature.begin(), block.m_signature.end());
+        next += range.count;
     }
     for (; next < m_batch->dispatches.size(); ++next)
         ComputeKernel::AppendDispatchSignature(m_batch->dispatches[next].work, m_executionSignature);

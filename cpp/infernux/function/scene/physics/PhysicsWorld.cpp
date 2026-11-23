@@ -1426,8 +1426,7 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     auto policy = physics.CaptureContactPolicy(*this);
     auto job = physics.CaptureGpuRenderJob(*this, true);
     auto edits = CaptureGpuJointEdits();
-    const auto fixedTicks = !policy.Requested() && gpuBodyCommands.empty() && edits.empty() && participants.empty() &&
-                                    nextFixedMotion.empty()
+    const auto fixedTicks = !policy.Requested() && participants.empty() && nextFixedMotion.empty()
                                 ? requestedFixedTicks : 1u;
     auto motion = std::exchange(nextFixedMotion, {});
     // A view consumes the final accepted pose of the frame. It can share the

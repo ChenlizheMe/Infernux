@@ -129,6 +129,7 @@ struct ComputeDispatchBlockUse
 {
     std::shared_ptr<ComputeDispatchBlock> block;
     uint32_t repetitions = 1;
+    uint32_t beforeDispatch = 0; // Index in the inline dispatch list, before inserting any blocks.
 };
 
 /// Capture a stable dispatch sequence for repeated submissions. The block

@@ -734,8 +734,7 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
 
 uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested) const noexcept
 {
-    if (!m_fixedGpuNanoseconds || (m_kinematicTargets && !m_kinematicTargets->rows.empty()) ||
-        !m_pendingWrenchRows.empty())
+    if (!m_fixedGpuNanoseconds)
         return 1;
     const auto remaining = m_work.ResourceRemaining(FrameWorkResource::Gpu);
     return static_cast<uint32_t>(std::clamp<uint64_t>(remaining / m_fixedGpuNanoseconds, 1, requested));
@@ -1763,13 +1762,13 @@ void InxPhyGpuSceneRuntime::PrepareConsumer(InxPhyGpuFixedPublication publicatio
     if (m_operation->integrate) {
         std::vector<std::pair<uint32_t, uint32_t>> rejected;
         for (const auto &row : m_pendingWrenchRows)
-            if (publication.worlds[row.first].status != 0)
+            if (publication.worlds[row.first].completedTicks == 0)
                 rejected.push_back(row);
         RetainWrenches(publication, std::move(rejected));
         if (m_kinematicTargets) {
             std::shared_ptr<InxPhyGpuSceneKinematicTargets> targets;
             for (const auto &[key, target] : m_kinematicTargets->rows)
-                if (publication.worlds[key.first].status != 0) {
+                if (publication.worlds[key.first].completedTicks == 0) {
                     if (!targets)
                         targets = std::make_shared<InxPhyGpuSceneKinematicTargets>();
                     targets->rows.emplace(key, target);
@@ -1810,11 +1809,11 @@ void InxPhyGpuSceneRuntime::ContinueConsumer(PublicationWork work)
 void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publication)
 {
     for (const auto &completion : m_operation->targetCompletions)
-        if (!m_operation->integrate || publication.worlds[completion.world].status == 0)
+        if (!m_operation->integrate || publication.worlds[completion.world].completedTicks != 0)
             CompleteAuthoredTarget(completion.target, completion.channel);
     if (m_operation->integrate && m_operation->kinematicTargets)
         for (const auto &[key, target] : m_operation->kinematicTargets->rows)
-            if (publication.worlds[key.first].status == 0)
+            if (publication.worlds[key.first].completedTicks != 0)
                 for (size_t channel = 0; channel < target.targets.size(); ++channel)
                     CompleteAuthoredTarget(target.targets[channel], static_cast<uint8_t>(1u << channel));
     if (m_operation->integrate)
