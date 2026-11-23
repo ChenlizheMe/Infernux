@@ -2999,30 +2999,6 @@ PhysicsStateFields MotionFieldsForBoxes(PhysicsStateFields fields)
                                            static_cast<uint32_t>(PhysicsStateFields::Rotation));
 }
 
-PhysicsGpuWork PrepareStateBatchOutput(rhi::ComputeHost &host, const PhysicsGpuRenderPoses *program,
-                                       PhysicsStateFields fields, const std::vector<PhysicsDeviceQueryOutput> &exports,
-                                       PhysicsRigidbodyStateBatch &batch, PhysicsGpuMotionRead &hostMotion,
-                                       PhysicsGpuMotionExport &motion, const PhysicsGpuBoxExport &boxes,
-                                       bool deferExport)
-{
-    if (exports.empty()) {
-        if (!boxes.boxes.empty())
-            fields = MotionFieldsForBoxes(fields);
-        if (!motion.bodies.empty() && HasPhysicsStateField(fields, PhysicsStateFields::All))
-            hostMotion = PhysicsGpuMotionRead::Prepare(host, motion.poses, std::move(motion.bodies), fields);
-        return hostMotion.packet;
-    }
-    if (deferExport)
-        return {};
-    ValidateStateExportOverlap(exports, batch.states.size(), batch.boxCount);
-    std::vector<PhysicsDeviceQueryOutput> motionTargets, shapeTargets;
-    for (const auto &binding : exports)
-        (IsMotionExport(binding) ? motionTargets : shapeTargets).push_back(binding);
-    auto motionWork = PrepareGpuStateExports(*program, motion, motionTargets);
-    auto shapeWork = PrepareGpuStateExports(*program, boxes, shapeTargets);
-    return ContinuePhysicsGpuWork(std::move(motionWork),
-                                  [work = std::move(shapeWork)]() mutable { return std::move(work); });
-}
 } // namespace
 
 void PhysicsWorld::MaterializeStateBatch(PhysicsDomain &domain, PhysicsRigidbodyStateBatch &batch,
@@ -3223,7 +3199,6 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
         group.indices.push_back(row);
     }
     const bool direct = groups.size() == 1 && (groups.front().backend == Backend::Gpu || exports.empty());
-    const bool packHostMotion = !direct && exports.empty();
     const auto aggregateRows = direct ? size_t{0} : bodies.size();
     PhysicsRigidbodyStateBatch batch;
     if (!direct)
@@ -3305,29 +3280,10 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 for (const auto &body : group.motion.bodies)
                     rows.states.push_back({body.pose.id, body.shapeRevision});
             }
-            if (!prepared && !packHostMotion) {
-                if (!exports.empty())
-                    const_cast<PhysicsWorld *>(this)->EnsureGpuRenderPoses();
-                PhysicsGpuMotionRead hostMotion;
-                PhysicsGpuWork work;
-                {
-                    FrameWorkOwner::Scope preparation(*m_gpuWork);
-                    work = PrepareStateBatchOutput(*m_gpuHost, m_gpuRenderProgram.get(), fields, exports, rows,
-                                                   hostMotion, group.motion, group.gpuBoxes, !direct);
-                }
-                RunPreparedWork(domain, std::move(work));
-                if (!hostMotion.Empty()) {
-                    FrameWorkOwner::Scope materialize(*m_gpuWork);
-                    rows.states = hostMotion.Read();
-                    MaterializeStateBatch(domain, rows, group.gpuBoxes, fields);
-                }
-            }
-            if (direct)
-                return std::move(rows);
             batch.sources.push_back(rows.sources.front());
         }
     }
-    if (packHostMotion) {
+    if (exports.empty()) {
         // Worlds that share an accepted publication share its storage and transfer.
         struct MotionReadGroup
         {
@@ -3379,6 +3335,25 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 first = last;
             }
         }
+        if (direct)
+            return std::move(groups.front().batch);
+    } else if (direct) {
+        auto &group = groups.front();
+        PhysicsGpuWork work;
+        {
+            FrameWorkOwner::Scope preparation(*m_gpuWork);
+            ValidateStateExportOverlap(exports, group.batch.states.size(), group.batch.boxCount);
+            std::vector<PhysicsDeviceQueryOutput> motionTargets, shapeTargets;
+            for (const auto &binding : exports)
+                (IsMotionExport(binding) ? motionTargets : shapeTargets).push_back(binding);
+            auto &program = const_cast<PhysicsWorld *>(this)->EnsureGpuRenderPoses();
+            auto motionWork = PrepareGpuStateExports(program, group.motion, motionTargets);
+            auto shapeWork = PrepareGpuStateExports(program, group.gpuBoxes, shapeTargets);
+            work = ContinuePhysicsGpuWork(std::move(motionWork),
+                                          [work = std::move(shapeWork)]() mutable { return std::move(work); });
+        }
+        RunPreparedWork(*group.domain, std::move(work));
+        return std::move(group.batch);
     }
     for (size_t source = 0; source < groups.size(); ++source) {
         auto &group = groups[source];

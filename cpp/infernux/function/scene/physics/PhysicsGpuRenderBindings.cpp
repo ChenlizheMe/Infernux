@@ -86,22 +86,19 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
     uint32_t previous = UINT32_MAX;
     for (const auto &[row, index] : rows) {
         if (row != previous) {
-            if (packer) {
-                if (mask != 0)
-                    uniqueRows.push_back(row);
-            } else {
-                const auto base = (source.firstRow + row) * Lanes::RowBytes;
-                for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
-                    if ((mask & (1u << lane)) == 0)
-                        continue;
-                    const auto offset = base + lane * laneBytes;
-                    if (ranges.empty() || ranges.back().offset + ranges.back().byteSize != offset) {
-                        ranges.push_back({source.states, offset, laneBytes});
-                        read.m_transferWords.push_back(1);
-                    } else {
-                        ranges.back().byteSize += laneBytes;
-                        ++read.m_transferWords.back();
-                    }
+            if (packer && mask != 0)
+                uniqueRows.push_back(row);
+            const auto base = (source.firstRow + row) * Lanes::RowBytes;
+            for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
+                if ((mask & (1u << lane)) == 0)
+                    continue;
+                const auto offset = base + lane * laneBytes;
+                if (ranges.empty() || ranges.back().offset + ranges.back().byteSize != offset) {
+                    ranges.push_back({source.states, offset, laneBytes});
+                    read.m_transferWords.push_back(1);
+                } else {
+                    ranges.back().byteSize += laneBytes;
+                    ++read.m_transferWords.back();
                 }
             }
             ++read.m_uniqueRows;
@@ -109,9 +106,9 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
         }
         read.m_rows[index] = static_cast<uint32_t>(read.m_uniqueRows - 1);
     }
-    if (!uniqueRows.empty()) {
+    if (packer && ranges.size() > 1) {
         packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads);
-        read.m_transferWords.push_back(read.m_uniqueRows * read.m_rowWords);
+        read.m_transferWords.assign(1, read.m_uniqueRows * read.m_rowWords);
     } else if (!ranges.empty()) {
         reads.insert(reads.end(), std::make_move_iterator(ranges.begin()), std::make_move_iterator(ranges.end()));
     }
