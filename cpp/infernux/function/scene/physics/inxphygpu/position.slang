@@ -121,11 +121,7 @@ void body_inertial_frames(uint3 id : SV_DispatchThreadID)
     if (id.x >= count)
         return;
     const uint index = id.y * count + id.x;
-    const BodyModel body = bodies[id.x];
-    const Pose pose = bodyPose[index];
-    inertialFrame[index] = cartesianFrame(
-        pose.position.xyz + rotateVector(body.inertialPosition.xyz, pose.rotation),
-        mulQuat(pose.rotation, body.inertialRotation));
+    inertialFrame[index] = bodyInertialFrame(bodies[id.x], bodyPose[index]);
 }
 
 [shader("compute")]

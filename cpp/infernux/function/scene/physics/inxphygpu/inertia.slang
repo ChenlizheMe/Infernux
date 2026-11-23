@@ -17,6 +17,7 @@
 [[vk::binding(9, 0)]] RWStructuredBuffer<SpatialInertia> compositeInertia;
 [[vk::binding(10, 0)]] StructuredBuffer<DofModel> dofs;
 [[vk::binding(11, 0)]] RWStructuredBuffer<float> massMatrix;
+[[vk::binding(12, 0)]] RWStructuredBuffer<CartesianFrame> sceneInertialFrame;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -49,19 +50,11 @@ void subtree_com_world(uint3 id : SV_DispatchThreadID)
     subtreeCom[base] = float4(result, 0.0);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cinert(uint3 id : SV_DispatchThreadID)
+SpatialInertia centerInertia(BodyModel body, CartesianFrame frame, float3 center)
 {
-    const uint count = model[0].state.z;
-    if (id.x >= count)
-        return;
-    const uint base = id.y * count;
-    const BodyModel body = bodies[id.x];
-    const CartesianFrame frame = inertialFrame[base + id.x];
     const float3 inertia = body.inertiaMass.xyz;
     const float mass = body.inertiaMass.w;
-    const float3 offset = frame.position.xyz - subtreeCom[base + body.subtree.x].xyz;
+    const float3 offset = frame.position.xyz - center;
     const float3 row0 = frame.row0.xyz * inertia;
     const float3 row1 = frame.row1.xyz * inertia;
     const float3 row2 = frame.row2.xyz * inertia;
@@ -73,7 +66,62 @@ void cinert(uint3 id : SV_DispatchThreadID)
     value.products = float4(dot(row0, frame.row2.xyz) - mass * offset.x * offset.z,
                             dot(row1, frame.row2.xyz) - mass * offset.y * offset.z, 0.0, 0.0);
     value.firstMomentMass = float4(mass * offset, mass);
-    centeredInertia[base + id.x] = value;
+    return value;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cinert(uint3 id : SV_DispatchThreadID)
+{
+    const uint count = model[0].state.z;
+    if (id.x >= count)
+        return;
+    const uint base = id.y * count;
+    const BodyModel body = bodies[id.x];
+    centeredInertia[base + id.x] =
+        centerInertia(body, inertialFrame[base + id.x], subtreeCom[base + body.subtree.x].xyz);
+}
+
+void writeFreeTranslations(uint first)
+{
+    centeredDof[first] = spatial(float3(0.0), float3(1.0, 0.0, 0.0));
+    centeredDof[first + 1] = spatial(float3(0.0), float3(0.0, 1.0, 0.0));
+    centeredDof[first + 2] = spatial(float3(0.0), float3(0.0, 0.0, 1.0));
+}
+
+void writeRotatingDofs(uint first, float4 rotation, float3 offset)
+{
+    const float3 x = rotateVector(float3(1.0, 0.0, 0.0), rotation);
+    const float3 y = rotateVector(float3(0.0, 1.0, 0.0), rotation);
+    const float3 z = rotateVector(float3(0.0, 0.0, 1.0), rotation);
+    centeredDof[first] = spatial(x, cross(x, offset));
+    centeredDof[first + 1] = spatial(y, cross(y, offset));
+    centeredDof[first + 2] = spatial(z, cross(z, offset));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void prepare_independent_body_inertia(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = model[0];
+    if (id.x >= size.state.z)
+        return;
+    const uint row = id.y * size.state.z + id.x;
+    const BodyModel body = bodies[id.x];
+    const Pose pose = bodyPose[row];
+    const CartesianFrame frame = bodyInertialFrame(body, pose);
+    const float mass = body.subtreeMass.x;
+    const float3 weighted = float3(0.0) + frame.position.xyz * body.inertiaMass.w;
+    const float3 center = id.x == 0 || mass < 1.0e-15 ? frame.position.xyz : weighted / mass;
+    sceneInertialFrame[row] = frame;
+    subtreeCom[row] = float4(center, 0.0);
+    centeredInertia[row] = centerInertia(body, frame, center);
+    if (body.dofs.y != 0)
+    {
+        const uint first = id.y * size.state.y + body.dofs.x;
+        writeFreeTranslations(first);
+        writeRotatingDofs(first + 3, pose.rotation, center - pose.position.xyz);
+    }
 }
 
 [shader("compute")]
@@ -92,20 +140,12 @@ void cdof(uint3 id : SV_DispatchThreadID)
     const float3 offset = subtreeCom[bodyBase + bodies[body].subtree.x].xyz - pose.anchor.xyz;
     if (type == JointFree)
     {
-        centeredDof[first] = spatial(float3(0.0), float3(1.0, 0.0, 0.0));
-        centeredDof[first + 1] = spatial(float3(0.0), float3(0.0, 1.0, 0.0));
-        centeredDof[first + 2] = spatial(float3(0.0), float3(0.0, 0.0, 1.0));
+        writeFreeTranslations(first);
         first += 3;
     }
     if (type == JointFree || type == JointBall)
     {
-        const float4 rotation = bodyPose[bodyBase + body].rotation;
-        const float3 x = rotateVector(float3(1.0, 0.0, 0.0), rotation);
-        const float3 y = rotateVector(float3(0.0, 1.0, 0.0), rotation);
-        const float3 z = rotateVector(float3(0.0, 0.0, 1.0), rotation);
-        centeredDof[first] = spatial(x, cross(x, offset));
-        centeredDof[first + 1] = spatial(y, cross(y, offset));
-        centeredDof[first + 2] = spatial(z, cross(z, offset));
+        writeRotatingDofs(first, bodyPose[bodyBase + body].rotation, offset);
     }
     else if (type == JointSlide)
         centeredDof[first] = spatial(float3(0.0), pose.axis.xyz);

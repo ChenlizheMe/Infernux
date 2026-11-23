@@ -1638,9 +1638,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.motion.resize(nb, Uncontrolled);
         for (uint32_t index = 1; index < nb; ++index) {
             const auto &body = model.bodies[index];
-            if (body.hierarchy[0] != 0 ||
-                (body.dofs[1] != 0 && (body.hierarchy[2] != 1 || model.joints[body.hierarchy[1]].indices[0] !=
-                                                                     static_cast<uint32_t>(ModelJointType::Free))))
+            const auto independentJoint = body.dofs[1] == 0
+                                              ? body.hierarchy[2] == 0
+                                              : body.hierarchy[2] == 1 && model.joints[body.hierarchy[1]].indices[0] ==
+                                                                            static_cast<uint32_t>(ModelJointType::Free);
+            if (body.hierarchy[0] != 0 || !independentJoint)
                 throw std::invalid_argument("inxphygpu body commands require independent rigid body rows");
             if (body.dofs[1] != 0)
                 controls.motion[index] = DynamicControl;
@@ -1763,22 +1765,26 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                              : b.Slot(worldWords(nv));
 
         const auto beginInertia = b.dispatches.size();
-        b.Add("position", "body_inertial_frames", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {6, pose, R}, {8, inertialFrame, W, true}});
-        b.Add("inertia", "subtree_com", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, W}});
+        if (controlSlots) {
+            // Scene controls use independent free-body coordinates. Each body can prepare its inertia and basis locally.
+            b.Add("inertia", "prepare_independent_body_inertia", nb,
+                  {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, W, true}, {4, inertia, W, true},
+                   {6, pose, R}, {8, centeredDof, W, true}, {12, inertialFrame, W, true}});
+        } else {
+            b.Add("position", "body_inertial_frames", nb,
+                  {{0, dimensions, R}, {1, bodies, R}, {6, pose, R}, {8, inertialFrame, W, true}});
+            b.Add("inertia", "subtree_com", nb,
+                  {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, W}});
+        }
         b.Add("inertia", "subtree_com_world", 1,
               {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, RW}});
-        b.Add("inertia", "cinert", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, R}, {4, inertia, W, true}});
-        b.Add("inertia", "cdof", nj,
-              {{0, dimensions, R},
-               {1, bodies, R},
-               {3, subtreeCom, R},
-               {5, joints, R},
-               {6, pose, R},
-               {7, jointPose, R},
-               {8, centeredDof, W, true}});
+        if (!controlSlots) {
+            b.Add("inertia", "cinert", nb,
+                  {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, R}, {4, inertia, W, true}});
+            b.Add("inertia", "cdof", nj,
+                  {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, R}, {5, joints, R},
+                   {6, pose, R}, {7, jointPose, R}, {8, centeredDof, W, true}});
+        }
         b.Add("inertia", "assemble_mass", nb,
               {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
                {11, mass, W, true}});
@@ -2092,8 +2098,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             b.Dispatch("sleep", "restore_scene_activity", nb,
                        {{34, activity, RW}, {27, dimensions, R}, {32, backup, R}, {33, response->status, R}});
     }
-    ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishPose,
-        publishBodies, publishBodiesWithStatus, clearResetWarmstart;
+    ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishBodies,
+        publishBodiesWithStatus, clearResetWarmstart;
     const auto firstBodyPublication = b.initialize.size();
     if (controlSlots) {
         const auto &[spans, commands, force, saved, prescribed, fixedSteps, activity, pending] = *controlSlots;
@@ -2168,17 +2174,15 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                 {3, spans, R},
                                                 {8, force, RW},
                                                 {24, pending, W}});
-        if (branches != 0) {
-            publishPose = b.dispatches[kinematicsPass];
-            b.initialize.push_back(publishPose);
-        }
-        std::vector<Use> stateBindings{{0, dimensions, R},    {1, bodies, R},      {6, velocities, R},
-                                       {9, clocks, R},        {12, prescribed, R}, {13, pose, R},
-                                       {14, states, W, true}, {15, fixedSteps, R}, {23, activity, R}};
+        std::vector<Use> stateBindings{{0, dimensions, R},    {1, bodies, R},     {2, joints, R},
+                                       {5, positions, R},     {6, velocities, R}, {7, mocap, R},
+                                       {9, clocks, R},        {12, prescribed, R},
+                                       {14, states, W, true}, {15, fixedSteps, R}, {16, staticPoses, R},
+                                       {23, activity, R}};
         publishBodies = b.Bind("body_controls", "publish_body_states", nb, stateBindings);
         b.initialize.push_back(publishBodies);
         if (response) {
-            stateBindings.insert(stateBindings.begin() + 4, {10, response->status, R});
+            stateBindings.push_back({10, response->status, R});
             stateBindings.push_back({26, fixedStatusSlot, RW});
             stateBindings.push_back({27, fixedWindowStarts, R});
             publishBodiesWithStatus = b.Bind("body_controls", "publish_contact_body_states", nb, stateBindings);
@@ -2341,8 +2345,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.deviceImpulse = BindDispatch(std::move(deviceImpulse), buffers);
         if (clearResetWarmstart.kernel)
             controls.clearResetWarmstart = BindDispatch(std::move(clearResetWarmstart), buffers);
-        if (publishPose.kernel)
-            controls.pose = BindDispatch(std::move(publishPose), buffers);
         controls.publish = BindDispatch(std::move(publishBodies), buffers);
         if (publishBodiesWithStatus.kernel) {
             controls.publishWithStatus = BindDispatch(std::move(publishBodiesWithStatus), buffers);
@@ -3191,8 +3193,6 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
 
 void InxPhyGpuStep::AppendBodyPublication(std::vector<rhi::ComputeDispatchDesc> &dispatches, bool includeStatus) const
 {
-    if (m_controls.pose.kernel)
-        dispatches.push_back(m_controls.pose);
     dispatches.push_back(includeStatus && m_controls.publishWithStatus.kernel ? m_controls.publishWithStatus
                                                                               : m_controls.publish);
 }

@@ -58,7 +58,6 @@ struct SavedMotion
 [[vk::binding(10, 0)]] StructuredBuffer<uint> status;
 [[vk::binding(11, 0)]] RWStructuredBuffer<SavedMotion> saved;
 [[vk::binding(12, 0)]] RWStructuredBuffer<PrescribedMotion> prescribed;
-[[vk::binding(13, 0)]] StructuredBuffer<Pose> bodyPoses;
 [[vk::binding(14, 0)]] RWStructuredBuffer<uint4> bodyStates;
 [[vk::binding(15, 0)]] StructuredBuffer<uint> fixedSteps;
 [[vk::binding(16, 0)]] RWStructuredBuffer<Pose> staticPoses;
@@ -686,6 +685,27 @@ void finish_contact_body_commands(uint3 id : SV_DispatchThreadID)
     finishCommands<true>(linearWorkIndex<64>(id));
 }
 
+Pose publishedPose(ModelDimensions size, BodyModel body, uint3 id)
+{
+    const Pose root = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
+    if (id.x == 0)
+        return root;
+    if (body.dofs.y != 0)
+    {
+        Pose pose = loadOrigin(freeAddresses(size, body, id.y).x);
+        pose.rotation = normalize(pose.rotation);
+        return pose;
+    }
+
+    Pose pose = {body.position, body.rotation};
+    if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
+        pose = loadPrescribedPose(id.y, body, size);
+    // Independent scene bodies all have the fixed world root as their parent.
+    pose.position.xyz = root.position.xyz + rotateVector(pose.position.xyz, root.rotation);
+    pose.rotation = normalize(mulQuat(root.rotation, pose.rotation));
+    return pose;
+}
+
 void publishBodies<let HasStatus : bool>(uint3 id)
 {
     const ModelDimensions size = model;
@@ -693,7 +713,7 @@ void publishBodies<let HasStatus : bool>(uint3 id)
         return;
     const BodyModel body = bodies[id.x];
     const uint row = id.y * size.state.z + id.x;
-    const Pose pose = bodyPoses[row];
+    const Pose pose = publishedPose(size, body, id);
     const float3 offset = centerOffset(body, pose);
     float3 speed = float3(0.0);
     float3 spin = float3(0.0);

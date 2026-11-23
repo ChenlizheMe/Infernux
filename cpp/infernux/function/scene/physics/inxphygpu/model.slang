@@ -142,6 +142,12 @@ CartesianFrame geometryFrame(GeomModel geometry, float3 bodyPosition, float4 bod
                           mulQuat(bodyRotation, geometry.rotation));
 }
 
+CartesianFrame bodyInertialFrame(BodyModel body, Pose pose)
+{
+    return cartesianFrame(pose.position.xyz + rotateVector(body.inertialPosition.xyz, pose.rotation),
+                          mulQuat(pose.rotation, body.inertialRotation));
+}
+
 SpatialMotion spatial(float3 angular, float3 linear)
 {
     SpatialMotion result;
