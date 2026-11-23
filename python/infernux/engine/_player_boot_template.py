@@ -152,6 +152,10 @@ def _start():
             os.path.join(_PLAYER_STATE_ROOT, "Cache"),
         )
     if os.path.isdir(_RUNTIME_MODULE_DIR):
+        from infernux.lib import _native_loader_path
+
+        # CPython uses this import root to load the nested native extensions.
+        _RUNTIME_MODULE_DIR = _native_loader_path(_RUNTIME_MODULE_DIR)
         if _RUNTIME_MODULE_DIR not in sys.path:
             sys.path.insert(0, _RUNTIME_MODULE_DIR)
         for _parallel_dll_dir in (

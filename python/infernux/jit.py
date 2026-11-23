@@ -21,6 +21,7 @@ import sys
 
 from infernux._jit_kernels import (
     JIT_AVAILABLE as _BACKEND_JIT_AVAILABLE,
+    _NUMBA_IMPORT_ERROR as _BACKEND_JIT_IMPORT_ERROR,
     njit as _njit,
     warmup as _native_warmup,
 )
@@ -133,7 +134,7 @@ def compile(fn=None, **options):
     if not _jit_runtime_available():
         raise RuntimeError(
             "inx.jit.compile requires the bundled Numba/llvmlite CPU JIT runtime"
-        )
+        ) from _BACKEND_JIT_IMPORT_ERROR
     options.setdefault("auto_parallel", True)
     if fn is None:
         def decorate(function):
@@ -321,7 +322,7 @@ def warmup(fn, *args, **kwargs):
     if not _jit_runtime_available():
         raise RuntimeError(
             "inx.jit.warmup requires the bundled Numba/llvmlite CPU JIT runtime"
-        )
+        ) from _BACKEND_JIT_IMPORT_ERROR
     return _native_warmup(fn, *args, **kwargs)
 
 def statistics(fn) -> Statistics:
