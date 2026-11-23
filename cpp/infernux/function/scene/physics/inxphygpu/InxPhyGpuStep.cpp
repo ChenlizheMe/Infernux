@@ -86,6 +86,8 @@ template <class Dispatch> void LinearGrid(Dispatch &dispatch)
     dispatch.groupCountX = std::min(dispatch.groupCountX, groupsPerRow);
 }
 
+constexpr uint32_t FixedWorldBinding = 60;
+
 class StepBuilder
 {
   public:
@@ -255,6 +257,7 @@ class StepBuilder
     }
 
     const uint32_t worlds;
+    uint32_t worldSelection = NoModelIndex;
     std::vector<ComputeWorkSlot> slots;
     std::vector<ComputeWorkPort> ports;
     std::vector<ComputeWorkDispatch> dispatches;
@@ -373,7 +376,8 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
            {9, rules, R},
            {10, pairCounts, RW},
            {11, pairs, W},
-           {12, prefixes[currentScan], R}});
+           {12, prefixes[currentScan], R},
+           {FixedWorldBinding, b.worldSelection, R}});
 
     constexpr uint64_t workerLimit = 1024;
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
@@ -480,7 +484,8 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
            {16, status, R},
            {18, controls.prescribed, R},
            {24, controls.fixedSteps, R},
-           {25, stepSizes, R}});
+           {25, stepSizes, R},
+           {FixedWorldBinding, b.worldSelection, R}});
     std::vector<Use> sweep{{2, geometry.shapes, R},
                            {5, contacts.materials, R},
                            {8, dimensions, R},
@@ -771,7 +776,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
     const auto state = work.control->activity;
     const auto groups = work.groups;
     b.Add("sleep", "begin_scene_wakes", nb,
-          {{34, state, RW}, {2, groups, RW}, {5, work.applied, R}, {27, dyn.motionModel, R}, {28, dyn.bodyModel, R}});
+          {{34, state, RW}, {2, groups, RW}, {5, work.applied, R}, {27, dyn.motionModel, R},
+           {28, dyn.bodyModel, R}, {FixedWorldBinding, b.worldSelection, R}});
     if (stream) {
         std::vector<Use> edges{{34, state, R},
                                {2, groups, RW},
@@ -787,10 +793,12 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
         b.dispatches.push_back(std::move(contacts));
         if (joints != NoModelIndex) {
             edges.push_back({31, joints, R});
+            edges.push_back({FixedWorldBinding, b.worldSelection, R});
             b.dispatches.push_back(b.Bind("sleep", "link_scene_joint_wakes", model.sceneJoints[0][0], edges));
         }
     }
-    b.Add("sleep", "collect_scene_wakes", nb, {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}});
+    b.Add("sleep", "collect_scene_wakes", nb,
+          {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}, {FixedWorldBinding, b.worldSelection, R}});
     b.Add("sleep", "resolve_scene_wakes", nb,
           {{34, state, RW},
            {2, groups, RW},
@@ -798,7 +806,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
            {22, dyn.warmstart, RW},
            {27, dyn.motionModel, R},
            {28, dyn.bodyModel, R},
-           {40, dyn.smoothForce, RW}});
+           {40, dyn.smoothForce, RW},
+           {FixedWorldBinding, b.worldSelection, R}});
 }
 
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
@@ -1068,7 +1077,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {36, wake.groups, R},
                {38, dyn.warmstart, R},
                {39, dyn.smoothAcceleration, R},
-               {41, islandDispatch, RW}});
+               {41, islandDispatch, RW},
+               {FixedWorldBinding, b.worldSelection, R}});
         std::vector<Use> solve{{0, settings, R},          {1, opt, R},
                                {3, rowStore, R},          {4, columnStore, R},
                                {5, stream.records, R},    {6, constraintState, RW},
@@ -1119,7 +1129,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {2, counters, R},
                {10, dyn.mass, R},
                {11, massTopology, R},
-               {16, worldState, W, true}});
+               {16, worldState, W, true},
+               {FixedWorldBinding, b.worldSelection, R}});
         b.Add("contact_cg", "prepare_contact_solve_dispatches", 1,
               {{0, settings, R},
                {1, opt, R},
@@ -1255,13 +1266,16 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         response.islands =
             SceneIslandCompletion{stream.candidateCounts, stream.counts, stream.narrowphaseStatus, remainingIslands};
     } else {
-        b.Add("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1,
-              {{0, settings, R},
-               {16, worldState, R},
-               {25, stream.candidateCounts, R},
-               {26, stream.counts, R},
-               {27, status, wake.control ? RW : W, !wake.control && !contactReports},
-               {30, stream.narrowphaseStatus, R}});
+        std::vector<Use> uses{{0, settings, R},
+                              {16, worldState, R},
+                              {25, stream.candidateCounts, R},
+                              {26, stream.counts, R},
+                              {27, status, wake.control ? RW : W, !wake.control && !contactReports},
+                              {30, stream.narrowphaseStatus, R}};
+        if (wake.control)
+            uses.push_back({FixedWorldBinding, b.worldSelection, R});
+        b.dispatches.push_back(
+            b.Bind("contact_cg", wake.control ? "finish_scene_contact_step" : "finish_contact_step", 1, uses));
     }
     if (contactReports) {
         const auto reportCapacity = uint64_t{contacts} + swept.capacity;
@@ -1642,6 +1656,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     const auto packedMass = model.dimensions.layout[3];
     const auto worldWords = [worlds](uint64_t words) { return words * worlds; };
     StepBuilder b(host, target, worlds, independentScene ? &initialWorlds : nullptr);
+    const uint32_t allWorldsEnabled = 1;
+    b.worldSelection = b.Seed("fixedWorldSelection", 1, &allWorldsEnabled, worlds);
     const auto dimensions = b.Seed("model", 8, &model.dimensions, 1, BufferUsageFlags::Uniform);
     const auto sceneJointDescriptors =
         model.sceneJoints.empty() ? NoModelIndex : b.Shared("sceneJoints", model.sceneJoints);
@@ -2000,6 +2016,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             if (controlSlots) {
                 integrateVelocity.push_back({9, dofs, R});
                 integrateVelocity.push_back({19, controlSlots->activity, R});
+                integrateVelocity.push_back({FixedWorldBinding, b.worldSelection, R});
             }
             const auto *entry = controlSlots
                                     ? (response ? "advance_controlled_contact_velocity" : "advance_controlled_velocity")
@@ -2024,8 +2041,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             {"advance_controlled_position", "advance_controlled_contact_position"},
             {"advance_controlled_scene_position", "advance_controlled_scene_contact_position"},
         }};
-        if (controlSlots)
+        if (controlSlots) {
             integratePosition.push_back({19, controlSlots->activity, R});
+            integratePosition.push_back({FixedWorldBinding, b.worldSelection, R});
+        }
         if (response && response->islands) {
             const auto &islands = *response->islands;
             integratePosition.insert(integratePosition.end(), {{20, response->status, RW},
@@ -2062,10 +2081,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                    {36, controlSlots->force, R},
                    {37, stepSizes, R},
                    {38, positions, R},
-                   {39, joints, R}});
+                   {39, joints, R},
+                   {FixedWorldBinding, b.worldSelection, R}});
             std::vector<Use> finish{{2, groups, RW},     {3, velocities, RW}, {22, warmstart, RW},
                                     {27, dimensions, R}, {28, bodies, R},     {34, controlSlots->activity, RW},
-                                    {35, settings, R}};
+                                    {35, settings, R},     {FixedWorldBinding, b.worldSelection, R}};
             if (response)
                 finish.push_back({33, response->status, R});
             b.dispatches.push_back(
@@ -2075,8 +2095,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     std::vector<Use> clockUses{{2, fixedSizes, R}, {7, clocks, RW}};
     if (response)
         clockUses.push_back({15, response->status, R});
-    if (controlSlots)
+    if (controlSlots) {
         clockUses.push_back({16, controlSlots->fixedSteps, RW});
+        clockUses.push_back({FixedWorldBinding, b.worldSelection, R});
+    }
     const auto *clockEntry = response ? (controlSlots ? "advance_contact_controlled_time" : "advance_contact_time")
                                       : (controlSlots ? "advance_controlled_time" : "advance_time");
     auto clock = b.Bind("euler", clockEntry, 1, clockUses);
@@ -2129,11 +2151,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto initial = b.Slot(worldWords(20 * uint64_t{nm}));
         begin.push_back(b.Dispatch("body_controls", "checkpoint_kinematic_state", nm,
                                    {{0, dimensions, R}, {1, bodies, R}, {7, poses, R},
-                                    {12, motion, RW}, {33, initial, W, true}}));
+                                    {12, motion, RW}, {33, initial, W, true}, {FixedWorldBinding, b.worldSelection, R}}));
         advanceKinematics = b.Dispatch("body_controls", "advance_kinematic_velocity", nm,
                                         {{0, dimensions, R}, {1, bodies, R}, {7, poses, W}, {12, motion, RW},
                                          {15, controlSlots->fixedSteps, R}, {22, fixedSizes, R}, {32, source, R},
-                                         {33, initial, R}});
+                                         {33, initial, R}, {FixedWorldBinding, b.worldSelection, R}});
         if (response)
             restoreKinematics = b.Dispatch("body_controls", "restore_rejected_kinematic_state", nm,
                                             {{0, dimensions, R}, {1, bodies, R}, {7, poses, W},
@@ -2395,6 +2417,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.states = buffers[states];
         controls.activity = buffers[controlSlots->activity];
         controls.pendingWrenches = buffers[controlSlots->pendingWrenches];
+        controls.enabledWorlds = buffers[b.worldSelection];
         controls.apply = BindDispatch(std::move(applyCommands), buffers);
         controls.edit = BindDispatch(std::move(editCommands), buffers);
         controls.finish = BindDispatch(std::move(finishCommands), buffers);
@@ -3060,10 +3083,17 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  const std::vector<PhysicsFixedInputs> &fixedInputs,
                                  std::vector<InxPhyGpuFixedStageWork> projectStages,
                                  std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks,
-                                 std::vector<rhi::ComputeBufferRead> outputReads) const
+                                 std::vector<rhi::ComputeBufferRead> outputReads,
+                                 const std::vector<uint32_t> &enabledWorlds) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
+    if (!enabledWorlds.empty()) {
+        const auto bytes = enabledWorlds.size() * sizeof(uint32_t);
+        auto &data = updates.emplace_back(
+            rhi::ComputeBufferUpdate{m_controls.enabledWorlds, 0, std::vector<uint8_t>(bytes)}).data;
+        std::memcpy(data.data(), enabledWorlds.data(), bytes);
+    }
     if (!fixedInputs.empty()) {
         if (fixedInputs.size() != m_controls.worlds)
             throw std::invalid_argument("inxphygpu fixed inputs require one row per enrolled world");

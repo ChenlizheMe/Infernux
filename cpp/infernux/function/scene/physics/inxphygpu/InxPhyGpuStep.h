@@ -343,7 +343,8 @@ class InxPhyGpuStep
                       const std::vector<PhysicsFixedInputs> &fixedInputs = {},
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
                       std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1,
-                      std::vector<rhi::ComputeBufferRead> outputReads = {}) const;
+                      std::vector<rhi::ComputeBufferRead> outputReads = {},
+                      const std::vector<uint32_t> &enabledWorlds = {}) const;
 
     /// Absolute edits and impulses publish new poses at the current fixed time.
     /// Time-dependent force and movement commands are admitted by the fixed step.
@@ -431,7 +432,7 @@ class InxPhyGpuStep
     struct BodyControls
     {
         BodyCommandStreams streams;
-        std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus;
+        std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus, enabledWorlds;
         rhi::ComputeDispatchDesc apply, edit, finish, publish, publishWithStatus, deviceMotion, deviceImpulse;
         rhi::ComputeDispatchDesc clearResetWarmstart;
         std::vector<uint8_t> motion;

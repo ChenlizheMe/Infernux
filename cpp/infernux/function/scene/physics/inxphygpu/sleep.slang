@@ -4,6 +4,7 @@
 // Adapted from MuJoCo Warp _src/island.py and _src/sleep.py.
 
 #include "model.slang"
+#include "fixed_world_selection.slang"
 #include "contact.slang"
 #include "constraint_data.slang"
 #include "contact_work.slang"
@@ -372,7 +373,7 @@ void finish_tree_sleep(uint3 id : SV_DispatchThreadID)
 void begin_scene_wakes(uint3 id : SV_DispatchThreadID)
 {
     const ModelDimensions size = sceneDimensions[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || !fixedWorldEnabled(id.y))
         return;
     const uint index = id.y * size.state.z + id.x;
     const uint2 dofs = sceneBodies[id.x].dofs.xy;
@@ -454,7 +455,7 @@ void link_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupInde
 [numthreads(64, 1, 1)]
 void link_scene_joint_wakes(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x < sceneJointModels[0].x)
+    if (id.x < sceneJointModels[0].x && fixedWorldEnabled(id.y))
         linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz);
 }
 
@@ -462,7 +463,7 @@ void link_scene_joint_wakes(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void collect_scene_wakes(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= sceneDimensions[0].state.z)
+    if (id.x >= sceneDimensions[0].state.z || !fixedWorldEnabled(id.y))
         return;
     const uint base = id.y * sceneDimensions[0].state.z;
     const uint index = base + id.x;
@@ -480,7 +481,7 @@ void collect_scene_wakes(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void resolve_scene_wakes(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= sceneDimensions[0].state.z)
+    if (id.x >= sceneDimensions[0].state.z || !fixedWorldEnabled(id.y))
         return;
     const uint base = id.y * sceneDimensions[0].state.z;
     const uint index = base + id.x;
@@ -510,7 +511,7 @@ void resolve_scene_wakes(uint3 id : SV_DispatchThreadID)
 void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
 {
     const ModelDimensions size = sceneDimensions[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || !fixedWorldEnabled(id.y))
         return;
     const BodyModel body = sceneBodies[id.x];
     const uint base = id.y * size.state.z;
@@ -538,7 +539,7 @@ void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
 void finishSceneSleep<let HasStatus : bool>(uint3 id)
 {
     const ModelDimensions size = sceneDimensions[0];
-    if (id.x >= size.state.z || (HasStatus && sceneStepStatus[id.y] != 0))
+    if (id.x >= size.state.z || !fixedWorldEnabled(id.y) || (HasStatus && sceneStepStatus[id.y] != 0))
         return;
     const BodyModel body = sceneBodies[id.x];
     const uint base = id.y * size.state.z;

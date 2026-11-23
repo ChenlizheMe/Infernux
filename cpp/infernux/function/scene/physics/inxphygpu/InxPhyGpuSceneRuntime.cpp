@@ -647,6 +647,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         m_poseTargets = std::make_shared<InxPhyGpuScenePoseTargets>(std::move(poseTargets));
     m_layout = std::move(layout);
     m_activeFixedInputs.assign(m_layout->worlds.size(), {timestep, {gravity[0], gravity[1], gravity[2]}});
+    m_enabledWorlds.assign(m_layout->worlds.size(), 1u);
     const auto &config = EngineConfig::Get();
     if (!rayLayout.raysPerWorld)
         rayLayout = {1, true};
@@ -690,12 +691,21 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakeInitial()
 
 bool InxPhyGpuSceneRuntime::Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept
 {
-    return std::equal(identities.begin(), identities.end(), m_acceptedWorlds.begin(), m_acceptedWorlds.end(),
-                      [](const auto &identity, const auto &accepted) {
-                          return identity.worldId == accepted.identity.worldId &&
-                                 identity.simulationEpoch == accepted.identity.simulationEpoch &&
-                                 identity.fixedStepIndex > accepted.identity.fixedStepIndex;
-                      });
+    if (m_projectStepFailed)
+        return false;
+    return std::all_of(identities.begin(), identities.end(), [&](const auto &identity) {
+        const auto row = m_layout->worldRows.find(identity.worldId);
+        if (row == m_layout->worldRows.end())
+            return false;
+        const auto &accepted = m_acceptedWorlds[row->second].identity;
+        return identity.simulationEpoch == accepted.simulationEpoch &&
+               identity.fixedStepIndex > accepted.fixedStepIndex;
+    });
+}
+
+uint32_t InxPhyGpuSceneRuntime::EnrolledRow(uint64_t worldId) const
+{
+    return m_layout->WorldRow(worldId);
 }
 
 std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup,
@@ -752,28 +762,31 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
     if (captureContacts && !m_contactReportsConfigured)
         throw std::logic_error("inxphygpu scene was prepared without contact report storage");
     const auto &worlds = m_layout->worlds;
-    if (identities.size() != worlds.size())
-        throw std::invalid_argument("inxphygpu fixed step requires an identity per world");
-    if (!fixedInputs.empty() && fixedInputs.size() != worlds.size())
-        throw std::invalid_argument("inxphygpu fixed inputs require one row per enrolled world");
-    if (fixedInputs == m_activeFixedInputs)
-        fixedInputs.clear();
-    for (size_t world = 0; world < identities.size(); ++world) {
-        const auto &next = identities[world];
-        const auto &previous = m_acceptedWorlds[world].identity;
-        if (next.worldId != previous.worldId || next.simulationEpoch != previous.simulationEpoch ||
-            next.fixedStepIndex <= previous.fixedStepIndex)
-            throw std::invalid_argument("inxphygpu fixed step must advance the enrolled world and epoch");
+    if (identities.empty() || !Enrolls(identities) || (!fixedInputs.empty() && fixedInputs.size() != identities.size()))
+        throw std::invalid_argument("inxphygpu fixed step requires the next identities and inputs of its active worlds");
+    std::vector<ContactStreamIdentity> enrolled(worlds.size());
+    std::vector<uint32_t> enabled(worlds.size());
+    auto inputs = m_activeFixedInputs;
+    for (size_t index = 0; index < identities.size(); ++index) {
+        const auto row = EnrolledRow(identities[index].worldId);
+        if (enabled[row] != 0u)
+            throw std::invalid_argument("inxphygpu fixed step cannot admit a world twice");
+        enrolled[row] = identities[index];
+        enabled[row] = 1u;
+        if (!fixedInputs.empty())
+            inputs[row] = fixedInputs[index];
     }
-    Operation operation{std::move(identities), {}, {}, host, captureContacts, {}, true,
-                        std::move(fixedInputs)};
+    if (inputs == m_activeFixedInputs)
+        inputs.clear();
+    Operation operation{std::move(enrolled), {}, {}, host, captureContacts, {}, true, std::move(inputs)};
     operation.fixedTicks = fixedTicks;
     operation.prepareFixedOutput = std::move(prepareOutput);
     auto &actions = operation.commands;
     if (m_kinematicTargets)
         for (const auto &[key, target] : m_kinematicTargets->rows) {
             const auto [world, body] = key;
-            EncodeBodyCommand(world, {worlds[world].bodies[body].bodyId, target.move}, actions);
+            if (enabled[world])
+                EncodeBodyCommand(world, {worlds[world].bodies[body].bodyId, target.move}, actions);
         }
     EncodeSceneBodyCommands(commands, operation);
     if (!m_pendingWrenchRows.empty()) {
@@ -781,7 +794,8 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
         for (const auto &action : actions)
             uncovered.erase({action.world, action.body});
         for (const auto &[world, body] : uncovered)
-            actions.push_back({world, body, InxPhyGpuBodyCommandKind::ApplyPendingWrench});
+            if (enabled[world])
+                actions.push_back({world, body, InxPhyGpuBodyCommandKind::ApplyPendingWrench});
     }
     std::shared_ptr<InxPhyGpuScenePoseTargets> poses;
     EncodeJointUpdates(jointUpdates, operation.jointUpdates, poses);
@@ -799,6 +813,7 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
         operation.projectStages.push_back({batch.substep, PhysicsParticipantStage::Exchange, {}, {}, std::move(rows)});
     }
     EncodeFixedParticipants(operation, participants);
+    operation.enabledWorlds = std::move(enabled);
     BeginOperation(std::move(operation));
 }
 
@@ -1520,7 +1535,9 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
                                              m_operation->captureContacts,
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
                                              std::move(m_operation->projectStages), std::move(outputWork.dispatches),
-                                             m_operation->fixedTicks, std::move(outputWork.reads));
+                                             m_operation->fixedTicks, std::move(outputWork.reads),
+                                             m_operation->enabledWorlds == m_enabledWorlds
+                                                 ? std::vector<uint32_t>{} : m_operation->enabledWorlds);
         m_operation->sealFixedOutput = std::move(outputWork.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {
@@ -1688,6 +1705,12 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
 {
     const auto worldCount = m_layout->worlds.size();
     for (size_t world = 0; world < worldCount; ++world) {
+        if (!m_operation->enabledWorlds[world]) {
+            result.m_unadvancedWorlds = true;
+            const auto identity = m_acceptedWorlds[world].identity;
+            result.worlds.push_back({identity, 0, identity.fixedStepIndex, false, 0});
+            continue;
+        }
         const auto &identity = m_operation->identities[world];
         uint32_t status = 0;
         uint32_t ticks = m_operation->fixedTicks;
@@ -1818,8 +1841,10 @@ void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publicati
                     CompleteAuthoredTarget(target.targets[channel], static_cast<uint8_t>(1u << channel));
     if (m_operation->integrate)
         for (size_t i = 0; i < publication.worlds.size(); ++i)
-            if (publication.worlds[i].status == 0)
+            if (m_operation->enabledWorlds[i] && publication.worlds[i].status == 0)
                 m_acceptedWorlds[i] = publication.worlds[i];
+    if (m_operation->integrate)
+        m_enabledWorlds = std::move(m_operation->enabledWorlds);
     if (!m_operation->fixedInputs.empty())
         m_activeFixedInputs = std::move(m_operation->fixedInputs);
     m_poseTargets = publication.m_poseTargets;

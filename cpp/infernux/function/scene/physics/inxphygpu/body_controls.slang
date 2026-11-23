@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "model.slang"
+#include "fixed_world_selection.slang"
 #include "prescribed_motion.slang"
 #include "linear_dispatch.slang"
 #include "scene_motion.slang"
@@ -451,7 +452,7 @@ void checkpoint_kinematic_state(uint3 id : SV_DispatchThreadID)
     const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;
     PrescribedMotion motion = prescribed[address];
     kinematicStart[row] = {mocap[row], motion};
-    if (motion.angular.w != 0.0)
+    if (motion.angular.w != 0.0 && fixedWorldEnabled(id.y))
     {
         motion.angular.w = 0.0;
         prescribed[address] = motion;
@@ -463,7 +464,7 @@ void checkpoint_kinematic_state(uint3 id : SV_DispatchThreadID)
 void advance_kinematic_velocity(uint3 id : SV_DispatchThreadID)
 {
     const ModelDimensions size = model;
-    if (id.x >= size.layout.y)
+    if (id.x >= size.layout.y || !fixedWorldEnabled(id.y))
         return;
     const uint row = id.y * size.layout.y + id.x;
     const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;

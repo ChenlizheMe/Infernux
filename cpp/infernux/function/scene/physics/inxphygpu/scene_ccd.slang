@@ -8,6 +8,7 @@
 #include "contact_report_layout.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
+#include "fixed_world_selection.slang"
 
 static const uint CcdLanes = 8;
 static const float CcdSolved = 1.0, CcdSkipped = 2.0, CcdExhausted = 3.0, CcdUnresolved = 4.0;
@@ -107,7 +108,7 @@ void prepare_scene_ccd(uint3 id : SV_DispatchThreadID)
     }
     if (id.x == 0)
     {
-        motion.center.w = ccdContactStatus[id.y] != 0u ? CcdSkipped : 0.0;
+        motion.center.w = !fixedWorldEnabled(id.y) || ccdContactStatus[id.y] != 0u ? CcdSkipped : 0.0;
         motion.linear.w = dt;
     }
     ccdMotion[index] = motion;

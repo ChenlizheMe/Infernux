@@ -1581,7 +1581,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             for (size_t member = 0; member < members.size(); ++member) {
                 auto *domain = members[member];
                 auto &admission = *domain->nativeFixedAdmission;
-                admission.batchRow = static_cast<uint32_t>(member);
+                admission.batchRow = runtime->EnrolledRow(domain->owner.id);
                 admission.fixedTicks = fixedTicks;
                 admission.identity.fixedStepIndex += fixedTicks - 1;
                 identities[member] = admission.identity;
@@ -2130,8 +2130,26 @@ bool PhysicsWorld::AdvanceGpuSceneBatch(PhysicsGpuSceneBatch &batch, bool synchr
             AdvanceInxPhyGpuSource(runtime, synchronous);
             completed = runtime.TakePublication();
         }
-        if (completed)
+        if (completed) {
             batch.completed = std::make_shared<GpuFixedPublication>(std::move(*completed));
+            // An idle World can keep referencing the newest batch allocation
+            // at its unchanged fixed identity. Existing query leases stay valid.
+            if (batch.completed->HasUnadvancedWorlds())
+                for (const auto &state : batch.completed->worlds) {
+                    if (state.status != 0 || state.completedTicks != 0)
+                        continue;
+                    const auto *world = SceneManager::Instance().FindRuntimeWorld(state.identity.worldId);
+                    if (!world || !world->physics)
+                        continue;
+                    auto &domain = *world->physics;
+                    const auto &previous = domain.nativeFixedPublication;
+                    if (domain.nativeRuntime == batch.runtime && previous && !domain.nativeEdit &&
+                        !domain.nativeFixedAdmission && domain.fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Failed &&
+                        !domain.presentationPoseReads && previous->FindAcceptedWorld(state.identity) &&
+                        !previous->ObservedMotion(state.identity.worldId))
+                        domain.nativeFixedPublication = batch.completed;
+                }
+        }
     } catch (...) {
         batch.error = std::current_exception();
         throw;

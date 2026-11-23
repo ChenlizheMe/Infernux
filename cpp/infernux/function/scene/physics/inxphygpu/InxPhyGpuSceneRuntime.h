@@ -113,6 +113,10 @@ struct InxPhyGpuFixedPublication
     {
         return m_integrated;
     }
+    [[nodiscard]] bool HasUnadvancedWorlds() const noexcept
+    {
+        return m_unadvancedWorlds;
+    }
     [[nodiscard]] std::optional<uint32_t> FindAcceptedWorld(ContactStreamIdentity identity) const;
     [[nodiscard]] uint32_t WorldRow(uint64_t worldId) const;
     using MotionRange = std::pair<const PhysicsBodyMotionState *, const PhysicsBodyMotionState *>;
@@ -144,6 +148,7 @@ struct InxPhyGpuFixedPublication
     std::vector<PhysicsBodyMotionState> m_observedMotion;
     std::vector<std::pair<size_t, size_t>> m_observedMotionRanges;
     bool m_integrated = false;
+    bool m_unadvancedWorlds = false;
 };
 
 struct InxPhyGpuHostBody
@@ -259,6 +264,7 @@ class InxPhyGpuSceneRuntime final
         return m_step->Substeps();
     }
     [[nodiscard]] bool Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept;
+    [[nodiscard]] uint32_t EnrolledRow(uint64_t worldId) const;
     [[nodiscard]] bool IsRetiring() const noexcept { return m_retiring; }
 
     /// Take initialized poses before stepping. A refreshed scene begins at
@@ -398,6 +404,7 @@ class InxPhyGpuSceneRuntime final
         bool integrate;
         std::vector<PhysicsFixedInputs> fixedInputs;
         uint32_t fixedTicks = 1;
+        std::vector<uint32_t> enabledWorlds{};
         std::shared_ptr<const InxPhyGpuScenePoseTargets> poseTargets{};
         std::vector<std::pair<uint32_t, uint32_t>> pendingWrenchRows{};
         std::shared_ptr<const InxPhyGpuSceneKinematicTargets> kinematicTargets{};
@@ -484,6 +491,7 @@ class InxPhyGpuSceneRuntime final
     bool m_retiring = false;
     bool m_projectStepFailed = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
+    std::vector<uint32_t> m_enabledWorlds;
 };
 
 } // namespace infernux::physics::inxphygpu

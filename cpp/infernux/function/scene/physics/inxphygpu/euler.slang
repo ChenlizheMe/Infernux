@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/forward.py semi-implicit advancement.
 
 #include "model.slang"
+#include "fixed_world_selection.slang"
 #include "damping.slang"
 #include "integrate_position.slang"
 #include "linear_dispatch.slang"
@@ -210,7 +211,7 @@ bool sceneBodySleeps(uint world, uint body)
 
 void advanceControlledVelocity<let Contact : bool>(uint3 id)
 {
-    if (id.x >= model[0].state.y || (Contact && contactStepStatus[id.y] != 0))
+    if (id.x >= model[0].state.y || !fixedWorldEnabled(id.y) || (Contact && contactStepStatus[id.y] != 0))
         return;
     if (sceneBodySleeps(id.y, dofs[id.x].indices.x))
         qaccWarmstart[id.y * model[0].state.y + id.x] = 0.0;
@@ -237,7 +238,7 @@ void advanceActivePosition<let Scene : bool>(uint jointIndex, uint world, ModelD
 void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
 {
     const ModelDimensions size = model[0];
-    if (id.x < size.state.w && (!Contact || contactStepStatus[id.y] == 0u))
+    if (id.x < size.state.w && fixedWorldEnabled(id.y) && (!Contact || contactStepStatus[id.y] == 0u))
         advanceActivePosition<Scene>(id.x, id.y, size);
 }
 
@@ -248,7 +249,7 @@ void finish_and_advance_scene_islands(uint3 group : SV_GroupID, uint lane : SV_G
     const uint world = group.y;
     if (lane == 0u)
     {
-        uint status = islandStepStatus[world];
+        uint status = fixedWorldEnabled(world) ? islandStepStatus[world] : 1u;
         if (status == 0u)
         {
             const uint count = remainingIslands[world];
@@ -320,6 +321,8 @@ void advance_contact_time(uint3 id : SV_DispatchThreadID)
 
 void advanceControlledClock(uint world)
 {
+    if (!fixedWorldEnabled(world))
+        return;
     time[world] += timestep[world];
     fixedSteps[world] += 1u;
 }

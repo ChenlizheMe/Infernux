@@ -10,6 +10,7 @@
 #include "model.slang"
 #include "tree_activity.slang"
 #include "linear_dispatch.slang"
+#include "fixed_world_selection.slang"
 
 [[vk::binding(18, 0)]] RWStructuredBuffer<float> smallMassFactors;
 [[vk::binding(25, 0)]] StructuredBuffer<uint> candidateCount;
@@ -236,17 +237,23 @@ void finish_contact_step(uint3 id : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
 {
-    finishContactStep<true>(id.y);
+    if (fixedWorldEnabled(id.y))
+        finishContactStep<true>(id.y);
 }
 
 CgWorld beginContactCg<let TraceInactive : bool>(uint world, uint lane)
 {
     const uint nv = settings[1].y;
     const uint4 limit = settings[0];
-    const uint rowCount = rowCounts[2 * world].load();
+    uint rowCount = rowCounts[2 * world].load();
     const uint nonzeros = rowCounts[2 * world + 1].load();
     uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
-    if (status == Running && (rowCount == 0 || nv == 0))
+    if (!TraceInactive && !fixedWorldEnabled(world))
+    {
+        rowCount = 0u;
+        status = Converged;
+    }
+    else if (status == Running && (rowCount == 0 || nv == 0))
         status = Converged;
     if (!TraceInactive && broadcastCg(status, lane) != Running)
         return {uint4(0, status, rowCount, 0), float4(0.0), float2(0.0)};
@@ -887,10 +894,11 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     const uint rowBase = world * limits.z;
     const uint count = rowCounts[2u * world].load();
     const uint columnCount = rowCounts[2u * world + 1u].load();
-    const bool overflow = count > limits.z || columnCount > limits.w;
-    if (broadcastCg(!overflow && count != 0u ? 1u : 0u, lane) == 0u)
+    const bool enabled = fixedWorldEnabled(world);
+    const bool overflow = enabled && (count > limits.z || columnCount > limits.w);
+    if (broadcastCg(enabled && !overflow && count != 0u ? 1u : 0u, lane) == 0u)
     {
-        for (uint i = lane; !overflow && i < nv; i += CgWidth)
+        for (uint i = lane; enabled && !overflow && i < nv; i += CgWidth)
             acceleration[world * nv + i] = islandSmoothAcceleration[world * nv + i];
         if (lane == 0u)
             remainingIslands[world].store(overflow ? IslandConstraintOverflow : 0u);

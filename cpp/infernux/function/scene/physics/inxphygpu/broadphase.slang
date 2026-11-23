@@ -6,6 +6,7 @@
 #include "model.slang"
 #include "collision_bounds.slang"
 #include "collision_pair_rules.slang"
+#include "fixed_world_selection.slang"
 
 static const float UnboundedRadius = 1.0e10;
 static const uint FilterPlane = 1;
@@ -240,6 +241,8 @@ bool boundsOverlap(ProjectedBound a, ProjectedBound b, CollisionPairRule rule, u
 [numthreads(64, 1, 1)]
 void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
 {
+    if (!fixedWorldEnabled(id.y))
+        return;
     const uint4 settings = sweepSettings[0];
     const uint count = model[0].layout.x;
     const uint base = id.y * count;
