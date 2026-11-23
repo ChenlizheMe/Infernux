@@ -344,7 +344,7 @@ class InxPhyGpuStep
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
                       std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1,
                       std::vector<rhi::ComputeBufferRead> outputReads = {},
-                      const std::vector<uint32_t> &enabledWorlds = {}) const;
+                      const std::vector<uint32_t> &enabledWorlds = {}, uint32_t activeWorlds = 0) const;
 
     /// Absolute edits and impulses publish new poses at the current fixed time.
     /// Time-dependent force and movement commands are admitted by the fixed step.
@@ -434,7 +434,7 @@ class InxPhyGpuStep
         BodyCommandStreams streams;
         std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus, enabledWorlds;
         rhi::ComputeDispatchDesc apply, edit, finish, publish, publishWithStatus, deviceMotion, deviceImpulse;
-        rhi::ComputeDispatchDesc clearResetWarmstart, planSweep;
+        rhi::ComputeDispatchDesc clearResetWarmstart, planWorlds;
         std::vector<uint8_t> motion;
         uint32_t worlds = 0;
     };
@@ -459,6 +459,7 @@ class InxPhyGpuStep
     {
         uint32_t count = 1;
         size_t collisionPasses = 0;
+        std::shared_ptr<rhi::ComputeBuffer> admittedRows;
         std::vector<rhi::ComputeDispatchDesc> begin;
         std::vector<rhi::ComputeDispatchDesc> continueWindow;
         rhi::ComputeDispatchDesc drive, advance, restore, restoreActivity, clock;
@@ -475,9 +476,16 @@ class InxPhyGpuStep
 
     using SubstepStages = std::array<std::vector<rhi::ComputeDispatchDesc>, 4>;
     enum class SolverPart { Whole, Collision, Dynamics };
+    struct FixedBlocks
+    {
+        uint32_t worlds = 0;
+        std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 2> fixed{};
+        std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 3> solver{};
+    };
     void AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &, uint32_t spans, bool captureContacts,
-                         const BodyCommandStreams &streams, std::vector<SubstepStages> stages = {},
+                         const BodyCommandStreams &streams, FixedBlocks &cache, std::vector<SubstepStages> stages = {},
                          std::vector<rhi::ComputeDispatchBlockUse> *blocks = nullptr) const;
+    void AppendNumericalWork(std::vector<rhi::ComputeDispatchDesc> &dispatches, uint32_t worlds) const;
     [[nodiscard]] std::vector<SubstepStages> PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork>,
                                                                 std::vector<InxPhyGpuBodyCommand> &,
                                                                 std::vector<rhi::ComputeBufferUpdate> &) const;
@@ -490,8 +498,11 @@ class InxPhyGpuStep
     void AppendJointEdits(std::vector<rhi::ComputeBufferUpdate> &updates,
                           std::vector<InxPhyGpuJointParameterUpdate> jointUpdates) const;
     void AppendBodyPublication(std::vector<rhi::ComputeDispatchDesc> &dispatches, bool includeStatus) const;
-    [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &FixedBlock(bool continuing) const;
-    [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &SolverBlock(SolverPart part) const;
+    [[nodiscard]] FixedBlocks &BlocksForWorldCount(uint32_t worlds) const;
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &FixedBlock(FixedBlocks &cache,
+                                                                              bool continuing) const;
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &SolverBlock(FixedBlocks &cache,
+                                                                               SolverPart part) const;
 
     InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi::ComputeDispatchDesc snapshot, uint32_t positions,
                   uint32_t velocities, uint32_t appliedForces, InxPhyGpuContactStream contacts,
@@ -512,8 +523,8 @@ class InxPhyGpuStep
     ContactReports m_reports;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
-    mutable std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 2> m_fixedBlocks;
-    mutable std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 3> m_solverBlocks;
+    mutable std::array<FixedBlocks, 4> m_fixedBlocks;
+    mutable size_t m_nextSparseBlock = 0;
     SceneJoints m_sceneJoints;
     InxPhyGpuPublishedRayQuery m_publishedRays;
     FixedInputs m_fixedInputs;

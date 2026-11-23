@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/smooth.py com_pos and crb.
 
 #include "model.slang"
+#include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<BodyModel> bodies;
@@ -40,6 +41,7 @@ void subtree_com(uint3 id : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void subtree_com_world(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = model[0].state.z;
     const uint base = id.y * count;
     float3 weighted = inertialFrame[base].position.xyz * bodies[0].inertiaMass.w;
@@ -103,6 +105,7 @@ void writeRotatingDofs(uint first, float4 rotation, float3 offset)
 [numthreads(64, 1, 1)]
 void prepare_independent_body_inertia(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     if (id.x >= size.state.z)
         return;
@@ -202,6 +205,7 @@ void assembleMass<let StoreComposite : bool>(uint3 id)
 [numthreads(64, 1, 1)]
 void assemble_mass(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     assembleMass<false>(id);
 }
 

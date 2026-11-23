@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/smooth.py com_vel and rne bias forces.
 
 #include "model.slang"
+#include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<BodyModel> bodies;
@@ -22,6 +23,7 @@
 [numthreads(64, 1, 1)]
 void comvel_branch(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
     if (id.x >= branchCount)
@@ -74,6 +76,7 @@ void comvel_branch(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void bias_acceleration_branch(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
     if (id.x >= branchCount)
@@ -101,6 +104,7 @@ void bias_acceleration_branch(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void bias_force_body(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = model[0].state.z;
     if (id.x >= count)
         return;

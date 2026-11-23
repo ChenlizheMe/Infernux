@@ -786,6 +786,7 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
         inputs.clear();
     Operation operation{std::move(enrolled), {}, {}, host, captureContacts, {}, true, std::move(inputs)};
     operation.fixedTicks = fixedTicks;
+    operation.activeWorlds = static_cast<uint32_t>(identities.size());
     operation.prepareFixedOutput = std::move(prepareOutput);
     auto &actions = operation.commands;
     if (m_kinematicTargets)
@@ -1543,7 +1544,8 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
                                              std::move(m_operation->projectStages), std::move(outputWork.dispatches),
                                              m_operation->fixedTicks, std::move(outputWork.reads),
                                              m_operation->enabledWorlds == m_enabledWorlds
-                                                 ? std::vector<uint32_t>{} : m_operation->enabledWorlds);
+                                                 ? std::vector<uint32_t>{} : m_operation->enabledWorlds,
+                                             m_operation->activeWorlds);
         m_operation->sealFixedOutput = std::move(outputWork.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {

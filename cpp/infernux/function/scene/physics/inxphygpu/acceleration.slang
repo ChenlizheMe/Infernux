@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/forward.py smooth force assembly.
 
 #include "model.slang"
+#include "solver_worlds.slang"
 #include "scene_motion.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
@@ -24,6 +25,7 @@
 [numthreads(64, 1, 1)]
 void assemble_smooth_force(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     if (id.x >= size.state.z)
         return;
@@ -49,6 +51,7 @@ void assemble_smooth_force(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void damp_scene_free_motion(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     if (id.x >= size.state.z)
         return;

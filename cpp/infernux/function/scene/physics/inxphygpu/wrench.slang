@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/support.py apply_ft and _src/passive.py gravity forces.
 
 #include "model.slang"
+#include "solver_worlds.slang"
 
 struct BodyWrench
 {
@@ -89,6 +90,7 @@ void project_body_wrenches(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void project_passive_gravity_compensation(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     if (id.x >= size.state.y)
         return;

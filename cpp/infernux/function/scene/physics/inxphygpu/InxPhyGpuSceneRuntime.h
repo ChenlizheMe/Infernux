@@ -409,6 +409,7 @@ class InxPhyGpuSceneRuntime final
         bool integrate;
         std::vector<PhysicsFixedInputs> fixedInputs;
         uint32_t fixedTicks = 1;
+        uint32_t activeWorlds = 0;
         std::vector<uint32_t> enabledWorlds{};
         std::shared_ptr<const InxPhyGpuScenePoseTargets> poseTargets{};
         std::vector<std::pair<uint32_t, uint32_t>> pendingWrenchRows{};

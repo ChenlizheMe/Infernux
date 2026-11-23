@@ -13,7 +13,7 @@ namespace infernux::physics::inxphygpu
 struct InxPhyGpuProgramSource
 {
     std::string_view module;
-    bool awakeWorlds = false;
+    bool packedWorlds = false;
 };
 
 inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
@@ -61,9 +61,15 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"contact_constraints", true},
     {"contact_newton", true},
     {"mass_solve", true},
+    {"acceleration", true},
+    {"bias", true},
+    {"broadphase", true},
+    {"inertia", true},
+    {"position", true},
+    {"wrench", true},
 };
 
 [[nodiscard]] ShaderTargetCode LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target,
-                                                    bool awakeWorlds = false);
+                                                    bool packedWorlds = false);
 
 } // namespace infernux::physics::inxphygpu

@@ -129,6 +129,7 @@ uint2 sparseContribution(uint index)
 void factor_small_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
+    id = solverDispatchId(id);
     const uint4 layout = factorLayout[0];
     if (id.x >= layout.z)
         return;
@@ -170,6 +171,7 @@ void factor_small_mass(uint3 id : SV_DispatchThreadID)
 void factor_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     group = solverDispatchId(group);
+    group = solverDispatchId(group);
     const DenseMassBlock block = tileBlocks[group.x];
     const uint n = massUniformCount(lane, block.dofCount);
     const uint matrix = group.y * model[0].layout.w;
@@ -202,6 +204,7 @@ void factor_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 [numthreads(64, 1, 1)]
 void factor_sparse_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    group = solverDispatchId(group);
     group = solverDispatchId(group);
     const SparseMassBlock block = sparseBlock(group.x);
     const uint4 layout = factorLayout[0];

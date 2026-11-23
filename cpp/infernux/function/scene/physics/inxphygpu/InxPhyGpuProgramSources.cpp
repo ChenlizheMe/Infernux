@@ -13,11 +13,11 @@ extern "C" const void *InxPhyGpuArchive(unsigned program, size_t *size);
 namespace infernux::physics::inxphygpu
 {
 
-ShaderTargetCode LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target, bool awakeWorlds)
+ShaderTargetCode LoadInxPhyGpuProgram(std::string_view module, ShaderCodeTarget target, bool packedWorlds)
 {
     for (unsigned i = 0; i < std::size(InxPhyGpuProgramSources); ++i) {
         const auto &source = InxPhyGpuProgramSources[i];
-        if (source.module != module || source.awakeWorlds != awakeWorlds)
+        if (source.module != module || source.packedWorlds != packedWorlds)
             continue;
         size_t size;
         const auto *bytes = static_cast<const char *>(InxPhyGpuArchive(i, &size));

@@ -104,7 +104,7 @@ void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget ta
         if (found == sources.end())
             throw std::runtime_error("Missing inxphygpu physics source: " + path);
         auto source = *found;
-        if (program.awakeWorlds)
+        if (program.packedWorlds)
             source.source = "#define INX_AWAKE_SOLVER_WORLDS 1\n#line 1\n" + source.source;
         std::vector<ShaderSourceModule> libraries;
         libraries.reserve(sources.size() - 1);

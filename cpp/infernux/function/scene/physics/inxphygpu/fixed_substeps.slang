@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "model.slang"
+#include "fixed_world_selection.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float> qpos;
@@ -10,6 +11,38 @@
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> previous;
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> fixedSteps; // Accepted ordinals, then the current substep.
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> status;
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> admittedWorldRows;
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> admittedCandidateCounts;
+
+void planFixedWorlds<let Collision : bool>()
+{
+    uint worlds, stride;
+    fixedWorldSelection.GetDimensions(worlds, stride);
+    uint selected = 0u;
+    for (uint world = 0u; world < worlds; ++world)
+    {
+        if (Collision)
+            admittedCandidateCounts[world] = 0u;
+        if (fixedWorldEnabled(world))
+            admittedWorldRows[selected++] = world;
+    }
+    for (uint row = selected; row < worlds; ++row)
+        admittedWorldRows[row] = NoIndex;
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void plan_fixed_worlds()
+{
+    planFixedWorlds<false>();
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void plan_fixed_collision_worlds()
+{
+    planFixedWorlds<true>();
+}
 
 uint cursor()
 {

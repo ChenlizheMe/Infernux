@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/smooth.py position kernels.
 
 #include "model.slang"
+#include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<BodyModel> bodies;
@@ -29,6 +30,7 @@ float4 loadQuat(uint first)
 [numthreads(64, 1, 1)]
 void kinematics_branch(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
     if (id.x >= branchCount)

@@ -87,6 +87,7 @@ template <class Dispatch> void LinearGrid(Dispatch &dispatch)
 }
 
 constexpr uint32_t FixedWorldBinding = 60;
+constexpr uint32_t PackedWorldBinding = 31;
 
 class StepBuilder
 {
@@ -262,8 +263,48 @@ class StepBuilder
         initialize.push_back(std::move(clear));
     }
 
+    template <class Uses>
+    ComputeWorkDispatch BindAdmitted(std::string_view module, std::string_view entry, uint32_t jobs,
+                                     const Uses &uses, bool groups = false)
+    {
+        if (worlds == 1)
+            return Bind(module, entry, jobs, uses, groups);
+        if (admittedRows == NoModelIndex)
+            admittedRows = Slot(worlds);
+        std::vector<Use> bindings(uses.begin(), uses.end());
+        for (auto &binding : bindings)
+            binding.complete = false;
+        bindings.push_back({PackedWorldBinding, admittedRows, R});
+        return Bind(module, entry, jobs, bindings, groups, true);
+    }
+
+    void AddAdmitted(std::string_view module, std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses,
+                     bool groups = false)
+    {
+        if (jobs != 0)
+            dispatches.push_back(BindAdmitted(module, entry, jobs, uses, groups));
+    }
+
+    ComputeWorkDispatch PrepareWorldRows(uint32_t candidateCounts)
+    {
+        if (admittedRows == NoModelIndex)
+            return {};
+        ports.push_back({"admittedWorldRows", Range(admittedRows), true});
+        std::vector<Use> uses{{7, admittedRows, W, true}, {FixedWorldBinding, worldSelection, R}};
+        const bool collision = candidateCounts != NoModelIndex;
+        if (collision) {
+            ports.push_back({"collisionCandidateCounts", Range(candidateCounts), true});
+            uses.push_back({8, candidateCounts, W, true});
+        }
+        auto plan = Bind("fixed_substeps", collision ? "plan_fixed_collision_worlds" : "plan_fixed_worlds", 1, uses);
+        plan.groupCountY = 1;
+        initialize.push_back(plan);
+        return plan;
+    }
+
     const uint32_t worlds;
     uint32_t worldSelection = NoModelIndex;
+    uint32_t admittedRows = NoModelIndex;
     std::vector<ComputeWorkSlot> slots;
     std::vector<ComputeWorkPort> ports;
     std::vector<ComputeWorkDispatch> dispatches;
@@ -279,14 +320,16 @@ class StepBuilder
 };
 
 ComputeWorkDispatch BindMassSolve(StepBuilder &builder, const MassSolve &solve, uint32_t input, uint32_t output,
-                                  uint32_t activeWorlds = NoModelIndex)
+                                  uint32_t activeWorlds = NoModelIndex, bool useFixedAdmission = false)
 {
     auto uses = solve.uses;
     uses.push_back({13, input, R});
     uses.push_back({14, output, W});
+    if (useFixedAdmission)
+        return builder.BindAdmitted("mass_solve", solve.entry, solve.count, uses, solve.groups);
     const bool packed = activeWorlds != NoModelIndex;
     if (packed)
-        uses.push_back({31, activeWorlds, R});
+        uses.push_back({PackedWorldBinding, activeWorlds, R});
     return builder.Bind("mass_solve", solve.entry, solve.count, uses, solve.groups, packed);
 }
 
@@ -300,7 +343,6 @@ struct ContactSlots
     uint32_t materials;
     uint32_t rowGrid;
     uint32_t rowTileCount;
-    ComputeWorkDispatch planSweep;
 };
 
 struct GeometrySlots
@@ -326,38 +368,26 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto geometryWords = uint64_t{ng} * b.worlds;
     const auto bounds = geometry.bounds, frames = geometry.frames, shapes = geometry.shapes, data = geometry.data;
     const auto rules = b.Shared("collisionPairRules", collision.pairRules);
-    const auto projected = b.Zero("sweepBounds", 28 * geometryWords);
-    const uint32_t sorts[] = {b.Zero("sweepSort", 2 * geometryWords), b.Zero("sweepMerge", 2 * geometryWords)};
+    const auto scratch = [&](std::string name, uint64_t words) {
+        return b.worlds > 1 ? b.Zero(std::move(name), words) : b.Slot(words);
+    };
+    const auto projected = scratch("sweepBounds", 28 * geometryWords);
+    const uint32_t sorts[] = {scratch("sweepSort", 2 * geometryWords), scratch("sweepMerge", 2 * geometryWords)};
     constexpr uint32_t sweepTile = 64;
     const auto tiles = (ng - 1) / sweepTile + 1;
     const auto tileWords = uint64_t{tiles} * b.worlds;
-    const auto ranges = b.Zero("sweepRanges", geometryWords);
-    const uint32_t prefixes[] = {b.Zero("sweepTileTotals", tileWords), b.Zero("sweepTilePrefix", tileWords)};
+    const auto ranges = scratch("sweepRanges", geometryWords);
+    const uint32_t prefixes[] = {scratch("sweepTileTotals", tileWords), scratch("sweepTilePrefix", tileWords)};
     const auto batchCapacity = uint64_t{capacity.candidatesPerWorld} * b.worlds;
     if (batchCapacity > UINT32_MAX)
         throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
     const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
     const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
-    // Sparse sweep passes write only their selected rows. Consumers of the
-    // full storage bind ranges that must also be initialized for dormant rows.
-    b.ClearOnInitialize("sweepFrames", frames);
-    const auto sweepWorlds = b.Slot(b.worlds);
-    const auto sweepGrids = b.Slot(8, BufferUsageFlags::Indirect);
-    b.ports.push_back({"sweepWorldRows", b.Range(sweepWorlds), true});
-    b.ports.push_back({"sweepDispatches", b.Range(sweepGrids), true});
-    b.ports.push_back({"collisionCandidateCounts", b.Range(pairCounts), true});
-    auto planSweep = b.Dispatch("broadphase", "plan_sweep_worlds", 1,
-                                {{0, dimensions, R}, {10, pairCounts, W, true}, {16, sweepWorlds, W, true},
-                                 {17, sweepGrids, W, true}, {FixedWorldBinding, b.worldSelection, R}});
-    planSweep.groupCountY = 1;
-    b.initialize.push_back(planSweep);
-    const auto sweep = [&](std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses, bool scan = false) {
-        std::vector<Use> bindings(uses);
-        bindings.push_back({16, sweepWorlds, R});
-        auto dispatch = b.Bind("broadphase", entry, jobs, bindings);
-        dispatch.indirectArguments =
-            ComputeWorkRange{sweepGrids, scan ? sizeof(ModelWords) : 0u, ComputeIndirectArguments::ByteSize};
-        b.dispatches.push_back(std::move(dispatch));
+    // Packed passes preserve the storage of inactive worlds.
+    if (b.worlds > 1)
+        b.ClearOnInitialize("sweepFrames", frames);
+    const auto sweep = [&](std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses) {
+        b.AddAdmitted("broadphase", entry, jobs, uses);
     };
     const auto workers = ng;
     constexpr uint32_t boundsFilters = 15;
@@ -366,8 +396,8 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const ModelWords options{0, capacity.candidatesPerWorld, filters, workers};
     const auto emitSettings = b.Seed("sweepEmission", 4, &options);
     sweep("sap_project_tiles", ng,
-          {{0, dimensions, R}, {2, bounds, R}, {3, frames, W}, {4, projected, W},
-           {6, sorts[0], W}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+          {{0, dimensions, R}, {2, bounds, R}, {3, frames, W, true}, {4, projected, W, true},
+           {6, sorts[0], W, true}, {14, geometry.geometries, R}, {15, bodyPose, R}});
     std::vector<uint32_t> strides;
     uint32_t currentSort = 0;
     for (uint64_t width = sweepTile; width < ng; width *= 2) {
@@ -376,23 +406,23 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         const auto settings = b.Seed("sweepStride" + std::to_string(stride), 4, &values);
         strides.push_back(settings);
         sweep("sap_merge", ng,
-              {{0, dimensions, R}, {1, settings, R}, {5, sorts[currentSort], R}, {6, sorts[1 - currentSort], W}});
+              {{0, dimensions, R}, {1, settings, R}, {5, sorts[currentSort], R}, {6, sorts[1 - currentSort], W, true}});
         currentSort = 1 - currentSort;
     }
     sweep("sap_find_ranges", ng,
           {{0, dimensions, R},
            {4, projected, R},
            {5, sorts[currentSort], R},
-           {8, ranges, W},
-           {10, pairCounts, W},
-           {13, prefixes[0], W}});
+           {8, ranges, W, true},
+           {10, pairCounts, W, true},
+           {13, prefixes[0], W, true}});
     uint32_t currentScan = 0;
     for (const auto settings : strides) {
         sweep("sap_scan_tiles", tiles,
               {{0, dimensions, R},
                {1, settings, R},
                {7, prefixes[currentScan], R},
-               {8, prefixes[1 - currentScan], W}}, true);
+               {8, prefixes[1 - currentScan], W, true}});
         currentScan = 1 - currentScan;
     }
     sweep("sap_emit_pairs", workers,
@@ -475,7 +505,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         if (collision.triangleMeshes)
             narrowphase("triangle_mesh_contacts", "collide_triangle_mesh");
     }
-    return {pairCounts, counts, contacts, status, rules, materials, rowGrid, rowTileCount, std::move(planSweep)};
+    return {pairCounts, counts, contacts, status, rules, materials, rowGrid, rowTileCount};
 }
 
 struct BodyControlSlots
@@ -1703,9 +1733,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                             ? b.Slot(worldWords(20 * uint64_t{nb} + 4), BufferUsageFlags::TransferSource)
                             : NoModelIndex;
     BodyControls controls;
+    controls.worlds = worlds;
     std::optional<BodyControlSlots> controlSlots;
     if (bodyCommandCapacity != 0) {
-        controls.worlds = worlds;
         controls.motion.resize(nb, Uncontrolled);
         for (uint32_t index = 1; index < nb; ++index) {
             const auto &body = model.bodies[index];
@@ -1745,6 +1775,17 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     std::optional<ContactResponse> response;
     uint32_t warmstart = NoModelIndex;
     std::optional<ReferenceWeights> reference;
+    const bool compactPreparation = independentScene && worlds > 1;
+    const auto prepare = [&](std::string_view module, std::string_view entry, uint32_t jobs,
+                             std::initializer_list<Use> uses, bool groups = false) {
+        if (compactPreparation)
+            b.AddAdmitted(module, entry, jobs, uses, groups);
+        else
+            b.Add(module, entry, jobs, uses, groups);
+    };
+    const auto preparationStorage = [&](std::string name, uint64_t words) {
+        return compactPreparation ? b.Zero(std::move(name), worldWords(words)) : b.Slot(worldWords(words));
+    };
     const auto kinematicsPass = b.dispatches.size();
     struct
     {
@@ -1762,8 +1803,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                               : b.SeedWorlds("staticPoses", ns, model.initial, &InxPhyGpuWorldInitialState::staticPoses);
         std::vector<ModelPose> initialBodies(nb);
         pose = b.Seed("bodyPose", uint64_t{8} * nb, initialBodies.data(), worlds);
-        jointPose = b.Slot(worldWords(uint64_t{8} * nj));
-        b.Add("position", "kinematics_branch", branches,
+        jointPose = preparationStorage("jointPose", uint64_t{8} * nj);
+        prepare("position", "kinematics_branch", branches,
               {{0, dimensions, R},
                {1, bodies, R},
                {2, joints, R},
@@ -1822,16 +1863,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto dofs = b.Shared("dofs", model.dofs);
         const auto gravities = gravitySlot = b.Seed("gravity", 4, &gravity, worlds);
         const auto zeroForce = b.Seed("zeroForce", nv, nullptr, worlds);
-        const auto inertialFrame = b.Slot(worldWords(uint64_t{16} * nb));
+        const auto inertialFrame = preparationStorage("inertialFrames", uint64_t{16} * nb);
         const auto subtreeCom = b.Seed("subtreeCom", uint64_t{4} * nb, nullptr, worlds);
-        const auto inertia = b.Slot(worldWords(uint64_t{12} * nb));
-        const auto centeredDof = b.Slot(worldWords(uint64_t{8} * nv));
-        const auto mass = b.Slot(worldWords(packedMass));
-        const auto bodyVelocity = b.Slot(worldWords(uint64_t{8} * nb));
-        const auto centeredDofDot = b.Slot(worldWords(uint64_t{8} * nv));
-        const auto biasAcceleration = b.Slot(worldWords(uint64_t{8} * nb));
-        const auto bodyForce = b.Slot(worldWords(uint64_t{8} * nb));
-        const auto force = b.Slot(worldWords(nv));
+        const auto inertia = preparationStorage("bodyInertia", uint64_t{12} * nb);
+        const auto centeredDof = preparationStorage("centeredDof", uint64_t{8} * nv);
+        const auto mass = preparationStorage("massMatrix", packedMass);
+        const auto bodyVelocity = preparationStorage("bodyVelocity", uint64_t{8} * nb);
+        const auto centeredDofDot = preparationStorage("centeredDofDerivative", uint64_t{8} * nv);
+        const auto biasAcceleration = preparationStorage("biasAcceleration", uint64_t{8} * nb);
+        const auto bodyForce = preparationStorage("biasBodyForce", uint64_t{8} * nb);
+        const auto force = preparationStorage("smoothForce", nv);
         const auto solved = b.Seed("acceleration", nv, nullptr, worlds);
         warmstart = (contactSlots && solver) || controlSlots ? b.Zero("warmstartAcceleration", worldWords(nv))
                                                              : b.Slot(worldWords(nv));
@@ -1839,7 +1880,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto beginInertia = b.dispatches.size();
         if (controlSlots) {
             // Scene controls use independent free-body coordinates. Each body can prepare its inertia and basis locally.
-            b.Add("inertia", "prepare_independent_body_inertia", nb,
+            prepare("inertia", "prepare_independent_body_inertia", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, W, true}, {4, inertia, W, true},
                    {6, pose, R}, {8, centeredDof, W, true}, {12, inertialFrame, W, true}});
         } else {
@@ -1848,7 +1889,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             b.Add("inertia", "subtree_com", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, W}});
         }
-        b.Add("inertia", "subtree_com_world", 1,
+        prepare("inertia", "subtree_com_world", 1,
               {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, RW}});
         if (!controlSlots) {
             b.Add("inertia", "cinert", nb,
@@ -1857,11 +1898,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                   {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, R}, {5, joints, R},
                    {6, pose, R}, {7, jointPose, R}, {8, centeredDof, W, true}});
         }
-        b.Add("inertia", "assemble_mass", nb,
+        prepare("inertia", "assemble_mass", nb,
               {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
                {11, mass, W, true}});
         const auto endInertia = b.dispatches.size();
-        b.Add("bias", "comvel_branch", branches,
+        prepare("bias", "comvel_branch", branches,
               {{0, dimensions, R},
                {1, bodies, R},
                {2, joints, R},
@@ -1870,7 +1911,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                {5, centeredDof, R},
                {6, centeredDofDot, W, true},
                {7, bodyVelocity, W, true}});
-        b.Add("bias", "bias_acceleration_branch", branches,
+        prepare("bias", "bias_acceleration_branch", branches,
               {{0, dimensions, R},
                {1, bodies, R},
                {3, leaves, R},
@@ -1878,7 +1919,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                {6, centeredDofDot, R},
                {8, gravities, R},
                {9, biasAcceleration, W, true}});
-        b.Add("bias", "bias_force_body", nb,
+        prepare("bias", "bias_force_body", nb,
               {{0, dimensions, R},
                {7, bodyVelocity, R},
                {9, biasAcceleration, R},
@@ -1887,8 +1928,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         auto passiveForce = zeroForce;
         if (std::any_of(model.bodies.begin(), model.bodies.end(),
                         [](const auto &body) { return body.subtreeMass[1] != 0.0f; })) {
-            passiveForce = b.Slot(worldWords(nv));
-            b.Add("wrench", "project_passive_gravity_compensation", nv,
+            passiveForce = preparationStorage("passiveGravityCompensation", nv);
+            prepare("wrench", "project_passive_gravity_compensation", nv,
                   {{0, dimensions, R},
                    {1, bodies, R},
                    {2, inertialFrame, R},
@@ -1898,7 +1939,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                    {8, centeredDof, R},
                    {12, passiveForce, W, true}});
         }
-        b.Add("acceleration", "assemble_smooth_force", nb,
+        prepare("acceleration", "assemble_smooth_force", nb,
               {{0, dimensions, R},
                {1, passiveForce, R},
                {2, bodyForce, R},
@@ -1918,7 +1959,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         if (!factor.smallBlocks.empty()) {
             const auto small = b.Shared("smallMassBlocks", factor.smallBlocks);
             const auto count = static_cast<uint32_t>(factor.smallBlocks.size());
-            b.Add("mass_solve", "factor_small_mass", count,
+            prepare("mass_solve", "factor_small_mass", count,
                   {{0, dimensions, R},
                    {1, layout, R},
                    {2, small, R},
@@ -1935,7 +1976,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             const auto tiled = b.Shared("tiledMassBlocks", factor.tiledBlocks);
             const auto elements = b.Shared("massTileElements", factor.tileElements);
             const auto count = static_cast<uint32_t>(factor.tiledBlocks.size());
-            b.Add(
+            prepare(
                 "mass_solve", "factor_tiled_mass", count,
                 {{0, dimensions, R}, {1, layout, R}, {3, tiled, R}, {4, elements, R}, {10, mass, R}, {11, factors, W}},
                 true);
@@ -1946,7 +1987,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         }
         if (factor.sparseBlockCount != 0) {
             const auto sparse = b.Shared("sparseMassTopology", factor.sparseTopology);
-            b.Add("mass_solve", "factor_sparse_mass", factor.sparseBlockCount,
+            prepare("mass_solve", "factor_sparse_mass", factor.sparseBlockCount,
                   {{0, dimensions, R},
                    {1, layout, R},
                    {5, sparse, R},
@@ -1962,9 +2003,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                  true});
         }
         for (const auto &solve : massSolves)
-            b.dispatches.push_back(BindMassSolve(b, solve, force, solved));
+            b.dispatches.push_back(BindMassSolve(b, solve, force, solved, NoModelIndex, compactPreparation));
         if (sceneDynamics)
-            b.Add("acceleration", "damp_scene_free_motion", nb,
+            prepare("acceleration", "damp_scene_free_motion", nb,
                   {{0, dimensions, R},
                    {5, force, RW},
                    {6, bodies, R},
@@ -2207,6 +2248,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     }
     ComputeWorkDispatch applyCommands, editCommands, finishCommands, deviceMotion, deviceImpulse, publishBodies,
         publishBodiesWithStatus, clearResetWarmstart;
+    auto planWorlds = b.PrepareWorldRows(contactSlots ? contactSlots->candidateCounts : NoModelIndex);
     const auto firstBodyPublication = b.initialize.size();
     if (controlSlots) {
         const auto &[spans, commands, force, saved, prescribed, fixedSteps, activity, pending] = *controlSlots;
@@ -2445,8 +2487,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.activity = buffers[controlSlots->activity];
         controls.pendingWrenches = buffers[controlSlots->pendingWrenches];
         controls.enabledWorlds = buffers[b.worldSelection];
-        if (contactSlots)
-            controls.planSweep = BindDispatch(std::move(contactSlots->planSweep), buffers);
+        if (planWorlds.kernel)
+            controls.planWorlds = BindDispatch(std::move(planWorlds), buffers);
         controls.apply = BindDispatch(std::move(applyCommands), buffers);
         controls.edit = BindDispatch(std::move(editCommands), buffers);
         controls.finish = BindDispatch(std::move(finishCommands), buffers);
@@ -2485,6 +2527,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     FixedSubsteps schedule;
     schedule.count = substeps;
     schedule.collisionPasses = collisionPasses;
+    if (b.admittedRows != NoModelIndex)
+        schedule.admittedRows = buffers[b.admittedRows];
     for (auto &dispatch : begin)
         schedule.begin.push_back(BindDispatch(std::move(dispatch), buffers));
     schedule.continueWindow = schedule.begin;
@@ -2541,27 +2585,60 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
     }
     auto host = m_work->GetRecipe().GetHost();
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads), {},
-                                    {{FixedBlock(false)}});
+                                    {{FixedBlock(BlocksForWorldCount(0), false)}});
 }
 
-const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(bool continuing) const
+InxPhyGpuStep::FixedBlocks &InxPhyGpuStep::BlocksForWorldCount(uint32_t worlds) const
 {
-    auto &block = m_fixedBlocks[continuing];
+    auto &full = m_fixedBlocks.front();
+    full.worlds = m_controls.worlds;
+    if (!m_substeps.admittedRows || worlds == 0 || worlds == full.worlds)
+        return full;
+    const auto found = std::find_if(m_fixedBlocks.begin() + 1, m_fixedBlocks.end(),
+                                    [worlds](const auto &entry) { return entry.worlds == worlds; });
+    if (found != m_fixedBlocks.end())
+        return *found;
+    // Keep the dense block and a bounded set of other frequently used widths.
+    auto &entry = m_fixedBlocks[m_nextSparseBlock + 1];
+    m_nextSparseBlock = (m_nextSparseBlock + 1) % (m_fixedBlocks.size() - 1);
+    entry = FixedBlocks{worlds};
+    return entry;
+}
+
+void InxPhyGpuStep::AppendNumericalWork(std::vector<rhi::ComputeDispatchDesc> &dispatches, uint32_t worlds) const
+{
+    const auto first = dispatches.size();
+    m_work->AppendDispatches(dispatches);
+    if (worlds == m_controls.worlds)
+        return;
+    const auto &rows = m_substeps.admittedRows;
+    for (size_t i = first; i < dispatches.size(); ++i) {
+        auto &dispatch = dispatches[i];
+        // The admission count sizes these passes. Candidate and solver grids
+        // still come from the device buffers produced in their own stages.
+        if (std::find(dispatch.buffers.begin(), dispatch.buffers.end(), rows) != dispatch.buffers.end())
+            dispatch.groupCountY = worlds;
+    }
+}
+
+const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(FixedBlocks &cache, bool continuing) const
+{
+    auto &block = cache.fixed[continuing];
     if (!block) {
         auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
-        AppendFixedWork(dispatches, 0, false, m_controls.streams);
+        AppendFixedWork(dispatches, 0, false, m_controls.streams, cache);
         auto host = m_work->GetRecipe().GetHost();
         block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
     }
     return block;
 }
 
-const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::SolverBlock(SolverPart part) const
+const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::SolverBlock(FixedBlocks &cache, SolverPart part) const
 {
-    auto &block = m_solverBlocks[static_cast<size_t>(part)];
+    auto &block = cache.solver[static_cast<size_t>(part)];
     if (!block) {
         std::vector<rhi::ComputeDispatchDesc> dispatches;
-        m_work->AppendDispatches(dispatches);
+        AppendNumericalWork(dispatches, cache.worlds);
         if (part == SolverPart::Collision)
             dispatches.resize(m_substeps.collisionPasses);
         else if (part == SolverPart::Dynamics)
@@ -2573,7 +2650,7 @@ const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::SolverBlock(Sol
 }
 
 void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispatches, uint32_t spans,
-                                    bool captureContacts, const BodyCommandStreams &streams,
+                                    bool captureContacts, const BodyCommandStreams &streams, FixedBlocks &cache,
                                     std::vector<SubstepStages> stages,
                                     std::vector<rhi::ComputeDispatchBlockUse> *blocks) const
 {
@@ -2602,7 +2679,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
                           std::make_move_iterator(phase.end()));
     };
     const auto replay = [&](SolverPart part) {
-        blocks->push_back({SolverBlock(part), 1, static_cast<uint32_t>(dispatches.size())});
+        blocks->push_back({SolverBlock(cache, part), 1, static_cast<uint32_t>(dispatches.size())});
     };
     const auto middle = m_substeps.collisionPasses;
     for (uint32_t substep = 0; substep < m_substeps.count; ++substep) {
@@ -2613,7 +2690,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
         if (!stages.empty())
             append(substep, Stage::Predict);
         if (!blocks) {
-            m_work->AppendDispatches(dispatches);
+            AppendNumericalWork(dispatches, cache.worlds);
         } else if (!stages.empty() && (!stages[substep][static_cast<size_t>(Stage::Prepare)].empty() ||
                                        !stages[substep][static_cast<size_t>(Stage::Exchange)].empty())) {
             if (middle != 0)
@@ -3113,7 +3190,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  std::vector<InxPhyGpuFixedStageWork> projectStages,
                                  std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks,
                                  std::vector<rhi::ComputeBufferRead> outputReads,
-                                 const std::vector<uint32_t> &enabledWorlds) const
+                                 const std::vector<uint32_t> &enabledWorlds, uint32_t activeWorlds) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -3123,8 +3200,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         auto &data = updates.emplace_back(
             rhi::ComputeBufferUpdate{m_controls.enabledWorlds, 0, std::vector<uint8_t>(bytes)}).data;
         std::memcpy(data.data(), enabledWorlds.data(), bytes);
-        if (m_controls.planSweep.kernel)
-            dispatches.push_back(m_controls.planSweep);
+        if (m_controls.planWorlds.kernel)
+            dispatches.push_back(m_controls.planWorlds);
     }
     if (!fixedInputs.empty()) {
         if (fixedInputs.size() != m_controls.worlds)
@@ -3138,17 +3215,19 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     const bool resident = commands.empty() && stageWork.empty() && !captureContacts;
     if (fixedTicks == 0 || (fixedTicks > 1 && captureContacts))
         throw std::logic_error("inxphygpu contact observations require a single fixed tick");
-    if (resident && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None && dispatches.empty())
+    auto &cache = BlocksForWorldCount(activeWorlds);
+    if (resident && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None && dispatches.empty() &&
+        cache.worlds == m_controls.worlds)
         return Prepare(false, std::move(updates));
     std::vector<rhi::ComputeDispatchBlockUse> blocks;
     if (resident) {
         // Snapshot destinations are attached afterwards and can rotate independently.
-        blocks.push_back({FixedBlock(false), 1, static_cast<uint32_t>(dispatches.size())});
+        blocks.push_back({FixedBlock(cache, false), 1, static_cast<uint32_t>(dispatches.size())});
     } else {
         dispatches.insert(dispatches.end(), m_substeps.begin.begin(), m_substeps.begin.end());
         const auto &streams = BodyCommandStorage(commands.size());
         const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
-        AppendFixedWork(dispatches, spanCount, captureContacts, streams, std::move(stageWork), &blocks);
+        AppendFixedWork(dispatches, spanCount, captureContacts, streams, cache, std::move(stageWork), &blocks);
         if (spanCount != 0) {
             auto finish = m_controls.finish;
             BindBodyCommandStreams(finish, streams, 0, spanCount);
@@ -3158,7 +3237,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         }
     }
     if (fixedTicks > 1)
-        blocks.push_back({FixedBlock(true), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
+        blocks.push_back({FixedBlock(cache, true), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
