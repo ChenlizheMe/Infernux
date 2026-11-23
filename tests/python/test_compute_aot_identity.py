@@ -69,6 +69,37 @@ def test_aot_selects_only_current_warmed_revision(tmp_path, kind):
     assert artifact.tasks == latest.tasks != old.tasks
 
 
+def test_web_player_cooks_vulkan_warmed_python_kernel_from_frozen_sources(tmp_path, monkeypatch):
+    path = tmp_path / "Assets/Scripts/Work.py"
+    source = source_text(2, "helper")
+    module = load_source(path, source)
+    warmed = warm(tmp_path, module.solve)
+    assert warmed.target == "spirv"
+    data = tmp_path / "build/Data"
+
+    # Disk now has a different revision. Both source matching and target
+    # generation must use the snapshot already selected by the Player cook.
+    path.write_text(source_text(9, "helper"), encoding="utf-8")
+    stage_compute_artifacts(tmp_path, (path,), data, target="Web/Player", source_snapshots={str(path): source})
+    record, = project_records(data)
+    assert json.loads(record["specialization"])["target"] == "wgsl"
+    output = data / "Library/Artifacts/Compute"
+    artifact = frontend._decode_artifact(output / record["artifact"])
+    assert artifact.target == "wgsl"
+    assert [item["function"] for item in artifact.diagnostic_locations] == ["Scripts.Work.solve", "Scripts.Work.gain"]
+    assert {item["path"] for item in artifact.diagnostic_locations} == {"Assets/Scripts/Work.py"}
+
+    cooked_module = types.ModuleType("Scripts.Work")
+    exec(compile(embed_compute_sources(source), "Assets/Scripts/Work.py", "exec"), cooked_module.__dict__)
+    monkeypatch.setattr(Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(_Infernux, "_compile_shader_program",
+                        lambda *args, **kwargs: pytest.fail("A warmed Web program compiled again at runtime"))
+    with using_project_root(data):
+        selected = frontend.compile_kernel(cooked_module.solve.function, (_gpu_buffer_descriptor((4,), np.int32),),
+                                           target="wgsl")
+    assert selected.identity == artifact.identity and selected.tasks == artifact.tasks
+
+
 @pytest.mark.parametrize("kind", ["body", "helper", "constant"])
 def test_unwarmed_source_edit_is_prepared_from_cooked_player_source(tmp_path, monkeypatch, kind):
     path = tmp_path / "Assets/Scripts/Work.py"
@@ -124,7 +155,7 @@ def test_cooked_source_less_public_prepare_and_launch(tmp_path, engine, monkeypa
     builder.include_jit_runtime = False
     cooked = builder._cook_compute_source(lines)
     namespace = {"__name__": "Scripts.Work"}
-    exec(compile(cooked, str(path), "exec"), namespace)
+    exec(compile(cooked, path.relative_to(tmp_path).as_posix(), "exec"), namespace)
     path.unlink()
     linecache.clearcache()
     declaration = namespace["Controller"]().solve if receiver else namespace["solve"]
@@ -272,7 +303,7 @@ def test_player_keeps_distinct_same_name_helper_definitions(tmp_path, engine, mo
     assert record['function'] == 'Scripts.Work.solve'
     cooked = CandidateImportTransaction()
     for name, file, text in sources:
-        cooked.register(name, str(file), code=compile(embed_compute_sources(text), str(file), 'exec'))
+        cooked.register(name, str(file), code=compile(embed_compute_sources(text), file.relative_to(tmp_path).as_posix(), 'exec'))
         file.unlink()
     linecache.clearcache()
     monkeypatch.setattr(Application, 'is_player', staticmethod(lambda: True))
@@ -312,10 +343,12 @@ def test_nested_closure_free_kernel_preserves_qualified_source_in_player(tmp_pat
     stage_compute_artifacts(tmp_path, (path,), data)
     row, = project_records(data)
     assert row["function"] == "Scripts.Work.factory.<locals>.solve"
+    runtime = types.ModuleType("Scripts.Work")
+    exec(compile(embed_compute_sources(source), path.relative_to(tmp_path).as_posix(), "exec"), runtime.__dict__)
     path.unlink()
     monkeypatch.setattr(_Infernux, "_compile_shader_program", lambda *args, **kwargs: pytest.fail("Prewarmed Player program should reuse its compiled target"))
     with using_project_root(data):
-        loaded = frontend.compile_kernel(module.factory().function, (_gpu_buffer_descriptor((4,), np.int32),))
+        loaded = frontend.compile_kernel(runtime.factory().function, (_gpu_buffer_descriptor((4,), np.int32),))
     assert loaded.tasks == compiled.tasks
 
 

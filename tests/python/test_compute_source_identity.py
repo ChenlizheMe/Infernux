@@ -119,8 +119,8 @@ def test_first_preparation_uses_retained_source_after_disk_edit(tmp_path, accept
     with using_project_root(tmp_path):
         first = frontend.prepare_kernel(retained.solve.function, params)
         second = frontend.prepare_kernel(current.solve.function, params)
-    assert '(value + 2)' in first.generated_source and '+ 3)' in first.generated_source
-    assert '(value + 5)' in second.generated_source and '+ 7)' in second.generated_source
+    assert '+ 2)' in first.generated_source and '+ 3)' in first.generated_source
+    assert '+ 5)' in second.generated_source and '+ 7)' in second.generated_source
     assert first.artifact_key != second.artifact_key
 
 

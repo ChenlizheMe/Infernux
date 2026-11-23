@@ -29,9 +29,10 @@ from infernux._compiler.kernel_contract import (
 class ComputeAotBuildError(RuntimeError):
     """The selected Player closure has no complete GPU kernel artifact set."""
 
-    def __init__(self, message: str, *, missing: tuple[str, ...] = ()) -> None:
+    def __init__(self, message: str, *, missing: tuple[str, ...] = (), diagnostics=()) -> None:
         super().__init__(message)
         self.missing = missing
+        self.diagnostics = tuple(diagnostics)
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,7 +385,7 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
         if artifact.native_dispatch:
             entry = next(item for item in artifact.diagnostic_locations if item["role"] == "entry")
             native_specializations.setdefault((entry["path"], entry["entry_point"]), set()).add(specialization)
-        elif shader_target is None or artifact.target == shader_target:
+        else:
             for name in set(functions).intersection(specializations):
                 specializations[name].add(specialization)
 
@@ -399,15 +400,28 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
 
     def select(function, params, *, target="spirv", bindings=None, autodiff_mode="none", gradient_parameters=()):
         name = f"{function.__module__}.{function.__qualname__}"
-        request = {"target": target, "autodiff_mode": autodiff_mode, "gradient_parameters": gradient_parameters}
-        plan = frontend.prepare_kernel(function, params, receiver_fields=bindings, **request)
-        path = cache / f"{plan.artifact_key}.inxgpu"
-        if not path.is_file():
+        options = dict(autodiff_mode=autodiff_mode, gradient_parameters=gradient_parameters)
+        warmed = frontend._prepare_kernel_artifact(function, params, target=target, receiver_fields=bindings, **options)
+        if not warmed.path.is_file():
             return False
-        functions, specialization, _ = _artifact_record(path)
-        if name not in functions or specialization != _specialization_identity(params, **request):
-            raise ComputeAotBuildError(f"GPU AOT artifact identity disagrees with its source: {path}")
-        publish(name, specialization, path.name, path)
+        functions, specialization, _ = _artifact_record(warmed.path)
+        if name not in functions or specialization != warmed.specialization:
+            raise ComputeAotBuildError(f"GPU AOT artifact identity disagrees with its source: {warmed.path}")
+        if shader_target is None or target == shader_target:
+            publish(name, specialization, warmed.path.name, warmed.path)
+            return True
+
+        try:
+            cooked = frontend._prepare_kernel_artifact(function, params, target=shader_target,
+                                                       receiver_fields=bindings, **options)
+            if cooked.path.name not in selected:
+                # Compile from the frozen closure without evicting the editor's
+                # warm files while other artifacts are still being staged.
+                artifact = cooked.request.compile()
+                publish(name, cooked.specialization, cooked.path.name, _encode_artifact(artifact, cooked.specialization))
+        except (RuntimeError, SyntaxError, ValueError, TypeError) as error:
+            raise ComputeAotBuildError(f"GPU AOT cannot prepare {name} for {shader_target}: {error}",
+                                       diagnostics=getattr(error, "diagnostics", ())) from error
         return True
 
     def select_native(name, declaration):
@@ -450,7 +464,8 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
                 publish(name, target_specialization, filename, payload)
                 return True
         except (OSError, TypeError, ValueError, RuntimeError) as error:
-            raise ComputeAotBuildError(f"GPU AOT cannot prepare Slang declaration {name}: {error}") from error
+            raise ComputeAotBuildError(f"GPU AOT cannot prepare Slang declaration {name}: {error}",
+                                       diagnostics=getattr(error, "diagnostics", ())) from error
         return False
 
     with using_project_root(root), candidate_component_registration_scope():
@@ -504,7 +519,8 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
                     function.__qualname__ = qualified
                     capture_function_source(function, record=record)
                     matched = False
-                    for specialization in sorted(specializations[name]):
+                    for specialization in sorted(specializations[name],
+                                                 key=lambda value: (json.loads(value)["target"] != shader_target, value)):
                         params, request = _specialization_parameters(specialization)
                         bindings = tuple(zip(fields, params)) if fields is not None else None
                         expected_count = len(definition.args.posonlyargs) + len(definition.args.args)
@@ -539,10 +555,9 @@ def stage_compute_artifacts(
 ) -> ComputeAotResult:
     """Stage matching prewarmed kernels plus engine compute primitives.
 
-    A module or class-level Slang declaration takes its signature from an editor
-    prepare and its source closure from the staged assets. The collector can
-    compile that exact specialization for the Player's target. The Player also
-    retains the source and resident compiler for new legal configurations.
+    Both Python WorkItems and native Slang declarations take their signatures
+    from editor preparation and compile the current frozen source closure for
+    the Player's target. The Player retains source for new configurations.
     """
 
     root = Path(resolved_path(Path(project_root).expanduser()))
@@ -561,7 +576,12 @@ def stage_compute_artifacts(
         _clear_staged_gpu_artifacts(destination)
         return ComputeAotResult(0, 0)
 
-    shader_target = "wgsl" if target == "Web/Player" else None
+    shader_target = {
+        "Web/Player": "wgsl",
+        "Android/AOT": "spirv",
+        "Player/Linux": "spirv",
+        "Player/Windows": "spirv",
+    }.get(target)
     engine_elapsed_ms = ensure_engine_compute_artifacts(root, target=shader_target)
     from infernux._compiler.shader_library import using_cooked_shader_sources
     from infernux.lib import _Infernux

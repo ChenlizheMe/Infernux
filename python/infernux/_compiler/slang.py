@@ -9,13 +9,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from types import ModuleType
 from typing import Callable
 
 import numpy as np
 
 from .slang_ast import SlangEmitter, common_type, qualified
-from .shader_library import Function, LibraryGraph, project_surface_sources, typed_function_call
+from .shader_library import Function, LibraryGraph, builtin_shader_root, project_surface_sources, typed_function_call
 from .value_types import SCALAR_STORAGE_TYPES
 from .work_item import WorkItem, normalize_work_item
 from .cache import compiler_cache_root, prune_cache_files
@@ -105,6 +106,43 @@ def _graph_memory_contract(item, params, continuation):
                    resource_extents=proof.resource_extents, gathered=proof.gathered, inner_range=proof.inner_range)
 
 
+_SOURCE_DIRECTIVE = re.compile(r'^(#line [0-9]+ )("(?:[^"\\\r\n]|\\.)*")$', re.MULTILINE)
+
+
+def _kernel_source_identity(plan):
+    from infernux import __file__ as package_init
+    from infernux.engine.project_context import get_project_root
+
+    root = get_project_root()
+    shader_root = builtin_shader_root().resolve()
+    package = Path(package_init).resolve().parent
+    project = Path(root) if root else None
+
+    def logical_path(path):
+        source = Path(path)
+        if source.is_relative_to(shader_root):
+            return "infernux/resources/shaders/" + source.relative_to(shader_root).as_posix()
+        if source.is_relative_to(package):
+            return "infernux/" + source.relative_to(package).as_posix()
+        if project is not None and source.is_relative_to(project):
+            return source.relative_to(project).as_posix()
+        return source.as_posix()
+
+    paths = {location["path"]: logical_path(location["path"]) for location in plan.source_locations}
+    paths.update((path, logical_path(path)) for _, path, _ in plan.libraries)
+    literals = {json.dumps(path, ensure_ascii=False): json.dumps(logical, ensure_ascii=False)
+                for path, logical in paths.items() if path != logical}
+
+    def identify(source):
+        if not literals:
+            return source
+        return _SOURCE_DIRECTIVE.sub(lambda match: match[1] + literals.get(match[2], match[2]), source)
+
+    plan.source_locations = tuple({**location, "path": paths[location["path"]]} for location in plan.source_locations)
+    return identify(plan.generated_source), tuple((name, paths[path], identify(source))
+                                                  for name, path, source in plan.libraries)
+
+
 def prepare_kernel(function, params, *, target="spirv", receiver_fields=None, autodiff_mode="none", gradient_parameters=(),
                    _lowered=None, _scalar_slang=None, _scalar_slang_jvp=False):
     from infernux.compute import Buffer
@@ -148,16 +186,17 @@ def prepare_kernel(function, params, *, target="spirv", receiver_fields=None, au
     if _scalar_slang is not None:
         _link_scalar_row(plan, _scalar_slang, jvp=_scalar_slang_jvp)
     plan.generated_source, plan.lowering = _source(plan, params)
-    # Cache the exact compiler input, including its generated ABI and work
-    # proof. Runtime scalar values and buffer identities are not specializations.
+    # Keep source ranges portable across the Editor and staged Player. The
+    # compiler still receives the original directives for live diagnostics.
+    source_identity, library_identity = _kernel_source_identity(plan)
     identity = {
-        "abi": _CACHE_ABI, "compiler": _Infernux._slang_version(), "source": plan.generated_source, "target": target,
+        "abi": _CACHE_ABI, "compiler": _Infernux._slang_version(), "source": source_identity, "target": target,
         "declarations": plan.source_locations,
         "parameters": parameter_key(params), "continuation": asdict(continuation),
         "autodiff": autodiff_mode, "gradients": gradients, "precise": True,
     }
-    if plan.libraries:
-        identity["libraries"] = plan.libraries
+    if library_identity:
+        identity["libraries"] = library_identity
     if plan.author_schema:
         identity["author_schema"] = plan.author_schema
     if item.library_calls:
