@@ -211,30 +211,37 @@ uint2 ray_next_leaf<let MeshNodes : bool, let Dynamic : bool>(uint nodes, inout 
 
 struct RayProjection
 {
-    uint3 axes;
+    uint depth_axis;
     float2 shear;
-    float inverse_depth;
 };
+
+// Cyclic permutations preserve edge winding for all three depth axes.
+float3 ray_projection_axes(float3 value, uint depth_axis)
+{
+    switch (depth_axis)
+    {
+    case 0u:
+        return value.yzx;
+    case 1u:
+        return value.zxy;
+    default:
+        return value;
+    }
+}
 
 RayProjection ray_projection(float3 direction)
 {
     float3 magnitude = abs(direction);
-    uint z = magnitude.x > magnitude.y ? 0u : 1u;
-    z = magnitude[z] > magnitude.z ? z : 2u;
-    uint x = (z + 1u) % 3u;
-    uint y = (x + 1u) % 3u;
-    RayProjection projection;
-    projection.axes = uint3(x, y, z);
-    projection.shear = float2(direction[x], direction[y]) / direction[z];
-    projection.inverse_depth = 1.0f / direction[z];
-    return projection;
+    float lateral = max(magnitude.x, magnitude.y);
+    uint z = lateral > magnitude.z ? (magnitude.x > magnitude.y ? 0u : 1u) : 2u;
+    float3 ordered = ray_projection_axes(direction, z);
+    return {z, ordered.xy / ordered.z};
 }
 
-float3 ray_project_point(float3 point, RayProjection projection)
+float2 ray_project_point(float3 point, RayProjection projection)
 {
-    uint3 axes = projection.axes;
-    float2 xy = float2(point[axes.x], point[axes.y]) - projection.shear * point[axes.z];
-    return float3(xy, point[axes.z] * projection.inverse_depth);
+    float3 ordered = ray_projection_axes(point, projection.depth_axis);
+    return ordered.xy - projection.shear * ordered.z;
 }
 
 // Canonical evaluation makes opposite orders of a shared edge return opposite
@@ -270,10 +277,10 @@ bool ray_intersect_triangle<let Dynamic : bool>(RayPage page, TraceRay ray, RayP
     float3 vertex_b = asfloat(ray_mesh_word<Dynamic>(page.positions + corners.y - page.vertex_base).xyz);
     float3 vertex_c = asfloat(ray_mesh_word<Dynamic>(page.positions + corners.z - page.vertex_base).xyz);
     float3 local_a = vertex_a - ray.origin;
-    float3 a = ray_project_point(local_a, projection);
-    float3 b = ray_project_point(vertex_b - ray.origin, projection);
-    float3 c = ray_project_point(vertex_c - ray.origin, projection);
-    float3 edge = float3(ray_edge(b.xy, c.xy), ray_edge(c.xy, a.xy), ray_edge(a.xy, b.xy));
+    float2 a = ray_project_point(local_a, projection);
+    float2 b = ray_project_point(vertex_b - ray.origin, projection);
+    float2 c = ray_project_point(vertex_c - ray.origin, projection);
+    float3 edge = float3(ray_edge(b, c), ray_edge(c, a), ray_edge(a, b));
     float det = edge.x + edge.y + edge.z;
     distance = maximum;
     weights = float2(0.0f);
