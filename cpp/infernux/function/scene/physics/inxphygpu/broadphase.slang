@@ -42,8 +42,8 @@ struct SortKey
 [[vk::binding(14, 0)]] StructuredBuffer<GeomModel> geoms;
 [[vk::binding(15, 0)]] StructuredBuffer<Pose> bodyPose;
 
-groupshared SortKey projectedKeys[SweepTileSize];
-groupshared uint rangeSums[SweepTileSize];
+groupshared float projectedLowers[SweepTileSize];
+groupshared uint rangeSums[2][SweepTileSize];
 groupshared SortKey sortedTile[SweepTileSize];
 groupshared ProjectedBound tileBounds[SweepTileSize];
 groupshared Atomic<uint> tileCandidateCount;
@@ -53,7 +53,7 @@ bool precedes(SortKey a, SortKey b)
     return a.lower < b.lower || (a.lower == b.lower && a.geometry < b.geometry);
 }
 
-ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out SortKey key)
+ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out float lower)
 {
     const GeomModel geom = geoms[geometry];
     const Pose pose = bodyPose[world * size.state.z + geom.indices.x];
@@ -70,9 +70,8 @@ ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out
     const float margin = shape.radii.y;
     const float projectedRadius = radius + max(margin, shape.radii.z);
     const float projection = dot(normalize(float3(0.5935, 0.7790, 0.1235)), frame.position.xyz);
-    const float lower = isnan(projection) ? UnboundedRadius : projection - projectedRadius;
+    lower = isnan(projection) ? UnboundedRadius : projection - projectedRadius;
     const float upper = isnan(projection) ? UnboundedRadius : projection + projectedRadius;
-    key = {lower, geometry};
     ProjectedBound bound;
     bound.originRadius = float4(frame.position.xyz, shape.radii.x);
     bound.centerUpper = float4(center, upper);
@@ -86,11 +85,14 @@ ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out
 
 uint tileSortRank(uint lane, uint size)
 {
-    const SortKey key = projectedKeys[lane];
-    // The geometry index breaks ties, so each lane owns one distinct rank.
+    const float lower = projectedLowers[lane];
+    // Input lanes already follow geometry order, including the last partial tile.
     uint rank = 0;
     for (uint i = 0; i < size; ++i)
-        rank += uint(precedes(projectedKeys[i], key));
+    {
+        const float other = projectedLowers[i];
+        rank += uint(other < lower || (other == lower && i < lane));
+    }
     return rank;
 }
 
@@ -106,15 +108,18 @@ void sap_project_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint base = world * count;
     if (geometry < count)
     {
-        SortKey key;
-        const ProjectedBound bound = projectBound(world, geometry, size, key);
+        float lower;
+        const ProjectedBound bound = projectBound(world, geometry, size, lower);
         worldBounds[base + geometry] = bound;
-        projectedKeys[lane] = key;
+        projectedLowers[lane] = lower;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (geometry < count)
-        sortOutput[base + tile + tileSortRank(lane, min(count - tile, SweepTileSize))] = projectedKeys[lane];
+    {
+        const SortKey key = {projectedLowers[lane], geometry};
+        sortOutput[base + tile + tileSortRank(lane, min(count - tile, SweepTileSize))] = key;
+    }
 }
 
 [shader("compute")]
@@ -148,17 +153,20 @@ void sap_merge(uint3 id : SV_DispatchThreadID)
 
 uint scanTileRanges(uint lane, uint range)
 {
-    rangeSums[lane] = range;
+    uint bank = 0u;
+    rangeSums[bank][lane] = range;
     GroupMemoryBarrierWithGroupSync();
+    // Separate the read and write banks so each stride needs one barrier.
+    [ForceUnroll]
     for (uint stride = 1; stride < SweepTileSize; stride *= 2)
     {
-        const uint prefix = lane < stride ? 0 : rangeSums[lane - stride];
-        GroupMemoryBarrierWithGroupSync();
+        const uint prefix = lane < stride ? 0 : rangeSums[bank][lane - stride];
         range += prefix;
-        rangeSums[lane] = range;
+        bank ^= 1u;
+        rangeSums[bank][lane] = range;
         GroupMemoryBarrierWithGroupSync();
     }
-    return range;
+    return bank;
 }
 
 [shader("compute")]
@@ -186,7 +194,8 @@ void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
         range = min(count - 1, lo) - index;
     }
-    range = scanTileRanges(lane, range);
+    const uint bank = scanTileRanges(lane, range);
+    range = rangeSums[bank][lane];
     if (index < count)
         scanOutput[base + index] = range;
     if (lane == SweepTileSize - 1)
@@ -272,6 +281,17 @@ bool makeCandidate(uint first, uint second, ProjectedBound one, ProjectedBound t
     return true;
 }
 
+uint tileWorkOwner(uint work, uint bank)
+{
+    uint owner = 0u;
+    // The padded tail contains the total count. Search the full tile without
+    // a lane-dependent loop or out-of-range access to the live geometry rows.
+    [ForceUnroll]
+    for (uint stride = SweepTileSize / 2; stride != 0; stride /= 2)
+        owner += work >= rangeSums[bank][owner + stride - 1u] ? stride : 0u;
+    return owner;
+}
+
 [shader("compute")]
 [numthreads(SweepTileSize, 1, 1)]
 void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
@@ -284,14 +304,17 @@ void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         tileCandidateCount.store(0);
     if (lane < count)
     {
-        SortKey key;
-        tileBounds[lane] = projectBound(world, lane, size, key);
-        projectedKeys[lane] = key;
+        float lower;
+        tileBounds[lane] = projectBound(world, lane, size, lower);
+        projectedLowers[lane] = lower;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (lane < count)
-        sortedTile[tileSortRank(lane, count)] = projectedKeys[lane];
+    {
+        const SortKey key = {projectedLowers[lane], lane};
+        sortedTile[tileSortRank(lane, count)] = key;
+    }
     GroupMemoryBarrierWithGroupSync();
 
     uint range = 0;
@@ -310,26 +333,19 @@ void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
         range = min(count - 1, lo) - lane;
     }
-    scanTileRanges(lane, range);
+    const uint bank = scanTileRanges(lane, range);
 
-    const uint workCount = rangeSums[count - 1];
+    const uint workCount = rangeSums[bank][SweepTileSize - 1u];
     if (lane < count)
     {
+        uint owner = 0u;
         for (uint work = lane; work < workCount; work += count)
         {
-            uint lo = 0;
-            uint hi = count;
-            while (lo < hi)
-            {
-                const uint split = (lo + hi) / 2;
-                if (rangeSums[split] > work)
-                    hi = split;
-                else
-                    lo = split + 1;
-            }
-            const uint previous = lo == 0 ? 0 : rangeSums[lo - 1];
-            const uint first = sortedTile[lo].geometry;
-            const uint second = sortedTile[lo + work - previous + 1].geometry;
+            if (work >= rangeSums[bank][owner])
+                owner = tileWorkOwner(work, bank);
+            const uint previous = owner == 0 ? 0 : rangeSums[bank][owner - 1];
+            const uint first = sortedTile[owner].geometry;
+            const uint second = sortedTile[owner + work - previous + 1].geometry;
             uint4 candidate;
             if (!makeCandidate(first, second, tileBounds[first], tileBounds[second], settings.z, candidate))
                 continue;
