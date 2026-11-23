@@ -498,8 +498,8 @@ class InxPhyGpuSceneRuntime final
     bool m_projectStepFailed = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
     std::vector<uint32_t> m_enabledWorlds;
-};
     std::vector<bool> m_enrolledWorlds;
     size_t m_enrolledWorldCount = 0;
+};
 
 } // namespace infernux::physics::inxphygpu

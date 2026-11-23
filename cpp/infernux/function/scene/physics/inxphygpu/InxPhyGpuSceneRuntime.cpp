@@ -451,6 +451,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         throw std::invalid_argument("inxphygpu predecessor table must follow the destination world order");
     const auto predecessor = [&](size_t world) { return predecessors.empty() ? nullptr : predecessors[world]; };
     auto layout = std::make_shared<InxPhyGpuSceneLayout>();
+    layout->jointParameterStride = static_cast<uint32_t>(scene.model.initialSceneJointParameters.size());
     layout->worlds.reserve(worlds.size());
     layout->worldRows.reserve(worlds.size());
     m_acceptedWorlds.reserve(worlds.size());
@@ -461,7 +462,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     layout->boxes.resize(m_bodyCount);
     layout->motion.reserve(m_bodyCount);
     layout->drive.resize(m_bodyCount);
-    layout->jointParameterStride = static_cast<uint32_t>(scene.model.initialSceneJointParameters.size());
     for (uint32_t row = 0; row < m_bodyCount; ++row) {
         const auto &body = scene.model.bodies[row];
         if (body.dofs[2] != 0)
@@ -575,16 +575,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             accepted.attemptedFixedStepIndex = 0;
             addresses[first] = static_cast<uint32_t>(header + old->second);
             const auto &oldWorld = previous->m_layout->worlds[old->second];
-            for (const auto &[id, row] : layout->worlds[next].rows) {
-                const auto &body = layout->worlds[next].bodies[row];
-                const auto oldRow = oldWorld.BodyRow(id);
-                if (!oldRow || !body.actor.IsValid() || body.actor != oldWorld.bodies[*oldRow].actor ||
-                    body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent() ||
-                    layout->drive[row] != previous->m_layout->drive[*oldRow])
-                    continue;
-                addresses[first + row] = 5 * (old->second * previous->bodiesPerWorld + *oldRow);
-                if (layout->motion[row].inverseMass != 0.0f &&
-                    std::binary_search(previous->m_pendingWrenchRows.begin(), previous->m_pendingWrenchRows.end(),
             auto &anchorCopies = handoff.sources[source->second].worldAnchorCopies;
             for (const auto &[id, joint] : layout->worlds[next].joints) {
                 if (joint.worldAnchorOffset == NoModelIndex)
@@ -596,6 +586,16 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                                            static_cast<uint32_t>(next) * layout->jointParameterStride +
                                                joint.worldAnchorOffset});
             }
+            for (const auto &[id, row] : layout->worlds[next].rows) {
+                const auto &body = layout->worlds[next].bodies[row];
+                const auto oldRow = oldWorld.BodyRow(id);
+                if (!oldRow || !body.actor.IsValid() || body.actor != oldWorld.bodies[*oldRow].actor ||
+                    body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent() ||
+                    layout->drive[row] != previous->m_layout->drive[*oldRow])
+                    continue;
+                addresses[first + row] = 5 * (old->second * previous->bodiesPerWorld + *oldRow);
+                if (layout->motion[row].inverseMass != 0.0f &&
+                    std::binary_search(previous->m_pendingWrenchRows.begin(), previous->m_pendingWrenchRows.end(),
                                        std::pair{old->second, *oldRow}))
                     m_pendingWrenchRows.emplace_back(static_cast<uint32_t>(next), row);
                 if (const auto &priorTargets = previous->m_kinematicTargets) {
@@ -662,6 +662,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     m_layout = std::move(layout);
     m_activeFixedInputs.assign(m_layout->worlds.size(), {timestep, {gravity[0], gravity[1], gravity[2]}});
     m_enabledWorlds.assign(m_layout->worlds.size(), 1u);
+    m_enrolledWorlds.assign(m_layout->worlds.size(), true);
+    m_enrolledWorldCount = m_enrolledWorlds.size();
     const auto &config = EngineConfig::Get();
     if (!rayLayout.raysPerWorld)
         rayLayout = {1, true};
@@ -672,8 +674,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                                          {config.physicsTimeBeforeSleep, config.physicsPointVelocitySleepThreshold},
                                          initialWorlds);
     if (!prepared.step)
-    m_enrolledWorlds.assign(m_layout->worlds.size(), true);
-    m_enrolledWorldCount = m_enrolledWorlds.size();
         throw std::runtime_error("Could not allocate the inxphygpu scene world layout");
     m_step = std::move(prepared.step);
     m_packet = std::move(prepared.initialize);
@@ -1684,6 +1684,8 @@ InxPhyGpuFixedPublication InxPhyGpuSceneRuntime::CapturePublication(rhi::Submiss
     result.m_poseTargets = m_operation && m_operation->poseTargets ? m_operation->poseTargets : m_poseTargets;
     result.submission = submission;
     result.bodyStates = m_step->BodyStates()->Freeze();
+    // Anchor rows are assigned once at initialization. Drive updates touch other rows.
+    result.m_jointParameters = m_step->SceneJointParameters();
     result.bodiesPerWorld = m_bodyCount;
     result.substeps = m_step->Substeps();
     result.worlds.reserve(m_layout->worlds.size());
@@ -1702,8 +1704,6 @@ void InxPhyGpuSceneRuntime::RetainWrenches(InxPhyGpuFixedPublication &publicatio
 void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet)
 {
     auto result = CapturePublication(packet->GetSubmission());
-    // Anchor rows are assigned once at initialization. Drive updates touch other rows.
-    result.m_jointParameters = m_step->SceneJointParameters();
     result.m_integrated = true;
     if (!m_operation->host && !m_step->CanRejectFixed()) {
         FinishAcceptedFixed(std::move(result), nullptr, *packet);
