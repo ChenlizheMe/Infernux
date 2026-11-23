@@ -1454,7 +1454,7 @@ void cg_solve_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         remainingIslands[world].add(0xffffffffu);
 }
 
-float multiplyPackedIslandRay(uint world, uint dof, uint localBlock, float directions[PackedIslandDofs])
+float multiplyPackedIslandMass<let Dofs : uint>(uint world, uint dof, uint localBlock, float values[Dofs])
 {
     const uint nv = settings[1].y;
     const uint massBase = world * cgOptions[0].z;
@@ -1463,9 +1463,163 @@ float multiplyPackedIslandRay(uint world, uint dof, uint localBlock, float direc
     {
         const uint index = nv + 1u + 2u * i;
         const uint column = localBlock + massTopology[index] % SceneBlockDofs;
-        result += massMatrix[massBase + massTopology[index + 1u]] * directions[column];
+        result += massMatrix[massBase + massTopology[index + 1u]] * values[column];
     }
     return result;
+}
+
+uint packedIslandDof<let Blocks : uint>(uint dof, uint firstDofs[Blocks])
+{
+    const uint first = dof - firstDofs[0];
+    if (Blocks == 1u)
+        return first;
+    return first < SceneBlockDofs ? first : SceneBlockDofs + dof - firstDofs[1];
+}
+
+void solvePackedSceneIsland<let Blocks : uint>(uint world, uint rowCount, CgRegion region)
+{
+    static const uint Dofs = Blocks * SceneBlockDofs;
+    const uint nv = settings[1].y;
+    const uint dofBase = world * nv;
+    const uint massBase = world * cgOptions[0].z;
+    const uint4 limits = settings[0];
+    const uint rowBase = world * limits.z;
+    const uint columnBase = world * limits.w;
+    const uint4 layout = cgOptions[3];
+    const uint factorBase = world * layout.z;
+
+    // Each packed block is a contiguous free body. Resolve its storage once
+    // so constraint columns can use local offsets throughout the CG solve.
+    uint firstDofs[Blocks];
+    uint factors[Blocks];
+    [ForceUnroll]
+    for (uint block = 0u; block < Blocks; ++block)
+    {
+        const uint original = islandWork[region.blocks + block];
+        firstDofs[block] = SceneBlockDofs * original;
+        factors[block] = factorBase + massTopology[layout.y + 4u * original + 2u];
+    }
+
+    // All rows and DOFs belong to this invocation for the entire solve.
+    float current[Dofs];
+    float smooth[Dofs];
+    float inertiaProduct[Dofs];
+    float direction[Dofs];
+    float2 gradientHistory[Dofs];
+    [ForceUnroll]
+    for (uint i = 0; i < Dofs; ++i)
+    {
+        const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
+        current[i] = acceleration[dofBase + dof];
+        smooth[i] = smoothForce[dofBase + dof];
+        direction[i] = 0.0;
+        gradientHistory[i] = float2(0.0);
+    }
+    float trace = 0.0;
+    for (uint i = 0; i < Dofs; ++i)
+    {
+        const uint segment = i - i % SceneBlockDofs;
+        const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
+        inertiaProduct[i] = multiplyPackedIslandMass<Dofs>(world, dof, segment, current);
+        trace += massMatrix[massBase + massTopology[nv + 2u + 2u * massTopology[dof]]];
+    }
+    for (uint r = 0; r < rowCount; ++r)
+        updateConstraintRows<true>(world, rowBase + mappedRow<true>(region, r), 0.0);
+    CgWorld state = sceneIslandState(rowCount, trace);
+
+    const uint iterationLimit = cgOptions[0].x;
+    for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
+    {
+        precise float force[Dofs];
+        [ForceUnroll]
+        for (uint i = 0; i < Dofs; ++i)
+            force[i] = 0.0;
+        for (uint r = 0; r < rowCount; ++r)
+        {
+            const uint rowIndex = rowBase + mappedRow<true>(region, r);
+            const uint2 range = rows[rowIndex].layout.xy;
+            const float rowForce = constraintState[rowIndex].force;
+            for (uint k = 0; k < range.y; ++k)
+            {
+                const ConstraintColumn column = columns[columnBase + range.x + k];
+                const uint local = packedIslandDof<Blocks>(column.dof, firstDofs);
+                force[local] += column.value * rowForce;
+            }
+        }
+
+        float4 sums = float4(0.0);
+        [ForceUnroll]
+        for (uint block = 0; block < Blocks; ++block)
+        {
+            const uint first = SceneBlockDofs * block;
+            float values[SmallMassWidth];
+            [ForceUnroll]
+            for (uint i = 0; i < SceneBlockDofs; ++i)
+            {
+                const uint index = first + i;
+                const float g = inertiaProduct[index] - smooth[index] - force[index];
+                force[index] = g;
+                values[i] = g;
+            }
+            solveSmallDenseMass(SceneBlockDofs, factors[block], smallMassFactors, values);
+            [ForceUnroll]
+            for (uint i = 0; i < SceneBlockDofs; ++i)
+            {
+                const uint index = first + i;
+                const float g = force[index];
+                const float z = values[i];
+                const float2 previous = gradientHistory[index];
+                sums += float4(g * (z - previous.y), previous.x * previous.y, g * g, g * z);
+                gradientHistory[index] = float2(g, z);
+            }
+        }
+        if (cgStopStatus(world, state, sums) != Running)
+            break;
+        const float beta = cgDirectionBeta(state, sums);
+        float norm = 0.0;
+        [ForceUnroll]
+        for (uint i = 0; i < Dofs; ++i)
+        {
+            const float d = -gradientHistory[i].y + beta * direction[i];
+            direction[i] = d;
+            norm += d * d;
+        }
+        state.search.z = norm;
+        float rayMass[Dofs];
+        state.gauss = float2(0.0);
+        for (uint i = 0; i < Dofs; ++i)
+        {
+            const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
+            const float mv = multiplyPackedIslandMass<Dofs>(world, dof, i - i % SceneBlockDofs, direction);
+            rayMass[i] = mv;
+            state.gauss += direction[i] * float2(inertiaProduct[i] - smooth[i], mv);
+        }
+        for (uint r = 0; r < rowCount; ++r)
+        {
+            const uint rowIndex = rowBase + mappedRow<true>(region, r);
+            const uint2 range = rows[rowIndex].layout.xy;
+            float ray = 0.0;
+            for (uint k = 0; k < range.y; ++k)
+            {
+                const ConstraintColumn column = columns[columnBase + range.x + k];
+                ray += column.value * direction[packedIslandDof<Blocks>(column.dof, firstDofs)];
+            }
+            constraintState[rowIndex].ray = ray;
+        }
+        searchProjectedRay<true, true>(world, 0u, region, state);
+        const float alpha = state.search.x;
+        [ForceUnroll]
+        for (uint i = 0; i < Dofs; ++i)
+        {
+            current[i] += alpha * direction[i];
+            inertiaProduct[i] += alpha * rayMass[i];
+        }
+        for (uint r = 0; r < rowCount; ++r)
+            updateConstraintRows<false>(world, rowBase + mappedRow<true>(region, r), alpha);
+    }
+    [ForceUnroll]
+    for (uint i = 0; i < Dofs; ++i)
+        acceleration[dofBase + firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs] = current[i];
 }
 
 [shader("compute")]
@@ -1488,126 +1642,10 @@ void cg_solve_packed_scene_islands(uint3 group : SV_GroupID, uint lane : SV_Grou
     const uint scheduled = islandWork[islandWorldBase(worldCount, blocks) + workIndex];
     uint world, rowCount;
     const CgRegion region = sceneIslandRegion(scheduled, blocks, world, rowCount);
-    const uint nv = settings[1].y;
-    const uint dofBase = world * nv;
-    const uint massBase = world * cgOptions[0].z;
-    const uint4 limits = settings[0];
-    const uint rowBase = world * limits.z;
-    const uint columnBase = world * limits.w;
-    const uint4 layout = cgOptions[3];
-    const uint factorBase = world * layout.z;
-    const uint blockCount = region.dofs / SceneBlockDofs;
-
-    // All rows and DOFs belong to this invocation for the entire solve.
-    uint dofs[PackedIslandDofs];
-    float current[PackedIslandDofs];
-    float smooth[PackedIslandDofs];
-    float inertiaProduct[PackedIslandDofs];
-    float direction[PackedIslandDofs];
-    float2 gradientHistory[PackedIslandDofs];
-    float trace = 0.0;
-    for (uint i = 0; i < region.dofs; ++i)
-    {
-        const uint dof = mappedDof<true>(region, i);
-        dofs[i] = dof;
-        current[i] = acceleration[dofBase + dof];
-        smooth[i] = smoothForce[dofBase + dof];
-        inertiaProduct[i] = multiplyMass<false>(world, dof);
-        direction[i] = 0.0;
-        gradientHistory[i] = float2(0.0);
-        trace += massMatrix[massBase + massTopology[nv + 2u + 2u * massTopology[dof]]];
-    }
-    for (uint r = 0; r < rowCount; ++r)
-        updateConstraintRows<true>(world, rowBase + mappedRow<true>(region, r), 0.0);
-    CgWorld state = sceneIslandState(rowCount, trace);
-
-    const uint iterationLimit = cgOptions[0].x;
-    for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
-    {
-        precise float force[PackedIslandDofs];
-        for (uint i = 0; i < region.dofs; ++i)
-            force[i] = 0.0;
-        for (uint r = 0; r < rowCount; ++r)
-        {
-            const uint rowIndex = rowBase + mappedRow<true>(region, r);
-            const uint2 range = rows[rowIndex].layout.xy;
-            const float rowForce = constraintState[rowIndex].force;
-            for (uint k = 0; k < range.y; ++k)
-            {
-                const ConstraintColumn column = columns[columnBase + range.x + k];
-                const uint local = islandDofIndex(region, column.dof);
-                force[local] += column.value * rowForce;
-            }
-        }
-
-        float4 sums = float4(0.0);
-        for (uint block = 0; block < blockCount; ++block)
-        {
-            const uint first = SceneBlockDofs * block;
-            const uint original = dofs[first] / SceneBlockDofs;
-            const uint factor = massTopology[layout.y + 4u * original + 2u];
-            float values[SmallMassWidth];
-            for (uint i = 0; i < SceneBlockDofs; ++i)
-            {
-                const uint index = first + i;
-                const float g = inertiaProduct[index] - smooth[index] - force[index];
-                force[index] = g;
-                values[i] = g;
-            }
-            solveSmallDenseMass(SceneBlockDofs, factorBase + factor, smallMassFactors, values);
-            for (uint i = 0; i < SceneBlockDofs; ++i)
-            {
-                const uint index = first + i;
-                const float g = force[index];
-                const float z = values[i];
-                const float2 previous = gradientHistory[index];
-                sums += float4(g * (z - previous.y), previous.x * previous.y, g * g, g * z);
-                gradientHistory[index] = float2(g, z);
-            }
-        }
-        if (cgStopStatus(world, state, sums) != Running)
-            break;
-        const float beta = cgDirectionBeta(state, sums);
-        float norm = 0.0;
-        for (uint i = 0; i < region.dofs; ++i)
-        {
-            const float d = -gradientHistory[i].y + beta * direction[i];
-            direction[i] = d;
-            norm += d * d;
-        }
-        state.search.z = norm;
-        float rayMass[PackedIslandDofs];
-        state.gauss = float2(0.0);
-        for (uint i = 0; i < region.dofs; ++i)
-        {
-            const float mv = multiplyPackedIslandRay(world, dofs[i], i - i % SceneBlockDofs, direction);
-            rayMass[i] = mv;
-            state.gauss += direction[i] * float2(inertiaProduct[i] - smooth[i], mv);
-        }
-        for (uint r = 0; r < rowCount; ++r)
-        {
-            const uint rowIndex = rowBase + mappedRow<true>(region, r);
-            const uint2 range = rows[rowIndex].layout.xy;
-            float ray = 0.0;
-            for (uint k = 0; k < range.y; ++k)
-            {
-                const ConstraintColumn column = columns[columnBase + range.x + k];
-                ray += column.value * direction[islandDofIndex(region, column.dof)];
-            }
-            constraintState[rowIndex].ray = ray;
-        }
-        searchProjectedRay<true, true>(world, 0u, region, state);
-        const float alpha = state.search.x;
-        for (uint i = 0; i < region.dofs; ++i)
-        {
-            current[i] += alpha * direction[i];
-            inertiaProduct[i] += alpha * rayMass[i];
-        }
-        for (uint r = 0; r < rowCount; ++r)
-            updateConstraintRows<false>(world, rowBase + mappedRow<true>(region, r), alpha);
-    }
-    for (uint i = 0; i < region.dofs; ++i)
-        acceleration[dofBase + dofs[i]] = current[i];
+    if (region.dofs == SceneBlockDofs)
+        solvePackedSceneIsland<1>(world, rowCount, region);
+    else
+        solvePackedSceneIsland<2>(world, rowCount, region);
     remainingIslands[world].add(0xffffffffu);
 }
 
