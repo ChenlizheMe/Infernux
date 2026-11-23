@@ -263,7 +263,12 @@ class InxPhyGpuSceneRuntime final
     {
         return m_step->Substeps();
     }
-    [[nodiscard]] bool Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept;
+    [[nodiscard]] bool CanReuseFixedBatch(const std::vector<ContactStreamIdentity> &identities,
+                                           uint32_t substeps) const noexcept;
+    void InvalidateEnrollment() noexcept
+    {
+        m_enrollmentChanged = true;
+    }
     [[nodiscard]] uint32_t EnrolledRow(uint64_t worldId) const;
     [[nodiscard]] bool IsRetiring() const noexcept { return m_retiring; }
 
@@ -432,6 +437,7 @@ class InxPhyGpuSceneRuntime final
     };
 
     [[nodiscard]] FrameWorkFacts Describe() const;
+    [[nodiscard]] bool Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept;
     void EncodeBodyCommand(uint32_t world, const PhysicsBodyCommand &command,
                            std::vector<InxPhyGpuBodyCommand> &out) const;
     void EncodeSceneBodyCommands(const std::vector<PhysicsSceneBodyCommand> &commands, Operation &operation) const;
@@ -489,6 +495,7 @@ class InxPhyGpuSceneRuntime final
     uint64_t m_fixedGpuNanoseconds = 0;
     Packet m_packetKind = Packet::Initialize;
     bool m_retiring = false;
+    bool m_enrollmentChanged = false;
     bool m_projectStepFailed = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
     std::vector<uint32_t> m_enabledWorlds;

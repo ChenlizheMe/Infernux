@@ -689,6 +689,12 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakeInitial()
     return std::exchange(m_initialPublication, std::nullopt);
 }
 
+bool InxPhyGpuSceneRuntime::CanReuseFixedBatch(const std::vector<ContactStreamIdentity> &identities,
+                                               uint32_t substeps) const noexcept
+{
+    return !m_enrollmentChanged && Substeps() == substeps && Enrolls(identities);
+}
+
 bool InxPhyGpuSceneRuntime::Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept
 {
     if (m_projectStepFailed)

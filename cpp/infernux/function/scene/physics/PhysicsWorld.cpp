@@ -1001,6 +1001,8 @@ bool PhysicsWorld::PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous
     }
     if (!ready)
         return false;
+    if (domain.nativeRuntime && domain.nativeRuntime != domain.nativeTopology)
+        domain.nativeRuntime->InvalidateEnrollment();
     domain.nativeRuntime = std::move(domain.nativeTopology);
     AcceptInxPhyGpuGeometry(domain);
     AcceptInxPhyGpuPublication(domain, std::make_shared<InxPhyGpuFixedPublication>(std::move(*ready)), true, {});
@@ -1544,7 +1546,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             identities.reserve(members.size());
             for (auto *domain : members)
                 identities.push_back(domain->nativeFixedAdmission->identity);
-            const bool reuse = runtime && runtime->Enrolls(identities) && runtime->Substeps() == substeps &&
+            const bool reuse = runtime && runtime->CanReuseFixedBatch(identities, substeps) &&
                                std::all_of(members.begin(), members.end(), [&](const auto *domain) {
                                    return runtime == domain->nativeRuntime && !domain->nativeNeedsLayout;
                                });
@@ -1598,6 +1600,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                 if (!admission.motion.empty())
                     motion.push_back({domain->owner.id, std::move(admission.motion)});
                 domain->nativeSetup->model = model;
+                if (domain->nativeRuntime && domain->nativeRuntime != runtime)
+                    domain->nativeRuntime->InvalidateEnrollment();
                 domain->nativeRuntime = runtime;
                 domain->nativeNeedsLayout = false;
             }
@@ -1675,8 +1679,11 @@ void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
     nextFixedMotion.clear();
     if (nativeTopology)
         nativeTopology->Retire();
-    if (nativeRuntime && nativeRuntime.use_count() == 1)
-        nativeRuntime->Retire();
+    if (nativeRuntime) {
+        nativeRuntime->InvalidateEnrollment();
+        if (nativeRuntime.use_count() == 1)
+            nativeRuntime->Retire();
+    }
     nativeEdit.reset();
     nativeSetup.reset();
     nativeNeedsLayout = true;
