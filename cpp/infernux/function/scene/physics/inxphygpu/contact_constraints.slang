@@ -28,6 +28,7 @@ static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 [[vk::binding(12, 0)]] StructuredBuffer<float> smoothAcceleration;
 [[vk::binding(13, 0)]] StructuredBuffer<float> warmstartAcceleration;
 [[vk::binding(14, 0)]] RWStructuredBuffer<float> acceleration;
+[[vk::binding(15, 0)]] RWStructuredBuffer<float4> searchHistory;
 [[vk::binding(18, 0)]] StructuredBuffer<PrescribedMotion> prescribedMotion;
 [[vk::binding(19, 0)]] StructuredBuffer<uint> fixedSteps;
 [[vk::binding(20, 0)]] RWStructuredBuffer<uint> contactOrder;
@@ -528,7 +529,7 @@ uint activeConstraintRows(uint world, uint4 limits)
     return rowCount <= limits.z && columnCount <= limits.w ? rowCount : NoIndex;
 }
 
-void seedContactAcceleration<let ResetTranspose : bool>(uint3 id)
+void seedContactAcceleration<let ResetTranspose : bool, let SceneActivity : bool>(uint3 id)
 {
     id = solverDispatchId(id);
     const uint4 config = settings[1];
@@ -543,18 +544,31 @@ void seedContactAcceleration<let ResetTranspose : bool>(uint3 id)
     const uint index = id.y * config.y + id.x;
     const bool warmstart = (config.w & DisableWarmstart) == 0 && count != 0u;
     acceleration[index] = warmstart ? warmstartAcceleration[index] : smoothAcceleration[index];
+    if (SceneActivity && count != 0u)
+    {
+        const uint body = id.y * config.x + dofs[id.x].indices.x;
+        // The local solver consumes the activity bit before writing search history.
+        searchHistory[index].w = sceneActivity[body].group == NoIndex ? 1.0 : 0.0;
+    }
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void seed_contact_acceleration(uint3 id : SV_DispatchThreadID)
 {
-    seedContactAcceleration<true>(id);
+    seedContactAcceleration<true, false>(id);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void seed_local_contact_acceleration(uint3 id : SV_DispatchThreadID)
 {
-    seedContactAcceleration<false>(id);
+    seedContactAcceleration<false, false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void seed_scene_local_contact_acceleration(uint3 id : SV_DispatchThreadID)
+{
+    seedContactAcceleration<false, true>(id);
 }

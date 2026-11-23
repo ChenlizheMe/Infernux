@@ -834,6 +834,7 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     const auto &massFactors = model.massFactors;
     const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings &&
                          massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    const bool compactSceneCg = localCg && wake.control;
     const auto transposeAddress =
         localCg ? NoModelIndex : b.Zero("constraintTransposeAddress", across(2 * uint64_t{nv} + 1));
     const auto transposeEntries = b.Zero("constraintTransposeEntries", across(2 * uint64_t{columns}));
@@ -924,12 +925,17 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         b.dispatches.push_back(
             b.Bind("spatial_constraints", entry, static_cast<uint32_t>(lockedBodies.size()), bindings));
     }
+    const auto history = b.Zero("contactSearchHistory", across(4 * uint64_t{nv}));
     std::vector<Use> seed{{0, settings, R}, {5, counters, R}, {12, dyn.smoothAcceleration, R},
                           {13, dyn.warmstart, R}, {14, acceleration, W}};
     if (!localCg)
         seed.push_back({23, transposeAddress, W});
-    b.dispatches.push_back(b.Bind("contact_constraints",
-                                 localCg ? "seed_local_contact_acceleration" : "seed_contact_acceleration", nv, seed));
+    if (compactSceneCg)
+        seed.insert(seed.end(), {{4, dyn.dofs, R}, {15, history, RW}, {25, wake.control->activity, R}});
+    const auto *seedEntry = compactSceneCg ? "seed_scene_local_contact_acceleration"
+                           : localCg     ? "seed_local_contact_acceleration"
+                                         : "seed_contact_acceleration";
+    b.dispatches.push_back(b.Bind("contact_constraints", seedEntry, nv, seed));
     std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
                                        {capacity.candidatesPerWorld, substeps, 0, 0},
                                        {},
@@ -959,7 +965,6 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     const auto worldState = b.Slot(across(12));
     const auto gradient = localCg ? NoModelIndex : b.Zero("contactGradient", across(nv));
     const auto preconditioned = localCg ? NoModelIndex : b.Zero("preconditionedContactGradient", across(nv));
-    const auto history = b.Zero("contactSearchHistory", across(4 * uint64_t{nv}));
     const auto products = b.Zero("contactMassProducts", across(2 * uint64_t{nv}));
     const bool multiple = substeps > 1;
     const auto status = multiple || contactReports
@@ -975,7 +980,7 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     }
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (localCg) {
-        b.Add("contact_cg", "cg_solve_local_blocks", 1,
+        b.Add("contact_cg", compactSceneCg ? "cg_solve_local_scene_blocks" : "cg_solve_local_blocks", 1,
               {{0, settings, R},
                {1, opt, R},
                {2, counters, R},

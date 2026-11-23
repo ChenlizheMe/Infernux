@@ -33,6 +33,46 @@ groupshared float localGradient[LocalCgDofLimit];
 groupshared float localPreconditioned[LocalCgDofLimit];
 groupshared Atomic<uint> localTransposeCursor[LocalCgDofLimit];
 groupshared uint localTransposeOffsets[LocalCgDofLimit + 1];
+groupshared uint localActiveDofs[CgWidth]; // One bit per DOF originally assigned to this lane.
+
+struct CgDofCursor
+{
+    uint index;
+    uint remaining;
+};
+
+uint firstActiveDof(uint lane, uint mask)
+{
+    return lane + uint(firstbitlow(mask)) * CgWidth;
+}
+
+CgDofCursor firstCgDof(uint lane)
+{
+    return {lane, 0u};
+}
+
+CgDofCursor firstCompactCgDof(uint lane, uint mask)
+{
+    // The bit after the last possible DOF terminates traversal beyond the model.
+    mask |= 1u << (LocalCgDofLimit / CgWidth);
+    return {firstActiveDof(lane, mask), mask};
+}
+
+void advanceCgDof<let Compact : bool>(uint lane, inout CgDofCursor cursor)
+{
+    if (Compact)
+    {
+        cursor.remaining &= cursor.remaining - 1u;
+        cursor.index = firstActiveDof(lane, cursor.remaining);
+    }
+    else
+        cursor.index += CgWidth;
+}
+
+bool localDofIsActive(uint index)
+{
+    return (localActiveDofs[index % CgWidth] & (1u << (index / CgWidth))) != 0u;
+}
 
 void setContactGrid(uint index, uint x, uint worlds, uint remaining)
 {
@@ -370,13 +410,15 @@ float2 getCgGradient<let Local : bool>(uint base, uint dof)
     return float2(gradient[base + dof], preconditionedGradient[base + dof]);
 }
 
-bool selectCgDirection<let Local : bool>(uint world, uint lane, inout CgWorld state)
+bool selectCgDirection<let Local : bool, let Compact : bool>(uint world, uint lane, CgDofCursor first,
+                                                            inout CgWorld state)
 {
     const uint nv = settings[1].y;
     const uint base = world * nv;
     float4 partial = float4(0.0);
-    for (uint i = lane; i < nv; i += CgWidth)
+    for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<Compact>(lane, dof))
     {
+        const uint i = dof.index;
         const float2 value = getCgGradient<Local>(base, i);
         const float grad = value.x;
         const float scaled = value.y;
@@ -399,8 +441,9 @@ bool selectCgDirection<let Local : bool>(uint world, uint lane, inout CgWorld st
 
     const float beta = initial ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
     float directionNorm = 0.0;
-    for (uint i = lane; i < nv; i += CgWidth)
+    for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<Compact>(lane, dof))
     {
+        const uint i = dof.index;
         const uint index = base + i;
         const float2 value = getCgGradient<Local>(base, i);
         const float direction = initial ? -value.y : -value.y + beta * directionHistory[index].z;
@@ -419,7 +462,7 @@ void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     CgWorld state = worlds[world];
     if (broadcastCg(state.progress.y, lane) != Running)
         return;
-    const bool keepSolving = selectCgDirection<false>(world, lane, state);
+    const bool keepSolving = selectCgDirection<false, false>(world, lane, firstCgDof(lane), state);
     if (lane == 0)
     {
         worlds[world] = state;
@@ -443,12 +486,13 @@ void writeConstraintRay(uint world, uint index, ConstraintRow row)
     constraintState[index].ray = value;
 }
 
-float2 computeMassRay(uint world, uint lane)
+float2 computeMassRay<let Compact : bool>(uint world, uint lane, CgDofCursor first)
 {
     const uint nv = settings[1].y;
     float2 gauss = float2(0.0);
-    for (uint i = lane; i < nv; i += CgWidth)
+    for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<Compact>(lane, dof))
     {
+        const uint i = dof.index;
         const uint index = world * nv + i;
         const float ma = massProducts[index].x;
         const float mv = multiplyMass<true>(world, i);
@@ -467,7 +511,7 @@ void cg_ray_mass_and_gauss(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     CgWorld state = worlds[world];
     if (broadcastCg(state.progress.y, lane) != Running)
         return;
-    const float2 gauss = computeMassRay(world, lane);
+    const float2 gauss = computeMassRay<false>(world, lane, firstCgDof(lane));
     if (lane == 0)
     {
         state.gauss = gauss;
@@ -877,15 +921,17 @@ void cg_initialize_constraint_residuals(uint3 id : SV_DispatchThreadID)
         updateConstraintRows<true>(id.y, id.y * settings[0].z + id.x, 0.0);
 }
 
+void applyDofStep(uint dof, float alpha)
+{
+    const float2 m = massProducts[dof];
+    acceleration[dof] += alpha * directionHistory[dof].z;
+    massProducts[dof] = float2(m.x + alpha * m.y, m.y);
+}
+
 void applyContactStep(uint world, uint index, uint nv, uint rowCount, float alpha)
 {
     if (index < nv)
-    {
-        const uint dof = world * nv + index;
-        const float2 m = massProducts[dof];
-        acceleration[dof] += alpha * directionHistory[dof].z;
-        massProducts[dof] = float2(m.x + alpha * m.y, m.y);
-    }
+        applyDofStep(world * nv + index, alpha);
     if (index < rowCount)
         updateConstraintRows<false>(world, world * settings[0].z + index, alpha);
 }
@@ -900,15 +946,25 @@ void cg_apply_step(uint3 id : SV_DispatchThreadID)
         applyContactStep(id.y, id.x, settings[1].y, state.progress.z, state.search.x);
 }
 
-void searchAndApply(uint world, uint lane, inout CgWorld state)
+void searchAndApply<let Compact : bool>(uint world, uint lane, CgDofCursor first, inout CgWorld state)
 {
     searchContactRay(world, lane, state);
     // End the search's shared constraint reads before advancing the same rows.
     syncConstraintRayStorage();
     const uint nv = settings[1].y;
     const uint rowCount = state.progress.z;
-    for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
-        applyContactStep(world, index, nv, rowCount, state.search.x);
+    if (Compact)
+    {
+        for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<true>(lane, dof))
+            applyDofStep(world * nv + dof.index, state.search.x);
+        for (uint row = lane; row < rowCount; row += CgWidth)
+            updateConstraintRows<false>(world, world * settings[0].z + row, state.search.x);
+    }
+    else
+    {
+        for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
+            applyContactStep(world, index, nv, rowCount, state.search.x);
+    }
 }
 
 void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
@@ -917,8 +973,8 @@ void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
     if (broadcastCg(state.progress.y, lane) != Running)
         return;
     if (IncludeMass)
-        state.gauss = computeMassRay(world, lane);
-    searchAndApply(world, lane, state);
+        state.gauss = computeMassRay<false>(world, lane, firstCgDof(lane));
+    searchAndApply<false>(world, lane, firstCgDof(lane), state);
     if (lane == 0)
         worlds[world] = state;
 }
@@ -937,7 +993,7 @@ void cg_search_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     searchApplyContactStep<true>(solverDispatchId(group).y, lane);
 }
 
-void preconditionLocalGradient(uint world, uint nv, uint lane)
+void preconditionLocalGradient<let Compact : bool>(uint world, uint nv, uint lane)
 {
     const uint4 layout = cgOptions[3]; // Small block count, topology word offset, factor stride.
     const uint massBase = world * cgOptions[0].z;
@@ -951,11 +1007,14 @@ void preconditionLocalGradient(uint world, uint nv, uint lane)
         {
             for (uint i = first; i < first + count; ++i)
             {
-                const uint diagonal = massTopology[nv + 2 + 2 * massTopology[i]];
-                localPreconditioned[i] = localGradient[i] * (1.0 / massMatrix[massBase + diagonal]);
+                if (!Compact || localDofIsActive(i))
+                {
+                    const uint diagonal = massTopology[nv + 2 + 2 * massTopology[i]];
+                    localPreconditioned[i] = localGradient[i] * (1.0 / massMatrix[massBase + diagonal]);
+                }
             }
         }
-        else
+        else if (!Compact || localDofIsActive(first))
         {
             float values[SmallMassWidth];
             for (uint i = 0; i < count; ++i)
@@ -967,9 +1026,7 @@ void preconditionLocalGradient(uint world, uint nv, uint lane)
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void solveLocalBlocks<let Compact : bool>(uint3 group, uint lane)
 {
     const uint world = solverDispatchId(group).y;
     CgWorld state = beginContactCg(world, lane);
@@ -982,8 +1039,16 @@ void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint nv = settings[1].y;
     const uint base = world * nv;
     const uint rowBase = world * settings[0].z;
+    uint active = 0u;
     for (uint i = lane; i < nv; i += CgWidth)
+    {
+        if (Compact && directionHistory[base + i].w != 0.0)
+            active |= 1u << (i / CgWidth);
         localTransposeCursor[i].store(0u);
+    }
+    if (Compact)
+        localActiveDofs[lane] = active;
+    const CgDofCursor first = Compact ? firstCompactCgDof(lane, active) : firstCgDof(lane);
     GroupMemoryBarrierWithGroupSync();
     for (uint i = lane; i < state.progress.z; i += CgWidth)
         distributeTransposeEntries<false, true>(world, i, nv);
@@ -995,27 +1060,44 @@ void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         distributeTransposeEntries<true, true>(world, i, nv);
         updateConstraintRows<true>(world, rowBase + i, 0.0);
     }
-    for (uint i = lane; i < nv; i += CgWidth)
+    for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<Compact>(lane, dof))
+    {
+        const uint i = dof.index;
         massProducts[base + i] = float2(multiplyMass<false>(world, i), 0.0);
+    }
     syncConstraintRayStorage();
 
     const uint iterationLimit = broadcastCg(cgOptions[0].x, lane);
     for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
     {
-        for (uint i = lane; i < nv; i += CgWidth)
-            localGradient[i] = projectGradient<true>(world, i, nv, iteration == 0);
+        for (CgDofCursor dof = first; dof.index < nv; advanceCgDof<Compact>(lane, dof))
+            localGradient[dof.index] = projectGradient<true>(world, dof.index, nv, iteration == 0);
         GroupMemoryBarrierWithGroupSync();
-        preconditionLocalGradient(world, nv, lane);
+        preconditionLocalGradient<Compact>(world, nv, lane);
         GroupMemoryBarrierWithGroupSync();
 
-        const bool keepSolving = selectCgDirection<true>(world, lane, state);
+        const bool keepSolving = selectCgDirection<true, Compact>(world, lane, first, state);
         if (broadcastCg(keepSolving ? 1u : 0u, lane) == 0u)
             break;
         syncConstraintRayStorage();
-        state.gauss = computeMassRay(world, lane);
-        searchAndApply(world, lane, state);
+        state.gauss = computeMassRay<Compact>(world, lane, first);
+        searchAndApply<Compact>(world, lane, first, state);
         syncConstraintRayStorage();
     }
     if (lane == 0)
         worlds[world] = state;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_solve_local_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    solveLocalBlocks<false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_solve_local_scene_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    solveLocalBlocks<true>(group, lane);
 }
