@@ -190,19 +190,9 @@ ShapeCastHit earliestLaneImpact(uint world, uint lane, float duration, bool thre
             frame.position.xyz -= movingFrame.position.xyz;
             const uint4 identity = uint4(first, second, NoIndex, NoIndex);
             ShapeCastHit hit = {float4(0, 0, 0, result.normalDistance.w * speed), uint4(NoIndex), float4(0.0)};
-            if (shape.type.x == GeomTriangleMesh)
-                castMesh(moving, frame, shape, extent, direction, 1.0e-5, identity, workspace,
-                         ccdGeometry, ccdScratch, ccdHorizon, hit);
-            else
-            {
-                ConvexGeometry stationary = queryConvexGeometry(frame, shape);
-                float3 low, high;
-                castBounds(stationary, ccdGeometry, low, high);
-                const RaySlabs ray = raySlabs(float3(0.0), direction);
-                if (rayBoundsOverlap(ray, low - extent, high + extent, hit.normalDistance.w))
-                    castConvexPair(moving, stationary, direction, 1.0e-5, float3(0.0), 0u, identity, workspace,
-                                   ccdGeometry, ccdScratch, ccdHorizon, hit);
-            }
+            const RaySlabs ray = raySlabs(float3(0.0), direction);
+            castSweptShape(moving, frame, shape, extent, ray, direction, 1.0e-5, identity, workspace,
+                           ccdGeometry, ccdScratch, ccdHorizon, hit);
             if (hit.point.w != 0.0)
                 return hit;
             if (hit.identity.x == NoIndex)

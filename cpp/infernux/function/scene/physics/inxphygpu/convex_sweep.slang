@@ -146,54 +146,6 @@ void castConvexPair(ConvexGeometry moving, ConvexGeometry target, float3 directi
         acceptCast(outward, travel, witness, identity, best);
 }
 
-void castMesh(ConvexGeometry moving, CartesianFrame frame, CollisionShape shape, float3 extent, float3 direction,
-              float closingLimit, uint4 identity, ConvexPolytope workspace,
-                    StructuredBuffer<uint4> geometryWords, RWStructuredBuffer<uint4> scratch,
-                    RWStructuredBuffer<uint> horizon, inout ShapeCastHit best)
-{
-    const TriangleMeshTree tree = triangleMeshTree(geometryWords, shape);
-    const float3 localExtent = abs(inverseRotatePoint(frame, float3(extent.x, 0.0, 0.0))) +
-                               abs(inverseRotatePoint(frame, float3(0.0, extent.y, 0.0))) +
-                               abs(inverseRotatePoint(frame, float3(0.0, 0.0, extent.z)));
-    const RaySlabs ray = raySlabs(inverseRotatePoint(frame, -frame.position.xyz), inverseRotatePoint(frame, direction));
-    uint node = 0;
-    while (node < tree.nodeCount)
-    {
-        const uint4 lo = geometryWords[tree.nodeBase + 2 * node];
-        const uint4 hi = geometryWords[tree.nodeBase + 2 * node + 1];
-        const bool crosses = rayBoundsOverlap(ray, asfloat(lo.xyz) - localExtent, asfloat(hi.xyz) + localExtent,
-                                               best.normalDistance.w);
-        if ((hi.w & BvhLeaf) == 0)
-        {
-            node = crosses ? lo.w : hi.w;
-            continue;
-        }
-        if (crosses)
-        {
-            const uint end = lo.w + (hi.w & ~BvhLeaf);
-            for (uint i = lo.w; i < end; ++i)
-            {
-                const uint4 indices = geometryWords[tree.faceBase + i];
-                const float3 a = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.x));
-                const float3 b = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.y));
-                const float3 c = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.z));
-                const float3 normal = normalize(cross(b - a, c - a));
-                if (dot(direction, normal) > 0.0)
-                    continue;
-                const CartesianFrame triangle = {float4((a + b + c) / 3.0, 0.0), float4(a, 0.0),
-                                                 float4(b, 0.0), float4(c, 0.0)};
-                const CollisionShape triangleShape = {float4(0.0), uint4(GeomTriangle, 0, 0, 0)};
-                identity.z = triangleMeshSubShape(geometryWords, tree, indices.w);
-                identity.w = triangleMeshFeature(geometryWords, tree, indices.w, 2);
-                const uint edges = triangleMeshFeature(geometryWords, tree, indices.w, 1);
-                castConvexPair(moving, queryConvexGeometry(triangle, triangleShape), direction, closingLimit, normal,
-                               edges, identity, workspace, geometryWords, scratch, horizon, best);
-            }
-        }
-        ++node;
-    }
-}
-
 void castBounds(inout ConvexGeometry shape, StructuredBuffer<uint4> geometryWords, out float3 low, out float3 high)
 {
     for (uint axis = 0; axis < 3; ++axis)
@@ -203,4 +155,95 @@ void castBounds(inout ConvexGeometry shape, StructuredBuffer<uint4> geometryWord
         low[axis] = convexSupport(shape, -direction, geometryWords).point[axis];
         high[axis] = convexSupport(shape, direction, geometryWords).point[axis];
     }
+}
+
+struct SweepMeshCursor
+{
+    TriangleMeshTree tree;
+    RaySlabs ray;
+    float3 extent;
+    uint node, face, faceEnd;
+};
+
+bool nextSweepTriangle(inout SweepMeshCursor cursor, CartesianFrame frame, float3 direction, float distance,
+                       StructuredBuffer<uint4> geometryWords, out ConvexGeometry target,
+                       out float3 normal, out uint edges, inout uint4 identity)
+{
+    const TriangleMeshTree tree = cursor.tree;
+    while (true)
+    {
+        while (cursor.face == cursor.faceEnd)
+        {
+            if (cursor.node >= tree.nodeCount)
+                return false;
+            const uint4 lo = geometryWords[tree.nodeBase + 2 * cursor.node];
+            const uint4 hi = geometryWords[tree.nodeBase + 2 * cursor.node + 1];
+            const bool crosses = rayBoundsOverlap(cursor.ray, asfloat(lo.xyz) - cursor.extent,
+                                                  asfloat(hi.xyz) + cursor.extent, distance);
+            if ((hi.w & BvhLeaf) == 0)
+                cursor.node = crosses ? lo.w : hi.w;
+            else
+            {
+                ++cursor.node;
+                if (crosses)
+                {
+                    cursor.face = lo.w;
+                    cursor.faceEnd = lo.w + (hi.w & ~BvhLeaf);
+                }
+            }
+        }
+        const uint4 indices = geometryWords[tree.faceBase + cursor.face++];
+        const float3 a = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.x));
+        const float3 b = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.y));
+        const float3 c = frame.position.xyz + rotatePoint(frame, convexVertex(geometryWords, indices.z));
+        normal = normalize(cross(b - a, c - a));
+        if (dot(direction, normal) > 0.0)
+            continue;
+        const CartesianFrame triangle = {float4((a + b + c) / 3.0, 0.0), float4(a, 0.0),
+                                         float4(b, 0.0), float4(c, 0.0)};
+        const CollisionShape shape = {float4(0.0), uint4(GeomTriangle, 0, 0, 0)};
+        target = queryConvexGeometry(triangle, shape);
+        identity.z = triangleMeshSubShape(geometryWords, tree, indices.w);
+        identity.w = triangleMeshFeature(geometryWords, tree, indices.w, 2);
+        edges = triangleMeshFeature(geometryWords, tree, indices.w, 1);
+        return true;
+    }
+}
+
+void castSweptShape(ConvexGeometry moving, CartesianFrame frame, CollisionShape shape, float3 extent,
+                    RaySlabs ray, float3 direction, float closingLimit, uint4 identity, ConvexPolytope workspace,
+                    StructuredBuffer<uint4> geometryWords, RWStructuredBuffer<uint4> scratch,
+                    RWStructuredBuffer<uint> horizon, inout ShapeCastHit best)
+{
+    const bool mesh = shape.type.x == GeomTriangleMesh;
+    ConvexGeometry target;
+    SweepMeshCursor cursor = {};
+    if (mesh)
+    {
+        cursor.tree = triangleMeshTree(geometryWords, shape);
+        cursor.extent = abs(inverseRotatePoint(frame, float3(extent.x, 0.0, 0.0))) +
+                        abs(inverseRotatePoint(frame, float3(0.0, extent.y, 0.0))) +
+                        abs(inverseRotatePoint(frame, float3(0.0, 0.0, extent.z)));
+        cursor.ray = raySlabs(inverseRotatePoint(frame, -frame.position.xyz), inverseRotatePoint(frame, direction));
+    }
+    else
+    {
+        target = queryConvexGeometry(frame, shape);
+        float3 low, high;
+        castBounds(target, geometryWords, low, high);
+        if (!rayBoundsOverlap(ray, low - extent, high + extent, best.normalDistance.w))
+            return;
+    }
+    // A convex shape and a mesh leaf use the same sweep. Keep one call site
+    // so the driver sees one copy of conservative advancement and its solver.
+    do
+    {
+        float3 normal = float3(0.0);
+        uint edges = 0u;
+        if (mesh && !nextSweepTriangle(cursor, frame, direction, best.normalDistance.w,
+                                       geometryWords, target, normal, edges, identity))
+            break;
+        castConvexPair(moving, target, direction, closingLimit, normal, edges, identity, workspace,
+                       geometryWords, scratch, horizon, best);
+    } while (mesh);
 }

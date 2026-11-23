@@ -45,18 +45,8 @@ void cast_scene_shapes(uint lane : SV_GroupIndex)
         const CollisionShape shape = castShapes[row];
         CartesianFrame frame = castFrames[row];
         frame.position.xyz -= start.xyz;
-        if (shape.type.x == GeomTriangleMesh)
-            castMesh(moving, frame, shape, extent, motion.xyz, motion.w, identity, workspace,
-                     castModel, castScratch, castHorizon, best);
-        else
-        {
-            ConvexGeometry target = queryConvexGeometry(frame, shape);
-            float3 low, high;
-            castBounds(target, castModel, low, high);
-            if (rayBoundsOverlap(ray, low - extent, high + extent, best.normalDistance.w))
-                castConvexPair(moving, target, motion.xyz, motion.w, float3(0.0), 0u, identity,
-                               workspace, castModel, castScratch, castHorizon, best);
-        }
+        castSweptShape(moving, frame, shape, extent, ray, motion.xyz, motion.w, identity, workspace,
+                       castModel, castScratch, castHorizon, best);
     }
     castMatches[lane] = best;
     GroupMemoryBarrierWithGroupSync();
