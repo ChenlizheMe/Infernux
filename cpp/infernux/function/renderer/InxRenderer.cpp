@@ -2055,7 +2055,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #endif
     if (pace && (windowSuspended || !renderSubmitted))
         SDL_Delay(windowSuspended ? 16 : 1);
-    return {true, renderSubmitted, presentation.acceptedNs, presentation.hostWaitNs};
+    return {true, renderSubmitted, presentation.acceptedNs, presentation.hostWaitNs, pendingStepView};
 }
 
 // ============================================================================
@@ -2519,15 +2519,7 @@ void InxRenderer::PollGpuCompletions()
         m_gui->PublishCompletedTextureUploads();
     if (m_gameScreenOutputs)
         m_gameScreenOutputs->Poll();
-    auto &manager = SceneManager::Instance();
-    const auto worlds = manager.GetRuntimeWorldIds();
-    for (auto id : worlds) {
-        auto *world = manager.FindRuntimeWorld(id);
-        if (world && world->simulation.stepFrameOpen && !world->simulation.pausedStepPending) {
-            const WorldExecutionScope scope(world);
-            manager.FinishStepPresentation(true);
-        }
-    }
+    SceneManager::Instance().FinishReadyStepPresentations();
 }
 
 void InxRenderer::RetireReplacedViewTargets()

@@ -308,6 +308,7 @@ struct RenderFrameResult
     bool submitted = false;
     uint64_t presentationAcceptedNs = 0;
     uint64_t presentationHostWaitNs = 0;
+    bool pendingStepView = false;
 };
 
 class InxRenderer

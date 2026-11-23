@@ -227,6 +227,7 @@ class SceneManager
     void ReportRuntimeFrameProgress() noexcept;
     void SetRuntimeInputCallback(std::function<void()> callback);
     void FinishStepPresentation(bool completeStep);
+    void FinishReadyStepPresentations();
     void SetRuntimeFramePresentationCallback(std::function<bool(RuntimeWorld &)> callback)
     {
         m_runtimeFramePresentation = std::move(callback);

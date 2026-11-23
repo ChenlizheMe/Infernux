@@ -1498,6 +1498,16 @@ void SceneManager::FinishStepPresentation(bool completeStep)
         CurrentWorld().simulation.stepFrameOpen = false;
 }
 
+void SceneManager::FinishReadyStepPresentations()
+{
+    for (const auto &world : m_runtimeWorlds) {
+        if (!world->simulation.stepFrameOpen || world->simulation.pausedStepPending)
+            continue;
+        const WorldExecutionScope scope(world.get());
+        FinishStepPresentation(true);
+    }
+}
+
 void SceneManager::RecordHostFrame(RuntimeWorld &world, float deltaTime, bool automaticHost)
 {
     if (!world.simulation.isPlaying || world.simulation.isPaused ||

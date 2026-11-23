@@ -717,6 +717,10 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         samplePerformanceFrame ? std::chrono::duration<double, std::milli>(Clock::now() - lateStart).count() : 0.0;
     auto &sceneManager = SceneManager::Instance();
     if (sceneManager.NeedsPausedStepObservation()) {
+        // Late compute may already have published the logical Step. Settle
+        // it in this opportunity if its requested presentation is ready.
+        if (m_frameWork.IsAccepting() && !result.pendingStepView)
+            sceneManager.FinishReadyStepPresentations();
         auto observe = m_observePausedStep;
         sceneManager.SetPausedStepObservationPending(observe && observe());
     }
