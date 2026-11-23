@@ -177,6 +177,8 @@ void prepare_contact_solve_dispatches(uint lane : SV_GroupIndex)
     uint2 active = uint2(0u);
     for (uint world = first; world < end; ++world)
     {
+        if (!fixedWorldEnabled(world))
+            continue;
         const uint4 progress = worlds[world].progress;
         if (progress.y == Running)
             active = uint2(max(active.x, progress.z), active.y + 1u);
@@ -194,7 +196,7 @@ void prepare_contact_solve_dispatches(uint lane : SV_GroupIndex)
     }
     uint index = activeWorldStats[read][lane].y - active.y;
     for (uint world = first; world < end; ++world)
-        if (worlds[world].progress.y == Running)
+        if (fixedWorldEnabled(world) && worlds[world].progress.y == Running)
             contactSolveWorlds[index++] = world;
     if (lane == 0)
     {
@@ -249,7 +251,7 @@ CgWorld beginContactCg<let TraceInactive : bool>(uint world, uint lane)
     uint rowCount = rowCounts[2 * world].load();
     const uint nonzeros = rowCounts[2 * world + 1].load();
     uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
-    if (!TraceInactive && !fixedWorldEnabled(world))
+    if (!TraceInactive && !fixedDispatchWorldEnabled(world))
     {
         rowCount = 0u;
         status = Converged;
@@ -897,7 +899,7 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     const uint rowBase = world * limits.z;
     const uint count = rowCounts[2u * world].load();
     const uint columnCount = rowCounts[2u * world + 1u].load();
-    const bool enabled = fixedWorldEnabled(world);
+    const bool enabled = fixedDispatchWorldEnabled(world);
     const bool overflow = enabled && (count > limits.z || columnCount > limits.w);
     if (broadcastCg(enabled && !overflow && count != 0u ? 1u : 0u, lane) == 0u)
     {

@@ -8,6 +8,7 @@
 #include "constraint_stream.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
+#include "solver_worlds.slang"
 
 static const uint SpatialEqualityWords = 9;
 static const uint SceneHinge = 1;
@@ -523,7 +524,9 @@ void emit_scene_axis_locks(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void emit_controlled_scene_axis_locks(uint3 id : SV_DispatchThreadID)
 {
-    emitSceneAxisLocks<true>(id);
+    id = solverDispatchId(id);
+    if (id.y != NoIndex)
+        emitSceneAxisLocks<true>(id);
 }
 
 void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
@@ -772,8 +775,9 @@ void emit_scene_joint_rows(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void emit_controlled_scene_joint_rows(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint4 model = spatialModel[0];
-    if (id.x < model.x - model.z)
+    if (id.x < model.x - model.z && id.y != NoIndex)
         emitSpatialRows<true, true>(id);
 }
 
@@ -997,15 +1001,18 @@ void emit_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void emit_controlled_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 {
-    emitSceneSixDofRows<true>(id);
+    id = solverDispatchId(id);
+    if (id.y != NoIndex)
+        emitSceneSixDofRows<true>(id);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void write_scene_prescribed_velocities(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = sceneDimensions[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || id.y == NoIndex)
         return;
     const BodyModel body = sceneBodies[id.x];
     const uint row = prescribedRow(body, size.layout.y);

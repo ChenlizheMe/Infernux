@@ -951,8 +951,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const auto across = [count = b.worlds](uint64_t words) { return words * count; };
     constexpr uint32_t LocalCgDofLimit = 512; // contact_cg.slang workgroup scratch capacity
     constexpr uint32_t LocalCgStorageBindings = 16;
+    const bool packedLocalCg = wake.control && b.worlds > 1 && model.sceneBodyMotion.empty();
     const auto &massFactors = model.massFactors;
-    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings &&
+    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg &&
                          massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
     const bool compactSceneCg = localCg && wake.control;
     const bool islandCg = compactSceneCg && !model.sceneBodyMotion.empty();
@@ -975,7 +976,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     b.dispatches.back().groupCountY = 1;
     if (wake.control)
         AddSceneWakeWork(b, model, dyn, wake, &stream, contactWork, settings, contactTopology, sceneJoints);
-    const auto counters = b.Slot(across(2));
+    const auto counters = wake.control ? b.AdmittedScratch("constraintCounts", across(2)) : b.Slot(across(2));
     const auto reservations = b.Zero("contactReservations", across(4 * uint64_t{contacts}));
     const auto rowStore = b.Zero("constraintRows", across(12 * uint64_t{rows}));
     const auto columnStore = b.Zero("constraintColumns", across(2 * uint64_t{columns}));
@@ -1012,10 +1013,12 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                              {3, contactTopology, R}, {4, dyn.dofs, R},       {5, counters, W, true},
                              {6, reservations, W},    {20, order, R},        {26, stream.rowGrid, RW},
                              {27, stream.rowTileCount, RW}, {28, rowTiles, W}};
-    if (wake.control)
+    if (wake.control) {
         reserve.push_back({25, wake.control->activity, R});
-    b.dispatches.push_back(b.Bind("contact_constraints",
-                                  wake.control ? "reserve_scene_contact_rows" : "reserve_contact_rows", 1, reserve));
+        b.dispatches.push_back(b.BindAdmitted("contact_constraints", "reserve_scene_contact_rows", 1, reserve));
+    } else {
+        b.dispatches.push_back(b.Bind("contact_constraints", "reserve_contact_rows", 1, reserve));
+    }
     std::vector<Use> buildRows{{0, settings, R},         {1, stream.records, R},   {2, stream.counts, R},
                                {3, contactTopology, R}, {4, dyn.dofs, R},        {6, reservations, R},
                                {7, rowStore, W},        {8, columnStore, W},      {9, dyn.centeredDof, R},
@@ -1043,7 +1046,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             std::memcpy(initial.data() + offset, target.orientation.data(), sizeof(ModelWords));
         }
         if (dyn.prescribedMotion != NoModelIndex)
-            b.Add("spatial_constraints", "write_scene_prescribed_velocities", nb,
+            b.AddAdmitted("spatial_constraints", "write_scene_prescribed_velocities", nb,
                   {{4, dyn.subtreeCom, R},
                    {12, dyn.bodyModel, R},
                    {13, dyn.prescribedMotion, R},
@@ -1060,7 +1063,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                 {10, dyn.bodyVelocity, R}, {11, dyn.velocities, R}, {17, jointParameters, R}};
             if (wake.control)
                 bindings.insert(bindings.end(), {{12, dyn.bodyModel, R}, {18, wake.control->activity, R}});
-            b.dispatches.push_back(b.Bind("spatial_constraints", entry, count, bindings));
+            b.dispatches.push_back(wake.control ? b.BindAdmitted("spatial_constraints", entry, count, bindings)
+                                                : b.Bind("spatial_constraints", entry, count, bindings));
         };
         addJoints(wake.control ? "emit_controlled_scene_joint_rows" : "emit_scene_joint_rows", jointCount - sixCount);
         addJoints(wake.control ? "emit_controlled_scene_six_dof_rows" : "emit_scene_six_dof_rows", sixCount);
@@ -1073,8 +1077,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         if (wake.control)
             bindings.push_back({18, wake.control->activity, R});
         const auto *entry = wake.control ? "emit_controlled_scene_axis_locks" : "emit_scene_axis_locks";
-        b.dispatches.push_back(
-            b.Bind("spatial_constraints", entry, static_cast<uint32_t>(lockedBodies.size()), bindings));
+        const auto count = static_cast<uint32_t>(lockedBodies.size());
+        b.dispatches.push_back(wake.control ? b.BindAdmitted("spatial_constraints", entry, count, bindings)
+                                            : b.Bind("spatial_constraints", entry, count, bindings));
     }
     const auto history = b.Zero("contactSearchHistory", across(4 * uint64_t{nv}));
     if (!islandCg) {
@@ -1090,7 +1095,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         const auto *seedEntry = compactSceneCg ? "seed_scene_local_contact_acceleration"
                                 : localCg      ? "seed_local_contact_acceleration"
                                                : "seed_contact_acceleration";
-        b.dispatches.push_back(b.Bind("contact_constraints", seedEntry, nv, seed));
+        b.dispatches.push_back(wake.control ? b.BindAdmitted("contact_constraints", seedEntry, nv, seed)
+                                            : b.Bind("contact_constraints", seedEntry, nv, seed));
     }
     std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
                                        {0, substeps, 0, 0},
@@ -1121,7 +1127,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         }
     }
     const auto massTopology = b.Shared("massAdjacency", localCg ? localMassTopology : model.massAdjacency);
-    const auto worldState = islandCg ? NoModelIndex : b.Slot(across(12));
+    const auto worldState = islandCg       ? NoModelIndex
+                            : wake.control ? b.AdmittedScratch("contactWorldState", across(12))
+                                           : b.Slot(across(12));
     const auto gradient = localCg ? NoModelIndex : b.Zero("contactGradient", across(nv));
     const auto preconditioned = localCg ? NoModelIndex : b.Zero("preconditionedContactGradient", across(nv));
     const auto products = b.Zero("contactMassProducts", across(2 * uint64_t{nv}));
@@ -1139,7 +1147,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     }
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (islandCg) {
-        b.AddAdmitted("contact_cg", "plan_scene_contact_islands", 1,
+        b.dispatches.push_back(b.BindSelected("contact_cg", "plan_scene_contact_islands", 1,
               {{0, settings, R},
                {1, opt, R},
                {2, counters, R},
@@ -1153,8 +1161,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {36, wake.groups, R},
                {38, dyn.warmstart, R},
                {39, dyn.smoothAcceleration, R},
-               {41, islandDispatch, RW},
-               {FixedWorldBinding, b.worldSelection, R}});
+               {41, islandDispatch, RW}}));
         std::vector<Use> solve{{0, settings, R},          {1, opt, R},
                                {3, rowStore, R},          {4, columnStore, R},
                                {5, stream.records, R},    {6, constraintState, RW},
@@ -1171,8 +1178,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             ComputeWorkRange{islandDispatch, sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(cooperative));
     } else if (localCg) {
-        b.Add("contact_cg", compactSceneCg ? "cg_solve_local_scene_blocks" : "cg_solve_local_blocks", 1,
-              {{0, settings, R},
+        const auto *entry = compactSceneCg ? "cg_solve_local_scene_blocks" : "cg_solve_local_blocks";
+        const std::initializer_list<Use> bindings{{0, settings, R},
                {1, opt, R},
                {2, counters, R},
                {3, rowStore, R},
@@ -1187,7 +1194,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {16, worldState, W, true},
                {17, products, RW},
                {18, factors, R},
-               {24, transposeEntries, RW}});
+               {24, transposeEntries, RW}};
+        b.dispatches.push_back(wake.control ? b.BindAdmitted("contact_cg", entry, 1, bindings)
+                                            : b.Bind("contact_cg", entry, 1, bindings));
     } else {
         const auto bindActive = [&](std::string_view entry, uint32_t jobs, std::vector<Use> uses) {
             uses.push_back({PackedWorldBinding, activeWorlds, R});
@@ -1199,21 +1208,22 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             dispatch.indirectArguments = grid(extent);
             b.dispatches.push_back(std::move(dispatch));
         };
-        b.Add("contact_cg", "begin_contact_cg", 1,
-              {{0, settings, R},
-               {1, opt, R},
-               {2, counters, R},
-               {10, dyn.mass, R},
-               {11, massTopology, R},
-               {16, worldState, W, true},
-               {FixedWorldBinding, b.worldSelection, R}});
+        std::vector<Use> begin{{0, settings, R}, {1, opt, R}, {2, counters, R}, {10, dyn.mass, R},
+                               {11, massTopology, R}, {16, worldState, W, true}};
+        if (wake.control) {
+            b.dispatches.push_back(b.BindSelected("contact_cg", "begin_contact_cg", 1, std::move(begin)));
+        } else {
+            begin.push_back({FixedWorldBinding, b.worldSelection, R});
+            b.dispatches.push_back(b.Bind("contact_cg", "begin_contact_cg", 1, begin));
+        }
         b.Add("contact_cg", "prepare_contact_solve_dispatches", 1,
               {{0, settings, R},
                {1, opt, R},
                {16, worldState, R},
                {28, indirectSlot, W, true},
                {29, directionIndirect, W, true},
-               {32, activeWorlds, W}});
+               {32, activeWorlds, W},
+               {FixedWorldBinding, b.worldSelection, R}});
         b.dispatches.back().groupCountY = 1;
         addActive(
             "count_cg_transpose", rows,

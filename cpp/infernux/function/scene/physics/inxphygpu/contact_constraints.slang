@@ -366,7 +366,7 @@ void reserve_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 [numthreads(ContactRowGroupSize, 1, 1)]
 void reserve_scene_contact_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    reserveContactRows<true>(group, lane);
+    reserveContactRows<true>(solverDispatchId(group), lane);
 }
 
 float3 contactDirection(Contact contact, uint axis)
@@ -554,7 +554,7 @@ void seedContactAcceleration<let ResetTranspose : bool, let SceneActivity : bool
 {
     id = solverDispatchId(id);
     const uint4 config = settings[1];
-    if (id.x >= config.y)
+    if (id.x >= config.y || id.y == NoIndex)
         return;
     const uint nv = config.y;
     if (ResetTranspose)

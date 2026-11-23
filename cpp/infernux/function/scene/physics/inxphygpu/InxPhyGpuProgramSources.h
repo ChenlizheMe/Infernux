@@ -70,6 +70,7 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"inertia", true},
     {"position", true},
     {"sleep", true},
+    {"spatial_constraints", true},
     {"wrench", true},
 };
 
