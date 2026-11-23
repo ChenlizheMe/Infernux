@@ -147,6 +147,7 @@ struct PhysicsDomain final
     std::unordered_map<uint32_t, CachedMotionState> requestedMotion;
     uint64_t bodyIdentityRevision = 0;
     std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> nextFixedMotion;
+    uint64_t nextFixedMotionEpoch = 0;
     struct ColliderPairPolicy
     {
         bool user = false;

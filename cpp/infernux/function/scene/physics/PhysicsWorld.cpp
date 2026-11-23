@@ -1015,7 +1015,12 @@ bool PhysicsWorld::StageInxPhyGpuSetup(PhysicsDomain &domain)
     if (!setup) {
         RetryCapacityBodyCreations(domain);
         setup = CaptureInxPhyGpuSceneSetup(domain);
+        // The initial layout can be prepared after the first observation was
+        // requested. Keep requests for this Play epoch across layout setup.
+        auto motion = std::exchange(domain.nextFixedMotion, {});
     }
+        if (domain.nextFixedMotionEpoch == epoch)
+            domain.nextFixedMotion = std::move(motion);
     if (!setup)
         return false;
     for (const auto &body : setup->world.bodies)
@@ -3136,8 +3141,15 @@ void PhysicsWorld::PrepareRigidbodyStates(const PhysicsRigidbodyStateSelection &
         return;
     for (size_t group = 0; group < domains.size(); ++group) {
         const auto &world = selection.worlds[group];
-        auto &requests = domains[group]->nextFixedMotion;
-        if (world.gpu && (requests.empty() || requests.back() != world.rows))
+        if (!world.gpu)
+            continue;
+        auto &domain = *domains[group];
+        auto &requests = domain.nextFixedMotion;
+        if (domain.nextFixedMotionEpoch != world.simulationEpoch) {
+            requests.clear();
+            domain.nextFixedMotionEpoch = world.simulationEpoch;
+        }
+        if (requests.empty() || requests.back() != world.rows)
             requests.push_back(world.rows);
     }
 }
@@ -3146,26 +3158,22 @@ std::optional<std::vector<PhysicsBodyMotionState>>
 PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &selection) const
 {
     RequireOwnerThread();
-    std::vector<PhysicsDomain *> domains;
-    domains.reserve(selection.worlds.size());
-    for (const auto &group : selection.worlds)
-        domains.push_back(&ResolveStateSelectionWorld(group));
-    if (std::any_of(selection.worlds.begin(), selection.worlds.end(), [](const auto &world) { return !world.gpu; }))
-        return std::nullopt;
-    PrepareInxPhyGpuQueries(domains);
     const auto required = static_cast<uint32_t>(selection.fields) & static_cast<uint32_t>(PhysicsStateFields::All);
     std::vector<GpuFixedPublication::MotionRange> groups;
-    std::vector<std::shared_ptr<const GpuFixedPublication>> publications;
     groups.reserve(selection.worlds.size());
-    publications.reserve(selection.worlds.size());
-    for (size_t index = 0; index < selection.worlds.size(); ++index) {
-        const auto &group = selection.worlds[index];
-        auto &domain = *domains[index];
+    for (const auto &group : selection.worlds) {
+        auto &domain = ResolveStateSelectionWorld(group);
+        // A prepared result is a slice of a completed GPU packet. Leave any
+        // additional owner work to the ordinary batched query, which can
+        // settle edits and choose the resulting publication once.
+        if (!group.gpu || !domain.nativeFixedPublication || domain.nativeNeedsLayout ||
+            domain.nativeLayoutEpoch != group.simulationEpoch ||
+            (domain.stepPending && !domain.stepCompleted) || HasDomainControl(domain))
+            return std::nullopt;
         const auto &publication = InxPhyGpuQueryPublication(domain);
         const auto observed = publication.ObservedMotion(group.id);
         if (!observed || (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
             return std::nullopt;
-        publications.push_back(domain.nativeFixedPublication);
         groups.push_back(*observed);
     }
     std::vector<PhysicsBodyMotionState> result;
@@ -3268,6 +3276,8 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 RunCpuControl(domain);
             group.batch = JoltCpuQueries(*domain.cpuScene)
                               .GatherRigidbodyStates(group.cpuRequests, cpuFields, includeBoxes, triggers);
+    // All ranges refer to owner-thread publications. This copy enters no
+    // scheduler, authoring or user callback that can replace them.
             const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
             const auto &p = domain.cpuPublication;
             batch.sources.push_back({p.worldId, p.simulationEpoch, p.fixedStepIndex, generation});
