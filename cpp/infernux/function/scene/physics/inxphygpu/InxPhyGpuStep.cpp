@@ -876,10 +876,24 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
     const auto nb = model.dimensions.state[2];
     const auto state = work.control->activity;
     const auto groups = work.groups;
+    const auto jointCount = joints == NoModelIndex ? 0 : model.sceneJoints[0][0];
+    constexpr uint32_t CompactWakeWidth = 64;
+    // With no contact edges the complete wake graph can fit in one workgroup.
+    if (!stream && nb <= CompactWakeWidth && jointCount <= CompactWakeWidth) {
+        std::vector<Use> bindings{{34, state, RW}, {2, groups, RW}, {5, work.applied, R},
+                                  {27, dyn.motionModel, R}, {28, dyn.bodyModel, R},
+                                  {4, dyn.smoothAcceleration, RW}, {22, dyn.warmstart, RW}, {40, dyn.smoothForce, RW}};
+        if (jointCount != 0)
+            bindings.insert(bindings.end(), {{29, work.control->fixedSteps, R}, {30, work.control->prescribed, R},
+                                             {31, joints, R}});
+        const auto *entry = jointCount ? "propagate_compact_scene_joint_wakes" : "propagate_compact_scene_wakes";
+        b.dispatches.push_back(b.BindSelected("sleep", entry, 1, std::move(bindings), true));
+        return;
+    }
     b.dispatches.push_back(b.BindSelected(
         "sleep", "begin_scene_wakes", nb,
         {{34, state, RW}, {2, groups, RW}, {5, work.applied, R}, {27, dyn.motionModel, R}, {28, dyn.bodyModel, R}}));
-    if (stream || joints != NoModelIndex) {
+    if (stream || jointCount != 0) {
         std::vector<Use> edges{{34, state, R},
                                {2, groups, RW},
                                {27, dyn.motionModel, R},
@@ -894,10 +908,10 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
             SetContactWorkGrid(contacts, contactWork, ContactWakeWork);
             b.dispatches.push_back(std::move(contacts));
         }
-        if (joints != NoModelIndex) {
+        if (jointCount != 0) {
             edges.push_back({31, joints, R});
             b.dispatches.push_back(
-                b.BindSelected("sleep", "link_scene_joint_wakes", model.sceneJoints[0][0], std::move(edges)));
+                b.BindSelected("sleep", "link_scene_joint_wakes", jointCount, std::move(edges)));
         }
     }
     b.dispatches.push_back(b.BindSelected("sleep", "collect_scene_wakes", nb,
