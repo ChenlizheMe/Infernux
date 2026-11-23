@@ -124,27 +124,8 @@ uint2 sparseContribution(uint index)
     return uint2(sparseTopology[word], sparseTopology[word + 1]);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void factor_small_mass(uint3 id : SV_DispatchThreadID)
+void factorSmallDenseMass(uint n, uint matrix, uint factor)
 {
-    id = solverDispatchId(id);
-    id = solverDispatchId(id);
-    const uint4 layout = factorLayout[0];
-    if (id.x >= layout.z)
-        return;
-    const DenseMassBlock block = smallBlocks[id.x];
-    const uint n = block.dofCount;
-    const uint matrix = id.y * model[0].layout.w + dofs[block.firstDof].indices.z;
-    if (block.factorOffset == CompactMassBlock)
-    {
-        const uint row = id.y * model[0].state.y + block.firstDof;
-        for (uint i = 0; i < n; ++i)
-            inverseDiagonal[row + i] = 1.0 / massMatrix[matrix + i];
-        return;
-    }
-
-    const uint factor = id.y * layout.x + block.factorOffset;
     for (uint i = 0; i < n; ++i)
     {
         float diagonal = massMatrix[matrix + i * (i + 1) / 2 + i];
@@ -166,16 +147,8 @@ void factor_small_mass(uint3 id : SV_DispatchThreadID)
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void factor_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void factorMassTile(DenseMassBlock block, uint n, uint matrix, uint lane)
 {
-    group = solverDispatchId(group);
-    group = solverDispatchId(group);
-    const DenseMassBlock block = tileBlocks[group.x];
-    const uint n = massUniformCount(lane, block.dofCount);
-    const uint matrix = group.y * model[0].layout.w;
-    const uint factor = group.y * factorLayout[0].x + block.factorOffset;
     for (uint row = 0; row <= lane && lane < n; ++row)
     {
         const uint address = tileElements[block.gatherOffset + row * n + lane];
@@ -196,15 +169,12 @@ void factor_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             massTile[tileEntry(row, lane)] -= massTile[tileEntry(i, row)] * massTile[tileEntry(i, lane)];
         GroupMemoryBarrierWithGroupSync();
     }
-    for (uint row = 0; row <= lane && lane < n; ++row)
-        factors[factor + row * n + lane] = massTile[tileEntry(row, lane)];
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void factor_sparse_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    group = solverDispatchId(group);
     group = solverDispatchId(group);
     const SparseMassBlock block = sparseBlock(group.x);
     const uint4 layout = factorLayout[0];
@@ -264,11 +234,86 @@ void solveDenseMass(DenseMassBlock block, uint world)
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
+void factor_and_solve_small_mass(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    const uint4 layout = factorLayout[0];
+    if (id.x >= layout.z)
+        return;
+    const DenseMassBlock block = smallBlocks[id.x];
+    const ModelDimensions dimensions = model[0];
+    const uint matrix = id.y * dimensions.layout.w + dofs[block.firstDof].indices.z;
+    if (block.factorOffset == CompactMassBlock)
+    {
+        const uint row = id.y * dimensions.state.y + block.firstDof;
+        for (uint i = 0; i < block.dofCount; ++i)
+        {
+            const float inverse = 1.0 / massMatrix[matrix + i];
+            inverseDiagonal[row + i] = inverse;
+            solution[row + i] = rhs[row + i] * inverse;
+        }
+        return;
+    }
+    factorSmallDenseMass(block.dofCount, matrix, id.y * layout.x + block.factorOffset);
+    solveDenseMass(block, id.y);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
 void solve_small_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     if (id.x < factorLayout[0].z)
         solveDenseMass(smallBlocks[id.x], id.y);
+}
+
+float massTileFactor<let Local : bool>(uint factor, uint n, uint row, uint column)
+{
+    return Local ? massTile[tileEntry(row, column)] : factors[factor + row * n + column];
+}
+
+void solveMassTile<let Local : bool>(uint n, uint row, uint factor, uint lane)
+{
+    if (lane < n)
+        massVector[lane] = rhs[row + lane];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = 0; i < n; ++i)
+    {
+        if (lane == i)
+            massVector[i] /= massTileFactor<Local>(factor, n, i, i);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane > i && lane < n)
+            massVector[lane] -= massTileFactor<Local>(factor, n, i, lane) * massVector[i];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    for (uint i = n; i != 0; --i)
+    {
+        const uint column = i - 1;
+        if (lane == column)
+            massVector[column] /= massTileFactor<Local>(factor, n, column, column);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < column)
+            massVector[lane] -= massTileFactor<Local>(factor, n, lane, column) * massVector[column];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane < n)
+        solution[row + lane] = massVector[lane];
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void factor_and_solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    group = solverDispatchId(group);
+    const DenseMassBlock block = tileBlocks[group.x];
+    const uint n = massUniformCount(lane, block.dofCount);
+    const uint matrix = group.y * model[0].layout.w;
+    const uint factor = group.y * factorLayout[0].x + block.factorOffset;
+    const uint row = group.y * model[0].state.y + block.firstDof;
+    factorMassTile(block, n, matrix, lane);
+    for (uint column = 0; column <= lane && lane < n; ++column)
+        factors[factor + column * n + lane] = massTile[tileEntry(column, lane)];
+    solveMassTile<true>(n, row, factor, lane);
 }
 
 [shader("compute")]
@@ -280,30 +325,7 @@ void solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint n = massUniformCount(lane, block.dofCount);
     const uint row = group.y * model[0].state.y + block.firstDof;
     const uint factor = group.y * factorLayout[0].x + block.factorOffset;
-    if (lane < n)
-        massVector[lane] = rhs[row + lane];
-    GroupMemoryBarrierWithGroupSync();
-    for (uint i = 0; i < n; ++i)
-    {
-        if (lane == i)
-            massVector[i] /= factors[factor + i * n + i];
-        GroupMemoryBarrierWithGroupSync();
-        if (lane > i && lane < n)
-            massVector[lane] -= factors[factor + i * n + lane] * massVector[i];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    for (uint i = n; i != 0; --i)
-    {
-        const uint column = i - 1;
-        if (lane == column)
-            massVector[column] /= factors[factor + column * n + column];
-        GroupMemoryBarrierWithGroupSync();
-        if (lane < column)
-            massVector[lane] -= factors[factor + lane * n + column] * massVector[column];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (lane < n)
-        solution[row + lane] = massVector[lane];
+    solveMassTile<false>(n, row, factor, lane);
 }
 
 [shader("compute")]

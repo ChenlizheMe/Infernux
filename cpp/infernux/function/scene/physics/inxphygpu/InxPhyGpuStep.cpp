@@ -1971,14 +1971,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         if (!factor.smallBlocks.empty()) {
             const auto small = b.Shared("smallMassBlocks", factor.smallBlocks);
             const auto count = static_cast<uint32_t>(factor.smallBlocks.size());
-            prepare("mass_solve", "factor_small_mass", count,
+            prepare("mass_solve", "factor_and_solve_small_mass", count,
                   {{0, dimensions, R},
                    {1, layout, R},
                    {2, small, R},
                    {9, dofs, R},
                    {10, mass, R},
                    {11, factors, W},
-                   {12, inverse, W}});
+                   {12, inverse, W},
+                   {13, force, R},
+                   {14, solved, W}});
             massSolves.push_back(
                 {"solve_small_mass",
                  count,
@@ -1988,10 +1990,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             const auto tiled = b.Shared("tiledMassBlocks", factor.tiledBlocks);
             const auto elements = b.Shared("massTileElements", factor.tileElements);
             const auto count = static_cast<uint32_t>(factor.tiledBlocks.size());
-            prepare(
-                "mass_solve", "factor_tiled_mass", count,
-                {{0, dimensions, R}, {1, layout, R}, {3, tiled, R}, {4, elements, R}, {10, mass, R}, {11, factors, W}},
-                true);
+            prepare("mass_solve", "factor_and_solve_tiled_mass", count,
+                    {{0, dimensions, R},
+                     {1, layout, R},
+                     {3, tiled, R},
+                     {4, elements, R},
+                     {10, mass, R},
+                     {11, factors, W},
+                     {13, force, R},
+                     {14, solved, W}},
+                    true);
             massSolves.push_back({"solve_tiled_mass",
                                   count,
                                   {{0, dimensions, R}, {1, layout, R}, {3, tiled, R}, {11, factors, R}},
@@ -2013,9 +2021,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                  factor.sparseBlockCount,
                  {{0, dimensions, R}, {1, layout, R}, {5, sparse, R}, {9, dofs, R}, {11, factors, R}, {12, inverse, R}},
                  true});
+            b.dispatches.push_back(BindMassSolve(b, massSolves.back(), force, solved, NoModelIndex, compactPreparation));
         }
-        for (const auto &solve : massSolves)
-            b.dispatches.push_back(BindMassSolve(b, solve, force, solved, NoModelIndex, compactPreparation));
         if (sceneDynamics)
             prepare("acceleration", "damp_scene_free_motion", nb,
                   {{0, dimensions, R},
