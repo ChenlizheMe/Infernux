@@ -1922,28 +1922,32 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
 
         const auto beginInertia = b.dispatches.size();
         if (controlSlots) {
-            // Scene controls use independent free-body coordinates. Each body can prepare its inertia and basis locally.
-            prepare("inertia", "prepare_independent_body_inertia", nb,
+            // Each free body owns its inertia, basis and mass block.
+            prepare("inertia", "prepare_independent_body_mass", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, W, true}, {4, inertia, W, true},
-                   {6, pose, R}, {8, centeredDof, W, true}, {12, inertialFrame, W, true}});
+                   {6, pose, R}, {8, centeredDof, W, true}, {10, dofs, R}, {11, mass, W, true},
+                   {12, inertialFrame, W, true}});
         } else {
             b.Add("position", "body_inertial_frames", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {6, pose, R}, {8, inertialFrame, W, true}});
             b.Add("inertia", "subtree_com", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, W}});
         }
-        prepare("inertia", "subtree_com_world", 1,
-              {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, RW}});
+        // The synthetic scene root has no coordinates. Only the general model
+        // path uses an aggregate world center when building reference weights.
+        if (!independentScene)
+            prepare("inertia", "subtree_com_world", 1,
+                    {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, RW}});
         if (!controlSlots) {
             b.Add("inertia", "cinert", nb,
                   {{0, dimensions, R}, {1, bodies, R}, {2, inertialFrame, R}, {3, subtreeCom, R}, {4, inertia, W, true}});
             b.Add("inertia", "cdof", nj,
                   {{0, dimensions, R}, {1, bodies, R}, {3, subtreeCom, R}, {5, joints, R},
                    {6, pose, R}, {7, jointPose, R}, {8, centeredDof, W, true}});
+            prepare("inertia", "assemble_mass", nb,
+                    {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
+                     {11, mass, W, true}});
         }
-        prepare("inertia", "assemble_mass", nb,
-              {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
-               {11, mass, W, true}});
         const auto endInertia = b.dispatches.size();
         auto passiveForce = zeroForce;
         if (std::any_of(model.bodies.begin(), model.bodies.end(),

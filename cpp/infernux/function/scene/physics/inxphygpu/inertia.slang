@@ -103,7 +103,7 @@ void writeRotatingDofs(uint first, float4 rotation, float3 offset)
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void prepare_independent_body_inertia(uint3 id : SV_DispatchThreadID)
+void prepare_independent_body_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
@@ -116,14 +116,43 @@ void prepare_independent_body_inertia(uint3 id : SV_DispatchThreadID)
     const float mass = body.subtreeMass.x;
     const float3 weighted = float3(0.0) + frame.position.xyz * body.inertiaMass.w;
     const float3 center = id.x == 0 || mass < 1.0e-15 ? frame.position.xyz : weighted / mass;
+    const SpatialInertia inertia = centerInertia(body, frame, center);
     sceneInertialFrame[row] = frame;
     subtreeCom[row] = float4(center, 0.0);
-    centeredInertia[row] = centerInertia(body, frame, center);
-    if (body.dofs.y != 0)
+    centeredInertia[row] = inertia;
+    if (body.dofs.y == 0)
+        return;
+
+    const float3 x = float3(1.0, 0.0, 0.0);
+    const float3 y = float3(0.0, 1.0, 0.0);
+    const float3 z = float3(0.0, 0.0, 1.0);
+    const float3 rx = rotateVector(x, pose.rotation);
+    const float3 ry = rotateVector(y, pose.rotation);
+    const float3 rz = rotateVector(z, pose.rotation);
+    const float3 offset = center - pose.position.xyz;
+    const float3 zero = float3(0.0);
+    const SpatialMotion coordinates[6] = {
+        spatial(zero, x), spatial(zero, y), spatial(zero, z),
+        spatial(rx, cross(rx, offset)), spatial(ry, cross(ry, offset)), spatial(rz, cross(rz, offset))};
+
+    const uint first = id.y * size.state.y + body.dofs.x;
+    const uint massBase = id.y * size.layout.w;
+    for (uint axis = 0; axis < 6u; ++axis)
     {
-        const uint first = id.y * size.state.y + body.dofs.x;
-        writeFreeTranslations(first);
-        writeRotatingDofs(first + 3, pose.rotation, center - pose.position.xyz);
+        const SpatialMotion coordinate = coordinates[axis];
+        centeredDof[first + axis] = coordinate;
+        const DofModel dof = dofs[body.dofs.x + axis];
+        const uint rowStart = massBase + dof.indices.z;
+        const SpatialMotion response = inertiaTimesMotion(inertia, coordinate);
+        uint column = dof.indices.w - 1u;
+        massMatrix[rowStart + column] = dof.armature + spatialDot(coordinate, response);
+        uint parent = dof.indices.y;
+        while (column != 0u && parent != NoIndex)
+        {
+            --column;
+            massMatrix[rowStart + column] = spatialDot(coordinates[parent - body.dofs.x], response);
+            parent = dofs[parent].indices.y;
+        }
     }
 }
 
