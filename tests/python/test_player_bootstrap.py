@@ -376,6 +376,7 @@ def test_player_first_frame_prewarm_builds_target_before_composition(monkeypatch
         get_cursor_pos_y=lambda: 0.0,
         set_cursor_pos_x=lambda _x: None,
         set_cursor_pos_y=lambda _y: None,
+        get_item_visible_rect=lambda: (0.0, 0.0, 640.0, 360.0),
     )
     monkeypatch.setattr(Input, "set_game_viewport_size", lambda *_args: None)
     monkeypatch.setattr(Input, "set_game_viewport_origin", lambda *_args: None)
@@ -390,6 +391,7 @@ def test_player_first_frame_prewarm_builds_target_before_composition(monkeypatch
     gui._last_w = gui._last_h = 0
     gui._render_scale = 1.0
     gui._render_output = {"width": 0, "filter": "linear"}
+    gui._publish_pointer_view = lambda _view: None
     gui._process_ui_events = lambda *_args, **_kwargs: None
     gui._process_mouse_events = lambda *_args, **_kwargs: None
 
