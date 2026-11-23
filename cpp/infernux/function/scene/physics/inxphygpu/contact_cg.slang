@@ -51,9 +51,10 @@ static const uint SceneBlockDofs = 6;
 static const uint IslandBlockLimit = LocalCgDofLimit / SceneBlockDofs;
 static const uint IslandWords = 5;
 static const uint IslandCgWidth = 16;
-groupshared float2 smallIslandGradient[IslandCgWidth];
-groupshared Atomic<uint> smallIslandTransposeCursor[IslandCgWidth];
-groupshared uint smallIslandTransposeOffsets[IslandCgWidth + 1];
+static const uint PackedIslandWidth = 32;
+static const uint PackedIslandParallelGroups = 64;
+static const uint PackedIslandDofs = 2 * SceneBlockDofs;
+static const uint PackedIslandRows = 16;
 
 groupshared uint islandRoots[IslandBlockLimit];
 groupshared Atomic<uint> islandRowCounts[IslandBlockLimit];
@@ -86,9 +87,15 @@ uint regionWidth<let Island : bool>()
     return Island ? IslandCgWidth : CgWidth;
 }
 
-bool smallIsland(uint blocks)
+bool packIsland(uint blocks, uint rowsInIsland)
 {
-    return blocks * SceneBlockDofs <= IslandCgWidth;
+    return blocks * SceneBlockDofs <= PackedIslandDofs && rowsInIsland <= PackedIslandRows;
+}
+
+uint packedIslandGroups(uint islands)
+{
+    const uint filled = islands / PackedIslandWidth + uint(islands % PackedIslandWidth != 0u);
+    return min(islands, max(filled, PackedIslandParallelGroups));
 }
 
 uint mappedDof<let Island : bool>(CgRegion region, uint index)
@@ -101,6 +108,12 @@ uint mappedDof<let Island : bool>(CgRegion region, uint index)
 uint mappedRow<let Island : bool>(CgRegion region, uint index)
 {
     return Island ? islandWork[region.rows + index] : index;
+}
+
+uint islandDofIndex(CgRegion region, uint dof)
+{
+    const uint block = islandWork[region.blockMap + dof / SceneBlockDofs] - region.blocks;
+    return SceneBlockDofs * block + dof % SceneBlockDofs;
 }
 
 struct CgDofCursor
@@ -294,16 +307,14 @@ void cg_initial_mass_product(uint3 id : SV_DispatchThreadID)
     }
 }
 
-uint reserveTransposeEntry<let Local : bool, let Small : bool>(uint cursorBase, uint dof)
+uint reserveTransposeEntry<let Local : bool>(uint cursorBase, uint dof)
 {
-    if (Small)
-        return smallIslandTransposeCursor[dof].add(1u);
     if (Local)
         return localTransposeCursor[dof].add(1u);
     return transposeAddress[cursorBase + dof].add(1u);
 }
 
-void distributeTransposeEntries<let Scatter : bool, let Local : bool, let Island : bool, let Small : bool>(
+void distributeTransposeEntries<let Scatter : bool, let Local : bool, let Island : bool>(
     uint world, uint rowIndex, CgRegion region)
 {
     const uint4 limits = settings[0];
@@ -316,13 +327,8 @@ void distributeTransposeEntries<let Scatter : bool, let Local : bool, let Island
         const ConstraintColumn column = columns[columnBase + i];
         if (column.value != 0.0)
         {
-            uint dof = column.dof;
-            if (Island)
-            {
-                const uint block = islandWork[region.blockMap + dof / SceneBlockDofs] - region.blocks;
-                dof = SceneBlockDofs * block + dof % SceneBlockDofs;
-            }
-            const uint index = reserveTransposeEntry<Local, Small>(cursorBase, dof);
+            const uint dof = Island ? islandDofIndex(region, column.dof) : column.dof;
+            const uint index = reserveTransposeEntry<Local>(cursorBase, dof);
             if (Scatter)
                 transposeEntries[entryBase + region.transpose + index] = {rowIndex, column.value};
         }
@@ -334,7 +340,7 @@ void distributeCgTranspose<let Scatter : bool>(uint3 id)
     id = solverDispatchId(id);
     const uint4 progress = worlds[id.y].progress;
     if (progress.y == Running && id.x < progress.z)
-        distributeTransposeEntries<Scatter, false, false, false>(id.y, id.x, worldRegion());
+        distributeTransposeEntries<Scatter, false, false>(id.y, id.x, worldRegion());
 }
 
 [shader("compute")]
@@ -344,16 +350,14 @@ void count_cg_transpose(uint3 id : SV_DispatchThreadID)
     distributeCgTranspose<false>(id);
 }
 
-uint transposeCount<let Local : bool, let Small : bool>(uint cursorBase, uint dof)
+uint transposeCount<let Local : bool>(uint cursorBase, uint dof)
 {
-    if (Small)
-        return smallIslandTransposeCursor[dof].load();
     if (Local)
         return localTransposeCursor[dof].load();
     return transposeAddress[cursorBase + dof].load();
 }
 
-void prefixTranspose<let Local : bool, let Island : bool, let Small : bool>(uint world, uint nv, uint lane)
+void prefixTranspose<let Local : bool, let Island : bool>(uint world, uint nv, uint lane)
 {
     const uint offsetBase = transposeOffsetBase(world, nv);
     const uint cursorBase = transposeCursorBase(world, nv);
@@ -362,7 +366,7 @@ void prefixTranspose<let Local : bool, let Island : bool, let Small : bool>(uint
     for (uint first = 0; first < nv; first += width)
     {
         const uint dof = first + lane;
-        const uint count = dof < nv ? transposeCount<Local, Small>(cursorBase, dof) : 0u;
+        const uint count = dof < nv ? transposeCount<Local>(cursorBase, dof) : 0u;
         transposePrefix[0][lane] = count;
         GroupMemoryBarrierWithGroupSync();
         uint read = 0;
@@ -378,12 +382,7 @@ void prefixTranspose<let Local : bool, let Island : bool, let Small : bool>(uint
         GroupMemoryBarrierWithGroupSync();
         if (dof < nv)
         {
-            if (Small)
-            {
-                smallIslandTransposeOffsets[dof] = start;
-                smallIslandTransposeCursor[dof].store(start);
-            }
-            else if (Local)
+            if (Local)
             {
                 localTransposeOffsets[dof] = start;
                 localTransposeCursor[dof].store(start);
@@ -397,9 +396,7 @@ void prefixTranspose<let Local : bool, let Island : bool, let Small : bool>(uint
     }
     if (lane == 0)
     {
-        if (Small)
-            smallIslandTransposeOffsets[nv] = total;
-        else if (Local)
+        if (Local)
             localTransposeOffsets[nv] = total;
         else
             transposeAddress[offsetBase + nv].store(total);
@@ -412,7 +409,7 @@ void prefix_cg_transpose(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint world = solverDispatchId(group).y;
     if (broadcastCg(worlds[world].progress.y, lane) == Running)
-        prefixTranspose<false, false, false>(world, settings[1].y, lane);
+        prefixTranspose<false, false>(world, settings[1].y, lane);
 }
 
 [shader("compute")]
@@ -452,22 +449,20 @@ void sortTransposeEntries(uint start, uint end)
     }
 }
 
-uint transposeStart<let Local : bool, let Small : bool>(uint world, uint dof, uint nv)
+uint transposeStart<let Local : bool>(uint world, uint dof, uint nv)
 {
-    if (Small)
-        return smallIslandTransposeOffsets[dof];
     if (Local)
         return localTransposeOffsets[dof];
     return transposeAddress[transposeOffsetBase(world, nv) + dof].load();
 }
 
-float projectGradient<let Local : bool, let Island : bool, let Small : bool>(
+float projectGradient<let Local : bool, let Island : bool>(
     uint world, uint dof, CgRegion region, bool first)
 {
     const uint4 limits = settings[0];
     const uint entryBase = world * limits.w + region.transpose;
-    const uint start = entryBase + transposeStart<Local, Small>(world, dof, region.dofs);
-    const uint end = entryBase + transposeStart<Local, Small>(world, dof + 1, region.dofs);
+    const uint start = entryBase + transposeStart<Local>(world, dof, region.dofs);
+    const uint end = entryBase + transposeStart<Local>(world, dof + 1, region.dofs);
     // Canonicalize the integer scatter once per substep. Each lane owns its entire column.
     if (first)
         sortTransposeEntries(start, end);
@@ -492,7 +487,7 @@ void projectCgGradient<let First : bool>(uint3 id)
     const uint index = id.y * nv + id.x;
     float result = 0.0;
     if (worlds[id.y].progress.y == Running)
-        result = projectGradient<false, false, false>(id.y, id.x, worldRegion(), First);
+        result = projectGradient<false, false>(id.y, id.x, worldRegion(), First);
     gradient[index] = result;
 }
 
@@ -510,16 +505,29 @@ void cg_project_gradient(uint3 id : SV_DispatchThreadID)
     projectCgGradient<false>(id);
 }
 
-float2 getCgGradient<let Local : bool, let Small : bool>(uint base, uint dof)
+float2 getCgGradient<let Local : bool>(uint base, uint dof)
 {
-    if (Small)
-        return smallIslandGradient[dof];
     if (Local)
         return float2(localGradient[dof], localPreconditioned[dof]);
     return float2(gradient[base + dof], preconditionedGradient[base + dof]);
 }
 
-bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool, let Small : bool>(
+uint cgStopStatus(uint world, CgWorld state, float4 sums)
+{
+    const float scale = state.search.w;
+    const float tolerance = asfloat(settings[2 + world].z);
+    const bool done = state.progress.x == 0u ? max(0.0, 0.5 * scale * sums.w) < tolerance :
+                      state.search.x == 0.0 || scale * sqrt(sums.z) < tolerance ||
+                      (state.search.y > 0.0 && scale * state.search.y < tolerance);
+    return done ? Converged : state.progress.x >= cgOptions[0].x ? IterationLimit : Running;
+}
+
+float cgDirectionBeta(CgWorld state, float4 sums)
+{
+    return state.progress.x == 0u ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
+}
+
+bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool>(
     uint world, uint lane, CgDofCursor first, CgRegion region, inout CgWorld state)
 {
     const uint base = world * settings[1].y;
@@ -527,33 +535,28 @@ bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool, 
     for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact, Island>(lane, dof))
     {
         const uint i = dof.index;
-        const float2 value = getCgGradient<Local, Small>(base, i);
+        const float2 value = getCgGradient<Local>(base, i);
         const float grad = value.x;
         const float scaled = value.y;
         const float2 prev = directionHistory[base + mappedDof<Island>(region, i)].xy;
         partial += float4(grad * (scaled - prev.y), prev.x * prev.y, grad * grad, grad * scaled);
     }
     const float4 sums = reduceCg(partial, lane, regionWidth<Island>());
-    const float scale = state.search.w;
-    const float tolerance = asfloat(settings[2 + world].z);
     const bool initial = state.progress.x == 0;
-    const bool done = initial ? max(0.0, 0.5 * scale * sums.w) < tolerance :
-                      state.search.x == 0.0 || scale * sqrt(sums.z) < tolerance ||
-                      (state.search.y > 0.0 && scale * state.search.y < tolerance);
-    const bool exhausted = state.progress.x >= cgOptions[0].x;
-    if (broadcastCg(done || exhausted ? 1u : 0u, lane) != 0u)
+    const uint status = broadcastCg(cgStopStatus(world, state, sums), lane);
+    if (status != Running)
     {
-        state.progress.y = done ? Converged : IterationLimit;
+        state.progress.y = status;
         return false;
     }
 
-    const float beta = initial ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
+    const float beta = cgDirectionBeta(state, sums);
     float directionNorm = 0.0;
     for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact, Island>(lane, dof))
     {
         const uint i = dof.index;
         const uint index = base + mappedDof<Island>(region, i);
-        const float2 value = getCgGradient<Local, Small>(base, i);
+        const float2 value = getCgGradient<Local>(base, i);
         const float direction = initial ? -value.y : -value.y + beta * directionHistory[index].z;
         directionHistory[index] = float4(value, direction, 0.0);
         directionNorm += direction * direction;
@@ -571,7 +574,7 @@ void cg_search_direction(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (broadcastCg(state.progress.y, lane) != Running)
         return;
     const bool keepSolving =
-        selectCgDirection<false, false, false, false>(world, lane, firstCgDof(lane), worldRegion(), state);
+        selectCgDirection<false, false, false>(world, lane, firstCgDof(lane), worldRegion(), state);
     if (lane == 0)
     {
         worlds[world] = state;
@@ -766,11 +769,12 @@ float4 cgRowRay(uint index, uint contactBase, bool elliptic, float inverseFricti
                              end < 0.0 ? direction * direction : 0.0, 0.5 * before * before);
 }
 
-float2 equalityRayTerms<let Island : bool>(uint world, uint rowCount, uint lane, CgRegion region)
+float2 equalityRayTerms<let Island : bool, let Serial : bool>(uint world, uint rowCount, uint lane, CgRegion region)
 {
     const uint base = world * settings[0].z;
+    const uint stride = Serial ? 1u : regionWidth<Island>();
     float2 sum = float2(0.0);
-    for (uint i = lane; i < rowCount; i += regionWidth<Island>())
+    for (uint i = lane; i < rowCount; i += stride)
     {
         const uint index = base + mappedRow<Island>(region, i);
         const ConstraintRow row = rows[index];
@@ -780,18 +784,20 @@ float2 equalityRayTerms<let Island : bool>(uint world, uint rowCount, uint lane,
             sum += (row.diagonal * direction) * float2(constraintState[index].residual, direction);
         }
     }
-    return reduceCg(float4(sum, 0.0, 0.0), lane, regionWidth<Island>()).xy;
+    return Serial ? sum : reduceCg(float4(sum, 0.0, 0.0), lane, regionWidth<Island>()).xy;
 }
 
-float4 evaluateCgRay<let Island : bool>(CgWorld state, uint world, uint lane, float alpha, CgRegion region)
+float4 evaluateCgRay<let Island : bool, let Serial : bool>(CgWorld state, uint world, uint lane, float alpha, CgRegion region)
 {
     const uint4 limit = settings[0];
     const bool elliptic = (settings[1].w & EllipticCone) != 0;
     const float ratio = asfloat(settings[2 + world].y);
+    const uint stride = Serial ? 1u : regionWidth<Island>();
     float4 sum = float4(0.0);
-    for (uint row = lane; row < state.progress.z; row += regionWidth<Island>())
+    for (uint row = lane; row < state.progress.z; row += stride)
         sum += cgRowRay(world * limit.z + mappedRow<Island>(region, row), world * limit.y, elliptic, ratio, alpha);
-    sum = reduceCg(sum, lane, regionWidth<Island>());
+    if (!Serial)
+        sum = reduceCg(sum, lane, regionWidth<Island>());
     sum.xyz += float3(alpha * (state.gauss.x + 0.5 * alpha * state.gauss.y),
                       state.gauss.x + alpha * state.gauss.y, state.gauss.y);
     return sum;
@@ -938,7 +944,7 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
                 islandWork[record + 2u] = start.y;
                 islandWork[record + 3u] = memberCount;
                 islandWork[record + 4u] = start.z;
-                if (smallIsland(memberCount))
+                if (packIsland(memberCount, rowsInIsland))
                     ++jobs.x;
                 else
                     ++jobs.y;
@@ -957,7 +963,8 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
             if (jobs[kind] == 0u)
                 continue;
             firstJob[kind] = remainingIslands[worldCount + kind].add(jobs[kind]);
-            const uint4 grid = linearGroupDispatch(firstJob[kind] + jobs[kind]);
+            const uint end = firstJob[kind] + jobs[kind];
+            const uint4 grid = linearGroupDispatch(kind == 0u ? packedIslandGroups(end) : end);
             islandDispatch[4u * kind].max(grid.x);
             islandDispatch[4u * kind + 1u].max(grid.y);
         }
@@ -967,7 +974,7 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
             if (islandSizes[root].y != 0u)
             {
                 const uint job = world * blocks + root;
-                if (smallIsland(islandSizes[root].x))
+                if (packIsland(islandSizes[root].x, islandSizes[root].y))
                     islandWork[queueBase + firstJob.x++] = job;
                 else
                     islandWork[queueBase + queueCapacity - 1u - firstJob.y++] = job;
@@ -1002,48 +1009,45 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         sortIslandRows(islandStarts[root].x, islandStarts[root].x + islandSizes[root].y);
 }
 
-void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region, inout CgWorld state)
+uint lineSearchValue<let Serial : bool>(uint value, uint lane)
 {
-    // A workgroup owns the world's line search. Its lanes share the projected
-    // rows, including the tangent rows read together for an elliptic cone.
-    const uint base = world * settings[0].z;
-    for (uint i = lane; i < state.progress.z; i += regionWidth<Island>())
-    {
-        const uint index = base + mappedRow<Island>(region, i);
-        writeConstraintRay(world, index, rows[index]);
-    }
-    syncConstraintRayStorage();
+    return Serial ? value : broadcastCg(value, lane);
+}
+
+void searchProjectedRay<let Island : bool, let Serial : bool>(
+    uint world, uint lane, CgRegion region, inout CgWorld state)
+{
     // Equality is quadratic at every alpha, so its ray coefficients can be evaluated once.
     CgWorld ray = state;
-    ray.gauss += equalityRayTerms<Island>(world, state.progress.z, lane, region);
-    const float4 initial = evaluateCgRay<Island>(ray, world, lane, 0.0, region);
+    ray.gauss += equalityRayTerms<Island, Serial>(world, state.progress.z, lane, region);
+    const float4 initial = evaluateCgRay<Island, Serial>(ray, world, lane, 0.0, region);
     const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - ray.gauss.y)) +
                                      abs(ray.gauss.x));
     const float2 tolerances = asfloat(settings[2 + world].zw);
     const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
     RayPoint best = {0.0, float3(0.0)};
     bool finished = abs(initial.y) <= noise;
-    if (broadcastCg(finished ? 1u : 0u, lane) == 0u)
+    if (lineSearchValue<Serial>(finished ? 1u : 0u, lane) == 0u)
     {
         const RayPoint origin = {0.0, initial.xyz};
         const float alpha = newtonAlpha(origin);
-        const RayPoint trial = {alpha, evaluateCgRay<Island>(ray, world, lane, alpha, region).xyz};
+        const RayPoint trial = {alpha, evaluateCgRay<Island, Serial>(ray, world, lane, alpha, region).xyz};
         finished = acceptRay(best, trial, tolerance);
         if (trial.value.x < best.value.x)
             best = trial;
         RayPoint lo = trial.value.y < origin.value.y ? trial : origin;
         RayPoint hi = trial.value.y < origin.value.y ? origin : trial;
-        const uint iterationLimit = broadcastCg(cgOptions[0].y, lane);
+        const uint iterationLimit = lineSearchValue<Serial>(cgOptions[0].y, lane);
         for (uint i = 0; i < iterationLimit; ++i)
         {
-            if (broadcastCg(finished ? 1u : 0u, lane) != 0u)
+            if (lineSearchValue<Serial>(finished ? 1u : 0u, lane) != 0u)
                 break;
             const float left = newtonAlpha(lo);
             const float right = newtonAlpha(hi);
             const float mid = 0.5 * (lo.alpha + hi.alpha);
-            const RayPoint leftPoint = {left, evaluateCgRay<Island>(ray, world, lane, left, region).xyz};
-            const RayPoint rightPoint = {right, evaluateCgRay<Island>(ray, world, lane, right, region).xyz};
-            const RayPoint midPoint = {mid, evaluateCgRay<Island>(ray, world, lane, mid, region).xyz};
+            const RayPoint leftPoint = {left, evaluateCgRay<Island, Serial>(ray, world, lane, left, region).xyz};
+            const RayPoint rightPoint = {right, evaluateCgRay<Island, Serial>(ray, world, lane, right, region).xyz};
+            const RayPoint midPoint = {mid, evaluateCgRay<Island, Serial>(ray, world, lane, mid, region).xyz};
             RayPoint accepted = {0.0, float3(0.0)};
             const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
             const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
@@ -1076,6 +1080,18 @@ void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region,
     if (!finished)
         state.progress.w |= LineSearchLimit;
     state.search.xy = float2(best.alpha, -best.value.x);
+}
+
+void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region, inout CgWorld state)
+{
+    const uint base = world * settings[0].z;
+    for (uint i = lane; i < state.progress.z; i += regionWidth<Island>())
+    {
+        const uint index = base + mappedRow<Island>(region, i);
+        writeConstraintRay(world, index, rows[index]);
+    }
+    syncConstraintRayStorage();
+    searchProjectedRay<Island, false>(world, lane, region, state);
 }
 
 [shader("compute")]
@@ -1306,7 +1322,7 @@ void preconditionLocalGradient<let Compact : bool>(uint world, uint nv, uint lan
     }
 }
 
-void preconditionIslandGradient<let Small : bool>(uint world, uint lane, CgRegion region)
+void preconditionIslandGradient(uint world, uint lane, CgRegion region)
 {
     const uint4 layout = cgOptions[3];
     const uint factorBase = world * layout.z;
@@ -1318,19 +1334,14 @@ void preconditionIslandGradient<let Small : bool>(uint world, uint lane, CgRegio
         const uint first = SceneBlockDofs * block;
         float values[SmallMassWidth];
         for (uint i = 0; i < SceneBlockDofs; ++i)
-            values[i] = Small ? smallIslandGradient[first + i].x : localGradient[first + i];
+            values[i] = localGradient[first + i];
         solveSmallDenseMass(SceneBlockDofs, factorBase + factor, smallMassFactors, values);
         for (uint i = 0; i < SceneBlockDofs; ++i)
-        {
-            if (Small)
-                smallIslandGradient[first + i].y = values[i];
-            else
-                localPreconditioned[first + i] = values[i];
-        }
+            localPreconditioned[first + i] = values[i];
     }
 }
 
-void solveLocalWork<let Compact : bool, let Island : bool, let Small : bool>(
+void solveLocalWork<let Compact : bool, let Island : bool>(
     uint world, uint lane, CgRegion region, inout CgWorld state)
 {
     const uint nv = settings[1].y;
@@ -1341,24 +1352,21 @@ void solveLocalWork<let Compact : bool, let Island : bool, let Small : bool>(
     {
         if (Compact && directionHistory[base + i].w != 0.0)
             active |= 1u << (i / CgWidth);
-        if (Small)
-            smallIslandTransposeCursor[i].store(0u);
-        else
-            localTransposeCursor[i].store(0u);
+        localTransposeCursor[i].store(0u);
     }
     if (Compact)
         localActiveDofs[lane] = active;
     const CgDofCursor first = Compact ? firstCompactCgDof(lane, active) : firstCgDof(lane);
     GroupMemoryBarrierWithGroupSync();
     for (uint i = lane; i < state.progress.z; i += regionWidth<Island>())
-        distributeTransposeEntries<false, true, Island, Small>(world, mappedRow<Island>(region, i), region);
+        distributeTransposeEntries<false, true, Island>(world, mappedRow<Island>(region, i), region);
     GroupMemoryBarrierWithGroupSync();
-    prefixTranspose<true, Island, Small>(world, region.dofs, lane);
+    prefixTranspose<true, Island>(world, region.dofs, lane);
     GroupMemoryBarrierWithGroupSync();
     for (uint i = lane; i < state.progress.z; i += regionWidth<Island>())
     {
         const uint row = mappedRow<Island>(region, i);
-        distributeTransposeEntries<true, true, Island, Small>(world, row, region);
+        distributeTransposeEntries<true, true, Island>(world, row, region);
         updateConstraintRows<true>(world, rowBase + row, 0.0);
     }
     for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact, Island>(lane, dof))
@@ -1372,21 +1380,15 @@ void solveLocalWork<let Compact : bool, let Island : bool, let Small : bool>(
     for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
     {
         for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact, Island>(lane, dof))
-        {
-            const float value = projectGradient<true, Island, Small>(world, dof.index, region, iteration == 0);
-            if (Small)
-                smallIslandGradient[dof.index].x = value;
-            else
-                localGradient[dof.index] = value;
-        }
+            localGradient[dof.index] = projectGradient<true, Island>(world, dof.index, region, iteration == 0);
         GroupMemoryBarrierWithGroupSync();
         if (Island)
-            preconditionIslandGradient<Small>(world, lane, region);
+            preconditionIslandGradient(world, lane, region);
         else
             preconditionLocalGradient<Compact>(world, nv, lane);
         GroupMemoryBarrierWithGroupSync();
 
-        const bool keepSolving = selectCgDirection<true, Compact, Island, Small>(world, lane, first, region, state);
+        const bool keepSolving = selectCgDirection<true, Compact, Island>(world, lane, first, region, state);
         if (broadcastCg(keepSolving ? 1u : 0u, lane) == 0u)
             break;
         syncConstraintRayStorage();
@@ -1401,30 +1403,41 @@ void solveLocalBlocks<let Compact : bool>(uint3 group, uint lane)
     const uint world = solverDispatchId(group).y;
     CgWorld state = beginContactCg<true>(world, lane);
     if (broadcastCg(state.progress.y, lane) == Running)
-        solveLocalWork<Compact, false, false>(world, lane, worldRegion(), state);
+        solveLocalWork<Compact, false>(world, lane, worldRegion(), state);
     if (lane == 0)
         worlds[world] = state;
 }
 
-void solveSceneIslands<let Small : bool>(uint3 group, uint lane)
+CgRegion sceneIslandRegion(uint scheduled, uint blocks, out uint world, out uint rowCount)
+{
+    world = scheduled / blocks;
+    const uint base = islandWorldBase(world, blocks);
+    const uint job = base + IslandWords * (scheduled % blocks);
+    rowCount = islandWork[job + 1u];
+    return {SceneBlockDofs * islandWork[job + 3u], islandWork[job + 2u],
+            base + IslandWords * blocks, islandWork[job], islandWork[job + 4u]};
+}
+
+CgWorld sceneIslandState(uint rowCount, float trace)
+{
+    return {uint4(0u, Running, rowCount, 0u), float4(0.0, 0.0, 0.0, 1.0 / max(CgMinValue, trace)), float2(0.0)};
+}
+
+[shader("compute")]
+[numthreads(IslandCgWidth, 1, 1)]
+void cg_solve_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint blocks = cgOptions[3].x;
     const uint worldCount = settings[1].z;
-    const uint queueBase = islandWorldBase(worldCount, blocks);
     const uint workIndex = linearWorkIndex<1>(group);
-    const uint queueIndex = Small ? workIndex : worldCount * blocks - 1u - workIndex;
-    const uint countSlot = worldCount + (Small ? 0u : 1u);
-    const uint work = lane == 0u && workIndex < remainingIslands[countSlot].load() ?
-        islandWork[queueBase + queueIndex] : 0xffffffffu;
+    const uint queueIndex = worldCount * blocks - 1u - workIndex;
+    const uint work = lane == 0u && workIndex < remainingIslands[worldCount + 1u].load() ?
+        islandWork[islandWorldBase(worldCount, blocks) + queueIndex] : 0xffffffffu;
     const uint scheduled = broadcastCg(work, lane);
     if (scheduled == 0xffffffffu)
         return;
-    const uint world = scheduled / blocks;
-    const uint base = islandWorldBase(world, blocks);
-    const uint job = base + IslandWords * (scheduled % blocks);
-    const uint rowsInIsland = islandWork[job + 1u];
-    const CgRegion region = {SceneBlockDofs * islandWork[job + 3u], islandWork[job + 2u],
-                             base + IslandWords * blocks, islandWork[job], islandWork[job + 4u]};
+    uint world, rowCount;
+    const CgRegion region = sceneIslandRegion(scheduled, blocks, world, rowCount);
     const uint massBase = world * cgOptions[0].z;
     const uint nv = settings[1].y;
     float trace = 0.0;
@@ -1434,25 +1447,167 @@ void solveSceneIslands<let Small : bool>(uint3 group, uint lane)
         trace += massMatrix[massBase + massTopology[nv + 2u + 2u * massTopology[dof]]];
     }
     trace = reduceCg(float4(trace, 0.0, 0.0, 0.0), lane, IslandCgWidth).x;
-    CgWorld state = {uint4(0u, Running, rowsInIsland, 0u), float4(0.0, 0.0, 0.0, 1.0 / max(CgMinValue, trace)),
-                     float2(0.0)};
-    solveLocalWork<false, true, Small>(world, lane, region, state);
+    CgWorld state = sceneIslandState(rowCount, trace);
+    solveLocalWork<false, true>(world, lane, region, state);
     if (lane == 0u)
         remainingIslands[world].add(0xffffffffu);
 }
 
-[shader("compute")]
-[numthreads(IslandCgWidth, 1, 1)]
-void cg_solve_small_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+float multiplyPackedIslandRay(uint world, uint dof, uint localBlock, float directions[PackedIslandDofs])
 {
-    solveSceneIslands<true>(group, lane);
+    const uint nv = settings[1].y;
+    const uint massBase = world * cgOptions[0].z;
+    float result = 0.0;
+    for (uint i = massTopology[dof]; i < massTopology[dof + 1u]; ++i)
+    {
+        const uint index = nv + 1u + 2u * i;
+        const uint column = localBlock + massTopology[index] % SceneBlockDofs;
+        result += massMatrix[massBase + massTopology[index + 1u]] * directions[column];
+    }
+    return result;
 }
 
 [shader("compute")]
-[numthreads(IslandCgWidth, 1, 1)]
-void cg_solve_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+[numthreads(PackedIslandWidth, 1, 1)]
+void cg_solve_packed_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    solveSceneIslands<false>(group, lane);
+    const uint blocks = cgOptions[3].x;
+    const uint worldCount = settings[1].z;
+    const uint jobs = remainingIslands[worldCount].load();
+    const uint groups = packedIslandGroups(jobs);
+    const uint index = linearWorkIndex<1>(group);
+    if (index >= groups)
+        return;
+    // Spread modest batches across more compute units before filling every lane.
+    const uint perGroup = jobs / groups;
+    const uint extra = jobs % groups;
+    if (lane >= perGroup + uint(index < extra))
+        return;
+    const uint workIndex = index * perGroup + min(index, extra) + lane;
+    const uint scheduled = islandWork[islandWorldBase(worldCount, blocks) + workIndex];
+    uint world, rowCount;
+    const CgRegion region = sceneIslandRegion(scheduled, blocks, world, rowCount);
+    const uint nv = settings[1].y;
+    const uint dofBase = world * nv;
+    const uint massBase = world * cgOptions[0].z;
+    const uint4 limits = settings[0];
+    const uint rowBase = world * limits.z;
+    const uint columnBase = world * limits.w;
+    const uint4 layout = cgOptions[3];
+    const uint factorBase = world * layout.z;
+    const uint blockCount = region.dofs / SceneBlockDofs;
+
+    // All rows and DOFs belong to this invocation for the entire solve.
+    uint dofs[PackedIslandDofs];
+    float current[PackedIslandDofs];
+    float smooth[PackedIslandDofs];
+    float inertiaProduct[PackedIslandDofs];
+    float direction[PackedIslandDofs];
+    float2 gradientHistory[PackedIslandDofs];
+    float trace = 0.0;
+    for (uint i = 0; i < region.dofs; ++i)
+    {
+        const uint dof = mappedDof<true>(region, i);
+        dofs[i] = dof;
+        current[i] = acceleration[dofBase + dof];
+        smooth[i] = smoothForce[dofBase + dof];
+        inertiaProduct[i] = multiplyMass<false>(world, dof);
+        direction[i] = 0.0;
+        gradientHistory[i] = float2(0.0);
+        trace += massMatrix[massBase + massTopology[nv + 2u + 2u * massTopology[dof]]];
+    }
+    for (uint r = 0; r < rowCount; ++r)
+        updateConstraintRows<true>(world, rowBase + mappedRow<true>(region, r), 0.0);
+    CgWorld state = sceneIslandState(rowCount, trace);
+
+    const uint iterationLimit = cgOptions[0].x;
+    for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
+    {
+        precise float force[PackedIslandDofs];
+        for (uint i = 0; i < region.dofs; ++i)
+            force[i] = 0.0;
+        for (uint r = 0; r < rowCount; ++r)
+        {
+            const uint rowIndex = rowBase + mappedRow<true>(region, r);
+            const uint2 range = rows[rowIndex].layout.xy;
+            const float rowForce = constraintState[rowIndex].force;
+            for (uint k = 0; k < range.y; ++k)
+            {
+                const ConstraintColumn column = columns[columnBase + range.x + k];
+                const uint local = islandDofIndex(region, column.dof);
+                force[local] += column.value * rowForce;
+            }
+        }
+
+        float4 sums = float4(0.0);
+        for (uint block = 0; block < blockCount; ++block)
+        {
+            const uint first = SceneBlockDofs * block;
+            const uint original = dofs[first] / SceneBlockDofs;
+            const uint factor = massTopology[layout.y + 4u * original + 2u];
+            float values[SmallMassWidth];
+            for (uint i = 0; i < SceneBlockDofs; ++i)
+            {
+                const uint index = first + i;
+                const float g = inertiaProduct[index] - smooth[index] - force[index];
+                force[index] = g;
+                values[i] = g;
+            }
+            solveSmallDenseMass(SceneBlockDofs, factorBase + factor, smallMassFactors, values);
+            for (uint i = 0; i < SceneBlockDofs; ++i)
+            {
+                const uint index = first + i;
+                const float g = force[index];
+                const float z = values[i];
+                const float2 previous = gradientHistory[index];
+                sums += float4(g * (z - previous.y), previous.x * previous.y, g * g, g * z);
+                gradientHistory[index] = float2(g, z);
+            }
+        }
+        if (cgStopStatus(world, state, sums) != Running)
+            break;
+        const float beta = cgDirectionBeta(state, sums);
+        float norm = 0.0;
+        for (uint i = 0; i < region.dofs; ++i)
+        {
+            const float d = -gradientHistory[i].y + beta * direction[i];
+            direction[i] = d;
+            norm += d * d;
+        }
+        state.search.z = norm;
+        float rayMass[PackedIslandDofs];
+        state.gauss = float2(0.0);
+        for (uint i = 0; i < region.dofs; ++i)
+        {
+            const float mv = multiplyPackedIslandRay(world, dofs[i], i - i % SceneBlockDofs, direction);
+            rayMass[i] = mv;
+            state.gauss += direction[i] * float2(inertiaProduct[i] - smooth[i], mv);
+        }
+        for (uint r = 0; r < rowCount; ++r)
+        {
+            const uint rowIndex = rowBase + mappedRow<true>(region, r);
+            const uint2 range = rows[rowIndex].layout.xy;
+            float ray = 0.0;
+            for (uint k = 0; k < range.y; ++k)
+            {
+                const ConstraintColumn column = columns[columnBase + range.x + k];
+                ray += column.value * direction[islandDofIndex(region, column.dof)];
+            }
+            constraintState[rowIndex].ray = ray;
+        }
+        searchProjectedRay<true, true>(world, 0u, region, state);
+        const float alpha = state.search.x;
+        for (uint i = 0; i < region.dofs; ++i)
+        {
+            current[i] += alpha * direction[i];
+            inertiaProduct[i] += alpha * rayMass[i];
+        }
+        for (uint r = 0; r < rowCount; ++r)
+            updateConstraintRows<false>(world, rowBase + mappedRow<true>(region, r), alpha);
+    }
+    for (uint i = 0; i < region.dofs; ++i)
+        acceleration[dofBase + dofs[i]] = current[i];
+    remainingIslands[world].add(0xffffffffu);
 }
 
 [shader("compute")]

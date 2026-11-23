@@ -1039,22 +1039,21 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                {38, dyn.warmstart, R},
                {39, dyn.smoothAcceleration, R},
                {41, islandDispatch, RW}});
-        const std::initializer_list<Use> solve{{0, settings, R},       {1, opt, R},
-                                               {3, rowStore, R},       {4, columnStore, R},
-                                               {5, stream.records, R}, {6, constraintState, RW},
-                                               {8, acceleration, RW},  {9, dyn.smoothForce, R},
-                                               {10, dyn.mass, R},      {11, massTopology, R},
-                                               {15, history, RW},      {17, products, RW},
-                                               {18, factors, R},       {24, transposeEntries, RW},
-                                               {33, islandWork, R},    {34, remainingIslands, RW}};
-        const std::array entries{"cg_solve_small_scene_islands", "cg_solve_scene_islands"};
-        const auto smallDofs = b.Resolve("contact_cg", entries.front()).second.workgroupSize[0];
-        const auto kernels = nv <= smallDofs ? size_t{1} : entries.size();
-        for (size_t i = 0; i < kernels; ++i) {
-            b.Add("contact_cg", entries[i], 1, solve);
-            b.dispatches.back().indirectArguments =
-                ComputeWorkRange{islandDispatch, i * sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
-        }
+        std::vector<Use> solve{{0, settings, R},          {1, opt, R},
+                               {3, rowStore, R},          {4, columnStore, R},
+                               {5, stream.records, R},    {6, constraintState, RW},
+                               {8, acceleration, RW},     {9, dyn.smoothForce, R},
+                               {10, dyn.mass, R},         {11, massTopology, R},
+                               {18, factors, R},          {33, islandWork, R},
+                               {34, remainingIslands, RW}};
+        auto packed = b.Bind("contact_cg", "cg_solve_packed_scene_islands", 1, solve);
+        packed.indirectArguments = ComputeWorkRange{islandDispatch, 0, ComputeIndirectArguments::ByteSize};
+        b.dispatches.push_back(std::move(packed));
+        solve.insert(solve.end(), {{15, history, RW}, {17, products, RW}, {24, transposeEntries, RW}});
+        auto cooperative = b.Bind("contact_cg", "cg_solve_scene_islands", 1, solve);
+        cooperative.indirectArguments =
+            ComputeWorkRange{islandDispatch, sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
+        b.dispatches.push_back(std::move(cooperative));
     } else if (localCg) {
         b.Add("contact_cg", compactSceneCg ? "cg_solve_local_scene_blocks" : "cg_solve_local_blocks", 1,
               {{0, settings, R},
