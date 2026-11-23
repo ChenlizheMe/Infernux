@@ -24,6 +24,7 @@ namespace infernux::rhi
 class ComputeKernel;
 class PreparedComputeBatch;
 class ComputeDispatchBlock;
+struct ComputeValueTransfer;
 class ComputeWorkRecipe;
 class ComputeWorkInstance;
 class RecordedComputeCommands;
@@ -268,6 +269,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         friend class ComputeKernel;
         friend class PreparedComputeBatch;
         friend class ComputeDispatchBlock;
+        friend struct ComputeValueTransfer;
 
         std::shared_ptr<ComputeKernel> kernel;
         ComputePipelineHandle pipeline;
@@ -302,6 +304,11 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 
     struct PreparedBatch
     {
+        struct ValueBlock
+        {
+            size_t first, count;
+            std::shared_ptr<const ComputeValueTransfer> transfer;
+        };
         struct Update
         {
             std::shared_ptr<ComputeBufferAllocation> allocation;
@@ -325,6 +332,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<std::shared_ptr<ComputeReadback::Storage>> readOwners;
         std::vector<std::shared_ptr<ComputeBufferState>> contentReadOwners;
         std::vector<ComputeReplayRange> replayRanges;
+        std::vector<ValueBlock> valueBlocks;
         std::vector<std::shared_ptr<RecordedComputeCommands>> replayOwners;
         bool hasIndirect = false;
     };
@@ -376,6 +384,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 
     friend class PreparedComputeBatch;
     friend class ComputeDispatchBlock;
+    friend struct ComputeValueTransfer;
     friend class ComputeWorkRecipe;
 
     ComputeHost m_host;

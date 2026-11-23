@@ -543,6 +543,130 @@ SubmissionTicket SubmitComputeBatch(ComputeHost &host, std::vector<ComputeDispat
     return SubmitComputeBatch(host, {}, std::move(dispatches));
 }
 
+struct ComputeValueTransfer
+{
+    using Allocation = const ComputeBufferAllocation *;
+    using Prefix = PrefixValue<Allocation>;
+
+    enum Requirement : size_t
+    {
+        Input,
+        Count,
+        IndirectWrite,
+        RequirementCount
+    };
+
+    struct Effect
+    {
+        Allocation allocation;
+        std::array<intervals::Set, RequirementCount> required;
+        intervals::Set initialized;
+        bool written = false;
+    };
+
+    std::vector<Effect> buffers;
+    std::vector<Prefix> requiredPrefixes, producedPrefixes;
+    bool missingPrefix = false;
+
+    static void Check(const intervals::Set &known, uint64_t first, uint64_t end, Requirement kind)
+    {
+        if (intervals::Contains(known, first, end))
+            return;
+        constexpr const char *messages[]{
+            "Compute input range lacks a prior accepted complete writer",
+            "Counted compute work requires an initialized count",
+            "Indirect work cannot establish an unconditional complete-write range",
+        };
+        throw std::invalid_argument(messages[kind]);
+    }
+
+    // Use the same ordered value operations for both individual dispatches
+    // and compiled blocks. Indirect work can leave every byte untouched.
+    template <class Require, class Initialize, class ReadPrefix, class Write, class PublishPrefix>
+    static void Visit(const ComputeKernel::PreparedDispatch &work, Require &&require, Initialize &&initialize,
+                      ReadPrefix &&readPrefix, Write &&write, PublishPrefix &&publishPrefix)
+    {
+        std::optional<Prefix> produced;
+        if (work.proof) {
+            for (const auto &read : work.proof->reads)
+                require(work.allocations[read.binding].get(), read.offset, read.offset + read.byteSize, Input);
+            if (work.proof->prefix) {
+                const auto &prefix = *work.proof->prefix;
+                const auto *count = work.allocations[prefix.count.binding].get();
+                const auto *payload = work.allocations[prefix.payload.binding].get();
+                require(count, prefix.count.offset, prefix.count.offset + prefix.count.byteSize, Count);
+                const auto stride = work.states[prefix.payload.binding]->GetDesc().GetElementStride();
+                const Prefix value{count, payload, prefix.count.offset, prefix.payload.offset, prefix.payload.byteSize,
+                                   stride};
+                if (prefix.access == ComputeBufferAccess::Read)
+                    readPrefix(value);
+                else
+                    produced = value;
+            }
+            for (const auto &range : work.proof->writes) {
+                const auto *allocation = work.allocations[range.binding].get();
+                if (work.IsIndirect())
+                    require(allocation, range.offset, range.offset + range.byteSize, IndirectWrite);
+                else
+                    initialize(allocation, range.offset, range.offset + range.byteSize);
+            }
+        }
+        for (size_t i = 0; i < work.allocations.size(); ++i)
+            if (Writes(work.bufferAccesses[i]))
+                write(work.allocations[i].get());
+        if (produced)
+            publishPrefix(*produced);
+    }
+
+    static std::shared_ptr<const ComputeValueTransfer>
+    Compile(const std::vector<ComputeKernel::BatchDispatch> &dispatches, size_t first, size_t count)
+    {
+        auto transfer = std::make_shared<ComputeValueTransfer>();
+        std::unordered_map<Allocation, size_t> slots;
+        const auto effect = [&](Allocation allocation) -> Effect & {
+            auto [slot, added] = slots.try_emplace(allocation, transfer->buffers.size());
+            if (added)
+                transfer->buffers.push_back({allocation, {}, {}, false});
+            return transfer->buffers[slot->second];
+        };
+        const auto require = [&](Allocation allocation, uint64_t begin, uint64_t end, Requirement kind) {
+            auto &buffer = effect(allocation);
+            if (intervals::Contains(buffer.initialized, begin, end))
+                return;
+            intervals::Set missing{{begin, end}};
+            intervals::Remove(missing, buffer.initialized);
+            intervals::Add(buffer.required[kind], missing);
+        };
+        const auto initialize = [&](Allocation allocation, uint64_t begin, uint64_t end) {
+            intervals::Add(effect(allocation).initialized, begin, end);
+        };
+        const auto readPrefix = [&](const Prefix &wanted) {
+            auto &produced = transfer->producedPrefixes;
+            if (std::find(produced.begin(), produced.end(), wanted) != produced.end())
+                return;
+            const auto overwritten = [&](Allocation allocation) {
+                const auto found = slots.find(allocation);
+                return found != slots.end() && transfer->buffers[found->second].written;
+            };
+            if (overwritten(wanted.count) || overwritten(wanted.payload)) {
+                transfer->missingPrefix = true;
+                return;
+            }
+            auto &required = transfer->requiredPrefixes;
+            if (std::find(required.begin(), required.end(), wanted) == required.end())
+                required.push_back(wanted);
+        };
+        const auto write = [&](Allocation allocation) {
+            effect(allocation).written = true;
+            InvalidatePrefixes(transfer->producedPrefixes, allocation);
+        };
+        const auto publishPrefix = [&](const Prefix &prefix) { transfer->producedPrefixes.push_back(prefix); };
+        for (size_t i = first; i < first + count; ++i)
+            Visit(dispatches[i].work, require, initialize, readPrefix, write, publishPrefix);
+        return transfer;
+    }
+};
+
 class ComputeDispatchBlock final
 {
   public:
@@ -581,10 +705,12 @@ class ComputeDispatchBlock final
                     storage.emplace_back(work.states[i], work.allocations[i].get());
             ComputeKernel::AppendDispatchSignature(work, signature);
         }
+        auto transfer = ComputeValueTransfer::Compile(plan.dispatches, 0, plan.dispatches.size());
         m_plan = std::move(plan);
         m_pipelines = std::move(pipelines);
         m_storage = std::move(storage);
         m_signature = std::move(signature);
+        m_transfer = std::move(transfer);
     }
 
     using Storage = std::pair<std::shared_ptr<ComputeBufferState>, const ComputeBufferAllocation *>;
@@ -594,6 +720,7 @@ class ComputeDispatchBlock final
     std::vector<ComputePipelineHandle> m_pipelines;
     std::vector<Storage> m_storage;
     std::vector<uint64_t> m_signature;
+    std::shared_ptr<const ComputeValueTransfer> m_transfer;
     std::shared_ptr<ComputeReplayCache> m_replay = MakeComputeReplayCache();
 };
 
@@ -662,6 +789,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         const auto &plan = block->m_plan;
         const auto first = result.dispatches.size();
         result.replayRanges.push_back({first, plan.dispatches.size(), block->m_replay, repetitions});
+        result.valueBlocks.push_back({first, plan.dispatches.size(), block->m_transfer});
         result.hasIndirect |= plan.hasIndirect;
         for (const auto &kernel : plan.kernels)
             useKernel(kernel);
@@ -739,105 +867,109 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
 
 void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<BufferValueState> &values)
 {
+    using Transfer = ComputeValueTransfer;
+    using Allocation = Transfer::Allocation;
+    const auto find = [&](Allocation allocation) {
+        return std::find_if(values.begin(), values.end(),
+                            [allocation](const auto &item) { return item.allocation.get() == allocation; });
+    };
     const auto include = [&](const auto &allocation) {
-        if (std::none_of(values.begin(), values.end(),
-                         [&](const auto &value) { return value.allocation == allocation; }))
+        if (find(allocation.get()) == values.end())
             values.push_back({allocation, allocation->m_initialized, allocation->m_written});
     };
     for (const auto &buffer : batch.updatedBuffers)
         include(buffer);
     for (const auto &buffer : batch.writtenBuffers)
         include(buffer);
-    const auto known = [&](const auto &allocation) -> const intervals::Set & {
-        const auto value =
-            std::find_if(values.begin(), values.end(), [&](const auto &item) { return item.allocation == allocation; });
+    const auto known = [&](Allocation allocation) -> const intervals::Set & {
+        const auto value = find(allocation);
         return value == values.end() ? allocation->m_initialized : value->initialized;
     };
-    const auto written = [&](const auto &allocation) -> intervals::Set & {
-        return std::find_if(values.begin(), values.end(),
-                            [&](const auto &value) { return value.allocation == allocation; })
-            ->written;
-    };
     for (const auto &update : batch.updates) {
-        auto &target = std::find_if(values.begin(), values.end(), [&](const auto &value) {
-                           return value.allocation == update.allocation;
-                       })->initialized;
-        intervals::Add(target, update.offset, update.offset + update.data.size());
-        intervals::Add(written(update.allocation), update.offset, update.offset + update.data.size());
+        auto &target = *find(update.allocation.get());
+        intervals::Add(target.initialized, update.offset, update.offset + update.data.size());
+        intervals::Add(target.written, update.offset, update.offset + update.data.size());
     }
-    using Allocation = const ComputeBufferAllocation *;
-    std::vector<PrefixValue<Allocation>> prefixes;
+    std::vector<Transfer::Prefix> prefixes;
+    const auto require = [&](Allocation allocation, uint64_t begin, uint64_t end, Transfer::Requirement kind) {
+        Transfer::Check(known(allocation), begin, end, kind);
+    };
+    const auto initialize = [&](Allocation allocation, uint64_t begin, uint64_t end) {
+        intervals::Add(find(allocation)->initialized, begin, end);
+    };
+    const auto readPrefix = [&](const auto &wanted) { RequirePrefix(prefixes, wanted); };
+    const auto write = [&](Allocation allocation) {
+        intervals::Add(find(allocation)->written, 0, allocation->GetByteSize());
+        InvalidatePrefixes(prefixes, allocation);
+    };
+    const auto publishPrefix = [&](const auto &prefix) { prefixes.push_back(prefix); };
     const auto prepareDispatch = [&](size_t dispatchIndex) {
-        const auto &work = batch.dispatches[dispatchIndex].work;
-        std::optional<PrefixValue<Allocation>> produced;
-        if (work.proof) {
-            for (const auto &read : work.proof->reads)
-                if (!intervals::Contains(known(work.allocations[read.binding]), read.offset,
-                                         read.offset + read.byteSize))
-                    throw std::invalid_argument("Compute input range lacks a prior accepted complete writer");
-            if (work.proof->prefix) {
-                const auto &prefix = *work.proof->prefix;
-                const auto &count = work.allocations[prefix.count.binding];
-                if (!intervals::Contains(known(count), prefix.count.offset,
-                                         prefix.count.offset + prefix.count.byteSize))
-                    throw std::invalid_argument("Counted compute work requires an initialized count");
-                const auto &payload = work.allocations[prefix.payload.binding];
-                const auto stride = work.states[prefix.payload.binding]->GetDesc().GetElementStride();
-                const PrefixValue<Allocation> value{count.get(),           payload.get(),           prefix.count.offset,
-                                                    prefix.payload.offset, prefix.payload.byteSize, stride};
-                if (prefix.access == ComputeBufferAccess::Read)
-                    RequirePrefix(prefixes, value);
-                else
-                    produced = value;
-            }
-            for (const auto &write : work.proof->writes) {
-                if (work.IsIndirect() && !intervals::Contains(known(work.allocations[write.binding]), write.offset,
-                                                              write.offset + write.byteSize))
-                    throw std::invalid_argument("Indirect work cannot establish an unconditional complete-write range");
-                auto &target = std::find_if(values.begin(), values.end(), [&](const auto &value) {
-                                   return value.allocation == work.allocations[write.binding];
-                               })->initialized;
-                intervals::Add(target, write.offset, write.offset + write.byteSize);
+        Transfer::Visit(batch.dispatches[dispatchIndex].work, require, initialize, readPrefix, write, publishPrefix);
+    };
+    const auto prepareBlock = [&](const Transfer &transfer, uint32_t repetitions) {
+        for (const auto &buffer : transfer.buffers) {
+            for (size_t kind = 0; kind < Transfer::RequirementCount; ++kind) {
+                if (buffer.required[kind].empty())
+                    continue;
+                const auto &initialized = known(buffer.allocation);
+                for (const auto &[begin, end] : buffer.required[kind])
+                    Transfer::Check(initialized, begin, end, static_cast<Transfer::Requirement>(kind));
             }
         }
-        for (size_t index = 0; index < work.allocations.size(); ++index)
-            if (Writes(work.bufferAccesses[index])) {
-                intervals::Add(written(work.allocations[index]), 0, work.allocations[index]->GetByteSize());
-                InvalidatePrefixes(prefixes, static_cast<Allocation>(work.allocations[index].get()));
-            }
-        if (produced)
-            prefixes.push_back(*produced);
+        for (const auto &prefix : transfer.requiredPrefixes)
+            readPrefix(prefix);
+        if (transfer.missingPrefix)
+            throw std::invalid_argument("Counted compute read requires a matching current count and payload writer");
+        for (const auto &buffer : transfer.buffers) {
+            if (!buffer.written)
+                continue;
+            auto &target = *find(buffer.allocation);
+            intervals::Add(target.initialized, buffer.initialized);
+            intervals::Add(target.written, 0, buffer.allocation->GetByteSize());
+            InvalidatePrefixes(prefixes, buffer.allocation);
+        }
+        prefixes.insert(prefixes.end(), transfer.producedPrefixes.begin(), transfer.producedPrefixes.end());
+        // Block effects are idempotent. Repeats need only verify that the
+        // first execution left the incoming counted values required by the next.
+        if (repetitions > 1)
+            for (const auto &prefix : transfer.requiredPrefixes)
+                readPrefix(prefix);
     };
     size_t next = 0;
+    auto block = batch.valueBlocks.begin();
     for (const auto &range : batch.replayRanges) {
         for (; next < range.first; ++next)
             prepareDispatch(next);
         const size_t end = range.first + range.count;
-        for (uint32_t repetition = 0; repetition < range.repetitions; ++repetition)
-            for (size_t index = range.first; index < end; ++index)
-                prepareDispatch(index);
+        while (block != batch.valueBlocks.end() && block->first < range.first)
+            ++block;
+        if (block != batch.valueBlocks.end() && block->first == range.first && block->count == range.count)
+            prepareBlock(*block->transfer, range.repetitions);
+        else
+            for (uint32_t repetition = 0; repetition < range.repetitions; ++repetition)
+                for (size_t index = range.first; index < end; ++index)
+                    prepareDispatch(index);
         next = end;
     }
     for (; next < batch.dispatches.size(); ++next)
         prepareDispatch(next);
     for (const auto &copy : batch.copies) {
         const auto &region = copy.region;
+        const auto &source = known(copy.source.get());
         if (!copy.preserveInitialization &&
-            !intervals::Contains(known(copy.source), region.sourceOffset, region.sourceOffset + region.byteSize))
+            !intervals::Contains(source, region.sourceOffset, region.sourceOffset + region.byteSize))
             throw std::invalid_argument("Compute copy source lacks a prior accepted complete writer");
-        auto &target = std::find_if(values.begin(), values.end(), [&](const auto &value) {
-                           return value.allocation == copy.destination;
-                       })->initialized;
+        auto &target = *find(copy.destination.get());
         if (copy.preserveInitialization) {
-            const auto proven = intervals::Intersect(known(copy.source),
-                                                     {{region.sourceOffset, region.sourceOffset + region.byteSize}});
+            const auto proven =
+                intervals::Intersect(source, {{region.sourceOffset, region.sourceOffset + region.byteSize}});
             for (const auto &[begin, end] : proven)
-                intervals::Add(target, region.destinationOffset + begin - region.sourceOffset,
+                intervals::Add(target.initialized, region.destinationOffset + begin - region.sourceOffset,
                                region.destinationOffset + end - region.sourceOffset);
         } else {
-            intervals::Add(target, region.destinationOffset, region.destinationOffset + region.byteSize);
+            intervals::Add(target.initialized, region.destinationOffset, region.destinationOffset + region.byteSize);
         }
-        intervals::Add(written(copy.destination), region.destinationOffset, region.destinationOffset + region.byteSize);
+        intervals::Add(target.written, region.destinationOffset, region.destinationOffset + region.byteSize);
     }
 }
 
@@ -1355,16 +1487,33 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         update.allocation = resolve(update.state);
         include(m_batch->updatedBuffers, update.allocation);
     }
-    for (auto &dispatch : m_batch->dispatches) {
-        auto &work = dispatch.work;
+    const auto rebind = [&](size_t dispatchIndex) {
+        auto &work = m_batch->dispatches[dispatchIndex].work;
+        bool changed = false;
         for (size_t index = 0; index < work.states.size(); ++index) {
-            work.allocations[index] = resolve(work.states[index]);
+            auto allocation = resolve(work.states[index]);
+            changed |= work.allocations[index] != allocation;
+            work.allocations[index] = std::move(allocation);
             if (static_cast<uint8_t>(work.bufferAccesses[index]) & static_cast<uint8_t>(ComputeBufferAccess::Write))
                 include(m_batch->writtenBuffers, work.allocations[index]);
         }
         work.pipeline = work.kernel->m_pipeline;
         work.group = work.kernel->ResolveBindGroup(work.allocations);
+        return changed;
+    };
+    size_t next = 0;
+    for (auto &block : m_batch->valueBlocks) {
+        for (; next < block.first; ++next)
+            rebind(next);
+        const size_t end = block.first + block.count;
+        bool changed = false;
+        for (; next < end; ++next)
+            changed |= rebind(next);
+        if (changed)
+            block.transfer = ComputeValueTransfer::Compile(m_batch->dispatches, block.first, block.count);
     }
+    for (; next < m_batch->dispatches.size(); ++next)
+        rebind(next);
     for (auto &copy : m_batch->copies) {
         copy.source = resolve(copy.sourceState);
         copy.destination = resolve(copy.destinationState);
@@ -1696,6 +1845,7 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
     // in the queue's shared bundle, not another full CPU payload until retirement.
     m_batch->updates.clear();
     m_batch->writtenBuffers.clear();
+    m_batch->valueBlocks.clear();
     for (auto &dispatch : m_batch->dispatches) {
         std::vector<uint8_t>().swap(dispatch.work.pushConstants);
         dispatch.work.bufferAccesses.clear();
