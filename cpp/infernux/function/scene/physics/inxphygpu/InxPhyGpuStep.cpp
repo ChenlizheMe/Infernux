@@ -1882,8 +1882,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto mass = preparationStorage("massMatrix", packedMass);
         const auto bodyVelocity = preparationStorage("bodyVelocity", uint64_t{8} * nb);
         const auto centeredDofDot = preparationStorage("centeredDofDerivative", uint64_t{8} * nv);
-        const auto biasAcceleration = preparationStorage("biasAcceleration", uint64_t{8} * nb);
-        const auto bodyForce = preparationStorage("biasBodyForce", uint64_t{8} * nb);
         const auto force = preparationStorage("smoothForce", nv);
         const auto solved = b.Seed("acceleration", nv, nullptr, worlds);
         warmstart = (contactSlots && solver) || controlSlots ? b.Zero("warmstartAcceleration", worldWords(nv))
@@ -1914,29 +1912,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
               {{0, dimensions, R}, {1, bodies, R}, {4, inertia, R}, {8, centeredDof, R}, {10, dofs, R},
                {11, mass, W, true}});
         const auto endInertia = b.dispatches.size();
-        prepare("bias", "comvel_branch", branches,
-              {{0, dimensions, R},
-               {1, bodies, R},
-               {2, joints, R},
-               {3, leaves, R},
-               {4, velocities, R},
-               {5, centeredDof, R},
-               {6, centeredDofDot, W, true},
-               {7, bodyVelocity, W, true}});
-        prepare("bias", "bias_acceleration_branch", branches,
-              {{0, dimensions, R},
-               {1, bodies, R},
-               {3, leaves, R},
-               {4, velocities, R},
-               {6, centeredDofDot, R},
-               {8, gravities, R},
-               {9, biasAcceleration, W, true}});
-        prepare("bias", "bias_force_body", nb,
-              {{0, dimensions, R},
-               {7, bodyVelocity, R},
-               {9, biasAcceleration, R},
-               {10, inertia, R},
-               {11, bodyForce, W, true}});
         auto passiveForce = zeroForce;
         if (std::any_of(model.bodies.begin(), model.bodies.end(),
                         [](const auto &body) { return body.subtreeMass[1] != 0.0f; })) {
@@ -1951,15 +1926,56 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                    {8, centeredDof, R},
                    {12, passiveForce, W, true}});
         }
-        prepare("acceleration", "assemble_smooth_force", nb,
-              {{0, dimensions, R},
-               {1, passiveForce, R},
-               {2, bodyForce, R},
-               {3, controlSlots ? controlSlots->force : zeroForce, R},
-               {4, applied, R},
-               {5, force, W, true},
-               {6, bodies, R},
-               {12, centeredDof, R}});
+        if (controlSlots) {
+            prepare("bias", "prepare_independent_smooth_force", nb,
+                    {{0, dimensions, R},
+                     {1, bodies, R},
+                     {4, velocities, R},
+                     {5, centeredDof, R},
+                     {6, centeredDofDot, W, true},
+                     {7, bodyVelocity, W, true},
+                     {8, gravities, R},
+                     {10, inertia, R},
+                     {12, passiveForce, R},
+                     {13, controlSlots->force, R},
+                     {14, applied, R},
+                     {15, force, W, true}});
+        } else {
+            const auto biasAcceleration = b.Slot(worldWords(uint64_t{8} * nb));
+            const auto bodyForce = b.Slot(worldWords(uint64_t{8} * nb));
+            b.Add("bias", "comvel_branch", branches,
+                  {{0, dimensions, R},
+                   {1, bodies, R},
+                   {2, joints, R},
+                   {3, leaves, R},
+                   {4, velocities, R},
+                   {5, centeredDof, R},
+                   {6, centeredDofDot, W, true},
+                   {7, bodyVelocity, W, true}});
+            b.Add("bias", "bias_acceleration_branch", branches,
+                  {{0, dimensions, R},
+                   {1, bodies, R},
+                   {3, leaves, R},
+                   {4, velocities, R},
+                   {6, centeredDofDot, R},
+                   {8, gravities, R},
+                   {9, biasAcceleration, W, true}});
+            b.Add("bias", "bias_force_body", nb,
+                  {{0, dimensions, R},
+                   {7, bodyVelocity, R},
+                   {9, biasAcceleration, R},
+                   {10, inertia, R},
+                   {11, bodyForce, W, true}});
+            b.Add("acceleration", "assemble_smooth_force", nb,
+                  {{0, dimensions, R},
+                   {1, passiveForce, R},
+                   {2, bodyForce, R},
+                   {3, zeroForce, R},
+                   {4, applied, R},
+                   {5, force, W, true},
+                   {6, bodies, R},
+                   {12, centeredDof, R}});
+        }
 
         const auto &factor = model.massFactors;
         const auto layout = b.Seed("factorLayout", 4, &factor.layout);

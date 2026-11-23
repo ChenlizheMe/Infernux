@@ -18,6 +18,67 @@
 [[vk::binding(9, 0)]] RWStructuredBuffer<SpatialMotion> biasAcceleration;
 [[vk::binding(10, 0)]] StructuredBuffer<SpatialInertia> centeredInertia;
 [[vk::binding(11, 0)]] RWStructuredBuffer<SpatialMotion> bodyForce;
+[[vk::binding(12, 0)]] StructuredBuffer<float> passiveForce;
+[[vk::binding(13, 0)]] StructuredBuffer<float> commandedForce;
+[[vk::binding(14, 0)]] StructuredBuffer<float> appliedForce;
+[[vk::binding(15, 0)]] RWStructuredBuffer<float> smoothForce;
+
+SpatialMotion spatialBiasForce(SpatialInertia inertia, SpatialMotion velocity, SpatialMotion acceleration)
+{
+    SpatialMotion force = inertiaTimesMotion(inertia, acceleration);
+    addMotion(force, motionCrossForce(velocity, inertiaTimesMotion(inertia, velocity)), 1.0);
+    return force;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void prepare_independent_smooth_force(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    const ModelDimensions size = model[0];
+    if (id.x >= size.state.z || id.y == NoIndex)
+        return;
+    const uint row = id.y * size.state.z + id.x;
+    const BodyModel body = bodies[id.x];
+    const SpatialMotion zero = spatial(float3(0.0), float3(0.0));
+    if (body.dofs.y == 0u)
+    {
+        bodyVelocity[row] = zero;
+        return;
+    }
+
+    // A controlled free body owns all six of its coordinates and has no descendants.
+    const uint first = id.y * size.state.y + body.dofs.x;
+    SpatialMotion velocity = zero;
+    SpatialMotion acceleration = spatial(float3(0.0), -gravity[id.y].xyz);
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+        const uint dof = first + axis;
+        const float speed = qvel[dof];
+        addMotion(velocity, centeredDof[dof], speed);
+        centeredDofDot[dof] = zero;
+        addMotion(acceleration, zero, speed);
+    }
+    const SpatialMotion translation = velocity;
+    for (uint axis = 3u; axis < 6u; ++axis)
+    {
+        const uint dof = first + axis;
+        const SpatialMotion coordinate = centeredDof[dof];
+        const SpatialMotion derivative = motionCross(translation, coordinate);
+        const float speed = qvel[dof];
+        centeredDofDot[dof] = derivative;
+        addMotion(velocity, coordinate, speed);
+        addMotion(acceleration, derivative, speed);
+    }
+    bodyVelocity[row] = velocity;
+    const SpatialMotion force = spatialBiasForce(centeredInertia[row], velocity, acceleration);
+    for (uint axis = 0u; axis < 6u; ++axis)
+    {
+        const uint dof = first + axis;
+        const float bias = spatialDot(centeredDof[dof], force);
+        smoothForce[dof] = passiveForce[dof] - bias + commandedForce[dof] + appliedForce[dof];
+    }
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -114,9 +175,5 @@ void bias_force_body(uint3 id : SV_DispatchThreadID)
         bodyForce[index] = spatial(float3(0.0), float3(0.0));
         return;
     }
-    const SpatialInertia inertia = centeredInertia[index];
-    const SpatialMotion velocity = bodyVelocity[index];
-    SpatialMotion force = inertiaTimesMotion(inertia, biasAcceleration[index]);
-    addMotion(force, motionCrossForce(velocity, inertiaTimesMotion(inertia, velocity)), 1.0);
-    bodyForce[index] = force;
+    bodyForce[index] = spatialBiasForce(centeredInertia[index], bodyVelocity[index], biasAcceleration[index]);
 }
