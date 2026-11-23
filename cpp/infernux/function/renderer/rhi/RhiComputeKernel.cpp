@@ -543,9 +543,70 @@ SubmissionTicket SubmitComputeBatch(ComputeHost &host, std::vector<ComputeDispat
     return SubmitComputeBatch(host, {}, std::move(dispatches));
 }
 
+class ComputeDispatchBlock final
+{
+  public:
+    ComputeDispatchBlock(ComputeHost &host, std::vector<ComputeDispatchDesc> dispatches)
+        : m_host(host), m_descriptions(std::move(dispatches))
+    {
+        if (m_descriptions.empty())
+            throw std::invalid_argument("A compute dispatch block requires work");
+        Refresh();
+    }
+
+  private:
+    friend class ComputeKernel;
+    friend class PreparedComputeBatch;
+
+    void Refresh()
+    {
+        if (!m_plan.dispatches.empty() &&
+            std::equal(m_plan.kernels.begin(), m_plan.kernels.end(), m_pipelines.begin(),
+                       [](const auto &kernel, auto pipeline) { return kernel->m_pipeline == pipeline; }) &&
+            std::all_of(m_storage.begin(), m_storage.end(),
+                        [](const auto &entry) { return entry.first->GetAllocation().get() == entry.second; }))
+            return;
+        auto plan = ComputeKernel::PrepareBatch(m_host, {}, m_descriptions);
+        std::vector<ComputePipelineHandle> pipelines;
+        pipelines.reserve(plan.kernels.size());
+        for (const auto &kernel : plan.kernels)
+            pipelines.push_back(kernel->m_pipeline);
+        std::unordered_set<const ComputeBufferState *> known;
+        std::vector<Storage> storage;
+        std::vector<uint64_t> signature;
+        for (const auto &dispatch : plan.dispatches) {
+            const auto &work = dispatch.work;
+            for (size_t i = 0; i < work.states.size(); ++i)
+                if (known.insert(work.states[i].get()).second)
+                    storage.emplace_back(work.states[i], work.allocations[i].get());
+            ComputeKernel::AppendDispatchSignature(work, signature);
+        }
+        m_plan = std::move(plan);
+        m_pipelines = std::move(pipelines);
+        m_storage = std::move(storage);
+        m_signature = std::move(signature);
+    }
+
+    using Storage = std::pair<std::shared_ptr<ComputeBufferState>, const ComputeBufferAllocation *>;
+    ComputeHost m_host;
+    std::vector<ComputeDispatchDesc> m_descriptions;
+    ComputeKernel::PreparedBatch m_plan;
+    std::vector<ComputePipelineHandle> m_pipelines;
+    std::vector<Storage> m_storage;
+    std::vector<uint64_t> m_signature;
+    std::shared_ptr<ComputeReplayCache> m_replay = MakeComputeReplayCache();
+};
+
+std::shared_ptr<ComputeDispatchBlock> PrepareComputeDispatchBlock(ComputeHost &host,
+                                                                  std::vector<ComputeDispatchDesc> dispatches)
+{
+    return std::make_shared<ComputeDispatchBlock>(host, std::move(dispatches));
+}
+
 ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                                          std::vector<ComputeDispatchDesc> dispatches,
-                                                         std::vector<ComputeBufferCopy> copies)
+                                                         std::vector<ComputeBufferCopy> copies,
+                                                         const std::vector<ComputeDispatchBlockUse> &blocks)
 {
     host.RequireAlive();
     PreparedBatch result;
@@ -576,20 +637,49 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
                 throw std::invalid_argument("Compute batch update ranges must not overlap");
     }
 
-    std::unordered_map<ComputeKernel *, bool> uniqueKernels;
-    result.kernels.reserve(dispatches.size());
+    std::unordered_set<ComputeKernel *> uniqueKernels;
+    const auto useKernel = [&](const auto &kernel) {
+        if (uniqueKernels.insert(kernel.get()).second) {
+            kernel->Collect();
+            result.kernels.push_back(kernel);
+        }
+    };
+    size_t dispatchCount = dispatches.size();
+    for (const auto &[block, repetitions] : blocks) {
+        if (!block || !repetitions || !block->m_host.SharesServicesWith(host))
+            throw std::invalid_argument("Compute blocks require their original host and positive repetitions");
+        block->Refresh();
+        dispatchCount += block->m_plan.dispatches.size();
+    }
+    result.dispatches.reserve(dispatchCount);
+    result.kernels.reserve(dispatchCount);
+    std::unordered_set<ComputeBufferAllocation *> writtenBuffers;
+    const auto markWriter = [&](const auto &allocation) {
+        if (writtenBuffers.insert(allocation.get()).second)
+            result.writtenBuffers.push_back(allocation);
+    };
+    for (const auto &[block, repetitions] : blocks) {
+        const auto &plan = block->m_plan;
+        const auto first = result.dispatches.size();
+        result.replayRanges.push_back({first, plan.dispatches.size(), block->m_replay, repetitions});
+        result.hasIndirect |= plan.hasIndirect;
+        for (const auto &kernel : plan.kernels)
+            useKernel(kernel);
+        for (const auto &allocation : plan.writtenBuffers)
+            markWriter(allocation);
+        for (const auto &dispatch : plan.dispatches) {
+            const bool entersBlock = result.dispatches.size() == first && first != 0;
+            result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock});
+        }
+    }
     for (const auto &dispatch : dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->m_host.SharesServicesWith(host))
             throw std::invalid_argument("Compute batch kernels must belong to its host");
-        if (uniqueKernels.emplace(dispatch.kernel.get(), true).second) {
-            dispatch.kernel->Collect();
-            result.kernels.push_back(dispatch.kernel);
-        }
+        useKernel(dispatch.kernel);
     }
 
-    result.dispatches.reserve(dispatches.size());
     std::unordered_map<ComputeBufferAllocation *, uint8_t> pendingAccesses;
-    std::unordered_map<ComputeBufferAllocation *, bool> writtenBuffers;
+    bool entersTail = !blocks.empty();
     for (auto &dispatch : dispatches) {
         auto prepared = dispatch.kernel->CaptureDispatch(
             std::move(dispatch.buffers), std::move(dispatch.bufferAccesses), std::move(dispatch.pushConstants),
@@ -601,7 +691,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             const auto bits = static_cast<uint8_t>(prepared.bufferAccesses[index]);
             currentAccesses[prepared.allocations[index].get()] |= bits;
         }
-        bool barrierBefore = false;
+        bool barrierBefore = std::exchange(entersTail, false);
         for (const auto &[buffer, current] : currentAccesses) {
             const auto found = pendingAccesses.find(buffer);
             if (found == pendingAccesses.end())
@@ -621,8 +711,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         for (size_t index = 0; index < prepared.allocations.size(); ++index) {
             if ((static_cast<uint8_t>(prepared.bufferAccesses[index]) & write) == 0)
                 continue;
-            if (writtenBuffers.emplace(prepared.allocations[index].get(), true).second)
-                result.writtenBuffers.push_back(prepared.allocations[index]);
+            markWriter(prepared.allocations[index]);
         }
         result.dispatches.push_back({std::move(prepared), barrierBefore});
     }
@@ -642,8 +731,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             region.destinationOffset < region.sourceOffset + region.byteSize)
             throw std::invalid_argument("Compute copies cannot overlap within one allocation");
         const auto source = copy.source->GetAllocation(), destination = copy.destination->GetAllocation();
-        if (writtenBuffers.emplace(destination.get(), true).second)
-            result.writtenBuffers.push_back(destination);
+        markWriter(destination);
         result.copies.push_back({source, destination, copy.source->m_state, copy.destination->m_state, region});
     }
     return result;
@@ -946,9 +1034,22 @@ void ComputeCompletion::Wait()
     m_host.Queue().Wait(m_ticket);
 }
 
+void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::vector<uint64_t> &signature)
+{
+    // Use the layout identity while a deferred pipeline is still compiling.
+    signature.insert(signature.end(),
+                     {work.kernel->m_layout.index, work.kernel->m_layout.generation, work.groupCountX, work.groupCountY,
+                      work.groupCountZ, work.allocations.size(), work.IsIndirect(), work.indirectOffset.value_or(0)});
+    for (size_t index = 0; index < work.allocations.size(); ++index) {
+        signature.push_back(work.allocations[index]->GetByteSize());
+        signature.push_back(static_cast<uint64_t>(work.bufferAccesses[index]));
+    }
+}
+
 PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                            std::vector<ComputeDispatchDesc> dispatches,
-                                           std::vector<ComputeBufferRead> reads, std::vector<ComputeBufferCopy> copies)
+                                           std::vector<ComputeBufferRead> reads, std::vector<ComputeBufferCopy> copies,
+                                           const std::vector<ComputeDispatchBlockUse> &blocks)
     : m_host(host)
 {
     for (const auto &read : reads) {
@@ -957,7 +1058,7 @@ PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<Comput
         read.buffer->ValidateRange(read.offset, read.byteSize);
     }
     m_batch = std::make_shared<ComputeKernel::PreparedBatch>(
-        ComputeKernel::PrepareBatch(host, std::move(updates), std::move(dispatches), std::move(copies)));
+        ComputeKernel::PrepareBatch(host, std::move(updates), std::move(dispatches), std::move(copies), blocks));
     m_batch->readOwners.resize(reads.size());
     m_readbacks.reserve(reads.size());
     for (auto &read : reads)
@@ -976,19 +1077,16 @@ PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<Comput
         m_copyBytes += copy.region.byteSize;
         m_executionSignature.push_back(copy.region.byteSize);
     }
-    for (const auto &dispatch : m_batch->dispatches) {
-        const auto &work = dispatch.work;
-        // The kernel owns its unique layout before deferred pipeline creation.
-        // Keep one cost identity across cold preparation and warm execution.
-        m_executionSignature.insert(m_executionSignature.end(),
-                                    {work.kernel->m_layout.index, work.kernel->m_layout.generation, work.groupCountX,
-                                     work.groupCountY, work.groupCountZ, work.allocations.size(), work.IsIndirect(),
-                                     work.indirectOffset.value_or(0)});
-        for (size_t index = 0; index < work.allocations.size(); ++index) {
-            m_executionSignature.push_back(work.allocations[index]->GetByteSize());
-            m_executionSignature.push_back(static_cast<uint64_t>(work.bufferAccesses[index]));
-        }
+    size_t next = 0;
+    for (const auto &use : blocks) {
+        const auto &block = *use.block;
+        next += block.m_plan.dispatches.size();
+        m_executionSignature.insert(m_executionSignature.end(), block.m_signature.begin(), block.m_signature.end());
     }
+    for (; next < m_batch->dispatches.size(); ++next)
+        ComputeKernel::AppendDispatchSignature(m_batch->dispatches[next].work, m_executionSignature);
+    if (!blocks.empty())
+        SetDispatchReplay(std::move(m_batch->replayRanges));
 }
 
 PreparedComputeBatch::~PreparedComputeBatch()
@@ -1019,12 +1117,13 @@ void PreparedComputeBatch::SetDispatchReplay(std::vector<ComputeReplayRange> ran
 std::shared_ptr<PreparedComputeBatch> PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                                           std::vector<ComputeDispatchDesc> dispatches,
                                                           std::vector<ComputeBufferRead> reads,
-                                                          std::vector<ComputeBufferCopy> copies)
+                                                          std::vector<ComputeBufferCopy> copies,
+                                                          const std::vector<ComputeDispatchBlockUse> &blocks)
 {
-    if (updates.empty() && dispatches.empty() && reads.empty() && copies.empty())
+    if (updates.empty() && dispatches.empty() && reads.empty() && copies.empty() && blocks.empty())
         throw std::invalid_argument("Compute batch must contain an update, dispatch, copy or readback");
-    return std::shared_ptr<PreparedComputeBatch>(
-        new PreparedComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads), std::move(copies)));
+    return std::shared_ptr<PreparedComputeBatch>(new PreparedComputeBatch(
+        host, std::move(updates), std::move(dispatches), std::move(reads), std::move(copies), blocks));
 }
 
 bool PreparedComputeBatch::HasWork() const noexcept

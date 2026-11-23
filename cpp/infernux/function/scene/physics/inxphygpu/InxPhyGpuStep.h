@@ -487,6 +487,7 @@ class InxPhyGpuStep
     void AppendJointEdits(std::vector<rhi::ComputeBufferUpdate> &updates,
                           std::vector<InxPhyGpuJointParameterUpdate> jointUpdates) const;
     void AppendBodyPublication(std::vector<rhi::ComputeDispatchDesc> &dispatches, bool includeStatus) const;
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &FixedBlock(bool continuing) const;
 
     InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi::ComputeDispatchDesc snapshot, uint32_t positions,
                   uint32_t velocities, uint32_t appliedForces, InxPhyGpuContactStream contacts,
@@ -507,8 +508,7 @@ class InxPhyGpuStep
     ContactReports m_reports;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedContactReports;
     FixedSubsteps m_substeps;
-    std::shared_ptr<rhi::ComputeReplayCache> m_residentFixedReplay = rhi::MakeComputeReplayCache();
-    std::shared_ptr<rhi::ComputeReplayCache> m_continueFixedReplay = rhi::MakeComputeReplayCache();
+    mutable std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 2> m_fixedBlocks;
     std::shared_ptr<rhi::ComputeReplayCache> m_fixedReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_collisionReplay = rhi::MakeComputeReplayCache();
     std::shared_ptr<rhi::ComputeReplayCache> m_dynamicsReplay = rhi::MakeComputeReplayCache();

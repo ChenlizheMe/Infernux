@@ -23,6 +23,7 @@ namespace infernux::rhi
 
 class ComputeKernel;
 class PreparedComputeBatch;
+class ComputeDispatchBlock;
 class ComputeWorkRecipe;
 class ComputeWorkInstance;
 class RecordedComputeCommands;
@@ -123,6 +124,17 @@ struct ComputeDispatchDesc
     std::optional<ComputeIndirectArguments> indirectArguments;
 };
 
+struct ComputeDispatchBlockUse
+{
+    std::shared_ptr<ComputeDispatchBlock> block;
+    uint32_t repetitions = 1;
+};
+
+/// Capture a stable dispatch sequence for repeated submissions. The block
+/// follows logical storage versions and owns its native recording.
+[[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeDispatchBlock>
+PrepareComputeDispatchBlock(ComputeHost &host, std::vector<ComputeDispatchDesc> dispatches);
+
 struct ComputeBufferUpdate
 {
     /// One packet may patch disjoint ranges of the same buffer before dispatch.
@@ -142,7 +154,8 @@ struct ComputeBufferCopy
 INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
 PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                     std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads = {},
-                    std::vector<ComputeBufferCopy> copies = {});
+                    std::vector<ComputeBufferCopy> copies = {},
+                    const std::vector<ComputeDispatchBlockUse> &blocks = {});
 /// Record several kernel launches into one engine-owned command buffer.
 INFERNUX_RENDER_CORE_API SubmissionTicket SubmitComputeBatch(ComputeHost &host,
                                                              std::vector<ComputeDispatchDesc> dispatches);
@@ -232,7 +245,6 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
       public:
         PreparedDispatch(PreparedDispatch &&) noexcept = default;
         PreparedDispatch &operator=(PreparedDispatch &&) noexcept = default;
-        PreparedDispatch(const PreparedDispatch &) = delete;
         PreparedDispatch &operator=(const PreparedDispatch &) = delete;
 
         [[nodiscard]] INFERNUX_RENDER_CORE_API bool RecordOne(const ComputeCommandEncoder &encoder) const;
@@ -252,8 +264,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 
       private:
         PreparedDispatch() = default;
+        PreparedDispatch(const PreparedDispatch &) = default;
         friend class ComputeKernel;
         friend class PreparedComputeBatch;
+        friend class ComputeDispatchBlock;
 
         std::shared_ptr<ComputeKernel> kernel;
         ComputePipelineHandle pipeline;
@@ -350,7 +364,9 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
                           bool indirect = false) const;
     [[nodiscard]] static PreparedBatch PrepareBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                                     std::vector<ComputeDispatchDesc> dispatches,
-                                                    std::vector<ComputeBufferCopy> copies = {});
+                                                    std::vector<ComputeBufferCopy> copies = {},
+                                                    const std::vector<ComputeDispatchBlockUse> &blocks = {});
+    static void AppendDispatchSignature(const PreparedDispatch &work, std::vector<uint64_t> &signature);
     [[nodiscard]] static bool RecordBatch(ComputeRecordingContext &context, PreparedBatch &batch,
                                           const std::vector<std::shared_ptr<ComputeReadback>> &reads);
     static void PrepareValues(const PreparedBatch &batch, std::vector<BufferValueState> &values);
@@ -359,6 +375,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     void Destroy() noexcept;
 
     friend class PreparedComputeBatch;
+    friend class ComputeDispatchBlock;
     friend class ComputeWorkRecipe;
 
     ComputeHost m_host;
@@ -664,7 +681,7 @@ class PreparedComputeBatch final
   private:
     PreparedComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                          std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads,
-                         std::vector<ComputeBufferCopy> copies);
+                         std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks);
     [[nodiscard]] std::optional<SubmissionTicket> SubmitInternal(bool block);
     [[nodiscard]] bool Record(ComputeRecordingContext &context);
     void Accepted(SubmissionTicket ticket);
@@ -677,7 +694,7 @@ class PreparedComputeBatch final
     friend INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
     PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                         std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads,
-                        std::vector<ComputeBufferCopy> copies);
+                        std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks);
 
     ComputeHost m_host;
     std::shared_ptr<ComputeKernel::PreparedBatch> m_batch;

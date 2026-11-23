@@ -2417,9 +2417,7 @@ InxPhyGpuStep::InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
                                                                   std::vector<rhi::ComputeBufferUpdate> updates) const
 {
-    auto dispatches = m_substeps.begin;
-    std::vector<rhi::ComputeReplayRange> replays;
-    AppendFixedWork(dispatches, replays, 0, false, m_controls.streams);
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
     std::vector<rhi::ComputeBufferRead> reads;
     if (publish) {
         dispatches.push_back(m_snapshot);
@@ -2427,9 +2425,21 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
         reads.push_back({snapshot, 0, snapshot->GetByteSize()});
     }
     auto host = m_work->GetRecipe().GetHost();
-    auto packet = rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads));
-    packet->SetDispatchReplay(std::move(replays));
-    return packet;
+    return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads), {},
+                                    {{FixedBlock(false)}});
+}
+
+const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(bool continuing) const
+{
+    auto &block = m_fixedBlocks[continuing];
+    if (!block) {
+        auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
+        std::vector<rhi::ComputeReplayRange> replays;
+        AppendFixedWork(dispatches, replays, 0, false, m_controls.streams);
+        auto host = m_work->GetRecipe().GetHost();
+        block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
+    }
+    return block;
 }
 
 void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispatches,
@@ -2981,33 +2991,29 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         throw std::invalid_argument("inxphygpu fixed outputs require the final body-state writer");
     if (commands.empty() && stageWork.empty() && publication == InxPhyGpuBodyPublication::None && !captureContacts)
         return Prepare(false, std::move(updates));
-    auto dispatches = m_substeps.begin;
-    std::vector<rhi::ComputeReplayRange> replays;
-    const auto &streams = BodyCommandStorage(commands.size());
-    const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
-    const bool resident = spanCount == 0 && stageWork.empty() && !captureContacts;
+    const bool resident = commands.empty() && stageWork.empty() && !captureContacts;
     if (fixedTicks != 1 && (!resident || fixedTicks == 0))
         throw std::logic_error("inxphygpu consecutive ticks require independent resident physics");
-    AppendFixedWork(dispatches, replays, spanCount, captureContacts, streams, std::move(stageWork));
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
+    std::vector<rhi::ComputeReplayRange> replays;
+    std::vector<rhi::ComputeDispatchBlockUse> blocks;
     if (resident) {
-        // The resident program starts with the checkpoint and owns every
-        // substep through its accepted clock. Snapshot destinations can be
-        // replaced by the RHI while an older publication remains leased.
-        replays.assign(1, {0, dispatches.size(), m_residentFixedReplay});
-        if (fixedTicks > 1) {
-            const size_t first = dispatches.size();
-            dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
-            AppendFixedWork(dispatches, replays, 0, false, streams);
-            replays.resize(1);
-            replays.push_back({first, dispatches.size() - first, m_continueFixedReplay, fixedTicks - 1});
+        // Snapshot destinations are attached afterwards and can rotate independently.
+        blocks.push_back({FixedBlock(false)});
+        if (fixedTicks > 1)
+            blocks.push_back({FixedBlock(true), fixedTicks - 1});
+    } else {
+        dispatches = m_substeps.begin;
+        const auto &streams = BodyCommandStorage(commands.size());
+        const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
+        AppendFixedWork(dispatches, replays, spanCount, captureContacts, streams, std::move(stageWork));
+        if (spanCount != 0) {
+            auto finish = m_controls.finish;
+            BindBodyCommandStreams(finish, streams, 0, spanCount);
+            finish.groupCountX = (spanCount - 1) / 64 + 1;
+            LinearGrid(finish);
+            dispatches.push_back(std::move(finish));
         }
-    }
-    if (spanCount != 0) {
-        auto finish = m_controls.finish;
-        BindBodyCommandStreams(finish, streams, 0, spanCount);
-        finish.groupCountX = (spanCount - 1) / 64 + 1;
-        LinearGrid(finish);
-        dispatches.push_back(std::move(finish));
     }
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
@@ -3020,8 +3026,10 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     if (captureContacts && m_reports.records)
         outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();
-    auto packet = rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads));
-    packet->SetDispatchReplay(std::move(replays));
+    auto packet =
+        rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks);
+    if (!replays.empty())
+        packet->SetDispatchReplay(std::move(replays));
     return packet;
 }
 
