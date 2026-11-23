@@ -2902,8 +2902,8 @@ uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
     const auto &simulation = world.simulation;
     const auto &lifecycle = world.lifecycle;
     const float dt = simulation.admittedFixedDeltaTime;
-    float debt = simulation.fixedTimeAccumulator - dt;
-    if (debt < dt || !world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
+    const double due = simulation.fixedTimeAccumulator / dt;
+    if (due < 2.0 || !world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
         world.frame.hadRuntimeLifecycleScope || lifecycle.runtimeLifecycleWorkAvailable ||
         lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
         (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
@@ -2922,20 +2922,16 @@ uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
     if (hasFixedObserver(world.scenes.persistent.get()))
         return 1;
 
-    // Bound the indivisible packet. The GPU scheduler further limits the
-    // common length using the measured cost of this resident model.
-    constexpr uint32_t MaxResidentFixedTicks = 4;
+    // A resident window may consume already-admitted time up to the next
+    // input sample. The shared GPU runtime clips it to the measured cost
+    // of the indivisible submission before touching any world state.
     const auto *timeline = world.inputTimeline.get();
-    const bool inputBoundary = timeline && timeline->automaticFrame && !timeline->points.empty();
-    double nextTick = inputBoundary ? timeline->fixedTime + dt : 0.0;
-    uint32_t ticks = 1;
-    while (ticks < MaxResidentFixedTicks && debt >= dt &&
-           (!inputBoundary || nextTick < timeline->points.front().time)) {
-        ++ticks;
-        debt -= dt;
-        nextTick += dt;
+    double limit = (std::min)(due, double((std::numeric_limits<uint32_t>::max)()));
+    if (timeline && timeline->automaticFrame && !timeline->points.empty()) {
+        const double timeUntilInput = timeline->points.front().time - timeline->fixedTime;
+        limit = (std::clamp)(std::ceil(timeUntilInput / dt), 1.0, limit);
     }
-    return ticks;
+    return static_cast<uint32_t>(limit);
 }
 
 bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const SimulationState &admittedState)
@@ -3044,11 +3040,9 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 simulation.fixedUnscaledTime += simulation.admittedFixedUnscaledDeltaTime;
             }
             simulation.fixedStepIndex += extraAttempts;
-            for (uint32_t tick = 0; tick < completedTicks; ++tick) {
-                simulation.fixedTimeAccumulator -= dt;
-                if (world.inputTimeline && world.inputTimeline->automaticFrame)
-                    world.inputTimeline->fixedTime += dt;
-            }
+            simulation.fixedTimeAccumulator -= dt * completedTicks;
+            if (world.inputTimeline && world.inputTimeline->automaticFrame)
+                world.inputTimeline->fixedTime += double(dt) * completedTicks;
             m_lastFrameProfile.fixedSteps += completedTicks;
         };
         auto &physics = PhysicsWorld::Instance();
