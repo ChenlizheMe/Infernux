@@ -100,7 +100,10 @@ void planContactWork(uint3 group, uint lane)
     const uint worlds = settings[1].z;
     const uint phase = group.x;
     const uint width = phase == ContactSortWork ? ContactSortTileSize : ContactWorkGroupSize;
-    const uint minimum = phase < ContactMergeWork ? 0u : ContactSortTileSize << (phase - ContactMergeWork);
+    // A single tile is sorted in the row reservation workgroup. Only contacts
+    // that span multiple tiles need the separate sort and merge dispatches.
+    const uint minimum = phase == ContactWakeWork ? 0u :
+        ContactSortTileSize << (phase < ContactMergeWork ? 0u : phase - ContactMergeWork);
     const uint block = (worlds - 1) / ContactWorkGroupSize + 1;
     const uint first = lane * block;
     const uint end = min(first + block, worlds);
@@ -193,28 +196,8 @@ uint3 resolveSortTile(uint3 group, uint capacity)
     return uint3(tile, count);
 }
 
-[shader("compute")]
-[numthreads(ContactWorkGroupSize, 1, 1)]
-void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void sortContactTile(uint base, uint first, uint size, uint lane)
 {
-    const uint capacity = settings[0].y;
-    uint3 tile;
-    __target_switch
-    {
-    case wgsl:
-        if (lane == 0)
-            sortTile = resolveSortTile(group, capacity);
-        tile = workgroupUniformLoad(sortTile);
-        break;
-    default:
-        tile = resolveSortTile(group, capacity);
-        break;
-    }
-    if (tile.z == 0)
-        return;
-    const uint first = tile.y;
-    const uint size = min(tile.z - first, ContactSortTileSize);
-    const uint base = tile.x * capacity;
     uint length = 1u;
     while (length < size)
         length *= 2;
@@ -242,6 +225,31 @@ void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             GroupMemoryBarrierWithGroupSync();
         }
     }
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint capacity = settings[0].y;
+    uint3 tile;
+    __target_switch
+    {
+    case wgsl:
+        if (lane == 0)
+            sortTile = resolveSortTile(group, capacity);
+        tile = workgroupUniformLoad(sortTile);
+        break;
+    default:
+        tile = resolveSortTile(group, capacity);
+        break;
+    }
+    if (tile.z == 0)
+        return;
+    const uint first = tile.y;
+    const uint size = min(tile.z - first, ContactSortTileSize);
+    const uint base = tile.x * capacity;
+    sortContactTile(base, first, size, lane);
     for (uint i = lane; i < size; i += ContactWorkGroupSize)
         contactOrder[base + first + i] = contactKeys[i].source;
 }
@@ -308,6 +316,9 @@ void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
     const uint world = group.y;
     const uint count = groupContactCount(world, lane, limits.y);
     const uint base = world * limits.y;
+    const bool localOrder = count <= ContactSortTileSize;
+    if (localOrder && count > 1u)
+        sortContactTile(base, 0u, count, lane);
     uint merges = 0;
     for (uint width = ContactSortTileSize; width < count; width *= 2)
         ++merges;
@@ -321,7 +332,11 @@ void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
         uint width = 0, height = 0;
         if (live)
         {
-            index = base + contactOrder[order + first + lane];
+            const uint position = first + lane;
+            if (localOrder)
+                index = base + (count == 1u ? 0u : contactKeys[position].source);
+            else
+                index = base + contactOrder[order + position];
             const Contact contact = contacts[index];
             const bool separated = contact.positionDistance.w - contact.normalMargin.w >= 0.0;
             if ((contact.geometry.w & ContactConstraint) != 0 && (!separated || contact.tangentAdhesion.w != 0.0))
