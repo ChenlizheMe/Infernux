@@ -140,7 +140,6 @@ struct InxPhyGpuFixedPublication
     std::shared_ptr<const InxPhyGpuScenePoseTargets> m_poseTargets;
     std::shared_ptr<const InxPhyGpuSceneKinematicTargets> m_kinematicTargets;
     std::vector<std::pair<uint32_t, uint32_t>> m_pendingWrenchRows;
-    std::vector<std::pair<uint32_t, uint32_t>> m_kinematicVelocityRows;
     std::shared_ptr<rhi::ComputeBuffer> m_pendingWrenches;
     std::vector<PhysicsBodyMotionState> m_observedMotion;
     std::vector<std::pair<size_t, size_t>> m_observedMotionRanges;
@@ -402,7 +401,6 @@ class InxPhyGpuSceneRuntime final
         std::shared_ptr<const InxPhyGpuScenePoseTargets> poseTargets{};
         std::vector<std::pair<uint32_t, uint32_t>> pendingWrenchRows{};
         std::shared_ptr<const InxPhyGpuSceneKinematicTargets> kinematicTargets{};
-        std::vector<std::pair<uint32_t, uint32_t>> kinematicVelocityRows{};
         std::vector<InxPhyGpuFixedStageWork> projectStages{};
         std::vector<std::function<void()>> acceptProjectStages{};
         std::vector<uint32_t> projectWorlds{};
@@ -434,8 +432,6 @@ class InxPhyGpuSceneRuntime final
                             std::vector<InxPhyGpuJointParameterUpdate> &updates,
                             std::shared_ptr<InxPhyGpuScenePoseTargets> &poses) const;
     void EncodeFixedParticipants(Operation &operation, const std::vector<InxPhyGpuSceneParticipants> &groups) const;
-    [[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>>
-    KinematicVelocityRows(const std::vector<InxPhyGpuBodyCommand> &commands) const;
     void BeginOperation(Operation operation);
     bool Advance(bool gpu, uint64_t token);
     void Observe();
@@ -465,7 +461,6 @@ class InxPhyGpuSceneRuntime final
     std::shared_ptr<const InxPhyGpuSceneKinematicTargets> m_kinematicTargets;
     std::vector<std::array<PhysicsTargetSource, 2>> m_reboundTargets;
     std::vector<std::pair<uint32_t, uint32_t>> m_pendingWrenchRows;
-    std::vector<std::pair<uint32_t, uint32_t>> m_kinematicVelocityRows;
     uint32_t m_bodyCount;
     bool m_contactReportsConfigured;
     InxPhyGpuCollisionCapacity m_collisionCapacity;

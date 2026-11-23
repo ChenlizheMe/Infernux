@@ -2084,7 +2084,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         b.dispatches.push_back(std::move(clock));
 
     std::vector<ComputeWorkDispatch> begin;
-    ComputeWorkDispatch advance, restore, restoreActivity, continuingCheckpoint, drive;
+    ComputeWorkDispatch advance, restore, restoreActivity, continuingCheckpoint, drive, advanceKinematics,
+        restoreKinematics;
     if (multiple) {
         const auto place = controlSlots->fixedSteps;
         begin.push_back(b.Dispatch("fixed_substeps", "begin_substeps", 1, {{5, place, RW}}));
@@ -2111,6 +2112,32 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                               {3, warmstart, W},
                               {4, backup, R},
                               {6, response->status, R}});
+    }
+
+    if (controlSlots && nm != 0) {
+        const auto bodies = kinematics.bodies;
+        const auto poses = kinematics.mocap;
+        const auto motion = controlSlots->prescribed;
+        std::vector<uint32_t> rows(uint64_t{nm} + 1);
+        rows[0] = substeps;
+        for (uint32_t body = 1; body < nb; ++body) {
+            const auto row = model.bodies[body].hierarchy[3];
+            if (row != NoModelIndex)
+                rows[row + 1] = body;
+        }
+        const auto source = b.Shared("kinematicBodyRows", rows);
+        const auto initial = b.Slot(worldWords(20 * uint64_t{nm}));
+        begin.push_back(b.Dispatch("body_controls", "checkpoint_kinematic_state", nm,
+                                   {{0, dimensions, R}, {1, bodies, R}, {7, poses, R},
+                                    {12, motion, RW}, {33, initial, W, true}}));
+        advanceKinematics = b.Dispatch("body_controls", "advance_kinematic_velocity", nm,
+                                        {{0, dimensions, R}, {1, bodies, R}, {7, poses, W}, {12, motion, RW},
+                                         {15, controlSlots->fixedSteps, R}, {22, fixedSizes, R}, {32, source, R},
+                                         {33, initial, R}});
+        if (response)
+            restoreKinematics = b.Dispatch("body_controls", "restore_rejected_kinematic_state", nm,
+                                            {{0, dimensions, R}, {1, bodies, R}, {7, poses, W},
+                                             {10, response->status, R}, {12, motion, W}, {33, initial, R}});
     }
 
     uint32_t fixedStatusSlot = NoModelIndex, fixedWindowStarts = NoModelIndex;
@@ -2191,7 +2218,6 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                 {3, spans, R},
                                                 {5, positions, RW},
                                                 {6, velocities, RW},
-                                                {7, mocap, RW},
                                                 {8, force, RW},
                                                 {10, response->status, R},
                                                 {11, saved, R},
@@ -2416,6 +2442,10 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         schedule.restoreActivity = BindDispatch(std::move(restoreActivity), buffers);
     if (restore.kernel)
         schedule.restore = BindDispatch(std::move(restore), buffers);
+    if (advanceKinematics.kernel)
+        schedule.advanceKinematics = BindDispatch(std::move(advanceKinematics), buffers);
+    if (restoreKinematics.kernel)
+        schedule.restoreKinematics = BindDispatch(std::move(restoreKinematics), buffers);
     if (multiple) {
         if (drive.kernel)
             schedule.drive = BindDispatch(std::move(drive), buffers);
@@ -2482,6 +2512,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     using Stage = PhysicsParticipantStage;
     auto drive = m_substeps.drive;
     const bool driving = spans != 0 && drive.kernel;
+    const bool kinematics = static_cast<bool>(m_substeps.advanceKinematics.kernel);
     if (driving) {
         BindBodyCommandStreams(drive, streams, 0, spans);
         drive.groupCountX = (spans - 1) / 64 + 1;
@@ -2490,8 +2521,9 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     const bool reporting = captureContacts && m_reports.records;
     const auto numericalDispatches = m_work->GetRecipe().GetDispatches().size();
     const bool sweptReporting = reporting && !m_reports.appendSwept.empty();
-    const auto width = numericalDispatches + driving + reporting + sweptReporting + (driving || reporting);
-    auto stepWidth = dispatches.size() + m_substeps.count * width + 2;
+    const bool advancing = driving || kinematics || reporting;
+    const auto width = numericalDispatches + driving + kinematics + reporting + sweptReporting + advancing;
+    auto stepWidth = dispatches.size() + m_substeps.count * width + 4;
     for (const auto &substep : stages)
         for (const auto &phase : substep)
             stepWidth += phase.size();
@@ -2505,6 +2537,8 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     for (uint32_t substep = 0; substep < m_substeps.count; ++substep) {
         if (driving)
             dispatches.push_back(drive);
+        if (kinematics)
+            dispatches.push_back(m_substeps.advanceKinematics);
         if (!stages.empty())
             append(substep, Stage::Predict);
         const auto solve = dispatches.size();
@@ -2530,13 +2564,15 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
             dispatches.push_back(m_reports.appendSwept[substep]);
         if (!stages.empty())
             append(substep, Stage::Accept);
-        if ((driving || reporting) && substep + 1 < m_substeps.count)
+        if (advancing && substep + 1 < m_substeps.count)
             dispatches.push_back(m_substeps.advance);
     }
     if (m_substeps.restore.kernel)
         dispatches.push_back(m_substeps.restore);
     if (m_substeps.restoreActivity.kernel)
         dispatches.push_back(m_substeps.restoreActivity);
+    if (m_substeps.restoreKinematics.kernel)
+        dispatches.push_back(m_substeps.restoreKinematics);
     if (m_substeps.clock.kernel)
         dispatches.push_back(m_substeps.clock);
 }
@@ -3184,14 +3220,13 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
         const bool dynamic =
             (kind >= InxPhyGpuBodyCommandKind::Force && kind <= InxPhyGpuBodyCommandKind::ForceAtPosition) ||
             kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench;
-        const bool advance = kind == InxPhyGpuBodyCommandKind::AdvanceKinematicVelocity;
         const auto drive =
             move && command.poseFlags == InxPhyGpuPoseCommandFlags::TemporaryStatic ? StaticControl : KinematicControl;
         if (command.world >= m_controls.worlds || motion == Uncontrolled || (move && motion != drive) ||
-            (dynamic && motion != DynamicControl) || (advance && motion != KinematicControl) ||
+            (dynamic && motion != DynamicControl) ||
             (motion == StaticControl && !move && kind > InxPhyGpuBodyCommandKind::SetRotation))
             throw std::invalid_argument("inxphygpu body command does not match its world or motion type");
-        if (!integrate && (move || advance || kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench))
+        if (!integrate && (move || kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench))
             throw std::invalid_argument("Kinematic targets and wrench consumption require a fixed step");
         if (move && (!std::isfinite(command.point[0]) || command.point[0] <= 0.0f || !std::isfinite(command.point[1]) ||
                      command.point[1] < 0.0f))

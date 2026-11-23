@@ -223,7 +223,6 @@ enum class InxPhyGpuBodyCommandKind : uint32_t
     Sleep,
     Wake,
     ApplyPendingWrench,
-    AdvanceKinematicVelocity,
 };
 
 enum class InxPhyGpuPoseCommandFlags : uint32_t
@@ -462,6 +461,7 @@ class InxPhyGpuStep
         std::vector<rhi::ComputeDispatchDesc> begin;
         std::vector<rhi::ComputeDispatchDesc> continueWindow;
         rhi::ComputeDispatchDesc drive, advance, restore, restoreActivity, clock;
+        rhi::ComputeDispatchDesc advanceKinematics, restoreKinematics;
     };
     struct FixedInputs
     {

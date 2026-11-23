@@ -72,7 +72,6 @@ struct InxPhyGpuSceneLayout
         Static,
     };
     std::vector<World> worlds;
-    bool hasKinematicBodies = false;
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> colliderGeometry; // Body row, collider order.
     std::unordered_map<uint64_t, uint32_t> worldRows;
     std::vector<Geometry> geometries;
@@ -451,7 +450,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         throw std::invalid_argument("inxphygpu predecessor table must follow the destination world order");
     const auto predecessor = [&](size_t world) { return predecessors.empty() ? nullptr : predecessors[world]; };
     auto layout = std::make_shared<InxPhyGpuSceneLayout>();
-    layout->hasKinematicBodies = scene.model.dimensions.layout[1] != 0;
     layout->worlds.reserve(worlds.size());
     layout->worldRows.reserve(worlds.size());
     m_acceptedWorlds.reserve(worlds.size());
@@ -516,12 +514,10 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                                        geometry.surface,
                                        geometry.collider.trigger});
     }
-    std::set<std::pair<uint32_t, uint32_t>> kinematicVelocities;
     std::vector<const InxPhyGpuWorldInitialState *> initialWorlds;
     initialWorlds.reserve(worlds.size());
     for (auto &source : worlds) {
         initialWorlds.push_back(source.initial.get());
-        const auto &initialMotion = source.initial->kinematicMotion;
         const auto worldRow = static_cast<uint32_t>(layout->worlds.size());
         if (source.bodies.size() != scene.bodies.size() || !layout->worldRows.emplace(source.worldId, worldRow).second)
             throw std::invalid_argument("inxphygpu scene world does not match its shared model");
@@ -536,9 +532,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             if (!binding.surfaces.empty() && binding.surfaces.size() != authored.surfaceCount)
                 throw std::invalid_argument("inxphygpu scene collider identities must match the shared model");
             world.bodies[row] = std::move(binding);
-            if (!initialMotion.empty() && layout->CanDrive(row, false) &&
-                initialMotion[scene.model.bodies[row].hierarchy[3]][0][3] != 0.0f)
-                kinematicVelocities.emplace(worldRow, row);
         }
         world.joints.reserve(source.joints.size());
         for (const auto &binding : source.joints) {
@@ -587,14 +580,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                     layout->drive[row] != previous->m_layout->drive[*oldRow])
                     continue;
                 addresses[first + row] = 5 * (old->second * previous->bodiesPerWorld + *oldRow);
-                const auto key = std::pair{static_cast<uint32_t>(next), row};
-                if (layout->CanDrive(row, false)) {
-                    if (std::binary_search(previous->m_kinematicVelocityRows.begin(),
-                                           previous->m_kinematicVelocityRows.end(), std::pair{old->second, *oldRow}))
-                        kinematicVelocities.insert(key);
-                    else
-                        kinematicVelocities.erase(key);
-                }
                 if (layout->motion[row].inverseMass != 0.0f &&
                     std::binary_search(previous->m_pendingWrenchRows.begin(), previous->m_pendingWrenchRows.end(),
                                        std::pair{old->second, *oldRow}))
@@ -660,7 +645,6 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     }
     if (!poseTargets.worlds.empty())
         m_poseTargets = std::make_shared<InxPhyGpuScenePoseTargets>(std::move(poseTargets));
-    m_kinematicVelocityRows.assign(kinematicVelocities.begin(), kinematicVelocities.end());
     m_layout = std::move(layout);
     m_activeFixedInputs.assign(m_layout->worlds.size(), {timestep, {gravity[0], gravity[1], gravity[2]}});
     const auto &config = EngineConfig::Get();
@@ -751,7 +735,7 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
 uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested) const noexcept
 {
     if (!m_fixedGpuNanoseconds || (m_kinematicTargets && !m_kinematicTargets->rows.empty()) ||
-        !m_kinematicVelocityRows.empty() || !m_pendingWrenchRows.empty())
+        !m_pendingWrenchRows.empty())
         return 1;
     const auto remaining = m_work.ResourceRemaining(FrameWorkResource::Gpu);
     return static_cast<uint32_t>(std::clamp<uint64_t>(remaining / m_fixedGpuNanoseconds, 1, requested));
@@ -793,15 +777,6 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
             EncodeBodyCommand(world, {worlds[world].bodies[body].bodyId, target.move}, actions);
         }
     EncodeSceneBodyCommands(commands, operation);
-    operation.kinematicVelocityRows = KinematicVelocityRows(actions);
-    if (!m_kinematicVelocityRows.empty()) {
-        // Only continuing kinematic bodies without commands need their own spans.
-        auto uncovered = std::set(m_kinematicVelocityRows.begin(), m_kinematicVelocityRows.end());
-        for (const auto &action : actions)
-            uncovered.erase({action.world, action.body});
-        for (const auto &[world, body] : uncovered)
-            actions.push_back({world, body, InxPhyGpuBodyCommandKind::AdvanceKinematicVelocity});
-    }
     if (!m_pendingWrenchRows.empty()) {
         auto uncovered = std::set(m_pendingWrenchRows.begin(), m_pendingWrenchRows.end());
         for (const auto &action : actions)
@@ -1005,7 +980,6 @@ void InxPhyGpuSceneRuntime::BeginEdits(const std::vector<PhysicsSceneBodyCommand
             pending.emplace(edit.world, edit.body);
     }
     operation.pendingWrenchRows.assign(pending.begin(), pending.end());
-    operation.kinematicVelocityRows = KinematicVelocityRows(operation.commands);
     std::shared_ptr<InxPhyGpuScenePoseTargets> poses;
     EncodeJointUpdates(jointUpdates, operation.jointUpdates, poses);
     operation.poseTargets = std::move(poses);
@@ -1090,36 +1064,6 @@ void InxPhyGpuSceneRuntime::EncodeSceneBodyCommands(const std::vector<PhysicsSce
     }
     operation.kinematicTargets =
         nextTargets ? (nextTargets->rows.empty() ? nullptr : std::move(nextTargets)) : m_kinematicTargets;
-}
-
-std::vector<std::pair<uint32_t, uint32_t>>
-InxPhyGpuSceneRuntime::KinematicVelocityRows(const std::vector<InxPhyGpuBodyCommand> &commands) const
-{
-    if (commands.empty() || !m_layout->hasKinematicBodies)
-        return m_kinematicVelocityRows;
-    auto rows = std::set(m_kinematicVelocityRows.begin(), m_kinematicVelocityRows.end());
-    decltype(rows) targets;
-    using Kind = InxPhyGpuBodyCommandKind;
-    for (const auto &command : commands) {
-        if (!m_layout->CanDrive(command.body, false))
-            continue;
-        const auto key = std::pair{command.world, command.body};
-        if (command.kind == Kind::SetLinearVelocity || command.kind == Kind::SetAngularVelocity) {
-            rows.insert(key);
-            targets.erase(key);
-        } else if (command.kind == Kind::MovePosition || command.kind == Kind::MoveRotation) {
-            targets.insert(key);
-        } else if (command.kind == Kind::Sleep || command.kind == Kind::ResetMotion) {
-            rows.erase(key);
-            targets.erase(key);
-        } else if ((command.kind == Kind::SetPosition || command.kind == Kind::SetRotation) &&
-                   command.poseFlags != InxPhyGpuPoseCommandFlags::PreserveDrive) {
-            targets.erase(key);
-        }
-    }
-    for (const auto &target : targets)
-        rows.erase(target);
-    return {rows.begin(), rows.end()};
 }
 
 void InxPhyGpuSceneRuntime::EncodeBodyCommand(uint32_t world, const PhysicsBodyCommand &command,
@@ -1657,7 +1601,6 @@ void InxPhyGpuSceneRuntime::Finish()
             auto result = CapturePublication(packet->GetSubmission());
             result.worlds = m_acceptedWorlds;
             result.m_kinematicTargets = m_kinematicTargets;
-            result.m_kinematicVelocityRows = m_kinematicVelocityRows;
             RetainWrenches(result, m_pendingWrenchRows);
             m_initialPublication.emplace(std::move(result));
         }
@@ -1817,14 +1760,7 @@ void InxPhyGpuSceneRuntime::FinishReports(const rhi::PreparedComputeBatch &packe
 
 void InxPhyGpuSceneRuntime::PrepareConsumer(InxPhyGpuFixedPublication publication)
 {
-    auto velocities = std::move(m_operation->kinematicVelocityRows);
     if (m_operation->integrate) {
-        const auto rejectedWorld = [&](const auto &row) { return publication.worlds[row.first].status != 0; };
-        velocities.erase(std::remove_if(velocities.begin(), velocities.end(), rejectedWorld), velocities.end());
-        for (const auto &row : m_kinematicVelocityRows)
-            if (rejectedWorld(row))
-                velocities.push_back(row);
-        std::sort(velocities.begin(), velocities.end());
         std::vector<std::pair<uint32_t, uint32_t>> rejected;
         for (const auto &row : m_pendingWrenchRows)
             if (publication.worlds[row.first].status != 0)
@@ -1844,7 +1780,6 @@ void InxPhyGpuSceneRuntime::PrepareConsumer(InxPhyGpuFixedPublication publicatio
         RetainWrenches(publication, std::move(m_operation->pendingWrenchRows));
         publication.m_kinematicTargets = std::move(m_operation->kinematicTargets);
     }
-    publication.m_kinematicVelocityRows = std::move(velocities);
     PublicationWork work;
     if (m_operation->consumer)
         work = m_operation->consumer(publication);
@@ -1890,7 +1825,6 @@ void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publicati
         m_activeFixedInputs = std::move(m_operation->fixedInputs);
     m_poseTargets = publication.m_poseTargets;
     m_kinematicTargets = publication.m_kinematicTargets;
-    m_kinematicVelocityRows = publication.m_kinematicVelocityRows;
     m_pendingWrenchRows = publication.m_pendingWrenchRows;
     m_operation.reset();
     m_publication.emplace(std::move(publication));

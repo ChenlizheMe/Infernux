@@ -45,6 +45,12 @@ struct SavedMotion
     float4 worldTorque;
 };
 
+struct KinematicState
+{
+    Pose pose;
+    PrescribedMotion motion;
+};
+
 [[vk::binding(0, 0)]] ConstantBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] StructuredBuffer<BodyModel> bodies;
 [[vk::binding(2, 0)]] StructuredBuffer<JointModel> joints;
@@ -76,6 +82,8 @@ struct SavedMotion
 [[vk::binding(29, 0)]] StructuredBuffer<uint4> impulseRows;
 [[vk::binding(30, 0)]] StructuredBuffer<float> deviceImpulses;
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
+[[vk::binding(32, 0)]] StructuredBuffer<uint> kinematicRows; // Substep count, then model body rows.
+[[vk::binding(33, 0)]] RWStructuredBuffer<KinematicState> kinematicStart;
 
 float4 conjugate(float4 rotation)
 {
@@ -410,17 +418,87 @@ uint prescribedAddress(uint world, BodyModel body, ModelDimensions size)
     return world * prescribedStride(size, bodies[0]) + prescribedRow(body, size.layout.y);
 }
 
-void writePrescribedStep(uint world, BodyModel body, ModelDimensions size, Pose start, float3 travel, float3 path,
-                         float fraction, float timestep, float velocityMode)
+KinematicState prescribedStep(BodyModel body, Pose start, float3 travel, float3 path,
+                              float fraction, float timestep, float velocityMode, uint step)
 {
     const float3 center = start.position.xyz + centerOffset(body, start) + travel * fraction;
     const float4 rotation = integrateQuat(start.rotation, path, fraction);
     Pose pose = {float4(0.0), rotation};
     pose.position.xyz = center - centerOffset(body, pose);
     const float3 spin = rotateVector(path, start.rotation) / timestep;
-    storePrescribedPose(world, body, size, pose);
-    prescribed[prescribedAddress(world, body, size)] = {
-        float4(travel / timestep, velocityMode), float4(spin, 0.0), center, fixedSteps[world] + 1u};
+    const PrescribedMotion motion = {float4(travel / timestep, velocityMode), float4(spin, 0.0), center, step};
+    return {pose, motion};
+}
+
+void writeCommandedPose(uint world, BodyModel body, ModelDimensions size, Pose start, float3 travel, float3 path,
+                        float fraction, float timestep, float velocityMode)
+{
+    KinematicState value = prescribedStep(body, start, travel, path, fraction, timestep, velocityMode,
+                                         fixedSteps[world] + 1u);
+    value.motion.angular.w = 1.0;
+    storePrescribedPose(world, body, size, value.pose);
+    prescribed[prescribedAddress(world, body, size)] = value.motion;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void checkpoint_kinematic_state(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = model;
+    if (id.x >= size.layout.y)
+        return;
+    const uint row = id.y * size.layout.y + id.x;
+    const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;
+    PrescribedMotion motion = prescribed[address];
+    kinematicStart[row] = {mocap[row], motion};
+    if (motion.angular.w != 0.0)
+    {
+        motion.angular.w = 0.0;
+        prescribed[address] = motion;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void advance_kinematic_velocity(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = model;
+    if (id.x >= size.layout.y)
+        return;
+    const uint row = id.y * size.layout.y + id.x;
+    const uint address = id.y * prescribedStride(size, bodies[0]) + id.x;
+    const KinematicState start = kinematicStart[row];
+    if (start.motion.linear.w == 0.0 || prescribed[address].angular.w != 0.0)
+        return;
+
+    const uint substeps = kinematicRows[0];
+    uint substep = 1u;
+    if (substeps > 1u)
+    {
+        uint count, stride;
+        fixedSteps.GetDimensions(count, stride);
+        substep += fixedSteps[count - 1u];
+    }
+    const float dt = fixedTimeSteps[id.y];
+    const float3 travel = start.motion.linear.xyz * dt;
+    const float3 path = rotateVector(start.motion.angular.xyz, conjugate(start.pose.rotation)) * dt;
+    const KinematicState value = prescribedStep(bodies[kinematicRows[id.x + 1u]], start.pose, travel, path,
+                                               float(substep) / float(substeps), dt, start.motion.linear.w,
+                                               fixedSteps[id.y] + 1u);
+    mocap[row] = value.pose;
+    prescribed[address] = value.motion;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void restore_rejected_kinematic_state(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = model;
+    if (id.x >= size.layout.y || status[id.y] == 0u)
+        return;
+    const uint row = id.y * size.layout.y + id.x;
+    mocap[row] = kinematicStart[row].pose;
+    prescribed[id.y * prescribedStride(size, bodies[0]) + id.x] = kinematicStart[row].motion;
 }
 
 void applyPrescribed<let Integrate : bool, let SceneLimits : bool>(uint index, uint4 span, ModelDimensions size,
@@ -540,7 +618,7 @@ void applyPrescribed<let Integrate : bool, let SceneLimits : bool>(uint index, u
         storePrescribedPose(span.x, body, size, origin);
         return;
     }
-    writePrescribedStep(span.x, body, size, origin, travel, path, 1.0, timestep, float(velocityMode));
+    writeCommandedPose(span.x, body, size, origin, travel, path, 1.0, timestep, float(velocityMode));
 }
 
 [shader("compute")]
@@ -570,8 +648,8 @@ void advance_commanded_substep(uint3 id : SV_DispatchThreadID)
     const uint4 control = spans[0];
     const float alpha = float(next) / float(control.z);
     const float dt = fixedTimeSteps[span.x];
-    writePrescribedStep(span.x, body, model, motion.start, motion.centerTravel.xyz, motion.angularTravel.xyz,
-                        alpha, dt, motion.centerTravel.w);
+    writeCommandedPose(span.x, body, model, motion.start, motion.centerTravel.xyz, motion.angularTravel.xyz,
+                       alpha, dt, motion.centerTravel.w);
 }
 
 void applyBodyCommands<let Integrate : bool, let SceneLimits : bool>(uint index)
@@ -662,11 +740,11 @@ void finishCommands<let HasStatus : bool>(uint index)
             store3(pendingWrenches, wrenchRow + 3, float3(0.0));
         }
     }
-    else if (rejected)
+    else if (rejected && body.dofs.z != 0)
     {
         const SavedMotion undo = saved[index];
         const uint address = prescribedAddress(span.x, body, size);
-        storePrescribedPose(span.x, body, size, undo.pose);
+        staticPoses[span.x * bodies[0].dofs.w + body.dofs.z - 1u] = undo.pose;
         prescribed[address] = {undo.linear, undo.angular, undo.center, undo.step};
     }
 }

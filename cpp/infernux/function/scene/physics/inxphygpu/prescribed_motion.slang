@@ -4,7 +4,7 @@
 struct PrescribedMotion
 {
     float4 linear; // World COM velocity, with a nonzero w for a persistent explicit velocity.
-    float4 angular;
+    float4 angular; // World angular velocity, with w marking an explicit command in this fixed step.
     float3 center;
     uint step; // Accepted fixed-step ordinal at which the motion takes effect.
 };
