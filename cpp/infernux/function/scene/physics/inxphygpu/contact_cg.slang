@@ -24,8 +24,9 @@ static const uint ContactGridCount = 7;
 [[vk::binding(28, 0)]] RWStructuredBuffer<ContactDispatchGrid> contactSolveDispatches;
 [[vk::binding(29, 0)]] RWStructuredBuffer<uint4> contactDirectionDispatch;
 [[vk::binding(30, 0)]] StructuredBuffer<uint> narrowphaseStatus;
+[[vk::binding(32, 0)]] RWStructuredBuffer<uint> contactSolveWorlds;
 
-groupshared uint2 activeWorldStats[CgWidth]; // Maximum row count and number of worlds still solving.
+groupshared uint2 activeWorldStats[2][CgWidth]; // Prefix maximum rows and number of worlds still solving.
 groupshared uint transposePrefix[2][CgWidth];
 // The scene planner uses the same bound when it selects workgroup-local iteration.
 static const uint LocalCgDofLimit = 512;
@@ -88,31 +89,38 @@ void prepare_contact_solve_dispatches(uint lane : SV_GroupIndex)
 {
     uint worldCount, stride;
     worlds.GetDimensions(worldCount, stride);
+    // Contiguous spans keep the resulting work list in original world order.
+    const uint span = (worldCount + CgWidth - 1) / CgWidth;
+    const uint first = lane * span;
+    const uint end = min(first + span, worldCount);
     uint2 active = uint2(0u);
-    for (uint world = lane; world < worldCount; world += CgWidth)
+    for (uint world = first; world < end; ++world)
     {
         const uint4 progress = worlds[world].progress;
         if (progress.y == Running)
             active = uint2(max(active.x, progress.z), active.y + 1u);
     }
-    activeWorldStats[lane] = active;
+    activeWorldStats[0][lane] = active;
     GroupMemoryBarrierWithGroupSync();
-    for (uint width = CgWidth / 2; width > 0; width >>= 1)
+    uint read = 0u;
+    for (uint offset = 1u; offset < CgWidth; offset <<= 1)
     {
-        if (lane < width)
-        {
-            const uint2 first = activeWorldStats[lane];
-            const uint2 second = activeWorldStats[lane + width];
-            activeWorldStats[lane] = uint2(max(first.x, second.x), first.y + second.y);
-        }
+        const uint2 current = activeWorldStats[read][lane];
+        const uint2 earlier = lane < offset ? uint2(0u) : activeWorldStats[read][lane - offset];
+        activeWorldStats[1u - read][lane] = uint2(max(current.x, earlier.x), current.y + earlier.y);
         GroupMemoryBarrierWithGroupSync();
+        read = 1u - read;
     }
+    uint index = activeWorldStats[read][lane].y - active.y;
+    for (uint world = first; world < end; ++world)
+        if (worlds[world].progress.y == Running)
+            contactSolveWorlds[index++] = world;
     if (lane == 0)
     {
-        const uint2 totals = activeWorldStats[0];
+        const uint2 totals = activeWorldStats[read][CgWidth - 1];
         const uint rows = (totals.x + CgWidth - 1) / CgWidth;
         const uint dofs = (settings[1].y + CgWidth - 1) / CgWidth;
-        const uint batch = totals.y > 0u ? worldCount : 0u;
+        const uint batch = totals.y;
         const uint3 massGroups = cgOptions[2].xyz;
         setContactGrid(0, 1, batch, totals.y);
         setContactGrid(1, dofs, batch, 0);
@@ -153,20 +161,22 @@ void finish_scene_contact_step(uint3 id : SV_DispatchThreadID)
     finishContactStep<true>(id.y);
 }
 
-CgWorld beginContactCg(uint world, uint lane)
+CgWorld beginContactCg<let TraceInactive : bool>(uint world, uint lane)
 {
     const uint nv = settings[1].y;
     const uint4 limit = settings[0];
     const uint rowCount = rowCounts[2 * world].load();
     const uint nonzeros = rowCounts[2 * world + 1].load();
+    uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
+    if (status == Running && (rowCount == 0 || nv == 0))
+        status = Converged;
+    if (!TraceInactive && broadcastCg(status, lane) != Running)
+        return {uint4(0, status, rowCount, 0), float4(0.0), float2(0.0)};
     const uint massBase = world * cgOptions[0].z;
     float trace = 0.0;
     for (uint i = lane; i < nv; i += CgWidth)
         trace += massMatrix[massBase + massTopology[nv + 2 + 2 * massTopology[i]]];
     trace = reduceCg(float4(trace, 0, 0, 0), lane).x;
-    uint status = rowCount > limit.z || nonzeros > limit.w ? CapacityExceeded : Running;
-    if (status == Running && (rowCount == 0 || nv == 0))
-        status = Converged;
     return {uint4(0, status, rowCount, 0), float4(0, 0, 0, 1.0 / max(CgMinValue, trace)), float2(0.0)};
 }
 
@@ -175,7 +185,7 @@ CgWorld beginContactCg(uint world, uint lane)
 void begin_contact_cg(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint world = solverDispatchId(group).y;
-    const CgWorld value = beginContactCg(world, lane);
+    const CgWorld value = beginContactCg<false>(world, lane);
     if (lane == 0)
         worlds[world] = value;
 }
@@ -1029,7 +1039,7 @@ void preconditionLocalGradient<let Compact : bool>(uint world, uint nv, uint lan
 void solveLocalBlocks<let Compact : bool>(uint3 group, uint lane)
 {
     const uint world = solverDispatchId(group).y;
-    CgWorld state = beginContactCg(world, lane);
+    CgWorld state = beginContactCg<true>(world, lane);
     if (broadcastCg(state.progress.y, lane) != Running)
     {
         if (lane == 0)
