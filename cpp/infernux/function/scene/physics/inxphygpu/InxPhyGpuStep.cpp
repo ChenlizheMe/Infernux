@@ -851,6 +851,8 @@ struct SceneWakeWork
     uint32_t applied;
 };
 
+constexpr uint32_t CompactSceneActivityWidth = 64;
+
 struct ContactWorkSlots
 {
     uint32_t offsets;
@@ -877,9 +879,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
     const auto state = work.control->activity;
     const auto groups = work.groups;
     const auto jointCount = joints == NoModelIndex ? 0 : model.sceneJoints[0][0];
-    constexpr uint32_t CompactWakeWidth = 64;
     // With no contact edges the complete wake graph can fit in one workgroup.
-    if (!stream && nb <= CompactWakeWidth && jointCount <= CompactWakeWidth) {
+    if (!stream && nb <= CompactSceneActivityWidth && jointCount <= CompactSceneActivityWidth) {
         std::vector<Use> bindings{{34, state, RW}, {2, groups, RW}, {5, work.applied, R},
                                   {27, dyn.motionModel, R}, {28, dyn.bodyModel, R},
                                   {4, dyn.smoothAcceleration, RW}, {22, dyn.warmstart, RW}, {40, dyn.smoothForce, RW}};
@@ -2252,26 +2253,32 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                 throw std::invalid_argument("inxphygpu sleep requires positive quiet time and nonnegative point speed");
             const float parameters[2]{sleep.quietTime, sleep.pointVelocity};
             const auto settings = b.Seed("sceneSleepSettings", 2, parameters, worlds);
-            b.dispatches.push_back(b.BindSelected("sleep", "measure_scene_quiet", nb,
-                                                 {{2, groups, RW},
-                                                  {3, velocities, R},
-                                                  {5, applied, R},
-                                                  {27, dimensions, R},
-                                                  {28, bodies, R},
-                                                  {34, controlSlots->activity, RW},
-                                                  {35, settings, R},
-                                                  {36, controlSlots->force, R},
-                                                  {37, stepSizes, R},
-                                                  {38, positions, R},
-                                                  {39, joints, R}}));
-            std::vector<Use> finish{{2, groups, RW},     {3, velocities, RW}, {22, warmstart, RW},
-                                    {27, dimensions, R}, {28, bodies, R},     {34, controlSlots->activity, RW},
-                                    {35, settings, R}};
-            if (response)
-                finish.push_back({33, response->status, R});
-            b.dispatches.push_back(
-                b.BindSelected("sleep", response ? "finish_scene_contact_sleep" : "finish_scene_sleep", nb,
-                               std::move(finish)));
+            std::vector<Use> measure{{2, groups, RW}, {5, applied, R}, {27, dimensions, R},
+                                     {28, bodies, R}, {34, controlSlots->activity, RW}, {35, settings, R},
+                                     {36, controlSlots->force, R}, {37, stepSizes, R}, {38, positions, R},
+                                     {39, joints, R}};
+            // The fused dispatch adds velocities, warmstart and the world selector,
+            // plus the rejection status when the world has constraints.
+            const auto compactBindings = measure.size() + 3 + response.has_value();
+            constexpr uint32_t CompactSleepRows = 2 * CompactSceneActivityWidth;
+            if (nb <= CompactSleepRows &&
+                compactBindings <= host.device.GetCapabilities().limits.maxStorageBuffersPerStage) {
+                measure.insert(measure.end(), {{3, velocities, RW}, {22, warmstart, RW}});
+                if (response)
+                    measure.push_back({33, response->status, R});
+                const auto *entry = response ? "update_compact_scene_contact_sleep" : "update_compact_scene_sleep";
+                b.dispatches.push_back(b.BindSelected("sleep", entry, 1, std::move(measure), true));
+            } else {
+                measure.push_back({3, velocities, R});
+                b.dispatches.push_back(b.BindSelected("sleep", "measure_scene_quiet", nb, std::move(measure)));
+                std::vector<Use> finish{{2, groups, RW}, {3, velocities, RW}, {22, warmstart, RW},
+                                        {27, dimensions, R}, {28, bodies, R}, {34, controlSlots->activity, RW},
+                                        {35, settings, R}};
+                if (response)
+                    finish.push_back({33, response->status, R});
+                const auto *entry = response ? "finish_scene_contact_sleep" : "finish_scene_sleep";
+                b.dispatches.push_back(b.BindSelected("sleep", entry, nb, std::move(finish)));
+            }
         }
     }
     std::vector<Use> clockUses{{2, fixedSizes, R}, {7, clocks, RW}};

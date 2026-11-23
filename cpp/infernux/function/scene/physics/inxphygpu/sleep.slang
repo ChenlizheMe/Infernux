@@ -521,7 +521,7 @@ void resolve_scene_wakes(uint3 id : SV_DispatchThreadID)
         resolveSceneWake(id, size);
 }
 
-void syncSceneWakeStorage()
+void syncSceneActivityStorage()
 {
     __target_switch
     {
@@ -539,16 +539,16 @@ void propagateCompactSceneWakes<let HasJoints : bool>(uint3 group, uint lane)
     const bool body = enabled && lane < size.state.z;
     if (body)
         beginSceneWake(id, size);
-    syncSceneWakeStorage();
+    syncSceneActivityStorage();
     if (HasJoints)
     {
         if (enabled && lane < sceneJointModels[0].x)
             linkScenePair<false>(world, sceneJointModels[1 + SceneJointWords * lane].yz);
-        syncSceneWakeStorage();
+        syncSceneActivityStorage();
     }
     if (body)
         collectSceneWake(id, size);
-    syncSceneWakeStorage();
+    syncSceneActivityStorage();
     if (body)
         resolveSceneWake(id, size);
 }
@@ -567,11 +567,8 @@ void propagate_compact_scene_joint_wakes(uint3 group : SV_GroupID, uint lane : S
     propagateCompactSceneWakes<true>(group, lane);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
+void measureSceneQuiet(uint3 id)
 {
-    id = solverDispatchId(id);
     const ModelDimensions size = sceneDimensions[0];
     if (id.x >= size.state.z || !fixedDispatchWorldEnabled(id.y))
         return;
@@ -598,9 +595,15 @@ void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
     activity[base + rootOf<false>(base, id.x)].quietAge.min(duration);
 }
 
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
+{
+    measureSceneQuiet(solverDispatchId(id));
+}
+
 void finishSceneSleep<let HasStatus : bool>(uint3 id)
 {
-    id = solverDispatchId(id);
     const ModelDimensions size = sceneDimensions[0];
     if (id.x >= size.state.z || !fixedDispatchWorldEnabled(id.y) || (HasStatus && sceneStepStatus[id.y] != 0))
         return;
@@ -625,12 +628,39 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
 [numthreads(64, 1, 1)]
 void finish_scene_sleep(uint3 id : SV_DispatchThreadID)
 {
-    finishSceneSleep<false>(id);
+    finishSceneSleep<false>(solverDispatchId(id));
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
 {
-    finishSceneSleep<true>(id);
+    finishSceneSleep<true>(solverDispatchId(id));
+}
+
+void updateCompactSceneSleep<let HasStatus : bool>(uint3 group, uint lane)
+{
+    // Every island in this world fits in the same workgroup. Finish sleep
+    // only after all bodies contributed their quiet ages to the roots.
+    const uint world = solverDispatchId(group).y;
+    const uint bodyCount = sceneDimensions[0].state.z;
+    for (uint body = lane; body < bodyCount; body += 64)
+        measureSceneQuiet(uint3(body, world, 0));
+    syncSceneActivityStorage();
+    for (uint body = lane; body < bodyCount; body += 64)
+        finishSceneSleep<HasStatus>(uint3(body, world, 0));
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void update_compact_scene_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    updateCompactSceneSleep<false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void update_compact_scene_contact_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    updateCompactSceneSleep<true>(group, lane);
 }
