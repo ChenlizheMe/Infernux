@@ -1505,7 +1505,7 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         Finish();
     } else if (m_packet) {
         const auto bytes = std::max(uint64_t{4}, m_work.ResourceRemaining(FrameWorkResource::Transfer));
-        auto prepared = m_packet->PreparePreservation(bytes, true);
+        auto prepared = m_packet->PreparePreservation(bytes, true, true);
         if (!prepared.ready)
             return false;
         m_preservation = std::move(prepared.copy);

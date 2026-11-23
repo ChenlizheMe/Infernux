@@ -896,6 +896,26 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
         const auto value = find(allocation);
         return value == values.end() ? allocation->m_initialized : value->initialized;
     };
+    const auto applyCopy = [&](const PreparedBatch::Copy &copy) {
+        const auto &region = copy.region;
+        const auto &source = known(copy.source.get());
+        if (!copy.preserveInitialization &&
+            !intervals::Contains(source, region.sourceOffset, region.sourceOffset + region.byteSize))
+            throw std::invalid_argument("Compute copy source lacks a prior accepted complete writer");
+        auto &target = *find(copy.destination.get());
+        if (copy.preserveInitialization) {
+            const auto proven =
+                intervals::Intersect(source, {{region.sourceOffset, region.sourceOffset + region.byteSize}});
+            for (const auto &[begin, end] : proven)
+                intervals::Add(target.initialized, region.destinationOffset + begin - region.sourceOffset,
+                               region.destinationOffset + end - region.sourceOffset);
+        } else {
+            intervals::Add(target.initialized, region.destinationOffset, region.destinationOffset + region.byteSize);
+        }
+        intervals::Add(target.written, region.destinationOffset, region.destinationOffset + region.byteSize);
+    };
+    for (const auto &copy : batch.preservation)
+        applyCopy(copy);
     for (const auto &update : batch.updates) {
         auto &target = *find(update.allocation.get());
         intervals::Add(target.initialized, update.offset, update.offset + update.data.size());
@@ -964,24 +984,8 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
     }
     for (; next < batch.dispatches.size(); ++next)
         prepareDispatch(next);
-    for (const auto &copy : batch.copies) {
-        const auto &region = copy.region;
-        const auto &source = known(copy.source.get());
-        if (!copy.preserveInitialization &&
-            !intervals::Contains(source, region.sourceOffset, region.sourceOffset + region.byteSize))
-            throw std::invalid_argument("Compute copy source lacks a prior accepted complete writer");
-        auto &target = *find(copy.destination.get());
-        if (copy.preserveInitialization) {
-            const auto proven =
-                intervals::Intersect(source, {{region.sourceOffset, region.sourceOffset + region.byteSize}});
-            for (const auto &[begin, end] : proven)
-                intervals::Add(target.initialized, region.destinationOffset + begin - region.sourceOffset,
-                               region.destinationOffset + end - region.sourceOffset);
-        } else {
-            intervals::Add(target.initialized, region.destinationOffset, region.destinationOffset + region.byteSize);
-        }
-        intervals::Add(target.written, region.destinationOffset, region.destinationOffset + region.byteSize);
-    }
+    for (const auto &copy : batch.copies)
+        applyCopy(copy);
 }
 
 bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch &batch,
@@ -989,6 +993,8 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
 {
     const auto &updates = batch.updates;
     const auto &prepared = batch.dispatches;
+    const auto &preservation = batch.preservation;
+    const bool hasTransferPrefix = !updates.empty() || !preservation.empty();
     const bool hasReads =
         std::any_of(reads.begin(), reads.end(), [](const auto &read) { return !read->IsCancelled(); });
     for (const auto &update : updates)
@@ -996,13 +1002,26 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
     for (const auto &dispatch : prepared)
         for (const auto &allocation : dispatch.work.allocations)
             context.Require(allocation->GetLastWriteSubmission());
-    for (const auto &copy : batch.copies) {
+    const auto requireCopy = [&](const PreparedBatch::Copy &copy) {
         context.Require(copy.source->GetLastWriteSubmission());
         context.Require(copy.destination->GetLastWriteSubmission());
-    }
-    if (!updates.empty())
+    };
+    for (const auto &copy : preservation)
+        requireCopy(copy);
+    for (const auto &copy : batch.copies)
+        requireCopy(copy);
+    if (hasTransferPrefix)
         context.PipelineBarrier(PipelineStage::AllCommands, Access::MemoryRead | Access::MemoryWrite,
-                                PipelineStage::Transfer, Access::TransferWrite);
+                                PipelineStage::Transfer,
+                                preservation.empty() ? Access::TransferWrite : Access::TransferRead | Access::TransferWrite);
+    if (!preservation.empty()) {
+        const auto encoder = context.Transfer();
+        for (const auto &copy : preservation)
+            encoder.CopyBuffer(copy.source->GetBuffer(), copy.destination->GetBuffer(), copy.region);
+        if (!updates.empty())
+            context.PipelineBarrier(PipelineStage::Transfer, Access::TransferWrite, PipelineStage::Transfer,
+                                    Access::TransferWrite);
+    }
     for (const auto &update : updates)
         update.allocation->RecordUpload(context, update.offset, update.data.data(), update.data.size());
     if (!prepared.empty()) {
@@ -1014,7 +1033,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
             destinationStage = destinationStage | PipelineStage::DrawIndirect;
             computeAccess = computeAccess | Access::IndirectRead;
         }
-        if (!updates.empty())
+        if (hasTransferPrefix)
             context.PipelineBarrier(PipelineStage::Transfer, Access::TransferWrite, destinationStage, computeAccess);
         context.PipelineBarrier(PipelineStage::AllCommands, Access::MemoryWrite, destinationStage, computeAccess);
         const auto barrier = [&](ComputeRecordingContext &recorder) {
@@ -1122,7 +1141,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
         else
             context.PipelineBarrier(PipelineStage::ComputeShader, Access::ShaderWrite, PipelineStage::AllCommands,
                                     Access::TransferRead | Access::MemoryRead | Access::MemoryWrite);
-    } else if (!updates.empty()) {
+    } else if (hasTransferPrefix) {
         if (!hasReads)
             context.PipelineBarrier(PipelineStage::Transfer, Access::TransferWrite, PipelineStage::AllCommands,
                                     Access::MemoryRead | Access::MemoryWrite);
@@ -1485,6 +1504,8 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         allocation->m_written.clear();
     }
     m_writeVersions.swap(resolved);
+    m_batch->preservation.clear();
+    m_batch->preservationBytes = 0;
     const auto resolve = [&](const auto &state) {
         for (const auto &version : m_writeVersions)
             if (version.target == state)
@@ -1541,11 +1562,42 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
 
 bool PreparedComputeBatch::HasPreservationWork() const noexcept
 {
-    return std::any_of(m_writeVersions.begin(), m_writeVersions.end(),
+    return m_batch && m_batch->preservation.empty() &&
+           std::any_of(m_writeVersions.begin(), m_writeVersions.end(),
                        [](const auto &version) { return version.region < version.preserve.size(); });
 }
 
-PreparedComputeBatch::PreservationPreparation PreparedComputeBatch::PreparePreservation(uint64_t maxBytes, bool managed)
+bool PreparedComputeBatch::InlinePreservation(uint64_t maxBytes)
+{
+    const auto writerBytes = GetTransferBytes();
+    if (writerBytes > maxBytes)
+        return false;
+    auto remaining = maxBytes - writerBytes;
+    for (const auto &version : m_writeVersions) {
+        for (size_t index = version.region; index < version.preserve.size(); ++index) {
+            const auto [begin, end] = version.preserve[index];
+            const auto length = end - (index == version.region ? version.offset : begin);
+            if (length > remaining)
+                return false;
+            remaining -= length;
+        }
+    }
+    std::vector<ComputeKernel::PreparedBatch::Copy> prefix;
+    for (const auto &version : m_writeVersions) {
+        for (size_t index = version.region; index < version.preserve.size(); ++index) {
+            const auto [begin, end] = version.preserve[index];
+            const auto offset = index == version.region ? version.offset : begin;
+            prefix.push_back({version.base, version.candidate->GetAllocation(), version.source->m_state,
+                              version.candidate->m_state, {offset, offset, end - offset}, true});
+        }
+    }
+    m_batch->preservation = std::move(prefix);
+    m_batch->preservationBytes = maxBytes - writerBytes - remaining;
+    return true;
+}
+
+PreparedComputeBatch::PreservationPreparation
+PreparedComputeBatch::PreparePreservation(uint64_t maxBytes, bool managed, bool inlineIfFits)
 {
     m_host.RequireAlive();
     if (!maxBytes)
@@ -1571,6 +1623,8 @@ PreparedComputeBatch::PreservationPreparation PreparedComputeBatch::PreparePrese
         }
         m_preservation.reset();
     }
+    if (!HasPreservationWork() || (inlineIfFits && InlinePreservation(maxBytes)))
+        return {true, {}};
     for (size_t index = 0; index < m_writeVersions.size(); ++index) {
         auto &version = m_writeVersions[index];
         if (version.region == version.preserve.size())
@@ -1635,7 +1689,7 @@ uint64_t PreparedComputeBatch::GetTransferBytes() const noexcept
         return m_transferBytes;
     if (!m_batch)
         return 0;
-    uint64_t bytes = m_uploadBytes + m_copyBytes;
+    uint64_t bytes = m_uploadBytes + m_copyBytes + m_batch->preservationBytes;
     for (const auto &read : m_readbacks)
         if (!read->IsCancelled())
             bytes += read->GetByteSize();
@@ -1726,6 +1780,8 @@ bool PreparedComputeBatch::Record(ComputeRecordingContext &context)
             if (static_cast<uint8_t>(dispatch.work.bufferAccesses[index]) &
                 static_cast<uint8_t>(ComputeBufferAccess::Read))
                 retain(dispatch.work.allocations[index], dispatch.work.states[index]->GetDesc());
+    for (const auto &copy : m_batch->preservation)
+        retain(copy.source, copy.sourceState->GetDesc());
     for (const auto &copy : m_batch->copies)
         retain(copy.source, copy.sourceState->GetDesc());
     for (const auto &read : m_readbacks)
@@ -1824,7 +1880,7 @@ std::optional<SubmissionTicket> PreparedComputeBatch::SubmitInternal(bool block)
 
 void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
 {
-    m_transferBytes = m_uploadBytes + m_copyBytes;
+    m_transferBytes = m_uploadBytes + m_copyBytes + m_batch->preservationBytes;
     for (const auto &buffer : m_batch->updatedBuffers) {
         buffer->m_lastWriteSubmission = ticket;
         buffer->m_lastWriterQueue = ticket.queue;
@@ -1851,6 +1907,8 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
         m_host.Queue().RecordUpload(m_uploadBytes);
     if (readbackBytes != 0)
         m_host.Queue().RecordReadback(readbackBytes);
+    for (const auto &copy : m_batch->preservation)
+        m_host.Queue().RecordCopy(copy.region.byteSize);
     for (const auto &copy : m_batch->copies)
         m_host.Queue().RecordCopy(copy.region.byteSize);
     for (const auto &kernel : m_batch->kernels)
@@ -1868,6 +1926,10 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
     // Accepted compute reads are ordered before later writes on this queue.
     // Keep actual allocations to the fence, not mutable endpoint slots or an
     // extra content lease after their last unsubmitted read has been recorded.
+    for (auto &copy : m_batch->preservation) {
+        copy.sourceState.reset();
+        copy.destinationState.reset();
+    }
     for (auto &copy : m_batch->copies) {
         copy.sourceState.reset();
         copy.destinationState.reset();

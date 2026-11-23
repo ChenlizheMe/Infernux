@@ -327,6 +327,8 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<Update> updates;
         std::vector<BatchDispatch> dispatches;
         std::vector<Copy> copies;
+        std::vector<Copy> preservation;
+        uint64_t preservationBytes = 0;
         std::vector<std::shared_ptr<ComputeBufferAllocation>> updatedBuffers;
         std::vector<std::shared_ptr<ComputeBufferAllocation>> writtenBuffers;
         std::vector<std::shared_ptr<ComputeKernel>> kernels;
@@ -661,8 +663,8 @@ class PreparedComputeBatch final
     {
         return m_executionSignature;
     }
-    /// Host preparation only: resolve the latest logical endpoints and return
-    /// one bounded preservation copy before the original writer may submit.
+    /// Host preparation resolves the latest logical endpoints. A caller may
+    /// include preservation in the writer when the complete packet fits.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool RequiresPreparation() const;
     /// Synchronous consumers may wait for this batch's actual pipeline job.
     /// nullopt means no pipeline job can advance this batch.
@@ -674,7 +676,8 @@ class PreparedComputeBatch final
         bool ready;
         std::shared_ptr<PreparedComputeBatch> copy;
     };
-    [[nodiscard]] INFERNUX_RENDER_CORE_API PreservationPreparation PreparePreservation(uint64_t maxBytes, bool managed);
+    [[nodiscard]] INFERNUX_RENDER_CORE_API PreservationPreparation
+    PreparePreservation(uint64_t maxBytes, bool managed, bool inlineIfFits = false);
     /// Revoke unaccepted payload and endpoints, even while result handles live.
     /// Accepted GPU work cannot be cancelled and remains queue-owned.
     INFERNUX_RENDER_CORE_API bool Cancel() noexcept;
@@ -696,6 +699,7 @@ class PreparedComputeBatch final
     [[nodiscard]] bool Record(ComputeRecordingContext &context);
     void Accepted(SubmissionTicket ticket);
     [[nodiscard]] bool ResolveStorage(bool managed);
+    [[nodiscard]] bool InlinePreservation(uint64_t maxBytes);
     [[nodiscard]] bool PrepareReadbacks(bool managed);
     [[nodiscard]] bool OverwritesBeforeRead(const ComputeBufferState &state) const;
     template <typename Visitor> bool VisitWriters(Visitor &&visitor) const;
