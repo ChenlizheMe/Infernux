@@ -756,7 +756,7 @@ float CpuPresentationAlpha(const PhysicsDomain &domain)
 {
     const auto &simulation = domain.owner.simulation;
     return !simulation.isPaused && domain.admittedDeltaTime > 0.0f
-               ? std::clamp(simulation.fixedTimeAccumulator / domain.admittedDeltaTime, 0.0f, 1.0f)
+               ? static_cast<float>(std::clamp(simulation.fixedTimeAccumulator / domain.admittedDeltaTime, 0.0, 1.0))
                : 1.0f;
 }
 } // namespace

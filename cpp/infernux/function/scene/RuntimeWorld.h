@@ -248,7 +248,7 @@ class RuntimeWorld final
     struct SimulationState
     {
         float fixedTimeStep = 1.0f / 50.0f; // 50 Hz default (Unity default)
-        float fixedTimeAccumulator = 0.0f;
+        double fixedTimeAccumulator = 0.0;
         float maxFixedDeltaTime = 1.0f / 3.0f; // Unity Maximum Allowed Timestep default
         float timeScale = 1.0f;
         FrameTime frameTime;

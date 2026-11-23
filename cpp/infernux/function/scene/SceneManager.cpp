@@ -2152,7 +2152,7 @@ void SceneManager::PlayCurrentWorld()
     if (fresh) {
         if (m_runtimeFrameRetirement)
             m_runtimeFrameRetirement(world.id);
-        world.simulation.fixedTimeAccumulator = 0.0f;
+        world.simulation.fixedTimeAccumulator = 0.0;
         world.inputTimeline.reset();
         world.simulation.fixedTime = 0.0;
         world.simulation.fixedUnscaledTime = 0.0;
@@ -2345,7 +2345,7 @@ void SceneManager::StopCurrentWorld()
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     AudioEngine::Instance().RefreshWorldState(world);
 #endif
-    world.simulation.fixedTimeAccumulator = 0.0f;
+    world.simulation.fixedTimeAccumulator = 0.0;
     world.inputTimeline.reset();
     world.simulation.fixedTime = 0.0;
     world.simulation.fixedUnscaledTime = 0.0;
@@ -2768,7 +2768,7 @@ void SceneManager::PrepareActiveSceneReplacement()
     // Scene pointer does not change and SetActiveScene cannot publish this
     // boundary. Discard both wall-clock loading time and old-scene fixed-step
     // remainder before the new graph is allowed to tick.
-    world.simulation.fixedTimeAccumulator = 0.0f;
+    world.simulation.fixedTimeAccumulator = 0.0;
     world.inputTimeline.reset();
     world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
     world.simulation.pausedStepPending = false;
@@ -3041,7 +3041,7 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 simulation.fixedUnscaledTime += simulation.admittedFixedUnscaledDeltaTime;
             }
             simulation.fixedStepIndex += extraAttempts;
-            simulation.fixedTimeAccumulator -= dt * completedTicks;
+            simulation.fixedTimeAccumulator -= double(dt) * completedTicks;
             if (world.inputTimeline && world.inputTimeline->automaticFrame)
                 world.inputTimeline->fixedTime += double(dt) * completedTicks;
             m_lastFrameProfile.fixedSteps += completedTicks;
