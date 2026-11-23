@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace infernux::physics::inxphygpu
 {
@@ -19,6 +20,36 @@ static_assert(sizeof(InxPhyGpuContactMaterial) == 96);
 
 namespace
 {
+struct CollisionLayers
+{
+    uint32_t types = 0;
+    uint32_t affinities = 0;
+
+    void Add(uint32_t type, uint32_t affinity)
+    {
+        types |= type;
+        affinities |= affinity;
+    }
+
+    [[nodiscard]] bool Matches(const CollisionLayers &other) const
+    {
+        return ((types & other.affinities) | (affinities & other.types)) != 0;
+    }
+};
+
+bool UsesConvexContact(uint32_t first, uint32_t second)
+{
+    const auto [a, b] = std::minmax(first, second);
+    // The discrete convex shader also handles the plane/hull pair.
+    if (a == Plane)
+        return b == Hull;
+    if (a < Sphere || b > Hull)
+        return false;
+    return a == Ellipsoid || b == Ellipsoid || b == Hull ||
+           (a == Capsule && b == Cylinder) || (a == Cylinder && (b == Cylinder || b == Box)) ||
+           (a == Box && b == Box);
+}
+
 ModelWords FloatWords(const ModelVector &value)
 {
     ModelWords words;
@@ -244,8 +275,13 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
     result.pairRules.reserve(result.pairRules.size() + pairs.size());
     ConvexData convex(count);
     uint32_t boxCount = 0, cylinderCount = 0;
-    uint32_t allTypes = 0, allAffinities = 0, dynamicTypes = 0, dynamicAffinities = 0;
-    bool hasCapsule = false;
+    struct GeometryLayers
+    {
+        CollisionLayers all, dynamic;
+    };
+    std::array<GeometryLayers, TriangleMesh + 1> geometryLayers{};
+    CollisionLayers allLayers, dynamicLayers;
+    bool hasCapsule = false, hasConvexGeometry = false;
     for (uint32_t geom = 0; geom < count; ++geom) {
         const auto &source = geometries[geom];
         const auto [body, type, collisionType, collisionAffinity] = model.geometries[geom].indices;
@@ -287,25 +323,27 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
             bounds.radii[0] = mesh.radius;
             result.triangleMeshes = true;
         }
-        result.convexPairs |= type == Hull || type == Ellipsoid;
+        hasConvexGeometry |= type == Hull || type == Ellipsoid;
         boxCount += uint32_t(type == Box);
         cylinderCount += uint32_t(type == Cylinder);
         hasCapsule |= type == Capsule;
         result.materials.push_back(material);
         const uint32_t flags = uint32_t(model.bodies[weld].dofs[1] != 0) | (uint32_t(source.trigger) << 1);
         result.pairRules[geom] = {weld, weldParent, flags, 0};
-        allTypes |= collisionType;
-        allAffinities |= collisionAffinity;
+        allLayers.Add(collisionType, collisionAffinity);
+        geometryLayers[type].all.Add(collisionType, collisionAffinity);
         if (flags & 1u) {
-            dynamicTypes |= collisionType;
-            dynamicAffinities |= collisionAffinity;
+            dynamicLayers.Add(collisionType, collisionAffinity);
+            geometryLayers[type].dynamic.Add(collisionType, collisionAffinity);
         }
         const bool isStatic = (flags & 1) == 0 && model.bodies[weld].hierarchy[3] == NoModelIndex;
         const uint32_t rayFlags = uint32_t(isStatic) | (uint32_t(source.trigger) << 1);
         result.rayGeometry.push_back({body, collisionType, rayFlags, source.subShape});
     }
-    result.convexPairs |= boxCount > 1 || cylinderCount > 1 || (cylinderCount != 0 && (boxCount != 0 || hasCapsule));
-    if (result.convexPairs || result.heightfields || result.triangleMeshes) {
+    hasConvexGeometry |= boxCount > 1 || cylinderCount > 1 ||
+                         (cylinderCount != 0 && (boxCount != 0 || hasCapsule));
+    // Queries also consume this geometry, even without a discrete convex pair.
+    if (hasConvexGeometry || result.heightfields || result.triangleMeshes) {
         if (cylinderCount != 0)
             convex.polygonVertices = std::max(convex.polygonVertices, 16u);
         result.convexData = convex.Finish();
@@ -344,21 +382,35 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
         }
     }
     result.pairRules[count][3] = static_cast<uint32_t>(result.pairRules.size());
-    const bool explicitCandidates = std::any_of(pairs.begin(), pairs.end(), [](const auto &pair) {
-        return pair.material.has_value() || pair.sensor >= 0;
-    });
-    const bool compatibleLayers = ((dynamicTypes & allAffinities) | (allTypes & dynamicAffinities)) != 0;
+    const auto forcesCandidate = [](const auto &pair) { return pair.material.has_value() || pair.sensor >= 0; };
+    const bool explicitCandidates = std::any_of(pairs.begin(), pairs.end(), forcesCandidate);
+    const bool compatibleLayers = dynamicLayers.Matches(allLayers);
     result.hasCandidatePairs = explicitCandidates || compatibleLayers;
+    result.convexPairs = std::any_of(pairs.begin(), pairs.end(), [&](const auto &pair) {
+        return forcesCandidate(pair) && UsesConvexContact(result.shapes[pair.firstGeometry].type[0],
+                                                          result.shapes[pair.secondGeometry].type[0]);
+    });
+    for (uint32_t a = Plane; a <= Hull && !result.convexPairs; ++a) {
+        const auto &one = geometryLayers[a];
+        for (uint32_t b = a; b <= Hull && !result.convexPairs; ++b) {
+            const auto &two = geometryLayers[b];
+            result.convexPairs = UsesConvexContact(a, b) &&
+                                 (one.dynamic.Matches(two.all) || one.all.Matches(two.dynamic));
+        }
+    }
+    result.convexPairs &= hasConvexGeometry;
     // The same population that fits the device's single sweep tile can be
     // checked against its immutable filters at cook time. Large models keep
     // the device sweep and never enumerate a quadratic table here.
     if (compatibleLayers && !explicitCandidates && count <= InxPhyGpuSweepTileWidth) {
         result.hasCandidatePairs = false;
+        const bool checkConvex = std::exchange(result.convexPairs, false);
         auto nextOverride = pairs.begin();
-        for (uint32_t a = 0; a < count && !result.hasCandidatePairs; ++a) {
+        const auto needPairs = [&] { return !result.hasCandidatePairs || (checkConvex && !result.convexPairs); };
+        for (uint32_t a = 0; a < count && needPairs(); ++a) {
             const auto &one = result.bounds[a].geometry;
             const auto &ruleA = result.pairRules[a];
-            for (uint32_t b = a + 1; b < count; ++b) {
+            for (uint32_t b = a + 1; b < count && needPairs(); ++b) {
                 const bool explicitPair = nextOverride != pairs.end() && nextOverride->firstGeometry == a &&
                                           nextOverride->secondGeometry == b;
                 const bool suppressed = explicitPair && (nextOverride++)->suppressContact;
@@ -372,7 +424,7 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
                 if (mask && ruleA[0] != ruleB[0] && (flags & 1u) != 0 && !connected &&
                     (!suppressed || (flags & 2u) != 0)) {
                     result.hasCandidatePairs = true;
-                    break;
+                    result.convexPairs |= checkConvex && UsesConvexContact(one[0], two[0]);
                 }
             }
         }

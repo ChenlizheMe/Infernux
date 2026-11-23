@@ -475,7 +475,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
 
     constexpr uint64_t workerLimit = 1024;
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
-    const bool advanced = !collision.convexData.empty();
+    const bool advanced = collision.convexPairs || collision.heightfields || collision.triangleMeshes;
     const auto convexWorkers =
         advanced ? static_cast<uint32_t>(std::min({batchCapacity, workerLimit, pairUpperBound})) : 0u;
     constexpr uint32_t convexManifolds = 3;
