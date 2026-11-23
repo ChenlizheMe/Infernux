@@ -33,25 +33,8 @@ endfunction()
 
 function(infernux_get_shader_cooker executable build_target)
     if(CMAKE_CROSSCOMPILING)
-        include(ExternalProject)
-        set(_host_build "${CMAKE_BINARY_DIR}/builtin-shader-cooker")
-        set(_cooker "${_host_build}/bin/InfernuxBuiltinShaderCook")
-        if(CMAKE_HOST_WIN32)
-            string(APPEND _cooker ".exe")
-        endif()
-        if(NOT TARGET infernux_builtin_shader_host_cooker)
-            ExternalProject_Add(infernux_builtin_shader_host_cooker
-                SOURCE_DIR "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/builtin-shader-cook"
-                BINARY_DIR "${_host_build}"
-                DOWNLOAD_COMMAND "" UPDATE_COMMAND ""
-                CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_FULLY_DISCONNECTED=ON
-                BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR>
-                    --config Release --target InfernuxBuiltinShaderCook --parallel 2
-                BUILD_BYPRODUCTS "${_cooker}"
-                BUILD_ALWAYS TRUE
-                INSTALL_COMMAND "")
-        endif()
-        set(_cooker_target infernux_builtin_shader_host_cooker)
+        set(_cooker "${INFERNUX_SLANG_HOST_COOKER}")
+        set(_cooker_target infernux_slang_generators)
     else()
         if(NOT TARGET InfernuxBuiltinShaderCook)
             infernux_add_builtin_shader_cooker()

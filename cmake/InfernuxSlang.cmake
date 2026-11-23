@@ -107,12 +107,10 @@ unset(SLANG_STANDARD_MODULE_DIR_NAME CACHE)
 unset(SLANG_STANDARD_MODULE_INSTALL_DIR CACHE)
 # Slang owns its SPIR-V implementation and standard modules. The engine
 # does not build Slang's graphics runtime or unrelated device toolchains.
-set(_infernux_slang_host_options)
 foreach(_option IN ITEMS CUDA OPTIX NVAPI AFTERMATH DXIL GFX SLANG_RHI
         SLANGD SLANGC SLANGI SLANGRT SLANG_GLSLANG SLANG_PROXY
         TESTS EXAMPLES REPLAYER RECORD_REPLAY)
     set(SLANG_ENABLE_${_option} OFF CACHE BOOL "" FORCE)
-    list(APPEND _infernux_slang_host_options "-DSLANG_ENABLE_${_option}=OFF")
 endforeach()
 set(SLANG_SLANG_LLVM_FLAVOR DISABLE CACHE STRING "" FORCE)
 set(SLANG_EXCLUDE_DAWN ON CACHE BOOL "" FORCE)
@@ -125,20 +123,26 @@ set(SLANG_ENABLE_BUILTIN_SPIRV_TOOLS ON CACHE BOOL "" FORCE)
 set(SLANG_STANDARD_MODULE_DEVELOP_BUILD OFF CACHE BOOL "" FORCE)
 set(_infernux_slang_host_root "${CMAKE_BINARY_DIR}/slang-host")
 if(CMAKE_CROSSCOMPILING)
-    # Code generators execute on the build host, never on the target. A
-    # fresh Android/Web build prepares them from this same source pin.
+    # Build the native cooker and the Slang generators in one host project.
     include(ExternalProject)
+    set(_infernux_slang_host_build "${CMAKE_BINARY_DIR}/builtin-shader-cooker")
     set(SLANG_GENERATORS_PATH "${_infernux_slang_host_root}/install/bin"
         CACHE PATH "Slang host code generators" FORCE)
     set(_infernux_slang_generators slang-fiddle slang-embed slang-generate
         slang-generate-monolithic-standard-module-library slang-core-module-cache
         slang-lookup-generator slang-capability-generator slang-spirv-embed-generator slang-bootstrap)
     if(CMAKE_HOST_WIN32)
+        # The Android Ninja generator cannot discover the host MSVC environment.
+        set(_infernux_slang_host_generator CMAKE_GENERATOR "Visual Studio 17 2022")
+        string(APPEND _infernux_slang_host_build "-vs2022")
         set(_infernux_slang_host_suffix .exe)
     else()
         set(_infernux_slang_host_suffix "")
     endif()
-    set(_infernux_slang_host_byproducts)
+    set(INFERNUX_SLANG_HOST_COOKER
+        "${_infernux_slang_host_build}/bin/InfernuxBuiltinShaderCook${_infernux_slang_host_suffix}")
+    set(_infernux_slang_host_byproducts "${INFERNUX_SLANG_HOST_COOKER}")
+    set(_infernux_slang_host_options -DCMAKE_BUILD_TYPE=Release)
     if(GIT_EXECUTABLE)
         list(APPEND _infernux_slang_host_options "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}")
     endif()
@@ -147,24 +151,14 @@ if(CMAKE_CROSSCOMPILING)
             "${SLANG_GENERATORS_PATH}/${_generator}${_infernux_slang_host_suffix}")
     endforeach()
     ExternalProject_Add(infernux_slang_generators
-        SOURCE_DIR "${INFERNUX_EXTERNAL_ROOT}/slang_for_infernux"
-        BINARY_DIR "${_infernux_slang_host_root}/build"
+        SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/builtin-shader-cook"
+        BINARY_DIR "${_infernux_slang_host_build}"
         DOWNLOAD_COMMAND "" UPDATE_COMMAND ""
+        ${_infernux_slang_host_generator}
         CMAKE_ARGS ${_infernux_slang_host_options}
-            -DFETCHCONTENT_FULLY_DISCONNECTED=ON
-            "-DSLANG_VERSION_FULL=${INFERNUX_SLANG_VERSION}"
-            "-DSLANG_VERSION_NUMERIC=${INFERNUX_SLANG_VERSION}"
-            -DCMAKE_BUILD_TYPE=Release -DSLANG_LIB_TYPE=SHARED -DBUILD_SHARED_LIBS=OFF
-            -DSLANG_SLANG_LLVM_FLAVOR=DISABLE
-            -DSLANG_EXCLUDE_DAWN=ON -DSLANG_EXCLUDE_TINT=ON
-            -DSLANG_INSTALL_USER_SKILLS=OFF
-            -DSLANG_EMBED_CORE_MODULE=ON -DSLANG_EMBED_CORE_MODULE_SOURCE=ON
-            -DSLANG_EMBED_STANDARD_MODULES=OFF
-            -DSLANG_ENABLE_BUILTIN_SPIRV_TOOLS=OFF
-            -DSLANG_STANDARD_MODULE_DEVELOP_BUILD=OFF
         BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR>
-            --config Release --target all-generators --parallel 2
-        INSTALL_COMMAND "${CMAKE_COMMAND}" --install <BINARY_DIR>
+            --config Release --target InfernuxBuiltinShaderCook --parallel 4
+        INSTALL_COMMAND "${CMAKE_COMMAND}" --install <BINARY_DIR>/external/slang
             --config Release --component generators
             --prefix "${_infernux_slang_host_root}/install"
         BUILD_BYPRODUCTS ${_infernux_slang_host_byproducts}
