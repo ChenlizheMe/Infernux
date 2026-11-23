@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SceneEnvironment.h"
 #include "SceneRenderer.h"
 
 #include <functional>
@@ -98,6 +99,7 @@ class SceneRenderExtractor final
     std::shared_ptr<const RenderSurfaceRecords> m_surfaceRecords;
     uint64_t m_surfaceStructureRevision = 0;
     std::shared_ptr<InxMaterial> m_baseSkybox;
+    SceneEnvironmentSettings m_lightingEnvironment;
     std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_framePoseValues;
     std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_previousPoseValues;
 

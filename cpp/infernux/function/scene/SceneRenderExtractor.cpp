@@ -417,6 +417,20 @@ void SceneRenderExtractor::CaptureViews(RenderWorldFrame &frame, Camera *primary
     if (const auto *captured = primary ? frame.FindView(primary->GetComponentID()) : nullptr)
         frame.m_primaryView = *captured;
 }
+namespace
+{
+bool SameLightingEnvironment(const SceneEnvironmentSettings &previous, const SceneEnvironmentSettings &current)
+{
+    return previous.skyboxMaterialGuid == current.skyboxMaterialGuid && previous.skyTopColor == current.skyTopColor &&
+           previous.skyHorizonColor == current.skyHorizonColor && previous.skyGroundColor == current.skyGroundColor &&
+           previous.skyExposure == current.skyExposure &&
+           previous.ambientSource == current.ambientSource && previous.ambientIntensity == current.ambientIntensity &&
+           previous.ambientColor == current.ambientColor && previous.ambientSkyColor == current.ambientSkyColor &&
+           previous.ambientEquatorColor == current.ambientEquatorColor &&
+           previous.ambientGroundColor == current.ambientGroundColor;
+}
+} // namespace
+
 void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
 {
     RenderLightingSource next;
@@ -434,6 +448,18 @@ void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
         prepareMaterial(sourceSky);
     auto capturedSky = sourceSky ? sourceSky->CaptureRenderPublication() : nullptr;
     const auto baseSky = capturedSky;
+    if (m_lighting && m_baseSkybox == baseSky && SameLightingEnvironment(m_lightingEnvironment, environment) &&
+        m_lighting->lights == next.lights) {
+        const auto &panorama = m_lighting->environmentPanorama;
+        if (!panorama || AssetRegistry::Instance().GetAssetContentGeneration(panorama->textureGuid) ==
+                             panorama->contentGeneration) {
+            // Reusing the lighting still subscribes this publication to its texture.
+            if (panorama)
+                manager.ObservePresentationAsset(panorama->textureGuid);
+            frame.m_lighting = m_lighting;
+            return;
+        }
+    }
     if (environment.skyboxMaterialGuid.empty() && sourceSky) {
         const auto previous = m_lighting ? m_lighting->skyboxMaterial : nullptr;
         const auto matchesColor = [&](const char *name, const glm::vec3 &color) {
@@ -459,9 +485,6 @@ void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
             authoredSky->SetFloat("exposure", environment.skyExposure);
             capturedSky = authoredSky->CaptureRenderPublication();
         }
-        m_baseSkybox = baseSky;
-    } else {
-        m_baseSkybox.reset();
     }
     next.skyboxMaterial = capturedSky;
     SceneLightCollector ambient;
@@ -515,6 +538,8 @@ void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
         next.UpdateDiffuseHistory(m_lighting.get());
         m_lighting = std::make_shared<const RenderLightingSource>(std::move(next));
     }
+    m_lightingEnvironment = environment;
+    m_baseSkybox = baseSky;
     frame.m_lighting = m_lighting;
 }
 bool SceneRenderExtractor::CaptureMeshPublications(RenderWorldFrame &frame)
