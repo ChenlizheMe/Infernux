@@ -337,6 +337,10 @@ class EditorAutomationHost:
             "frame", "scene_view_visible", "scene_target_width", "scene_target_height",
             "game_target_width", "game_target_height", "scene_draw_call_count", "game_draw_call_count",
         )}
+        result["shader_build_totals"] = {name: frame[name] for name in (
+            "shader_compile_attempt_count", "graphics_pipeline_create_attempt_count",
+            "compute_pipeline_create_attempt_count",
+        )}
         result["resources"] = {
             "resident_mesh_vertex_buffers": int(native.resident_mesh_vertex_buffer_count),
             "pending_mesh_uploads": int(native.pending_mesh_gpu_upload_count),

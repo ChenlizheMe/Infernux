@@ -25,9 +25,14 @@ def test_performance_observation_includes_texture_publication_and_gpu_residency(
         "game_target_width": 320, "game_target_height": 240,
         "scene_draw_call_count": 12, "game_draw_call_count": 6,
     }
+    shader_builds = {
+        "shader_compile_attempt_count": 11,
+        "graphics_pipeline_create_attempt_count": 23,
+        "compute_pipeline_create_attempt_count": 3,
+    }
     native = SimpleNamespace(
         get_renderer_performance_window=lambda: window,
-        renderer_frame_snapshot={**editor_ui, **renderer},
+        renderer_frame_snapshot={**editor_ui, **renderer, **shader_builds},
         resident_mesh_vertex_buffer_count=1,
         pending_mesh_gpu_upload_count=0,
         submitted_mesh_gpu_upload_count=5,
@@ -51,4 +56,5 @@ def test_performance_observation_includes_texture_publication_and_gpu_residency(
     assert observed["gpu_residency"] is not residency
     assert observed["editor_ui"] == editor_ui
     assert observed["renderer"] == renderer
+    assert observed["shader_build_totals"] == shader_builds
     assert "resources" not in window  # The native timing result is not modified.
