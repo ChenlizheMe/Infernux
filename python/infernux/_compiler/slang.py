@@ -16,7 +16,9 @@ from typing import Callable
 import numpy as np
 
 from .slang_ast import SlangEmitter, common_type, qualified
-from .shader_library import Function, LibraryGraph, builtin_shader_root, project_surface_sources, typed_function_call
+from .shader_library import (
+    Function, LibraryGraph, builtin_shader_root, cooked_shader_library_path, project_surface_sources, typed_function_call,
+)
 from .value_types import SCALAR_STORAGE_TYPES
 from .work_item import WorkItem, normalize_work_item
 from .cache import compiler_cache_root, prune_cache_files
@@ -258,9 +260,12 @@ def _read_library_source(path):
     from infernux.resources import resources_path
 
     source = Path(path)
+    cooked = cooked_shader_library_path(source)
+    if cooked is not None:
+        return cooked.read_text(encoding="utf-8-sig")
     if Application.is_player() and not source.is_relative_to(Path(resources_path).resolve()):
-        # The cooked asset catalog maps the authored path to the shipped
-        # shader source. Keep the original path in Slang's source map and key.
+        # Keep the author location in Slang diagnostics while reading the
+        # payload selected by the Player asset catalog.
         root = Path(Application.data_path())
         parts = source.relative_to(root).parts if source.is_relative_to(root) else source.parts
         assets = next((index for index, part in enumerate(parts) if part.casefold() == "assets"), None)

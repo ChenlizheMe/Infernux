@@ -11,7 +11,7 @@ import shutil
 import time
 
 import numpy as np
-from infernux._source_kinds import is_host_python_source
+from infernux._source_kinds import is_host_python_source, source_extension
 
 from infernux.engine.path_utils import resolved_path
 from infernux.engine.project_context import get_script_module_name
@@ -590,12 +590,19 @@ def stage_compute_artifacts(
     resources = Path(resources_path) if resource_root is None else Path(resource_root)
     catalog = data / "Library" / "RuntimeAssetRecords.json"
     shader_paths = {}
+    project_libraries = None
     if resource_root is not None:
         from infernux.engine.build.shader_programs import _cooked_shader_sources
 
-        _, _, shader_paths, _ = _cooked_shader_sources(data, catalog, resources)
-    with using_cooked_shader_sources(resources, shader_paths, ray_surfaces=lambda: _Infernux._shader_project_surface_sources(
-            str(data), str(resources), str(catalog))):
+        records, paths, shader_paths, _ = _cooked_shader_sources(data, catalog, resources)
+        project_libraries = {
+            (root / record["runtime_path"]).resolve(): paths[guid]
+            for guid, record in records.items()
+            if source_extension(record["runtime_path"]) == ".shaderlib.py"
+        }
+    with using_cooked_shader_sources(
+            resources, shader_paths, project_libraries=project_libraries,
+            ray_surfaces=lambda: _Infernux._shader_project_surface_sources(str(data), str(resources), str(catalog))):
         selected, manifest_records, runtime_kernels, kernel_count = _select_current_artifacts(
             root, data, snapshots, expected, native_names, shader_target=shader_target,
         )

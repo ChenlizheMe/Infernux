@@ -512,13 +512,14 @@ def test_cooked_project_shaderlib_resolves_through_player_assets(project, tmp_pa
     builder = GameBuilder(str(root), str(tmp_path / 'Player'), game_name='ShaderLibTest')
     builder.include_jit_runtime = False
     authored_work = scripts / 'Work.py'
+    with using_project_root(root):
+        warm = frontend.compile_kernel(load_kernel(authored_work).function, (_gpu_buffer_descriptor((4,), np.float32),))
     runtime_work = data / authored_work.relative_to(root)
     runtime_work.parent.mkdir(parents=True)
     runtime_work.write_text(builder._cook_compute_source(KERNEL), encoding='utf-8')
     bytecode = py_compile.compile(str(runtime_work), cfile=str(runtime_work.with_suffix('.pyc')),
                                   dfile=authored_work.relative_to(root).as_posix(), optimize=2, doraise=True)
     runtime_work.unlink()
-    authored_work.unlink()
     artifacts, records = [], []
     for index, path in enumerate(sorted(scripts.glob('*.shaderlib.py'))):
         source_path = path.relative_to(root).as_posix()
@@ -527,12 +528,23 @@ def test_cooked_project_shaderlib_resolves_through_player_assets(project, tmp_pa
         cooked.parent.mkdir(parents=True, exist_ok=True)
         payload = path.read_bytes()
         cooked.write_bytes(payload)
-        path.unlink()
         guid, artifact_id = f'{index:032x}', f'ShaderLib-{index}'
         artifacts.append({'runtime_artifact_id': artifact_id, 'runtime_path': runtime_path,
                           'asset_guid': guid, 'package': 'Content.inxpkg', 'content_bytes': len(payload)})
         records.append({'guid': guid, 'runtime_path': source_path, 'primary_runtime_artifact_id': artifact_id,
-                        'runtime_artifact_ids': [artifact_id]})
+                        'runtime_artifact_ids': [artifact_id], 'runtime_artifacts': [artifacts[-1]], 'metadata': {}})
+    registry = data / 'Library/RuntimeAssetRecords.json'
+    registry.write_text(json.dumps({'entries': records}), encoding='utf-8')
+    # The packaged library closure was frozen before the author modified a leaf.
+    leaf = scripts / 'physical.shaderlib.py'
+    leaf.write_text(leaf.read_text(encoding='utf-8').replace('2.0', '4.0'), encoding='utf-8')
+    stage_compute_artifacts(root, (authored_work,), data, target='Player/Windows',
+                            resource_root=data / 'infernux/resources')
+    assert (data / 'Library/Artifacts/Compute' / (warm.identity + '.inxgpu')).is_file()
+    authored_work.unlink()
+    for path in scripts.glob('*.shaderlib.py'):
+        path.unlink()
+
     catalog = PlayerRuntimeAssetCatalog.from_documents(str(data), {'artifacts': artifacts}, {'entries': records})
     monkeypatch.setattr(Application, 'is_player', staticmethod(lambda: True))
     host = engine._acquire_compute_host()
@@ -545,7 +557,10 @@ def test_cooked_project_shaderlib_resolves_through_player_assets(project, tmp_pa
             set_runtime_asset_query(catalog.query_asset_guids)
             set_runtime_asset_resolver(catalog.resolve_guid)
             SourcelessFileLoader(module.__name__, bytecode).exec_module(module)
-            compute.launch(module.solve, (values,))
+            with monkeypatch.context() as guard:
+                guard.setattr(_Infernux, '_compile_shader_program',
+                              lambda *args, **kwargs: pytest.fail('Player should use the frozen ShaderLib artifact'))
+                compute.launch(module.solve, (values,))
         result = values.get_data()
         try:
             np.testing.assert_array_equal(result.numpy(), [1, 4, 7, 10])

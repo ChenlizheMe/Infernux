@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -17,26 +18,32 @@ from .shader_types import (
 from .diagnostics import parse_gpu_module
 
 
+@dataclass(frozen=True)
+class _CookShaderSources:
+    resource_root: Path
+    by_id: dict[tuple[str, str], str | None]
+    project_libraries: dict[Path, Path] | None
+    ray_surfaces: Callable[[], Iterable[tuple[str, str]]] | None
+
+
 # A package build can run alongside an open Editor with a different catalog.
-_cook_catalog = ContextVar("shader_cook_catalog", default=None)
-_cook_surface_reader = ContextVar("shader_cook_surface_reader", default=None)
+_cook_catalog: ContextVar[_CookShaderSources | None] = ContextVar("shader_cook_catalog", default=None)
 
 
 @contextmanager
-def using_cooked_shader_sources(resource_root, paths_by_id, *, ray_surfaces=None):
-    token = _cook_catalog.set((Path(resource_root), paths_by_id))
-    surface_token = _cook_surface_reader.set(ray_surfaces)
+def using_cooked_shader_sources(resource_root, paths_by_id, *, project_libraries=None, ray_surfaces=None):
+    token = _cook_catalog.set(_CookShaderSources(Path(resource_root).resolve(), paths_by_id,
+                                                 project_libraries, ray_surfaces))
     try:
         yield
     finally:
-        _cook_surface_reader.reset(surface_token)
         _cook_catalog.reset(token)
 
 
 def project_surface_sources():
-    reader = _cook_surface_reader.get()
-    if reader is not None:
-        return reader()
+    catalog = _cook_catalog.get()
+    if catalog is not None and catalog.ray_surfaces is not None:
+        return catalog.ray_surfaces()
     from infernux.lib import _Infernux
 
     return _Infernux._shader_project_surface_sources()
@@ -47,10 +54,23 @@ def builtin_shader_root():
 
     catalog = _cook_catalog.get()
     if catalog is not None:
-        return catalog[0] / "shaders"
+        return catalog.resource_root / "shaders"
     if resources._player_shader_root is not None:
         return Path(resources._player_shader_root)
     return Path(resources.resources_path) / "shaders"
+
+
+def cooked_shader_library_path(source: Path) -> Path | None:
+    """Resolve source from the current cook while retaining its author location."""
+    catalog = _cook_catalog.get()
+    if catalog is None or catalog.project_libraries is None:
+        return None
+    if source.is_relative_to(catalog.resource_root / "shaders"):
+        return source
+    path = catalog.project_libraries.get(source)
+    if path is None:
+        raise FileNotFoundError(f"ShaderLib is absent from the Player asset catalog: {source}")
+    return path
 
 
 _RAY_ARGUMENTS = ("float3", "float3", "float", "float", "uint", "float")
@@ -522,7 +542,7 @@ class LibraryGraph:
             if catalog is None:
                 resolved = get_shader_file_path(reference, suffix[:-3])
             else:
-                resolved = catalog[1].get((reference, suffix))
+                resolved = catalog.by_id.get((reference, suffix))
         except (RuntimeError, ValueError) as error:
             owner.error(call, str(error), code="author.reference")
         if not resolved:
