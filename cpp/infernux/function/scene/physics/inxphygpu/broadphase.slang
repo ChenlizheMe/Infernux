@@ -44,10 +44,54 @@ struct SortKey
 
 groupshared SortKey projectedKeys[SweepTileSize];
 groupshared uint rangeSums[SweepTileSize];
+groupshared SortKey sortedTile[SweepTileSize];
+groupshared ProjectedBound tileBounds[SweepTileSize];
+groupshared Atomic<uint> tileCandidateCount;
 
 bool precedes(SortKey a, SortKey b)
 {
     return a.lower < b.lower || (a.lower == b.lower && a.geometry < b.geometry);
+}
+
+ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out SortKey key)
+{
+    const GeomModel geom = geoms[geometry];
+    const Pose pose = bodyPose[world * size.state.z + geom.indices.x];
+    const CartesianFrame frame = geometryFrame(geom, pose.position.xyz, pose.rotation);
+    geomFrame[world * size.layout.x + geometry] = frame;
+    const LocalBound shape = localBounds[geometry];
+    const float3 x = float3(frame.row0.x, frame.row1.x, frame.row2.x);
+    const float3 y = float3(frame.row0.y, frame.row1.y, frame.row2.y);
+    const float3 z = float3(frame.row0.z, frame.row1.z, frame.row2.z);
+    const float3 h = shape.halfExtent.xyz;
+    const float3 center = frame.position.xyz + x * shape.center.x + y * shape.center.y + z * shape.center.z;
+    const float3 halfExtent = abs(x) * h.x + abs(y) * h.y + abs(z) * h.z;
+    const float radius = shape.radii.x == 0.0 ? UnboundedRadius : shape.radii.x;
+    const float margin = shape.radii.y;
+    const float projectedRadius = radius + max(margin, shape.radii.z);
+    const float projection = dot(normalize(float3(0.5935, 0.7790, 0.1235)), frame.position.xyz);
+    const float lower = isnan(projection) ? UnboundedRadius : projection - projectedRadius;
+    const float upper = isnan(projection) ? UnboundedRadius : projection + projectedRadius;
+    key = {lower, geometry};
+    ProjectedBound bound;
+    bound.originRadius = float4(frame.position.xyz, shape.radii.x);
+    bound.centerUpper = float4(center, upper);
+    bound.axisX = float4(x, h.x);
+    bound.axisY = float4(y, h.y);
+    bound.axisZ = float4(z, h.z);
+    bound.aabbHalfMargin = float4(halfExtent, margin);
+    bound.geometry = shape.geometry;
+    return bound;
+}
+
+uint tileSortRank(uint lane, uint size)
+{
+    const SortKey key = projectedKeys[lane];
+    // The geometry index breaks ties, so each lane owns one distinct rank.
+    uint rank = 0;
+    for (uint i = 0; i < size; ++i)
+        rank += uint(precedes(projectedKeys[i], key));
+    return rank;
 }
 
 [shader("compute")]
@@ -62,46 +106,15 @@ void sap_project_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint base = world * count;
     if (geometry < count)
     {
-        const GeomModel geom = geoms[geometry];
-        const Pose pose = bodyPose[world * size.state.z + geom.indices.x];
-        const CartesianFrame frame = geometryFrame(geom, pose.position.xyz, pose.rotation);
-        geomFrame[base + geometry] = frame;
-        const LocalBound shape = localBounds[geometry];
-        const float3 x = float3(frame.row0.x, frame.row1.x, frame.row2.x);
-        const float3 y = float3(frame.row0.y, frame.row1.y, frame.row2.y);
-        const float3 z = float3(frame.row0.z, frame.row1.z, frame.row2.z);
-        const float3 h = shape.halfExtent.xyz;
-        const float3 center = frame.position.xyz + x * shape.center.x + y * shape.center.y + z * shape.center.z;
-        const float3 halfExtent = abs(x) * h.x + abs(y) * h.y + abs(z) * h.z;
-        const float radius = shape.radii.x == 0.0 ? UnboundedRadius : shape.radii.x;
-        const float margin = shape.radii.y;
-        const float projectedRadius = radius + max(margin, shape.radii.z);
-        const float projection = dot(normalize(float3(0.5935, 0.7790, 0.1235)), frame.position.xyz);
-        const float lower = isnan(projection) ? UnboundedRadius : projection - projectedRadius;
-        const float upper = isnan(projection) ? UnboundedRadius : projection + projectedRadius;
-        ProjectedBound bound;
-        bound.originRadius = float4(frame.position.xyz, shape.radii.x);
-        bound.centerUpper = float4(center, upper);
-        bound.axisX = float4(x, h.x);
-        bound.axisY = float4(y, h.y);
-        bound.axisZ = float4(z, h.z);
-        bound.aabbHalfMargin = float4(halfExtent, margin);
-        bound.geometry = shape.geometry;
+        SortKey key;
+        const ProjectedBound bound = projectBound(world, geometry, size, key);
         worldBounds[base + geometry] = bound;
-        projectedKeys[lane] = {lower, geometry};
+        projectedKeys[lane] = key;
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (geometry < count)
-    {
-        const SortKey key = projectedKeys[lane];
-        const uint size = min(count - tile, SweepTileSize);
-        // The geometry index breaks ties, so each lane owns one distinct rank.
-        uint rank = 0;
-        for (uint i = 0; i < size; ++i)
-            rank += uint(precedes(projectedKeys[i], key));
-        sortOutput[base + tile + rank] = key;
-    }
+        sortOutput[base + tile + tileSortRank(lane, min(count - tile, SweepTileSize))] = projectedKeys[lane];
 }
 
 [shader("compute")]
@@ -133,6 +146,21 @@ void sap_merge(uint3 id : SV_DispatchThreadID)
     sortOutput[base + left + ownRank + lo - other] = key;
 }
 
+uint scanTileRanges(uint lane, uint range)
+{
+    rangeSums[lane] = range;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 1; stride < SweepTileSize; stride *= 2)
+    {
+        const uint prefix = lane < stride ? 0 : rangeSums[lane - stride];
+        GroupMemoryBarrierWithGroupSync();
+        range += prefix;
+        rangeSums[lane] = range;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    return range;
+}
+
 [shader("compute")]
 [numthreads(SweepTileSize, 1, 1)]
 void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
@@ -158,16 +186,7 @@ void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
         range = min(count - 1, lo) - index;
     }
-    rangeSums[lane] = range;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 1; stride < SweepTileSize; stride *= 2)
-    {
-        const uint prefix = lane < stride ? 0 : rangeSums[lane - stride];
-        GroupMemoryBarrierWithGroupSync();
-        range += prefix;
-        rangeSums[lane] = range;
-        GroupMemoryBarrierWithGroupSync();
-    }
+    range = scanTileRanges(lane, range);
     if (index < count)
         scanOutput[base + index] = range;
     if (lane == SweepTileSize - 1)
@@ -239,6 +258,91 @@ bool boundsOverlap(ProjectedBound a, ProjectedBound b, CollisionPairRule rule, u
     return true;
 }
 
+bool makeCandidate(uint first, uint second, ProjectedBound one, ProjectedBound two, uint filters,
+                   out uint4 candidate)
+{
+    const CollisionPairRule rule =
+        collisionRule(first, second, one.geometry, two.geometry, (filters & FilterParent) != 0, pairRules);
+    candidate = uint4(0);
+    if ((rule.pair < -1 && rule.sensor < 0) ||
+        (!rule.distanceSensor && !boundsOverlap(one, two, rule, filters)))
+        return false;
+    const uint2 pair = one.geometry.x <= two.geometry.x ? uint2(first, second) : uint2(second, first);
+    candidate = uint4(pair, asuint(rule.pair), asuint(rule.sensor));
+    return true;
+}
+
+[shader("compute")]
+[numthreads(SweepTileSize, 1, 1)]
+void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const ModelDimensions size = model[0];
+    const uint count = size.layout.x;
+    const uint world = solverDispatchId(group).y;
+    const uint4 settings = sweepSettings[0];
+    if (lane == 0)
+        tileCandidateCount.store(0);
+    if (lane < count)
+    {
+        SortKey key;
+        tileBounds[lane] = projectBound(world, lane, size, key);
+        projectedKeys[lane] = key;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < count)
+        sortedTile[tileSortRank(lane, count)] = projectedKeys[lane];
+    GroupMemoryBarrierWithGroupSync();
+
+    uint range = 0;
+    if (lane < count)
+    {
+        const float upper = tileBounds[sortedTile[lane].geometry].centerUpper.w;
+        uint lo = lane + 1;
+        uint hi = count;
+        while (lo < hi)
+        {
+            const uint split = (lo + hi) / 2;
+            if (sortedTile[split].lower > upper)
+                hi = split;
+            else
+                lo = split + 1;
+        }
+        range = min(count - 1, lo) - lane;
+    }
+    scanTileRanges(lane, range);
+
+    const uint workCount = rangeSums[count - 1];
+    if (lane < count)
+    {
+        for (uint work = lane; work < workCount; work += count)
+        {
+            uint lo = 0;
+            uint hi = count;
+            while (lo < hi)
+            {
+                const uint split = (lo + hi) / 2;
+                if (rangeSums[split] > work)
+                    hi = split;
+                else
+                    lo = split + 1;
+            }
+            const uint previous = lo == 0 ? 0 : rangeSums[lo - 1];
+            const uint first = sortedTile[lo].geometry;
+            const uint second = sortedTile[lo + work - previous + 1].geometry;
+            uint4 candidate;
+            if (!makeCandidate(first, second, tileBounds[first], tileBounds[second], settings.z, candidate))
+                continue;
+            const uint destination = tileCandidateCount.add(1);
+            if (destination < settings.y)
+                collisionPair[world * settings.y + destination] = candidate;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0)
+        collisionCount[world].store(tileCandidateCount.load());
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
@@ -267,19 +371,12 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
         const uint previous = lo == 0 ? 0 : sweepRangeEnd(base, tileBase, lo - 1);
         const uint first = sortInput[base + lo].geometry;
         const uint second = sortInput[base + lo + work - previous + 1].geometry;
-        const ProjectedBound one = worldBounds[base + first];
-        const ProjectedBound two = worldBounds[base + second];
-        const CollisionPairRule rule =
-            collisionRule(first, second, one.geometry, two.geometry, (settings.z & FilterParent) != 0, pairRules);
-        if (rule.pair < -1 && rule.sensor < 0)
-            continue;
-        if (!rule.distanceSensor && !boundsOverlap(one, two, rule, settings.z))
+        uint4 candidate;
+        if (!makeCandidate(first, second, worldBounds[base + first], worldBounds[base + second],
+                           settings.z, candidate))
             continue;
         const uint destination = collisionCount[world].add(1);
         if (destination < settings.y)
-        {
-            const uint2 pair = one.geometry.x <= two.geometry.x ? uint2(first, second) : uint2(second, first);
-            collisionPair[world * settings.y + destination] = uint4(pair, asuint(rule.pair), asuint(rule.sensor));
-        }
+            collisionPair[world * settings.y + destination] = candidate;
     }
 }

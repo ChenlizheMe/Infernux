@@ -380,43 +380,40 @@ GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const In
             rays || !collision.convexData.empty() ? b.Shared("convexModel", collision.convexData) : NoModelIndex};
 }
 
-ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
-                          uint32_t dimensions, uint32_t bodyPose, const GeometrySlots &geometry,
-                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed)
+struct CandidateSlots
 {
-    const auto ng = model.dimensions.layout[0];
+    uint32_t counts, pairs, rules, settings;
+};
+
+void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32_t bodyPose,
+                        const GeometrySlots &geometry, const CandidateSlots &output)
+{
+    constexpr uint32_t sweepTile = 64;
+    if (b.worlds > 1)
+        b.ClearOnInitialize("sweepFrames", geometry.frames);
+    if (ng <= sweepTile) {
+        // The complete sweep fits in one workgroup per admitted World.
+        b.AddAdmitted("broadphase", "sap_single_tile", ng,
+                      {{0, dimensions, R}, {1, output.settings, R}, {2, geometry.bounds, R},
+                       {3, geometry.frames, W, true}, {9, output.rules, R}, {10, output.counts, W, true},
+                       {11, output.pairs, W}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+        return;
+    }
     const auto geometryWords = uint64_t{ng} * b.worlds;
-    const auto bounds = geometry.bounds, frames = geometry.frames, shapes = geometry.shapes, data = geometry.data;
-    const auto rules = b.Shared("collisionPairRules", collision.pairRules);
     const auto scratch = [&](std::string name, uint64_t words) {
         return b.worlds > 1 ? b.Zero(std::move(name), words) : b.Slot(words);
     };
     const auto projected = scratch("sweepBounds", 28 * geometryWords);
     const uint32_t sorts[] = {scratch("sweepSort", 2 * geometryWords), scratch("sweepMerge", 2 * geometryWords)};
-    constexpr uint32_t sweepTile = 64;
     const auto tiles = (ng - 1) / sweepTile + 1;
     const auto tileWords = uint64_t{tiles} * b.worlds;
     const auto ranges = scratch("sweepRanges", geometryWords);
     const uint32_t prefixes[] = {scratch("sweepTileTotals", tileWords), scratch("sweepTilePrefix", tileWords)};
-    const auto batchCapacity = uint64_t{capacity.candidatesPerWorld} * b.worlds;
-    if (batchCapacity > UINT32_MAX)
-        throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
-    const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
-    const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
-    // Packed passes preserve the storage of inactive worlds.
-    if (b.worlds > 1)
-        b.ClearOnInitialize("sweepFrames", frames);
     const auto sweep = [&](std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses) {
         b.AddAdmitted("broadphase", entry, jobs, uses);
     };
-    const auto workers = ng;
-    constexpr uint32_t boundsFilters = 15;
-    constexpr uint32_t parentFilter = 16;
-    const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
-    const ModelWords options{0, capacity.candidatesPerWorld, filters, workers};
-    const auto emitSettings = b.Seed("sweepEmission", 4, &options);
     sweep("sap_project_tiles", ng,
-          {{0, dimensions, R}, {2, bounds, R}, {3, frames, W, true}, {4, projected, W, true},
+          {{0, dimensions, R}, {2, geometry.bounds, R}, {3, geometry.frames, W, true}, {4, projected, W, true},
            {6, sorts[0], W, true}, {14, geometry.geometries, R}, {15, bodyPose, R}});
     std::vector<uint32_t> strides;
     uint32_t currentSort = 0;
@@ -434,7 +431,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
            {4, projected, R},
            {5, sorts[currentSort], R},
            {8, ranges, W, true},
-           {10, pairCounts, W, true},
+           {10, output.counts, W, true},
            {13, prefixes[0], W, true}});
     uint32_t currentScan = 0;
     for (const auto settings : strides) {
@@ -445,16 +442,36 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
                {8, prefixes[1 - currentScan], W, true}});
         currentScan = 1 - currentScan;
     }
-    sweep("sap_emit_pairs", workers,
+    sweep("sap_emit_pairs", ng,
           {{0, dimensions, R},
-           {1, emitSettings, R},
+           {1, output.settings, R},
            {4, projected, R},
            {5, sorts[currentSort], R},
            {7, ranges, R},
-           {9, rules, R},
-           {10, pairCounts, RW},
-           {11, pairs, W},
+           {9, output.rules, R},
+           {10, output.counts, RW},
+           {11, output.pairs, W},
            {12, prefixes[currentScan], R}});
+}
+
+ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                          uint32_t dimensions, uint32_t bodyPose, const GeometrySlots &geometry,
+                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed)
+{
+    const auto ng = model.dimensions.layout[0];
+    const auto frames = geometry.frames, shapes = geometry.shapes, data = geometry.data;
+    const auto batchCapacity = uint64_t{capacity.candidatesPerWorld} * b.worlds;
+    if (batchCapacity > UINT32_MAX)
+        throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
+    const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
+    const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
+    const auto rules = b.Shared("collisionPairRules", collision.pairRules);
+    constexpr uint32_t boundsFilters = 15;
+    constexpr uint32_t parentFilter = 16;
+    const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
+    const ModelWords options{0, capacity.candidatesPerWorld, filters, ng};
+    const auto emitSettings = b.Seed("sweepEmission", 4, &options);
+    AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings});
 
     constexpr uint64_t workerLimit = 1024;
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
