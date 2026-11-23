@@ -447,26 +447,19 @@ bool MaterialPipelineManager::IsMaterialDescriptorSetCompatible(const ShaderProg
         !hasSameUniformLayout(forward.GetBindlessTextureIndexLayout(), pass.GetBindlessTextureIndexLayout()))
         return false;
 
-    std::vector<const MergedDescriptorBinding *> forwardBindings;
-    std::vector<const MergedDescriptorBinding *> passBindings;
-    for (const auto &binding : forward.GetDescriptorBindings()) {
-        if (binding.set == 0)
-            forwardBindings.push_back(&binding);
-    }
-    for (const auto &binding : pass.GetDescriptorBindings()) {
-        if (binding.set == 0)
-            passBindings.push_back(&binding);
-    }
-    if (forwardBindings.size() != passBindings.size())
-        return false;
-    for (size_t i = 0; i < forwardBindings.size(); ++i) {
-        const auto &lhs = *forwardBindings[i];
-        const auto &rhs = *passBindings[i];
-        if (lhs.binding != rhs.binding || lhs.type != rhs.type || lhs.descriptorCount != rhs.descriptorCount ||
-            lhs.stageFlags != rhs.stageFlags || lhs.name != rhs.name || lhs.readOnly != rhs.readOnly)
-            return false;
-    }
-    return true;
+    // Bindings are linked in (set, binding) order. Compare the material prefix
+    // directly so resolving a pass does not allocate temporary descriptor lists.
+    const auto &forwardBindings = forward.GetDescriptorBindings();
+    const auto &passBindings = pass.GetDescriptorBindings();
+    const auto materialEnd = [](const auto &bindings) {
+        return std::find_if(bindings.begin(), bindings.end(), [](const auto &binding) { return binding.set != 0; });
+    };
+    return std::equal(forwardBindings.begin(), materialEnd(forwardBindings), passBindings.begin(),
+                      materialEnd(passBindings), [](const auto &lhs, const auto &rhs) {
+                          return lhs.binding == rhs.binding && lhs.type == rhs.type &&
+                                 lhs.descriptorCount == rhs.descriptorCount && lhs.stageFlags == rhs.stageFlags &&
+                                 lhs.name == rhs.name && lhs.readOnly == rhs.readOnly;
+                      });
 }
 
 size_t MaterialPipelineManager::FoldPassPipelineHash(size_t baseHash, const MaterialPassPipelineDescriptor &pipeline,
