@@ -1575,9 +1575,12 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
 
             bool reports = false;
             uint32_t fixedTicks = members.front()->nativeFixedAdmission->fixedTicks;
-            for (const auto *domain : members)
+            float fixedDuration = members.front()->nativeFixedAdmission->input.duration;
+            for (const auto *domain : members) {
                 fixedTicks = std::min(fixedTicks, domain->nativeFixedAdmission->fixedTicks);
-            fixedTicks = reuse ? runtime->ResidentFixedTickLimit(fixedTicks) : 1;
+                fixedDuration = std::min(fixedDuration, domain->nativeFixedAdmission->input.duration);
+            }
+            fixedTicks = reuse ? runtime->ResidentFixedTickLimit(fixedTicks, fixedDuration) : 1;
             std::vector<PhysicsFixedInputs> inputs;
             std::vector<PhysicsSceneBodyCommand> commands;
             std::vector<InxPhyGpuSceneJointUpdate> edits;

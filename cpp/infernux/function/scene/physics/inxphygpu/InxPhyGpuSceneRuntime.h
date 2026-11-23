@@ -324,7 +324,7 @@ class InxPhyGpuSceneRuntime final
                     std::vector<PhysicsFixedInputs> fixedInputs = {},
                     const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses = {},
                     const std::vector<InxPhyGpuSceneParticipants> &participants = {}, uint32_t fixedTicks = 1);
-    [[nodiscard]] uint32_t ResidentFixedTickLimit(uint32_t requested) const noexcept;
+    [[nodiscard]] uint32_t ResidentFixedTickLimit(uint32_t requested, float fixedDuration) const noexcept;
     /// Apply world-scoped body and joint edits at each world's accepted simulation time.
     /// Forces and kinematic targets wait for the next accepted fixed step, while
     /// pose edits publish immediately. Joint changes wake their endpoints on integration.

@@ -778,12 +778,20 @@ std::shared_ptr<InxPhyGpuSceneRuntime> InxPhyGpuSceneRuntime::Rebuild(const InxP
     return replacement;
 }
 
-uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested) const noexcept
+uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested, float fixedDuration) const noexcept
 {
-    if (!m_fixedGpuNanoseconds)
+    if (requested == 1 || !m_fixedGpuNanoseconds)
         return 1;
-    const auto remaining = m_work.ResourceRemaining(FrameWorkResource::Gpu);
-    return static_cast<uint32_t>(std::clamp<uint64_t>(remaining / m_fixedGpuNanoseconds, 1, requested));
+    constexpr auto gpu = FrameWorkResource::Gpu;
+    auto window = m_work.ResourceRemaining(gpu);
+    // The first required fixed packet may use the indivisible GPU grant.
+    // Bound that packet by one fixed interval, even if the background quota
+    // is smaller than a single measured tick. Submit still accounts for it.
+    if (window != 0 && (m_work.ResourceState(gpu).admitted == 0 || m_work.IsRequiredService())) {
+        const auto interval = static_cast<uint64_t>(static_cast<double>(fixedDuration) * 1'000'000'000.0);
+        window = (std::max)(window, interval);
+    }
+    return static_cast<uint32_t>(std::clamp<uint64_t>(window / m_fixedGpuNanoseconds, 1, requested));
 }
 
 void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identities,
