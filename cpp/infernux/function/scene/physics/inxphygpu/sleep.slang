@@ -6,7 +6,7 @@
 #include "model.slang"
 #include "contact.slang"
 #include "constraint_data.slang"
-#include "linear_dispatch.slang"
+#include "contact_work.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
 
@@ -442,15 +442,19 @@ void linkScenePair<let CountContacts : bool>(uint world, uint2 bodies)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void link_scene_contact_wakes(uint3 id : SV_DispatchThreadID)
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void link_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    const uint capacity = constraintSettings[0].y;
-    if (id.x >= min(contactCounts[id.y].load(), capacity))
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
         return;
-    const Contact contact = contacts[id.y * capacity + id.x];
+    const uint capacity = constraintSettings[0].y;
+    const uint index = tile.y + lane;
+    if (index >= min(contactCounts[tile.x].load(), capacity))
+        return;
+    const Contact contact = contacts[tile.x * capacity + index];
     if ((contact.geometry.w & ContactConstraint) != 0)
-        linkScenePair<true>(id.y, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x));
+        linkScenePair<true>(tile.x, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x));
 }
 
 [shader("compute")]

@@ -695,8 +695,25 @@ struct SceneWakeWork
     uint32_t applied;
 };
 
+struct ContactWorkSlots
+{
+    uint32_t offsets;
+    uint32_t grids;
+};
+
+constexpr uint32_t ContactSortWork = 0;
+constexpr uint32_t ContactWakeWork = 1;
+constexpr uint32_t ContactMergeWork = 2;
+
+void SetContactWorkGrid(ComputeWorkDispatch &dispatch, ContactWorkSlots work, uint32_t phase)
+{
+    dispatch.groupCountY = 1;
+    dispatch.indirectArguments = ComputeWorkRange{work.grids, uint64_t{phase} * sizeof(ModelWords),
+                                                   ComputeIndirectArguments::ByteSize};
+}
+
 void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const ContactDynamics &dyn,
-                      const SceneWakeWork &work, const ContactSlots *stream = nullptr, uint32_t contacts = 0,
+                      const SceneWakeWork &work, const ContactSlots *stream = nullptr, ContactWorkSlots contactWork = {},
                       uint32_t settings = NoModelIndex, uint32_t topology = NoModelIndex,
                       uint32_t joints = NoModelIndex)
 {
@@ -713,9 +730,11 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
                                {29, work.control->fixedSteps, R},
                                {30, work.control->prescribed, R}};
         auto contactEdges = edges;
-        contactEdges.insert(contactEdges.end(),
-                            {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R}, {12, topology, R}});
-        b.dispatches.push_back(b.Bind("sleep", "link_scene_contact_wakes", contacts, contactEdges));
+        contactEdges.insert(contactEdges.end(), {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R},
+                                                  {12, topology, R}, {44, contactWork.offsets, R}});
+        auto contacts = b.Bind("sleep", "link_scene_contact_wakes", 1, contactEdges);
+        SetContactWorkGrid(contacts, contactWork, ContactWakeWork);
+        b.dispatches.push_back(std::move(contacts));
         if (joints != NoModelIndex) {
             edges.push_back({31, joints, R});
             b.dispatches.push_back(b.Bind("sleep", "link_scene_joint_wakes", model.sceneJoints[0][0], edges));
@@ -772,7 +791,7 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
                                    FloatWord(solver.lineTolerance)};
     std::vector<ModelWords> config(b.worlds + 3, worldDefaults);
     config[0] = {ng, contacts, rows, columns};
-    config[1] = {nb, nv, contacts, ellipticCone};
+    config[1] = {nb, nv, b.worlds, ellipticCone};
     config.back() = {swept.capacity, 0, 0, 0};
     const auto settings = b.Shared("constraintSettings", config);
 
@@ -792,8 +811,19 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
         topology[ng + body] = {lastDof, record.subtree[0], 0, record.subtree[1]};
     }
     const auto contactTopology = b.Shared("contactTopology", topology);
+    constexpr uint32_t ContactTileSize = 256;
+    uint32_t mergeLevels = 0;
+    for (uint64_t width = ContactTileSize; width < contacts; width *= 2)
+        ++mergeLevels;
+    const auto phases = ContactMergeWork + mergeLevels;
+    const ContactWorkSlots contactWork{b.Slot(uint64_t{phases} * (uint64_t{b.worlds} + 1)),
+                                        b.Slot(4 * uint64_t{phases}, BufferUsageFlags::Indirect)};
+    b.Add("contact_constraints", "plan_contact_work", phases,
+          {{0, settings, R}, {2, stream.counts, R}, {44, contactWork.offsets, W, true},
+           {43, contactWork.grids, W, true}}, true);
+    b.dispatches.back().groupCountY = 1;
     if (wake.control)
-        AddSceneWakeWork(b, model, dyn, wake, &stream, contacts, settings, contactTopology, sceneJoints);
+        AddSceneWakeWork(b, model, dyn, wake, &stream, contactWork, settings, contactTopology, sceneJoints);
     const auto across = [count = b.worlds](uint64_t words) { return words * count; };
     const auto counters = b.Slot(across(2));
     const auto reservations = b.Zero("contactReservations", across(4 * uint64_t{contacts}));
@@ -810,25 +840,17 @@ AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlo
     const auto constraintState = b.Zero("constraintSolveState", across(4 * uint64_t{rows}));
     const auto acceleration = b.Zero("contactAcceleration", across(nv));
 
-    constexpr uint32_t ContactTileSize = 256;
-    const auto orderWords = across(contacts);
-    auto order = b.Zero("contactOrder", orderWords);
-    b.Add("contact_constraints", "sort_contact_tiles", (contacts - 1) / ContactTileSize + 1,
-          {{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {21, order, W}}, true);
-    if (contacts > ContactTileSize) {
-        auto merged = b.Zero("mergedContactOrder", orderWords);
-        for (uint64_t width = ContactTileSize; width < contacts; width *= 2) {
-            const auto mergeWidth = static_cast<uint32_t>(width);
-            const auto merge = b.Seed("contactMerge" + std::to_string(width), 1, &mergeWidth);
-            b.Add("contact_constraints", "merge_contact_tiles", contacts,
-                  {{0, settings, R},
-                   {1, stream.records, R},
-                   {2, stream.counts, R},
-                   {20, order, R},
-                   {21, merged, W},
-                   {22, merge, R}});
-            std::swap(order, merged);
-        }
+    const auto order = b.Zero("contactOrder", across(uint64_t{contacts} * (mergeLevels != 0 ? 2 : 1)));
+    b.Add("contact_constraints", "sort_contact_tiles", 1,
+          {{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {20, order, W},
+           {44, contactWork.offsets, R}});
+    SetContactWorkGrid(b.dispatches.back(), contactWork, ContactSortWork);
+    for (uint32_t level = 0; level < mergeLevels; ++level) {
+        const auto merge = b.Seed("contactMerge" + std::to_string(level), 1, &level);
+        b.Add("contact_constraints", "merge_contact_tiles", 1,
+              {{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {20, order, RW},
+               {22, merge, R}, {44, contactWork.offsets, R}});
+        SetContactWorkGrid(b.dispatches.back(), contactWork, ContactMergeWork + level);
     }
     const bool buildWithPrescribedMotion = dyn.prescribedMotion != NoModelIndex;
     const auto *buildEntry = buildWithPrescribedMotion ? "build_controlled_contact_rows" : "build_contact_rows";

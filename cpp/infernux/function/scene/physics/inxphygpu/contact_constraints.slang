@@ -12,10 +12,9 @@
 #include "solver_worlds.slang"
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
-#include "linear_dispatch.slang"
 #include "contact_row_dispatch.slang"
+#include "contact_work.slang"
 
-static const uint ContactTileSize = 256;
 static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 
 [[vk::binding(1, 0)]] StructuredBuffer<Contact> contacts;
@@ -31,10 +30,10 @@ static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 [[vk::binding(14, 0)]] RWStructuredBuffer<float> acceleration;
 [[vk::binding(18, 0)]] StructuredBuffer<PrescribedMotion> prescribedMotion;
 [[vk::binding(19, 0)]] StructuredBuffer<uint> fixedSteps;
-[[vk::binding(20, 0)]] StructuredBuffer<uint> contactOrder;
-[[vk::binding(21, 0)]] RWStructuredBuffer<uint> sortedContacts;
-[[vk::binding(22, 0)]] StructuredBuffer<uint> contactMergeWidth;
+[[vk::binding(20, 0)]] RWStructuredBuffer<uint> contactOrder;
+[[vk::binding(22, 0)]] StructuredBuffer<uint> contactMergeLevel;
 [[vk::binding(25, 0)]] StructuredBuffer<SceneBodyActivity> sceneActivity;
+[[vk::binding(43, 0)]] RWStructuredBuffer<uint4> contactWorkGrids;
 
 struct ContactOrderKey
 {
@@ -43,13 +42,15 @@ struct ContactOrderKey
     uint source;
 };
 
-groupshared ContactOrderKey contactKeys[ContactTileSize];
+groupshared ContactOrderKey contactKeys[ContactSortTileSize];
 groupshared uint activeContacts;
+groupshared uint3 sortTile;
+groupshared uint workScan[2][ContactWorkGroupSize];
 groupshared uint2 contactRowScan[2][ContactRowGroupSize];
 groupshared uint reservedTileStart;
 
 // settings[0] holds geometry count and per-world contact, row and column capacities.
-// settings[1] holds the body and DOF counts and the cone/reference flags.
+// settings[1] holds the body, DOF and world counts and the cone/reference flags.
 // The remaining records hold each world's timestep and inverse square root of impratio as float bits.
 // topology stores one geom-to-body record per geom, then body records with last DOF of the welded body,
 // root body, translational inverse weight as float bits and subtree body count.
@@ -91,28 +92,89 @@ uint groupContactCount(uint world, uint lane, uint capacity)
 }
 
 [shader("compute")]
-[numthreads(ContactRowGroupSize, 1, 1)]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint capacity = settings[0].y;
+    const uint worlds = settings[1].z;
+    const uint phase = group.x;
+    const uint width = phase == ContactSortWork ? ContactSortTileSize : ContactWorkGroupSize;
+    const uint minimum = phase < ContactMergeWork ? 0u : ContactSortTileSize << (phase - ContactMergeWork);
+    const uint block = (worlds - 1) / ContactWorkGroupSize + 1;
+    const uint first = lane * block;
+    const uint end = min(first + block, worlds);
+    uint size = 0;
+    for (uint world = first; world < end; ++world)
+    {
+        const uint count = min(contactCount[world].load(), capacity);
+        size += count > minimum ? (count - 1) / width + 1 : 0;
+    }
+    workScan[0][lane] = size;
+    GroupMemoryBarrierWithGroupSync();
+    uint read = 0;
+    for (uint stride = 1; stride < ContactWorkGroupSize; stride *= 2)
+    {
+        const uint previous = lane < stride ? 0 : workScan[read][lane - stride];
+        workScan[1 - read][lane] = workScan[read][lane] + previous;
+        GroupMemoryBarrierWithGroupSync();
+        read = 1 - read;
+    }
+    const uint base = phase * (worlds + 1);
+    uint offset = workScan[read][lane] - size;
+    for (uint world = first; world < end; ++world)
+    {
+        const uint count = min(contactCount[world].load(), capacity);
+        offset += count > minimum ? (count - 1) / width + 1 : 0;
+        contactWorkOffsets[base + world + 1] = offset;
+    }
+    if (lane == 0)
+    {
+        contactWorkOffsets[base] = 0;
+        contactWorkGrids[phase] = linearGroupDispatch(workScan[read][ContactWorkGroupSize - 1]);
+    }
+}
+
+uint3 resolveSortTile(uint3 group, uint capacity)
+{
+    const uint2 tile = resolveContactTile(group, ContactSortWork, settings[1].z, ContactSortTileSize);
+    const uint count = tile.x == NoIndex ? 0 : min(contactCount[tile.x].load(), capacity);
+    return uint3(tile, count);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
 void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint capacity = settings[0].y;
-    const uint count = groupContactCount(group.y, lane, capacity);
-    const uint first = group.x * ContactTileSize;
-    if (first >= count)
+    uint3 tile;
+    __target_switch
+    {
+    case wgsl:
+        if (lane == 0)
+            sortTile = resolveSortTile(group, capacity);
+        tile = workgroupUniformLoad(sortTile);
+        break;
+    default:
+        tile = resolveSortTile(group, capacity);
+        break;
+    }
+    if (tile.z == 0)
         return;
-    const uint size = min(count - first, ContactTileSize);
-    const uint base = group.y * capacity;
+    const uint first = tile.y;
+    const uint size = min(tile.z - first, ContactSortTileSize);
+    const uint base = tile.x * capacity;
     uint length = 1u;
     while (length < size)
         length *= 2;
     const ContactOrderKey empty = {uint4(NoIndex), NoIndex, NoIndex};
-    for (uint i = lane; i < length; i += ContactRowGroupSize)
+    for (uint i = lane; i < length; i += ContactWorkGroupSize)
         contactKeys[i] = i < size ? readContactKey(base, first + i) : empty;
     GroupMemoryBarrierWithGroupSync();
     for (uint span = 2; span <= length; span *= 2)
     {
         for (uint stride = span / 2; stride > 0; stride /= 2)
         {
-            for (uint i = lane; i < length; i += ContactRowGroupSize)
+            for (uint i = lane; i < length; i += ContactWorkGroupSize)
             {
                 if ((i & stride) == 0)
                 {
@@ -128,39 +190,48 @@ void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             GroupMemoryBarrierWithGroupSync();
         }
     }
-    for (uint i = lane; i < size; i += ContactRowGroupSize)
-        sortedContacts[base + first + i] = contactKeys[i].source;
+    for (uint i = lane; i < size; i += ContactWorkGroupSize)
+        contactOrder[base + first + i] = contactKeys[i].source;
 }
 
 [shader("compute")]
-[numthreads(ContactRowGroupSize, 1, 1)]
-void merge_contact_tiles(uint3 id : SV_DispatchThreadID)
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void merge_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint capacity = settings[0].y;
-    const uint count = min(contactCount[id.y].load(), capacity);
-    if (id.x >= count)
+    const uint worlds = settings[1].z;
+    const uint level = contactMergeLevel[0];
+    const uint2 tile = resolveContactTile(group, ContactMergeWork + level, worlds, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
         return;
-    const uint base = id.y * capacity;
-    const uint width = contactMergeWidth[0];
-    const uint start = id.x / (2 * width) * (2 * width);
+    const uint index = tile.y + lane;
+    const uint count = min(contactCount[tile.x].load(), capacity);
+    if (index >= count)
+        return;
+    const uint base = tile.x * capacity;
+    const uint plane = worlds * capacity;
+    const uint input = base + (level & 1u) * plane;
+    const uint output = base + ((level + 1) & 1u) * plane;
+    const uint width = ContactSortTileSize << level;
+    const uint start = index / (2 * width) * (2 * width);
     const uint mid = min(start + width, count);
     const uint end = min(mid + width, count);
-    const bool left = id.x < mid;
+    const bool left = index < mid;
     const uint other = left ? mid : start;
     uint lo = other;
     uint hi = left ? end : mid;
-    const uint source = contactOrder[base + id.x];
+    const uint source = contactOrder[input + index];
     const ContactOrderKey key = readContactKey(base, source);
     while (lo < hi)
     {
         const uint split = (lo + hi) / 2;
-        if (precedesContact(readContactKey(base, contactOrder[base + split]), key))
+        if (precedesContact(readContactKey(base, contactOrder[input + split]), key))
             lo = split + 1;
         else
             hi = split;
     }
-    const uint rank = id.x - (left ? start : mid) + lo - other;
-    sortedContacts[base + start + rank] = source;
+    const uint rank = index - (left ? start : mid) + lo - other;
+    contactOrder[output + start + rank] = source;
 }
 
 uint contactColumnCount(uint a, uint b)
@@ -185,6 +256,10 @@ void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
     const uint world = group.y;
     const uint count = groupContactCount(world, lane, limits.y);
     const uint base = world * limits.y;
+    uint merges = 0;
+    for (uint width = ContactSortTileSize; width < count; width *= 2)
+        ++merges;
+    const uint order = base + (merges & 1u) * settings[1].z * limits.y;
     uint2 totals = uint2(0u);
     for (uint first = 0; first < count; first += ContactRowGroupSize)
     {
@@ -194,7 +269,7 @@ void reserveContactRows<let Controlled : bool>(uint3 group, uint lane)
         uint width = 0, height = 0;
         if (live)
         {
-            index = base + contactOrder[base + first + lane];
+            index = base + contactOrder[order + first + lane];
             const Contact contact = contacts[index];
             const bool separated = contact.positionDistance.w - contact.normalMargin.w >= 0.0;
             if ((contact.geometry.w & ContactConstraint) != 0 && (!separated || contact.tangentAdhesion.w != 0.0))
