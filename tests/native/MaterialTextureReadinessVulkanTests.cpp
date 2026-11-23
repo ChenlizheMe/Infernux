@@ -22,8 +22,8 @@ using namespace infernux;
 
 static constexpr const char *Source = R"(
 struct SampledImage { Texture2D<float4> image; SamplerState sampler; };
-[[vk::binding(3, 0)]] SampledImage inx_albedo_map;
-[[vk::binding(11, 0)]] SampledImage inx_detailTex;
+[[vk::binding(3, 0)]] SampledImage inx_author_resource_albedo_map;
+[[vk::binding(11, 0)]] SampledImage inx_author_resource_detailTex;
 [shader("vertex")]
 float4 vertex_main(uint id : SV_VulkanVertexID) : SV_Position
 {
@@ -32,8 +32,8 @@ float4 vertex_main(uint id : SV_VulkanVertexID) : SV_Position
 [shader("fragment")]
 float4 fragment_main() : SV_Target0
 {
-    return inx_albedo_map.image.Sample(inx_albedo_map.sampler, float2(0.5)) *
-           inx_detailTex.image.Sample(inx_detailTex.sampler, float2(0.5));
+    return inx_author_resource_albedo_map.image.Sample(inx_author_resource_albedo_map.sampler, float2(0.5)) *
+           inx_author_resource_detailTex.image.Sample(inx_author_resource_detailTex.sampler, float2(0.5));
 })";
 
 int main()
