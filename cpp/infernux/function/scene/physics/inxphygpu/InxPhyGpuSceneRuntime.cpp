@@ -658,6 +658,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                                          {config.physicsTimeBeforeSleep, config.physicsPointVelocitySleepThreshold},
                                          initialWorlds);
     if (!prepared.step)
+    m_enrolledWorlds.assign(m_layout->worlds.size(), true);
+    m_enrolledWorldCount = m_enrolledWorlds.size();
         throw std::runtime_error("Could not allocate the inxphygpu scene world layout");
     m_step = std::move(prepared.step);
     m_packet = std::move(prepared.initialize);
@@ -692,16 +694,30 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakeInitial()
 bool InxPhyGpuSceneRuntime::CanReuseFixedBatch(const std::vector<ContactStreamIdentity> &identities,
                                                uint32_t substeps) const noexcept
 {
-    return !m_enrollmentChanged && Substeps() == substeps && Enrolls(identities);
+    // Leave vacant rows in place while at least half the allocation is in use.
+    // The next layout handoff compacts a mostly vacant allocation on the device.
+    return m_enrolledWorldCount * 2 >= m_enrolledWorlds.size() && Substeps() == substeps &&
+           OwnsFixedIdentities(identities);
 }
 
-bool InxPhyGpuSceneRuntime::Enrolls(const std::vector<ContactStreamIdentity> &identities) const noexcept
+void InxPhyGpuSceneRuntime::WithdrawWorld(uint64_t worldId) noexcept
+{
+    const auto row = m_layout->worldRows.find(worldId);
+    if (row != m_layout->worldRows.end() && m_enrolledWorlds[row->second]) {
+        // A sealed batch can still refer to this row until its own receipt.
+        m_enrolledWorlds[row->second] = false;
+        --m_enrolledWorldCount;
+    }
+}
+
+bool InxPhyGpuSceneRuntime::OwnsFixedIdentities(const std::vector<ContactStreamIdentity> &identities,
+                                               bool sealed) const noexcept
 {
     if (m_projectStepFailed)
         return false;
     return std::all_of(identities.begin(), identities.end(), [&](const auto &identity) {
         const auto row = m_layout->worldRows.find(identity.worldId);
-        if (row == m_layout->worldRows.end())
+        if (row == m_layout->worldRows.end() || (!sealed && !m_enrolledWorlds[row->second]))
             return false;
         const auto &accepted = m_acceptedWorlds[row->second].identity;
         return identity.simulationEpoch == accepted.simulationEpoch &&
@@ -768,7 +784,8 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
     if (captureContacts && !m_contactReportsConfigured)
         throw std::logic_error("inxphygpu scene was prepared without contact report storage");
     const auto &worlds = m_layout->worlds;
-    if (identities.empty() || !Enrolls(identities) || (!fixedInputs.empty() && fixedInputs.size() != identities.size()))
+    if (identities.empty() || !OwnsFixedIdentities(identities, true) ||
+        (!fixedInputs.empty() && fixedInputs.size() != identities.size()))
         throw std::invalid_argument("inxphygpu fixed step requires the next identities and inputs of its active worlds");
     std::vector<ContactStreamIdentity> enrolled(worlds.size());
     std::vector<uint32_t> enabled(worlds.size());

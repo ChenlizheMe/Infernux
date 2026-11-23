@@ -1002,7 +1002,7 @@ bool PhysicsWorld::PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous
     if (!ready)
         return false;
     if (domain.nativeRuntime && domain.nativeRuntime != domain.nativeTopology)
-        domain.nativeRuntime->InvalidateEnrollment();
+        domain.nativeRuntime->WithdrawWorld(domain.owner.id);
     domain.nativeRuntime = std::move(domain.nativeTopology);
     AcceptInxPhyGpuGeometry(domain);
     AcceptInxPhyGpuPublication(domain, std::make_shared<InxPhyGpuFixedPublication>(std::move(*ready)), true, {});
@@ -1601,7 +1601,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
                     motion.push_back({domain->owner.id, std::move(admission.motion)});
                 domain->nativeSetup->model = model;
                 if (domain->nativeRuntime && domain->nativeRuntime != runtime)
-                    domain->nativeRuntime->InvalidateEnrollment();
+                    domain->nativeRuntime->WithdrawWorld(domain->owner.id);
                 domain->nativeRuntime = runtime;
                 domain->nativeNeedsLayout = false;
             }
@@ -1680,7 +1680,7 @@ void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
     if (nativeTopology)
         nativeTopology->Retire();
     if (nativeRuntime) {
-        nativeRuntime->InvalidateEnrollment();
+        nativeRuntime->WithdrawWorld(owner.id);
         if (nativeRuntime.use_count() == 1)
             nativeRuntime->Retire();
     }
