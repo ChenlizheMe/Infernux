@@ -224,6 +224,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     SceneManager &manager = SceneManager::Instance();
     // Procedural rebuilds and material defaults can change source revisions.
     // Finish author preparation before selecting structural/content caches.
+    const auto assetGraph = AssetDependencyGraph::Current();
     std::unordered_set<const InxMaterial *> prepared;
     for (auto *renderer : manager.GetActiveMeshRenderers()) {
         if (!renderer || !renderer->IsEnabled())
@@ -234,11 +235,11 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         renderer->EnsureProceduralGeometryCurrent();
         for (uint32_t slot = 0, count = std::max(1u, renderer->GetMaterialCount()); slot < count; ++slot) {
             const auto material = renderer->GetEffectiveMaterial(slot);
-            if (material) {
-                material->BindDependencyGraph(AssetDependencyGraph::Current());
-                manager.ObservePresentationAsset(material->GetMaterialKey());
-            }
-            if (prepareMaterial && material && prepared.insert(material.get()).second)
+            if (!material || !prepared.insert(material.get()).second)
+                continue;
+            material->BindDependencyGraph(assetGraph);
+            manager.ObservePresentationAsset(material->GetMaterialKey());
+            if (prepareMaterial)
                 prepareMaterial(material);
         }
     }
