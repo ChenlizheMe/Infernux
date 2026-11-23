@@ -5,6 +5,7 @@
 #include "../../GameObject.h"
 #include "../../Rigidbody.h"
 #include "../PhysicsParticipant.h"
+#include "../PhysicsWorld.h"
 #include "InxPhyGpuContactPublication.h"
 
 #include <algorithm>
@@ -235,6 +236,17 @@ std::optional<uint32_t> InxPhyGpuFixedPublication::FindAcceptedWorld(ContactStre
 uint32_t InxPhyGpuFixedPublication::WorldRow(uint64_t worldId) const
 {
     return m_layout->WorldRow(worldId);
+}
+
+std::optional<InxPhyGpuFixedPublication::MotionRange> InxPhyGpuFixedPublication::ObservedMotion(uint64_t worldId) const
+{
+    if (m_observedMotionRanges.empty())
+        return std::nullopt;
+    const auto [first, count] = m_observedMotionRanges[WorldRow(worldId)];
+    if (count == 0)
+        return std::nullopt;
+    const auto *begin = m_observedMotion.data() + first;
+    return MotionRange{begin, begin + count};
 }
 
 std::optional<InxPhyGpuSceneJointReference> InxPhyGpuFixedPublication::FindJointReference(uint32_t world,
@@ -1166,6 +1178,79 @@ void InxPhyGpuSceneRuntime::BeginOperation(Operation operation)
 std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakePublication()
 {
     return std::exchange(m_publication, std::nullopt);
+}
+
+struct InxPhyGpuSceneRuntime::FixedMotionPlan
+{
+    struct Range
+    {
+        uint32_t world;
+        size_t first, count;
+    };
+    std::vector<FixedMotionRequest> requests;
+    std::vector<Range> ranges;
+    std::vector<rhi::ComputeBufferUpdate> uploads;
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
+    std::vector<rhi::ComputeBufferRead> reads;
+    PhysicsGpuMotionRead motion;
+    PhysicsStateFields fields = PhysicsStateFields::None;
+};
+
+void InxPhyGpuSceneRuntime::AppendFixedMotion(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
+                                             std::vector<FixedMotionRequest> requests,
+                                             const PhysicsGpuRenderPoses &program)
+{
+    if (!m_fixedMotionPlan || m_fixedMotionPlan->requests != requests) {
+        auto plan = std::make_shared<FixedMotionPlan>();
+        plan->requests = std::move(requests);
+        plan->ranges.reserve(plan->requests.size());
+        std::vector<PhysicsGpuMotionBinding> selected;
+        uint32_t mask = 0;
+        for (const auto &request : plan->requests) {
+            const auto first = selected.size();
+            for (const auto &selection : request.selections) {
+                const auto start = selected.size();
+                for (const auto id : selection->bodies)
+                    if (auto motion = poses.FindMotion(request.worldId, id))
+                        selected.push_back(*motion);
+                if (selected.size() != start)
+                    mask |= static_cast<uint32_t>(selection->fields);
+            }
+            if (request.selections.size() > 1) {
+                const auto head = selected.begin() + first;
+                std::sort(head, selected.end(), [](const auto &a, const auto &b) { return a.pose.id < b.pose.id; });
+                selected.erase(std::unique(head, selected.end(),
+                                           [](const auto &a, const auto &b) { return a.pose.id == b.pose.id; }),
+                               selected.end());
+            }
+            if (selected.size() != first)
+                plan->ranges.push_back({m_layout->WorldRow(request.worldId), first, selected.size() - first});
+        }
+        if (!selected.empty()) {
+            plan->fields = static_cast<PhysicsStateFields>(mask);
+            plan->motion = PhysicsGpuMotionRead::Append(poses.source, std::move(selected), plan->fields, false, &program,
+                                                         plan->uploads, plan->dispatches, plan->reads);
+        }
+        m_fixedMotionPlan = std::move(plan);
+    }
+    const auto &plan = m_fixedMotionPlan;
+    if (plan->motion.Empty())
+        return;
+    // The runtime owns this model and its stable body-state buffer. Per-step staging
+    // and completion receipts still belong to the submitted packet.
+    for (const auto &upload : plan->uploads)
+        if (!upload.buffer->HasInitializedRange(upload.offset, upload.data.size()))
+            output.uploads.push_back(upload);
+    output.dispatches.insert(output.dispatches.end(), plan->dispatches.begin(), plan->dispatches.end());
+    output.reads.insert(output.reads.end(), plan->reads.begin(), plan->reads.end());
+    output.accept = [plan](InxPhyGpuFixedPublication &publication, const rhi::PreparedComputeBatch &packet) {
+        publication.observedFields = plan->fields;
+        publication.m_observedMotion = plan->motion.ReadFrom(&packet);
+        publication.m_observedMotionRanges.resize(publication.worlds.size());
+        for (const auto &range : plan->ranges)
+            if (publication.worlds[range.world].status == 0)
+                publication.m_observedMotionRanges[range.world] = {range.first, range.count};
+    };
 }
 
 std::optional<InxPhyGpuHostBody> InxPhyGpuSceneRuntime::ReadHostBody(const InxPhyGpuFixedPublication &publication,

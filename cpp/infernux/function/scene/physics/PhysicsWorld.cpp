@@ -1380,58 +1380,6 @@ GpuSceneRuntime::FixedOutput PrepareInxPhyGpuRender(const physics::inxphygpu::In
             }};
 }
 
-struct FixedMotionRequest
-{
-    uint64_t worldId;
-    std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> selections;
-};
-
-void AppendInxPhyGpuMotion(GpuSceneRuntime::FixedOutput &output,
-                           const physics::inxphygpu::InxPhyGpuBodyPoseRows &poses,
-                           const std::vector<FixedMotionRequest> &requests, const PhysicsGpuRenderPoses &program)
-{
-    std::vector<PhysicsGpuMotionBinding> selected;
-    std::vector<std::pair<uint64_t, size_t>> groups;
-    uint32_t mask = 0;
-    for (const auto &request : requests) {
-        const auto first = selected.size();
-        for (const auto &selection : request.selections) {
-            const auto start = selected.size();
-            for (const auto id : selection->bodies)
-                if (auto motion = poses.FindMotion(request.worldId, id))
-                    selected.push_back(*motion);
-            if (selected.size() != start)
-                mask |= static_cast<uint32_t>(selection->fields);
-        }
-        if (request.selections.size() > 1) {
-            const auto head = selected.begin() + first;
-            std::sort(head, selected.end(), [](const auto &a, const auto &b) { return a.pose.id < b.pose.id; });
-            selected.erase(std::unique(head, selected.end(),
-                                       [](const auto &a, const auto &b) { return a.pose.id == b.pose.id; }),
-                           selected.end());
-        }
-        if (selected.size() != first)
-            groups.emplace_back(request.worldId, selected.size() - first);
-    }
-    if (selected.empty())
-        return;
-    const auto fields = static_cast<PhysicsStateFields>(mask);
-    auto read = PhysicsGpuMotionRead::Append(poses.source, std::move(selected), fields, false, &program,
-                                              output.uploads, output.dispatches, output.reads);
-    output.accept = [read = std::move(read), groups = std::move(groups), fields](
-                        auto &publication, const rhi::PreparedComputeBatch &packet) {
-        auto states = read.ReadFrom(&packet);
-        publication.observedFields = fields;
-        auto first = states.begin();
-        for (const auto &[worldId, count] : groups) {
-            const auto last = first + count;
-            if (publication.WorldState(worldId).status == 0)
-                publication.observedMotion.try_emplace(worldId, std::make_move_iterator(first),
-                                                       std::make_move_iterator(last));
-            first = last;
-        }
-    };
-}
 } // namespace
 
 void PhysicsWorld::AcceptInxPhyGpuPublication(
@@ -1608,7 +1556,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             std::vector<InxPhyGpuSceneJointUpdate> edits;
             std::vector<InxPhyGpuSceneParticipants> participants;
             std::vector<PhysicsGpuRenderConsumer> consumers;
-            std::vector<FixedMotionRequest> motion;
+            std::vector<GpuSceneRuntime::FixedMotionRequest> motion;
             inputs.reserve(members.size());
             for (size_t member = 0; member < members.size(); ++member) {
                 auto *domain = members[member];
@@ -1634,12 +1582,13 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed()
             }
             GpuSceneRuntime::FixedOutputPreparation prepareOutput;
             if (!consumers.empty() || !motion.empty())
-                prepareOutput = [this, consumers = std::move(consumers), motion = std::move(motion)](const auto &poses) {
+                prepareOutput = [this, runtime = runtime.get(), consumers = std::move(consumers),
+                                 motion = std::move(motion)](const auto &poses) mutable {
                     auto &program = EnsureGpuRenderPoses();
                     auto output = consumers.empty() ? GpuSceneRuntime::FixedOutput{}
                                                     : PrepareInxPhyGpuRender(poses, consumers, program);
                     if (!motion.empty())
-                        AppendInxPhyGpuMotion(output, poses, motion, program);
+                        runtime->AppendFixedMotion(output, poses, std::move(motion), program);
                     return output;
                 };
             batch->runtime = runtime;
@@ -3188,7 +3137,7 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
         return std::nullopt;
     PrepareInxPhyGpuQueries(domains);
     const auto required = static_cast<uint32_t>(selection.fields) & static_cast<uint32_t>(PhysicsStateFields::All);
-    std::vector<const std::vector<PhysicsBodyMotionState> *> groups;
+    std::vector<GpuFixedPublication::MotionRange> groups;
     std::vector<std::shared_ptr<const GpuFixedPublication>> publications;
     groups.reserve(selection.worlds.size());
     publications.reserve(selection.worlds.size());
@@ -3196,20 +3145,19 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
         const auto &group = selection.worlds[index];
         auto &domain = *domains[index];
         const auto &publication = InxPhyGpuQueryPublication(domain);
-        const auto observed = publication.observedMotion.find(group.id);
-        if (observed == publication.observedMotion.end() ||
-            (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
+        const auto observed = publication.ObservedMotion(group.id);
+        if (!observed || (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
             return std::nullopt;
         publications.push_back(domain.nativeFixedPublication);
-        groups.push_back(&observed->second);
+        groups.push_back(*observed);
     }
     std::vector<PhysicsBodyMotionState> result;
     result.reserve(selection.order.size());
     for (const auto &[group, id] : selection.order) {
-        const auto &states = *groups[group];
-        const auto state = std::lower_bound(states.begin(), states.end(), id,
+        const auto [begin, end] = groups[group];
+        const auto state = std::lower_bound(begin, end, id,
                                             [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
-        if (state == states.end() || state->bodyId != id)
+        if (state == end || state->bodyId != id)
             return std::nullopt;
         result.push_back(*state);
     }
@@ -3336,19 +3284,19 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 includeBoxes ? publication.GatherBoxes(row, ids, triggers) : PhysicsGpuBoxExport{group.motion.poses, {}};
             rows.states.reserve(group.motion.bodies.size());
             rows.boxCount = group.gpuBoxes.boxes.size();
-            const auto observed = publication.observedMotion.find(domain.owner.id);
+            const auto observed = publication.ObservedMotion(domain.owner.id);
             const auto requested = group.gpuBoxes.boxes.empty() ? fields : MotionFieldsForBoxes(fields);
             const auto required = static_cast<uint32_t>(requested) & static_cast<uint32_t>(PhysicsStateFields::All);
-            bool prepared = exports.empty() && required && observed != publication.observedMotion.end() &&
+            bool prepared = exports.empty() && required && observed &&
                             (required & ~static_cast<uint32_t>(publication.observedFields)) == 0;
             if (prepared) {
-                const auto &motion = observed->second;
+                const auto [begin, end] = *observed;
                 for (const auto id : ids) {
-                    const auto state = std::lower_bound(motion.begin(), motion.end(), id,
+                    const auto state = std::lower_bound(begin, end, id,
                                                        [](const auto &state, auto bodyId) {
                                                            return state.bodyId < bodyId;
                                                        });
-                    if (state == motion.end() || state->bodyId != id) {
+                    if (state == end || state->bodyId != id) {
                         prepared = false;
                         break;
                     }

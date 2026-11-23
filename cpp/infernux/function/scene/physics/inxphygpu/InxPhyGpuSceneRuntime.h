@@ -24,6 +24,7 @@
 namespace infernux
 {
 class PhysicsParticipant;
+struct PhysicsFixedMotionRows;
 }
 
 namespace infernux::physics::inxphygpu
@@ -103,7 +104,6 @@ struct InxPhyGpuFixedPublication
     std::vector<InxPhyGpuFixedWorld> worlds;
     std::vector<InxPhyGpuBodyState> hostBodies;
     PhysicsStateFields observedFields = PhysicsStateFields::None;
-    std::unordered_map<uint64_t, std::vector<PhysicsBodyMotionState>> observedMotion;
     std::vector<std::vector<InxPhyGpuContactReport>> contacts; // Substep-major, then enrolled world.
     uint32_t bodiesPerWorld = 0;
     uint32_t substeps = 1;
@@ -114,6 +114,8 @@ struct InxPhyGpuFixedPublication
     }
     [[nodiscard]] std::optional<uint32_t> FindAcceptedWorld(ContactStreamIdentity identity) const;
     [[nodiscard]] uint32_t WorldRow(uint64_t worldId) const;
+    using MotionRange = std::pair<const PhysicsBodyMotionState *, const PhysicsBodyMotionState *>;
+    [[nodiscard]] std::optional<MotionRange> ObservedMotion(uint64_t worldId) const;
     [[nodiscard]] const InxPhyGpuFixedWorld &WorldState(uint64_t worldId) const
     {
         return worlds[WorldRow(worldId)];
@@ -139,6 +141,8 @@ struct InxPhyGpuFixedPublication
     std::vector<std::pair<uint32_t, uint32_t>> m_pendingWrenchRows;
     std::vector<std::pair<uint32_t, uint32_t>> m_kinematicVelocityRows;
     std::shared_ptr<rhi::ComputeBuffer> m_pendingWrenches;
+    std::vector<PhysicsBodyMotionState> m_observedMotion;
+    std::vector<std::pair<size_t, size_t>> m_observedMotionRanges;
     bool m_integrated = false;
 };
 
@@ -286,6 +290,19 @@ class InxPhyGpuSceneRuntime final
         std::function<void(InxPhyGpuFixedPublication &, const rhi::PreparedComputeBatch &)> accept;
     };
     using FixedOutputPreparation = std::function<FixedOutput(const InxPhyGpuBodyPoseRows &)>;
+
+    struct FixedMotionRequest
+    {
+        uint64_t worldId;
+        std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> selections;
+
+        bool operator==(const FixedMotionRequest &other) const
+        {
+            return worldId == other.worldId && selections == other.selections;
+        }
+    };
+    void AppendFixedMotion(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
+                           std::vector<FixedMotionRequest> requests, const PhysicsGpuRenderPoses &program);
 
     /// Own the fixed identity until its publication is consumed. The device
     /// profile reports status only, while the host profile includes motion.
@@ -443,6 +460,8 @@ class InxPhyGpuSceneRuntime final
     FrameWorkOwner::SourceId m_source = 0;
     std::unique_ptr<InxPhyGpuStep> m_step;
     std::unique_ptr<InxPhyGpuParticleExport> m_particles;
+    struct FixedMotionPlan;
+    std::shared_ptr<const FixedMotionPlan> m_fixedMotionPlan;
     std::shared_ptr<const InxPhyGpuSceneLayout> m_layout;
     std::shared_ptr<const InxPhyGpuScenePoseTargets> m_poseTargets;
     std::shared_ptr<const InxPhyGpuSceneKinematicTargets> m_kinematicTargets;
