@@ -838,7 +838,7 @@ void main(uint3 tid : SV_DispatchThreadID) {{
     return code, emitter
 
 
-def _artifact(compiled, emitter, plan, params):
+def _artifact(compiled, emitter, plan, params, *, resource_free=False):
     from infernux.compute import Buffer
 
     resources = {item["name"]: item for item in compiled["resources"]}
@@ -871,6 +871,8 @@ def _artifact(compiled, emitter, plan, params):
                                                        "const_end": False, "end_source": "arguments"}}
     active = {tuple(address) for address in entry["bindings"]}
     numerical = {(0, binding["binding"]) for binding in bindings}
+    if resource_free and active != numerical:
+        raise TypeError("NN Slang functions must be resource-free scalar operations")
     if active - numerical:
         metadata["graph_metadata"] = base64.b64encode(compiled["graph_metadata"]).decode("ascii")
     if plan.work_item.count_parameter is not None:
@@ -953,13 +955,7 @@ def _prepare_kernel_artifact(function, params, *, target="spirv", receiver_field
     specialization = _specialization_identity(params, target=target, autodiff_mode=autodiff_mode, gradient_parameters=plan.gradient_parameters)
 
     def finalize(code):
-        artifact = _artifact(code, plan.lowering, plan, params)
-        if _scalar_slang is not None:
-            actual = {tuple(binding) for binding in code["entries"][0]["bindings"]}
-            expected = {(0, row["binding"]) for row in artifact.task_metadata[0]["buffer_bindings"]}
-            if actual != expected:
-                raise TypeError("NN Slang functions must be resource-free scalar operations")
-        return artifact
+        return _artifact(code, plan.lowering, plan, params, resource_free=_scalar_slang is not None)
 
     request = _ArtifactRequest(plan.generated_source, plan.work_item.origin.path, target,
                                plan.libraries, finalize, tuple(plan.lowering.source_ranges),
