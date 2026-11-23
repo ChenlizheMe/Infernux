@@ -4008,20 +4008,27 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
     auto &registration = setup->world;
     registration.worldId = world.id;
     registration.simulationEpoch = world.simulation.simulationEpoch;
-    std::vector<uint32_t> ids(domain.bodyIds.begin(), domain.bodyIds.end());
-    std::sort(ids.begin(), ids.end());
+    std::vector<std::pair<uint64_t, uint32_t>> actorsByOwner;
+    actorsByOwner.reserve(domain.bodyIds.size());
+    for (const auto id : domain.bodyIds) {
+        const auto &actor = store.GetActor(m_bodyActors.at(id).actor);
+        if (actor.bodyInBroadphase)
+            actorsByOwner.emplace_back(actor.owner->GetID(), id);
+    }
+    // A mesh can finish cooking after other bodies are registered in its world.
+    // Model rows follow scene identity independently of that completion order.
+    std::sort(actorsByOwner.begin(), actorsByOwner.end());
 
     TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
     std::vector<InxPhyGpuSceneActor> actors;
     std::unordered_map<uint32_t, uint32_t> rowById;
-    actors.reserve(ids.size());
-    registration.bodies.reserve(ids.size());
-    rowById.reserve(ids.size());
-    for (const auto id : ids) {
+    actors.reserve(actorsByOwner.size());
+    registration.bodies.reserve(actorsByOwner.size());
+    rowById.reserve(actorsByOwner.size());
+    for (const auto &actorKey : actorsByOwner) {
+        const auto id = actorKey.second;
         const auto &binding = m_bodyActors.at(id);
         const auto &actor = store.GetActor(binding.actor);
-        if (!actor.bodyInBroadphase)
-            continue;
         auto author = binding.nativeAuthor ? std::optional<PhysicsActorAuthoring>(*binding.nativeAuthor)
                                            : PhysicsActorAuthoring::Capture(actor);
         if (!author)
