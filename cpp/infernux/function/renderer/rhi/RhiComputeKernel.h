@@ -299,7 +299,8 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
   private:
     struct BatchDispatch
     {
-        PreparedDispatch work;
+        // A submission can reuse a compiled block's bindings until it needs a different allocation.
+        std::shared_ptr<const PreparedDispatch> work;
         bool barrierBefore = false;
     };
 
@@ -326,6 +327,8 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         };
         std::vector<Update> updates;
         std::vector<BatchDispatch> dispatches;
+        // The compiled dispatches can be released once recorded. Retain each actual allocation until completion.
+        std::vector<std::shared_ptr<ComputeBufferAllocation>> dispatchAllocations;
         std::vector<Copy> copies;
         std::vector<Copy> preservation;
         uint64_t preservationBytes = 0;

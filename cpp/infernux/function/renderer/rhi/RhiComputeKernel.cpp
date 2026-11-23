@@ -662,7 +662,7 @@ struct ComputeValueTransfer
         };
         const auto publishPrefix = [&](const Prefix &prefix) { transfer->producedPrefixes.push_back(prefix); };
         for (size_t i = first; i < first + count; ++i)
-            Visit(dispatches[i].work, require, initialize, readPrefix, write, publishPrefix);
+            Visit(*dispatches[i].work, require, initialize, readPrefix, write, publishPrefix);
         return transfer;
     }
 };
@@ -699,7 +699,7 @@ class ComputeDispatchBlock final
         std::vector<Storage> storage;
         std::vector<uint64_t> signature;
         for (const auto &dispatch : plan.dispatches) {
-            const auto &work = dispatch.work;
+            const auto &work = *dispatch.work;
             for (size_t i = 0; i < work.states.size(); ++i)
                 if (known.insert(work.states[i].get()).second)
                     storage.emplace_back(work.states[i], work.allocations[i].get());
@@ -784,6 +784,11 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
     }
     result.dispatches.reserve(dispatchCount);
     result.kernels.reserve(dispatchCount);
+    std::unordered_set<ComputeBufferAllocation *> dispatchAllocations;
+    const auto markDispatchAllocation = [&](const auto &allocation) {
+        if (dispatchAllocations.insert(allocation.get()).second)
+            result.dispatchAllocations.push_back(allocation);
+    };
     std::unordered_set<ComputeBufferAllocation *> writtenBuffers;
     const auto markWriter = [&](const auto &allocation) {
         if (writtenBuffers.insert(allocation.get()).second)
@@ -807,6 +812,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         for (size_t index = 0; index < prepared.allocations.size(); ++index) {
             const auto bits = static_cast<uint8_t>(prepared.bufferAccesses[index]);
             currentAccesses[prepared.allocations[index].get()] |= bits;
+            markDispatchAllocation(prepared.allocations[index]);
         }
         bool barrierBefore = std::exchange(followsBlock, false);
         for (const auto &[buffer, current] : currentAccesses) {
@@ -830,7 +836,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
                 continue;
             markWriter(prepared.allocations[index]);
         }
-        result.dispatches.push_back({std::move(prepared), barrierBefore});
+        result.dispatches.push_back({std::make_shared<PreparedDispatch>(std::move(prepared)), barrierBefore});
     };
     size_t next = 0;
     for (const auto &[block, repetitions, beforeDispatch] : blocks) {
@@ -843,6 +849,8 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         result.hasIndirect |= plan.hasIndirect;
         for (const auto &kernel : plan.kernels)
             useKernel(kernel);
+        for (const auto &allocation : plan.dispatchAllocations)
+            markDispatchAllocation(allocation);
         for (const auto &allocation : plan.writtenBuffers)
             markWriter(allocation);
         for (const auto &dispatch : plan.dispatches) {
@@ -935,7 +943,7 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
     };
     const auto publishPrefix = [&](const auto &prefix) { prefixes.push_back(prefix); };
     const auto prepareDispatch = [&](size_t dispatchIndex) {
-        Transfer::Visit(batch.dispatches[dispatchIndex].work, require, initialize, readPrefix, write, publishPrefix);
+        Transfer::Visit(*batch.dispatches[dispatchIndex].work, require, initialize, readPrefix, write, publishPrefix);
     };
     const auto prepareBlock = [&](const Transfer &transfer, uint32_t repetitions) {
         for (const auto &buffer : transfer.buffers) {
@@ -999,9 +1007,8 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
         std::any_of(reads.begin(), reads.end(), [](const auto &read) { return !read->IsCancelled(); });
     for (const auto &update : updates)
         context.Require(update.allocation->GetLastWriteSubmission());
-    for (const auto &dispatch : prepared)
-        for (const auto &allocation : dispatch.work.allocations)
-            context.Require(allocation->GetLastWriteSubmission());
+    for (const auto &allocation : batch.dispatchAllocations)
+        context.Require(allocation->GetLastWriteSubmission());
     const auto requireCopy = [&](const PreparedBatch::Copy &copy) {
         context.Require(copy.source->GetLastWriteSubmission());
         context.Require(copy.destination->GetLastWriteSubmission());
@@ -1050,7 +1057,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                 const auto &dispatch = prepared[index];
                 if (dispatch.barrierBefore && (!enteredRange || index != first))
                     barrier(recorder);
-                if (!dispatch.work.RecordOne(encoder))
+                if (!dispatch.work->RecordOne(encoder))
                     return false;
             }
             return true;
@@ -1072,7 +1079,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                 signature.push_back(range.count);
                 for (size_t i = range.first; i < end; ++i) {
                     const auto &dispatch = prepared[i];
-                    const auto &work = dispatch.work;
+                    const auto &work = *dispatch.work;
                     signature.insert(signature.end(),
                                      {identity(work.pipeline), identity(work.group), work.groupCountX, work.groupCountY,
                                       work.groupCountZ, i != range.first && dispatch.barrierBefore, work.IsIndirect(),
@@ -1098,7 +1105,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     std::vector<std::shared_ptr<ComputeBufferAllocation>> retainedAllocations;
                     std::vector<std::shared_ptr<ComputeKernel>> retainedKernels;
                     for (size_t i = range.first; i < end; ++i) {
-                        const auto &work = prepared[i].work;
+                        const auto &work = *prepared[i].work;
                         if (kernels.insert(work.kernel.get()).second)
                             retainedKernels.push_back(work.kernel);
                         for (const auto &allocation : work.allocations)
@@ -1243,13 +1250,13 @@ PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<Comput
     for (size_t index = 0; index < blocks.size(); ++index) {
         const auto &range = m_batch->valueBlocks[index];
         for (; next < range.first; ++next)
-            ComputeKernel::AppendDispatchSignature(m_batch->dispatches[next].work, m_executionSignature);
+            ComputeKernel::AppendDispatchSignature(*m_batch->dispatches[next].work, m_executionSignature);
         const auto &block = *blocks[index].block;
         m_executionSignature.insert(m_executionSignature.end(), block.m_signature.begin(), block.m_signature.end());
         next += range.count;
     }
     for (; next < m_batch->dispatches.size(); ++next)
-        ComputeKernel::AppendDispatchSignature(m_batch->dispatches[next].work, m_executionSignature);
+        ComputeKernel::AppendDispatchSignature(*m_batch->dispatches[next].work, m_executionSignature);
     if (!blocks.empty())
         SetDispatchReplay(std::move(m_batch->replayRanges));
 }
@@ -1305,12 +1312,14 @@ template <typename Visitor> bool PreparedComputeBatch::VisitWriters(Visitor &&vi
     for (const auto &update : m_batch->updates)
         if (visitor(update.state))
             return true;
-    for (const auto &dispatch : m_batch->dispatches)
-        for (size_t index = 0; index < dispatch.work.states.size(); ++index)
-            if ((static_cast<uint8_t>(dispatch.work.bufferAccesses[index]) &
+    for (const auto &dispatch : m_batch->dispatches) {
+        const auto &work = *dispatch.work;
+        for (size_t index = 0; index < work.states.size(); ++index)
+            if ((static_cast<uint8_t>(work.bufferAccesses[index]) &
                  static_cast<uint8_t>(ComputeBufferAccess::Write)) &&
-                visitor(dispatch.work.states[index]))
+                visitor(work.states[index]))
                 return true;
+    }
     return std::any_of(m_batch->copies.begin(), m_batch->copies.end(),
                        [&](const auto &copy) { return visitor(copy.destinationState); });
 }
@@ -1349,13 +1358,15 @@ bool PreparedComputeBatch::RequiresPreparation() const
         if (changed(update.state, update.allocation, true))
             return true;
     for (const auto &dispatch : m_batch->dispatches) {
-        if (!dispatch.work.pipeline.IsValid())
+        const auto &work = *dispatch.work;
+        if (!work.pipeline.IsValid())
             return true;
-        for (size_t index = 0; index < dispatch.work.states.size(); ++index)
-            if (changed(dispatch.work.states[index], dispatch.work.allocations[index],
-                        (static_cast<uint8_t>(dispatch.work.bufferAccesses[index]) &
-                         static_cast<uint8_t>(ComputeBufferAccess::Write)) != 0))
+        for (size_t index = 0; index < work.states.size(); ++index) {
+            const bool write = (static_cast<uint8_t>(work.bufferAccesses[index]) &
+                                static_cast<uint8_t>(ComputeBufferAccess::Write)) != 0;
+            if (changed(work.states[index], work.allocations[index], write))
                 return true;
+        }
     }
     for (const auto &copy : m_batch->copies)
         if (changed(copy.sourceState, copy.source, false) || changed(copy.destinationState, copy.destination, true))
@@ -1393,7 +1404,7 @@ bool PreparedComputeBatch::OverwritesBeforeRead(const ComputeBufferState &state)
     if (full())
         return true;
     for (const auto &dispatch : m_batch->dispatches) {
-        const auto &work = dispatch.work;
+        const auto &work = *dispatch.work;
         for (size_t index = 0; index < work.states.size(); ++index)
             if (work.states[index].get() == &state &&
                 (static_cast<uint8_t>(work.bufferAccesses[index]) & static_cast<uint8_t>(ComputeBufferAccess::Read)))
@@ -1522,19 +1533,30 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         update.allocation = resolve(update.state);
         include(m_batch->updatedBuffers, update.allocation);
     }
+    bool dispatchAllocationsChanged = false;
     const auto rebind = [&](size_t dispatchIndex) {
-        auto &work = m_batch->dispatches[dispatchIndex].work;
-        bool changed = false;
+        auto &entry = m_batch->dispatches[dispatchIndex].work;
+        const auto &work = *entry;
+        std::shared_ptr<ComputeKernel::PreparedDispatch> rebound;
         for (size_t index = 0; index < work.states.size(); ++index) {
-            auto allocation = resolve(work.states[index]);
-            changed |= work.allocations[index] != allocation;
-            work.allocations[index] = std::move(allocation);
+            const auto allocation = resolve(work.states[index]);
+            if (work.allocations[index] != allocation) {
+                if (!rebound)
+                    rebound = std::make_shared<ComputeKernel::PreparedDispatch>(ComputeKernel::PreparedDispatch(work));
+                rebound->allocations[index] = allocation;
+                dispatchAllocationsChanged = true;
+            }
             if (static_cast<uint8_t>(work.bufferAccesses[index]) & static_cast<uint8_t>(ComputeBufferAccess::Write))
-                include(m_batch->writtenBuffers, work.allocations[index]);
+                include(m_batch->writtenBuffers, allocation);
         }
-        work.pipeline = work.kernel->m_pipeline;
-        work.group = work.kernel->ResolveBindGroup(work.allocations);
-        return changed;
+        if (!rebound && work.pipeline == work.kernel->m_pipeline && work.group.IsValid())
+            return false;
+        if (!rebound)
+            rebound = std::make_shared<ComputeKernel::PreparedDispatch>(ComputeKernel::PreparedDispatch(work));
+        rebound->pipeline = work.kernel->m_pipeline;
+        rebound->group = work.kernel->ResolveBindGroup(rebound->allocations);
+        entry = std::move(rebound);
+        return true;
     };
     size_t next = 0;
     for (auto &block : m_batch->valueBlocks) {
@@ -1549,6 +1571,16 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
     }
     for (; next < m_batch->dispatches.size(); ++next)
         rebind(next);
+    if (dispatchAllocationsChanged) {
+        // Frozen outputs may move a writer to a fresh allocation. Record the
+        // producer of the allocation actually bound for this submission.
+        m_batch->dispatchAllocations.clear();
+        std::unordered_set<ComputeBufferAllocation *> seen;
+        for (const auto &dispatch : m_batch->dispatches)
+            for (const auto &allocation : dispatch.work->allocations)
+                if (seen.insert(allocation.get()).second)
+                    m_batch->dispatchAllocations.push_back(allocation);
+    }
     for (auto &copy : m_batch->copies) {
         copy.source = resolve(copy.sourceState);
         copy.destination = resolve(copy.destinationState);
@@ -1649,10 +1681,10 @@ void PreparedComputeBatch::AppendRetainedStorage(std::vector<ComputeStorageBlock
     if (m_batch) {
         for (const auto &buffer : m_batch->updatedBuffers)
             buffer->AppendRetainedStorage(blocks);
+        for (const auto &buffer : m_batch->dispatchAllocations)
+            buffer->AppendRetainedStorage(blocks);
         for (const auto &dispatch : m_batch->dispatches) {
-            for (const auto &buffer : dispatch.work.allocations)
-                buffer->AppendRetainedStorage(blocks);
-            for (const auto &state : dispatch.work.states)
+            for (const auto &state : dispatch.work->states)
                 state->GetAllocation()->AppendRetainedStorage(blocks);
         }
         for (const auto &update : m_batch->updates)
@@ -1678,7 +1710,7 @@ uint64_t PreparedComputeBatch::GetRetainedPayloadBytes() const noexcept
         for (const auto &update : m_batch->updates)
             bytes += update.data.capacity();
         for (const auto &dispatch : m_batch->dispatches)
-            bytes += dispatch.work.pushConstants.capacity();
+            bytes += dispatch.work->pushConstants.capacity();
     }
     return bytes;
 }
@@ -1775,11 +1807,13 @@ bool PreparedComputeBatch::Record(ComputeRecordingContext &context)
                          [&](const auto &value) { return value->GetAllocation() == allocation; }))
             m_batch->contentReadOwners.push_back(std::make_shared<ComputeBufferState>(desc, allocation, true));
     };
-    for (const auto &dispatch : m_batch->dispatches)
-        for (size_t index = 0; index < dispatch.work.allocations.size(); ++index)
-            if (static_cast<uint8_t>(dispatch.work.bufferAccesses[index]) &
+    for (const auto &dispatch : m_batch->dispatches) {
+        const auto &work = *dispatch.work;
+        for (size_t index = 0; index < work.allocations.size(); ++index)
+            if (static_cast<uint8_t>(work.bufferAccesses[index]) &
                 static_cast<uint8_t>(ComputeBufferAccess::Read))
-                retain(dispatch.work.allocations[index], dispatch.work.states[index]->GetDesc());
+                retain(work.allocations[index], work.states[index]->GetDesc());
+    }
     for (const auto &copy : m_batch->preservation)
         retain(copy.source, copy.sourceState->GetDesc());
     for (const auto &copy : m_batch->copies)
@@ -1918,11 +1952,7 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
     m_batch->updates.clear();
     m_batch->writtenBuffers.clear();
     m_batch->valueBlocks.clear();
-    for (auto &dispatch : m_batch->dispatches) {
-        std::vector<uint8_t>().swap(dispatch.work.pushConstants);
-        dispatch.work.bufferAccesses.clear();
-        dispatch.work.states.clear();
-    }
+    m_batch->dispatches.clear();
     // Accepted compute reads are ordered before later writes on this queue.
     // Keep actual allocations to the fence, not mutable endpoint slots or an
     // extra content lease after their last unsubmitted read has been recorded.
