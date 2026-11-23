@@ -41,6 +41,8 @@ struct SortKey
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint> tileTotals;
 [[vk::binding(14, 0)]] StructuredBuffer<GeomModel> geoms;
 [[vk::binding(15, 0)]] StructuredBuffer<Pose> bodyPose;
+[[vk::binding(16, 0)]] RWStructuredBuffer<uint> sweepWorldRows;
+[[vk::binding(17, 0)]] RWStructuredBuffer<uint4> sweepDispatches;
 
 groupshared SortKey projectedKeys[SweepTileSize];
 groupshared uint rangeSums[SweepTileSize];
@@ -48,6 +50,28 @@ groupshared uint rangeSums[SweepTileSize];
 bool precedes(SortKey a, SortKey b)
 {
     return a.lower < b.lower || (a.lower == b.lower && a.geometry < b.geometry);
+}
+
+// The fixed admission mask persists across substeps and resident ticks.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void plan_sweep_worlds()
+{
+    uint worlds, stride;
+    fixedWorldSelection.GetDimensions(worlds, stride);
+    uint selected = 0u;
+    for (uint world = 0u; world < worlds; ++world)
+    {
+        collisionCount[world].store(0u);
+        if (fixedWorldEnabled(world))
+            sweepWorldRows[selected++] = world;
+    }
+    for (uint row = selected; row < worlds; ++row)
+        sweepWorldRows[row] = NoIndex;
+
+    const uint tiles = (model[0].layout.x - 1u) / SweepTileSize + 1u;
+    sweepDispatches[0] = uint4(tiles, selected, 1u, 0u);
+    sweepDispatches[1] = uint4((tiles - 1u) / 64u + 1u, selected, 1u, 0u);
 }
 
 [shader("compute")]
@@ -58,11 +82,12 @@ void sap_project_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint count = size.layout.x;
     const uint tile = group.x * SweepTileSize;
     const uint geometry = tile + lane;
-    const uint base = group.y * count;
+    const uint world = sweepWorldRows[group.y];
+    const uint base = world * count;
     if (geometry < count)
     {
         const GeomModel geom = geoms[geometry];
-        const Pose pose = bodyPose[group.y * size.state.z + geom.indices.x];
+        const Pose pose = bodyPose[world * size.state.z + geom.indices.x];
         const CartesianFrame frame = geometryFrame(geom, pose.position.xyz, pose.rotation);
         geomFrame[base + geometry] = frame;
         const LocalBound shape = localBounds[geometry];
@@ -110,7 +135,7 @@ void sap_merge(uint3 id : SV_DispatchThreadID)
     const uint count = model[0].layout.x;
     if (id.x >= count)
         return;
-    const uint base = id.y * count;
+    const uint base = sweepWorldRows[id.y] * count;
     const uint width = sweepSettings[0].x;
     const uint left = id.x / (2 * width) * (2 * width);
     const uint mid = min(left + width, count);
@@ -139,7 +164,8 @@ void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint count = model[0].layout.x;
     const uint tiles = (count - 1) / SweepTileSize + 1;
     const uint index = group.x * SweepTileSize + lane;
-    const uint base = group.y * count;
+    const uint world = sweepWorldRows[group.y];
+    const uint base = world * count;
     uint range = 0;
     if (index < count)
     {
@@ -169,9 +195,9 @@ void sap_find_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (index < count)
         scanOutput[base + index] = range;
     if (lane == SweepTileSize - 1)
-        tileTotals[group.y * tiles + group.x] = range;
+        tileTotals[world * tiles + group.x] = range;
     if (index == 0)
-        collisionCount[group.y].store(0);
+        collisionCount[world].store(0);
 }
 
 [shader("compute")]
@@ -181,7 +207,7 @@ void sap_scan_tiles(uint3 id : SV_DispatchThreadID)
     const uint tiles = (model[0].layout.x - 1) / SweepTileSize + 1;
     if (id.x >= tiles)
         return;
-    const uint index = id.y * tiles + id.x;
+    const uint index = sweepWorldRows[id.y] * tiles + id.x;
     const uint stride = sweepSettings[0].y;
     const uint prefix = id.x < stride ? 0 : scanInput[index - stride];
     scanOutput[index] = scanInput[index] + prefix;
@@ -241,13 +267,12 @@ bool boundsOverlap(ProjectedBound a, ProjectedBound b, CollisionPairRule rule, u
 [numthreads(64, 1, 1)]
 void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
 {
-    if (!fixedWorldEnabled(id.y))
-        return;
     const uint4 settings = sweepSettings[0];
     const uint count = model[0].layout.x;
-    const uint base = id.y * count;
+    const uint world = sweepWorldRows[id.y];
+    const uint base = world * count;
     const uint tiles = (count - 1) / SweepTileSize + 1;
-    const uint tileBase = id.y * tiles;
+    const uint tileBase = world * tiles;
     const uint workCount = tilePrefix[tileBase + tiles - 1];
     if (id.x >= settings.w)
         return;
@@ -274,11 +299,11 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
             continue;
         if (!rule.distanceSensor && !boundsOverlap(one, two, rule, settings.z))
             continue;
-        const uint destination = collisionCount[id.y].add(1);
+        const uint destination = collisionCount[world].add(1);
         if (destination < settings.y)
         {
             const uint2 pair = one.geometry.x <= two.geometry.x ? uint2(first, second) : uint2(second, first);
-            collisionPair[id.y * settings.y + destination] = uint4(pair, asuint(rule.pair), asuint(rule.sensor));
+            collisionPair[world * settings.y + destination] = uint4(pair, asuint(rule.pair), asuint(rule.sensor));
         }
     }
 }
