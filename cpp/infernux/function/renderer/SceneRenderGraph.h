@@ -94,6 +94,8 @@ class ParticleGpuDrawRegistry;
 class ParticleGpuCuller;
 class ParticleGpuSorter;
 class ParticleGpuOutputRenderer;
+class ParticleGpuSystemManager;
+struct GpuParticleOutputProgram;
 } // namespace particle
 
 // Forward-declare from Camera.h
@@ -360,6 +362,9 @@ class SceneRenderGraph : public NativeLifetimeOwner
      * generation is bound to an in-recording command buffer.
      */
     void EnsureGraphBuilt();
+    void PrepareAuthoringParticlePipelines(particle::ParticleGpuSystemManager &manager,
+                                           const std::vector<particle::GpuParticleOutputProgram> &outputs,
+                                           uint64_t revision);
 
     /// @brief Diagnostic: whether the graph is currently built and ready to execute
     [[nodiscard]] bool IsGraphBuilt() const
@@ -1238,6 +1243,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
     [[nodiscard]] bool PrepareParticlePipelines();
     std::unordered_map<uint32_t, ParticlePipelinePass> m_particlePipelinePasses;
     bool m_particlePipelinesPending = false;
+    uint64_t m_preparedAuthoringParticleRevision = 0;
+    uint64_t m_preparedAuthoringGraphRevision = 0;
     SceneDepthResolver m_sceneDepthResolver;
     lighting::ForwardPlusLightGrid m_forwardPlusGeometryGrid;
     lighting::ForwardPlusLightGrid m_forwardPlusParticleGrid;

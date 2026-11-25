@@ -368,6 +368,9 @@ class ParticleGpuSystemManager
                const GpuParticleRibbonProgram &ribbonTopologyProgram = {},
                CompiledParticleShader stateGatherShader = {}, const GpuParticleGraphicsPrograms &graphicsPrograms = {});
     void Shutdown() noexcept;
+    [[nodiscard]] bool PrepareOutputPipeline(const GpuParticleOutputProgram &output,
+                                              const MaterialPassPipelineDescriptor &pass,
+                                              rhi::BindingLayoutHandle viewLayout, bool sceneDepthIsDepth);
 
     /// Compile then publish one complete graph transaction. The active graph
     /// remains untouched when any runtime, renderer, or RenderGraph

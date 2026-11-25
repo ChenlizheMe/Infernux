@@ -1898,6 +1898,9 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             reconciled = synchronize_scene_model_instances(scene, mark_dirty=False)
             if not runtime_load and self._engine is not None and self._engine.has_renderer:
                 self._engine._prepare_scene_render_assets()
+                from infernux.components.particle_system import ParticleSystem
+
+                ParticleSystem._prepare_scene_graphics(scene, self._engine)
             return bool(reconciled)
         finally:
             if activate_candidate and previous_active is not None:

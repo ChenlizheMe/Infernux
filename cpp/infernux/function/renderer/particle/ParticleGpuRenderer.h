@@ -74,9 +74,6 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
                                          rhi::BufferHandle renderIndices = {}) override;
 
   private:
-    [[nodiscard]] MaterialPassPipelineDescriptor ResolveDrawPass(MaterialPassPipelineDescriptor pass) const;
-    [[nodiscard]] uint8_t DepthKind(ShaderCompileTarget target, bool sceneDepthIsDepth) const noexcept;
-
     struct ViewGroup
     {
         rhi::BufferHandle indices;

@@ -27,6 +27,25 @@ enum class GpuParticleOutputType : uint8_t
     Ribbon,
 };
 
+[[nodiscard]] inline rhi::CullMode ParticleOutputCull(GpuParticleOutputType type)
+{
+    return type == GpuParticleOutputType::Mesh ? rhi::CullMode::Back : rhi::CullMode::None;
+}
+
+[[nodiscard]] inline MaterialPassPipelineDescriptor
+ParticleOutputPass(MaterialPassPipelineDescriptor pass, bool receiveSceneLighting)
+{
+    if (pass.target == ShaderCompileTarget::ForwardPlus && !receiveSceneLighting)
+        pass.target = ShaderCompileTarget::Forward;
+    return pass;
+}
+
+[[nodiscard]] inline uint8_t ParticleOutputDepthKind(ShaderCompileTarget target, bool soft, bool sceneDepthIsDepth)
+{
+    const bool color = target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(target);
+    return color && soft ? (sceneDepthIsDepth ? 1 : 2) : 0;
+}
+
 enum class ParticleRibbonUvMode : uint8_t
 {
     Stretch,

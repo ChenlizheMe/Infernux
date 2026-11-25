@@ -3083,6 +3083,54 @@ class ParticleSystem(InxComponent):
 
         return str(reference.guid or "").strip()
 
+    @staticmethod
+    def _create_gpu_output_material(output, emitter_id: str):
+        from infernux.core.material import Material
+
+        template = None if output.output_type == "mesh" else Material.get("ParticleSpriteMaterial")
+        if template is None:
+            material = Material.from_shader(output.shader, f"ParticleOutput:{emitter_id}:{output.output_id}")
+        else:
+            material = template.clone()
+            material.vert_shader_name = ""
+            material.frag_shader_name = str(output.shader)
+        Shader._apply_published_surface(material)
+        return material
+
+    @classmethod
+    def _prepare_scene_graphics(cls, scene, engine) -> None:
+        outputs = {}
+        for owner in scene.get_all_objects():
+            if not owner.is_active_in_hierarchy():
+                continue
+            for component in owner.get_py_components():
+                if not isinstance(component, cls) or not component.enabled:
+                    continue
+                graph = get_raw_field_value(component, "graph")
+                artifact = ParticleArtifactRegistry.get(guid=getattr(graph, "guid", ""))
+                if artifact is None:
+                    continue
+                metadata, _, _ = ParticleArtifactRegistry.decode_runtime_artifact(artifact)
+                for emitter in metadata.emitters:
+                    for output in emitter.outputs:
+                        key = (output.output_type, output.shader, output.receive_scene_lighting,
+                               output.cast_shadows, output.soft_particles)
+                        if key in outputs:
+                            continue
+                        try:
+                            outputs[key] = cls._create_gpu_output_material(output, emitter.stable_id)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            Debug.log_error(f"Particle output shader preparation failed for {output.shader!r}: {exc}")
+        sources = [
+            (kind, material.native, lit, shadow, soft)
+            for (kind, _, lit, shadow, soft), material in outputs.items()
+        ]
+        try:
+            engine._prepare_authoring_particle_programs(sources)
+        except (OSError, RuntimeError, ValueError) as exc:
+            engine._prepare_authoring_particle_programs([])
+            Debug.log_error(f"Particle shader preparation failed: {exc}")
+
     def _gpu_material_binding(
         self, output, emitter_id: str = "", parameters=(), *, parameter_overrides=None, materials=None
     ) -> dict[str, object]:
@@ -3097,8 +3145,6 @@ class ParticleSystem(InxComponent):
             "native": None,
         }
         try:
-            from infernux.core.material import Material
-
             cache_key = (str(emitter_id), str(output.output_id))
             material = cache.get(cache_key)
             if material is None and materials is not None:
@@ -3111,16 +3157,7 @@ class ParticleSystem(InxComponent):
                 or material.vert_shader_name
                 or material.frag_shader_name != output.shader
             ):
-                template = None if is_mesh else Material.get("ParticleSpriteMaterial")
-                if template is not None:
-                    material = template.clone()
-                    material.vert_shader_name = ""
-                    material.frag_shader_name = str(output.shader)
-                else:
-                    material = Material.from_shader(
-                        output.shader, f"ParticleOutput:{emitter_id}:{output.output_id}"
-                    )
-                Shader._apply_published_surface(material)
+                material = self._create_gpu_output_material(output, emitter_id)
                 cache[cache_key] = material
             elif materials is not None:
                 Shader._apply_published_surface(material)

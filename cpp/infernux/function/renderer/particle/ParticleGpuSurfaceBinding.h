@@ -32,6 +32,10 @@ struct GpuBillboardMaterialState
     bool premultipliedAlpha = false;
 };
 
+[[nodiscard]] GpuBillboardMaterialState ResolveParticleMaterialState(const InxMaterial *material,
+                                                                     GpuBillboardMaterialState fallback,
+                                                                     bool softParticles) noexcept;
+
 enum class GpuBillboardTextureStatus : uint8_t
 {
     Ready,

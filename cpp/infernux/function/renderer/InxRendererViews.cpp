@@ -6,6 +6,7 @@
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
 #include "gui/InxScreenUIRenderer.h"
+#include "particle/ParticleGpuSystemManager.h"
 #include "rhi/RhiRenderTexture.h"
 #include <algorithm>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -466,6 +467,11 @@ InxRenderer::CollectRequestedViews(bool sceneActive, bool gameActive,
 
 void InxRenderer::UpdateViewSchedule()
 {
+    auto &scenes = SceneManager::Instance();
+    const auto authorWorld = scenes.AuthoringWorld().id;
+    auto *authorParticleWarmup = !scenes.IsRuntimeWorldManagementActive() && !m_authoringParticlePrograms.empty()
+                                     ? GetParticleGpuSystemManager()
+                                     : nullptr;
     // The last admitted screen view composites the screen-space lists.
     // Prepare from the end to assign that owner before building each view.
     std::unordered_set<uint64_t> screenUIOwners;
@@ -479,6 +485,9 @@ void InxRenderer::UpdateViewSchedule()
         if (game)
             view.graph->SetScreenUIRenderer(m_screenUIRenderer.get(), ownsScreenUI);
         view.graph->EnsureGraphBuilt();
+        if (authorParticleWarmup && owner == authorWorld)
+            view.graph->PrepareAuthoringParticlePipelines(*authorParticleWarmup, m_authoringParticlePrograms,
+                                                          m_authoringParticleRevision);
         view.waitingForResult = view.graph->HasPendingBufferInputs();
         // An authored input can depend on a future script frame. An unavailable GPU slot or a pending
         // geometry upload, on the other hand, must keep precisely this World frame queued for drawing.

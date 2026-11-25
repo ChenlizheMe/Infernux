@@ -105,6 +105,12 @@ bool InxRenderer::PrepareSceneMaterialTextures(const std::vector<std::string> &g
     return complete;
 }
 
+void InxRenderer::SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs)
+{
+    m_authoringParticlePrograms = std::move(outputs);
+    ++m_authoringParticleRevision;
+}
+
 size_t InxRenderer::GetPendingMeshUploadCount() const
 {
     return m_vkCore ? m_vkCore->GetPendingMeshUploadCount() : 0;

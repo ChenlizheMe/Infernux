@@ -27,6 +27,7 @@
 #include "particle/ParticleGpuCuller.h"
 #include "particle/ParticleGpuDrawRegistry.h"
 #include "particle/ParticleGpuSorter.h"
+#include "particle/ParticleGpuSystemManager.h"
 #include "raytracing/RayWorldGeometry.h"
 #include "raytracing/RayWorldMaterials.h"
 #include "rhi/RhiComputeBuffer.h"
@@ -1407,6 +1408,54 @@ uint32_t SceneRenderGraph::GetShadowMapResolution() const
 // ============================================================================
 // Execution (Pure RenderGraph)
 // ============================================================================
+
+void SceneRenderGraph::PrepareAuthoringParticlePipelines(
+    particle::ParticleGpuSystemManager &manager, const std::vector<particle::GpuParticleOutputProgram> &outputs,
+    uint64_t revision)
+{
+    if (!m_graphBuilt || (m_preparedAuthoringParticleRevision == revision &&
+                          m_preparedAuthoringGraphRevision == m_resourceAccessRevision))
+        return;
+
+    bool ready = true;
+    try {
+        for (const auto &pass : m_pythonGraphDesc.passes) {
+            const auto *command = pass.PrimaryCommand();
+            if (!command)
+                continue;
+            const bool color = command->shaderTarget == ShaderCompileTarget::Forward ||
+                               IsForwardPlusMaterialPass(command->shaderTarget);
+            const bool surface = command->type == GraphCommandType::DrawRenderers && !command->rendererSelection &&
+                                 (color || command->shaderTarget == ShaderCompileTarget::Motion);
+            const bool shadow = command->type == GraphCommandType::DrawShadowCasters &&
+                                command->shaderTarget == ShaderCompileTarget::Shadow;
+            if (!surface && !shadow)
+                continue;
+            const auto programPass = m_pythonMaterialPasses.find(pass.name);
+            const auto contract = m_renderGraph->GetPassRenderingContract(pass.name);
+            if (programPass == m_pythonMaterialPasses.end() || !contract.found || contract.culled)
+                continue;
+            const bool singleSample = contract.attachments.samples == rhi::SampleCount::One;
+            const bool hasSoftDepth = contract.depthReadOnly && (singleSample || m_sceneDepthResolver.IsValid());
+            for (const auto &output : outputs) {
+                const auto &semantics = output.semantics;
+                const auto state = particle::ResolveParticleMaterialState(
+                    output.material.get(), output.fallbackMaterial, semantics.softParticles);
+                if (state.renderQueue < command->queueMin || state.renderQueue > command->queueMax ||
+                    (shadow && !semantics.castShadows) || (color && semantics.softParticles && !hasSoftDepth))
+                    continue;
+                ready &= manager.PrepareOutputPipeline(output, programPass->second, m_perViewLayout, singleSample);
+            }
+        }
+    } catch (const std::exception &error) {
+        INXLOG_ERROR("Authored particle pipeline preparation failed: ", error.what());
+        ready = true;
+    }
+    if (ready) {
+        m_preparedAuthoringParticleRevision = revision;
+        m_preparedAuthoringGraphRevision = m_resourceAccessRevision;
+    }
+}
 
 bool SceneRenderGraph::PrepareParticlePipelines()
 {

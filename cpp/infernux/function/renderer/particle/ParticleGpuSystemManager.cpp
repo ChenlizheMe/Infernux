@@ -2341,6 +2341,24 @@ bool ParticleGpuSystemManager::Initialize(
     return true;
 }
 
+bool ParticleGpuSystemManager::PrepareOutputPipeline(const GpuParticleOutputProgram &output,
+                                                     const MaterialPassPipelineDescriptor &pass,
+                                                     rhi::BindingLayoutHandle viewLayout, bool sceneDepthIsDepth)
+{
+    const auto &semantics = output.semantics;
+    auto program = m_impl->graphicsProgramCache->Acquire(
+        m_impl->graphicsPrograms.at(static_cast<size_t>(output.type)), output.shaderProgram, semantics.softParticles,
+        ParticleOutputCull(output.type));
+    if (!program)
+        throw std::runtime_error("Could not prepare particle output shader: " + output.stableId);
+    auto &device = m_impl->context->GetRhiDevice();
+    return program->Prepare(ParticleOutputPass(pass, semantics.receiveSceneLighting),
+                            ResolveParticleMaterialState(output.material.get(), output.fallbackMaterial,
+                                                         semantics.softParticles),
+                            viewLayout, ParticleOutputDepthKind(pass.target, semantics.softParticles, sceneDepthIsDepth),
+                            [&device](const auto &descriptor) { return device.PrepareGraphicsPipeline(descriptor); });
+}
+
 void ParticleGpuSystemManager::Shutdown() noexcept
 {
     if (!m_impl)

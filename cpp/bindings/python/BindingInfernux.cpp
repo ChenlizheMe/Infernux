@@ -590,6 +590,32 @@ std::string ResolveGpuParticleOutputPrograms(InxRenderer &renderer,
     return {};
 }
 
+std::vector<particle::GpuParticleOutputProgram>
+DecodeAuthoringParticlePrograms(InxRenderer &renderer,
+                               const std::vector<std::tuple<std::string, std::shared_ptr<InxMaterial>,
+                                                            bool, bool, bool>> &sources)
+{
+    std::vector<particle::GpuParticleOutputProgram> outputs;
+    outputs.reserve(sources.size());
+    for (const auto &[kind, material, lit, shadow, soft] : sources) {
+        particle::GpuParticleOutputProgram output;
+        if (kind == "mesh")
+            output.type = particle::GpuParticleOutputType::Mesh;
+        else if (kind == "ribbon")
+            output.type = particle::GpuParticleOutputType::Ribbon;
+        else if (kind != "sprite")
+            throw std::invalid_argument("Unknown particle output type: " + kind);
+        output.material = material;
+        output.semantics.receiveSceneLighting = lit;
+        output.semantics.castShadows = shadow;
+        output.semantics.softParticles = soft;
+        output.shaderProgram = renderer.ResolveShaderProgramArtifact(material, ShaderProgramDomain::ParticleSprite);
+        if (output.shaderProgram)
+            outputs.push_back(std::move(output));
+    }
+    return outputs;
+}
+
 particle::GpuParticleTransforms DecodeGpuParticleTransforms(const py::buffer &value)
 {
     const py::buffer_info info = value.request();
@@ -2325,6 +2351,12 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             const WorldExecutionScope scope(world);
             RequireRenderer(self).PrepareSceneAssets();
         }, py::arg("world_id") = 0, py::call_guard<py::gil_scoped_release>())
+        .def("_prepare_authoring_particle_programs",
+             [](Infernux &self,
+                const std::vector<std::tuple<std::string, std::shared_ptr<InxMaterial>, bool, bool, bool>> &sources) {
+                 auto &renderer = RequireRenderer(self);
+                 renderer.SetAuthoringParticlePrograms(DecodeAuthoringParticlePrograms(renderer, sources));
+             }, py::arg("sources"))
         .def("_prepare_scene_material_textures",
              [](Infernux &self, const std::vector<std::string> &guids, bool wait) {
                  return RequireRenderer(self).PrepareSceneMaterialTextures(guids, wait);

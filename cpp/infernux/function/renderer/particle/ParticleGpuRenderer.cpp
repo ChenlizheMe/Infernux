@@ -28,7 +28,7 @@ bool ParticleGpuRenderer::Create(rhi::Device &device, const GpuParticleRendererD
     m_rows = desc.flipbookRows;
     m_uvMode = desc.ribbonUvMode;
     m_uvScale = desc.ribbonUvScale;
-    const auto cull = m_type == GpuParticleOutputType::Mesh ? rhi::CullMode::Back : rhi::CullMode::None;
+    const auto cull = ParticleOutputCull(m_type);
     m_program = desc.programCache
                     ? desc.programCache->Acquire(desc.geometry, desc.surface, desc.semantics.softParticles, cull)
                     : ParticleGpuGraphicsProgram::Create(device, desc.geometry, desc.surface,
@@ -195,25 +195,14 @@ GpuParticleViewConstants ParticleGpuRenderer::DrawConstants(const GpuParticleVie
     return result;
 }
 
-MaterialPassPipelineDescriptor ParticleGpuRenderer::ResolveDrawPass(MaterialPassPipelineDescriptor pass) const
-{
-    if (pass.target == ShaderCompileTarget::ForwardPlus && !m_semantics.receiveSceneLighting)
-        pass.target = ShaderCompileTarget::Forward;
-    return pass;
-}
-
-uint8_t ParticleGpuRenderer::DepthKind(ShaderCompileTarget target, bool sceneDepthIsDepth) const noexcept
-{
-    const bool color = target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(target);
-    return color && m_semantics.softParticles ? (sceneDepthIsDepth ? 1 : 2) : 0;
-}
-
 bool ParticleGpuRenderer::PrepareDrawPipeline(const MaterialPassPipelineDescriptor &pass,
                                               rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth,
                                               const rhi::GraphicsPipelinePreparer &prepare)
 {
-    return m_program->Prepare(ResolveDrawPass(pass), m_surface.ResolveMaterialState(), perViewLayout,
-                              DepthKind(pass.target, sceneDepthIsDepth), prepare);
+    return m_program->Prepare(ParticleOutputPass(pass, m_semantics.receiveSceneLighting),
+                              m_surface.ResolveMaterialState(), perViewLayout,
+                              ParticleOutputDepthKind(pass.target, m_semantics.softParticles, sceneDepthIsDepth),
+                              prepare);
 }
 
 bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
@@ -222,14 +211,14 @@ bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
                                      rhi::BufferHandle indices, rhi::TextureViewHandle sceneDepth,
                                      bool sceneDepthIsDepth)
 {
-    const uint8_t depthKind = DepthKind(pass.target, sceneDepthIsDepth);
+    const uint8_t depthKind = ParticleOutputDepthKind(pass.target, m_semantics.softParticles, sceneDepthIsDepth);
     if (!m_surface.RefreshMaterialBuffer(false) || !m_surface.RefreshTextureBindings(false))
         return false;
     const bool readsDepth = m_program->DepthBinding(depthKind).has_value();
     if (readsDepth && !sceneDepth.IsValid())
         return false;
-    const auto pipeline =
-        m_program->Get(ResolveDrawPass(pass), m_surface.ResolveMaterialState(), perView.layout, depthKind);
+    const auto pipeline = m_program->Get(ParticleOutputPass(pass, m_semantics.receiveSceneLighting),
+                                         m_surface.ResolveMaterialState(), perView.layout, depthKind);
     const auto geometry =
         GeometryGroup(indices, perView.globals, readsDepth ? sceneDepth : rhi::TextureViewHandle{}, depthKind);
     const auto surface = m_surface.ResolveBindGroup();

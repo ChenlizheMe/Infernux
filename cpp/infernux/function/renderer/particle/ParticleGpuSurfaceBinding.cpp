@@ -130,15 +130,20 @@ bool ParticleGpuSurfaceBinding::IsValid() const noexcept
 
 GpuBillboardMaterialState ParticleGpuSurfaceBinding::ResolveMaterialState() const noexcept
 {
-    GpuBillboardMaterialState state = m_fallbackMaterial;
-    if (m_material && !m_material->IsDeleted()) {
-        const auto &renderState = m_material->GetRenderState();
+    return ResolveParticleMaterialState(m_material.get(), m_fallbackMaterial, m_semantics.softParticles);
+}
+
+GpuBillboardMaterialState ResolveParticleMaterialState(const InxMaterial *material, GpuBillboardMaterialState state,
+                                                       bool softParticles) noexcept
+{
+    if (material && !material->IsDeleted()) {
+        const auto &renderState = material->GetRenderState();
         state = {renderState.renderQueue, renderState.blendEnable, renderState.depthTestEnable,
                  renderState.depthWriteEnable,
                  renderState.srcColorBlendFactor == MaterialBlendFactor::One &&
                      renderState.dstColorBlendFactor == MaterialBlendFactor::OneMinusSourceAlpha};
     }
-    if (m_semantics.softParticles) {
+    if (softParticles) {
         state.renderQueue = std::max(state.renderQueue, EngineConfig::Get().transparentQueueMin);
         state.blendEnabled = true;
         state.depthWriteEnabled = false;

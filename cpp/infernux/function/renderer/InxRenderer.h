@@ -56,6 +56,7 @@ namespace particle
 {
 class ParticleGpuDrawRegistry;
 class ParticleGpuSystemManager;
+struct GpuParticleOutputProgram;
 struct GpuParticleCollisionDevicePayload;
 } // namespace particle
 class InxGUI;
@@ -349,6 +350,7 @@ class InxRenderer
     void WaitForGpuIdle();
     void WaitForPresentation();
     void PrepareSceneAssets();
+    void SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs);
     [[nodiscard]] bool PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait);
     [[nodiscard]] size_t GetPendingMeshUploadCount() const;
     [[nodiscard]] uint64_t GetSubmittedMeshUploadCount() const;
@@ -895,6 +897,8 @@ class InxRenderer
     std::unique_ptr<GizmosDrawCallBuffer> m_componentGizmos;
     std::unique_ptr<particle::ParticleGpuDrawRegistry> m_particleGpuDrawRegistry;
     std::unique_ptr<particle::ParticleGpuSystemManager> m_particleGpuSystemManager;
+    std::vector<particle::GpuParticleOutputProgram> m_authoringParticlePrograms;
+    uint64_t m_authoringParticleRevision = 0;
     std::shared_ptr<ParticleProgramBootstrap> m_particleProgramBootstrap;
     bool m_particleGpuSystemManagerInitializationAttempted = false;
     const Scene *m_particleCollisionSourceScene = nullptr;
