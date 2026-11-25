@@ -1,3 +1,5 @@
+import inx_builtin_fullscreen_triangle;
+
 struct Region
 {
     int4 offset;
@@ -7,8 +9,7 @@ ConstantBuffer<Region> parameters;
 [shader("vertex")]
 float4 vertex_main(uint id : SV_VulkanVertexID) : SV_Position
 {
-    float2 uv = float2((id << 1) & 2, id & 2);
-    return float4(uv * 2 - 1, 0, 1);
+    return fullscreen_triangle_position(id);
 }
 
 #if INX_REGION_DEPTH

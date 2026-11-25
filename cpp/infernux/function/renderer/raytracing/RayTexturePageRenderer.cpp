@@ -2,15 +2,15 @@
 
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiTexture.h>
+#include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
-#include <function/renderer/shader/FullscreenTriangleSource.h>
 #include <function/renderer/shader/ShaderValueCopy.h>
-#include <function/resources/ShaderAsset/SlangCompiler.h>
 
 #include <algorithm>
 #include <array>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,30 +18,6 @@ namespace infernux::raytracing
 {
 namespace
 {
-
-constexpr std::string_view NormalizeFragmentSource = R"(
-struct NormalizeParameters { float4 inverse_size_and_lod; };
-ConstantBuffer<NormalizeParameters> parameters;
-Texture2D<float4> source_texture;
-SamplerState source_sampler;
-
-[shader("fragment")]
-float4 fragment_main(float4 position : SV_Position) : SV_Target0 {
-    let sample_parameters = parameters.inverse_size_and_lod;
-    return source_texture.SampleLevel(source_sampler, position.xy * sample_parameters.xy, sample_parameters.z);
-}
-)";
-
-ShaderTargetCode CompileProgram(rhi::Device &device)
-{
-    auto source = std::string(FullscreenTriangleVertexSource);
-    source += NormalizeFragmentSource;
-    const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV ? ShaderCodeTarget::SpirV
-                                                                                             : ShaderCodeTarget::Wgsl;
-    auto compiled = SlangCompiler::Get().Compile(
-        {"inx_ray_texture_page", "Infernux/RayTexturePage.slang", std::move(source)}, {}, {target});
-    return std::move(compiled.targets.at(0));
-}
 
 uint32_t Entry(const ShaderTargetCode &code, rhi::ShaderStage stage)
 {
@@ -191,7 +167,8 @@ RayTexturePageRenderer::Prepare(std::shared_ptr<const rhi::TextureGpuView> sourc
         throw std::invalid_argument("Ray texture normalization requires a valid source LOD and RGBA8 array slice");
 
     if (!m_program)
-        m_program = std::make_shared<RayTexturePageProgram>(m_device, CompileProgram(m_device));
+        m_program = std::make_shared<RayTexturePageProgram>(
+            m_device, LoadBuiltinSceneProgram(BuiltinSceneProgram::RayTexturePageNormalize));
     auto draw = std::shared_ptr<RayTexturePageDraw>(
         new RayTexturePageDraw(m_program, std::move(source), std::move(destination)));
     draw->m_pipeline = m_program->GetPipeline(format);

@@ -16,6 +16,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -130,6 +131,8 @@ void CookUI(ShaderCodeTarget target, const std::filesystem::path &output)
 void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const std::filesystem::path &output)
 {
     const auto shaders = root / "cpp/infernux/function/renderer/shaders";
+    const std::vector fullscreenLibraries{
+        LoadModule(shaders, "inx_builtin_fullscreen_triangle", "fullscreen_triangle.slang")};
     const auto region = ReadSource(shaders / "texture_region.slang");
     const auto regionVariant = [&](const char *name, bool depth, bool multisample) {
         auto source = std::string(depth ? "#define INX_REGION_DEPTH 1\n" : "#define INX_REGION_DEPTH 0\n");
@@ -143,10 +146,16 @@ void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const
         regionVariant("inx_texture_region_color", false, false),
         regionVariant("inx_texture_region_color_ms", false, true),
         regionVariant("inx_texture_region_depth", true, false),
-        regionVariant("inx_texture_region_depth_ms", true, true)};
+        regionVariant("inx_texture_region_depth_ms", true, true),
+        LoadModule(shaders, "inx_ray_texture_page", "ray_texture_page.slang")};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinSceneProgram::Count));
-    WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs),
-                  [&](unsigned index) { return SlangCompiler::Get().Compile(programs[index], {}, {target}); });
+    const std::vector<ShaderSourceModule> noLibraries;
+    WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs), [&](unsigned index) {
+        const auto &libraries = index >= static_cast<unsigned>(BuiltinSceneProgram::TextureRegionColor)
+                                    ? fullscreenLibraries
+                                    : noLibraries;
+        return SlangCompiler::Get().Compile(programs[index], libraries, {target});
+    });
 }
 
 void CookParticles(ShaderCodeTarget target, const std::filesystem::path &output)
