@@ -49,7 +49,7 @@ def main():
         try:
             frontend.init_renderer(64, 64, str(project))
             engine.resize_scene_render_target(64, 64)
-            engine.set_scene_view_visible(True)
+            frontend.set_scene_view_visible(True)
             engine.set_show_grid(False)
             engine.set_play_fps_cap(30.0)
             frontend.set_render_pipeline(DefaultForwardPipeline())

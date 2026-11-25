@@ -43,6 +43,7 @@ def main():
         try:
             frontend.init_renderer(64, 64, str(project))
             engine.resize_scene_render_target(64, 64)
+            engine.set_scene_view_visible(True)
             pipeline = DefaultForwardPipeline()
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)

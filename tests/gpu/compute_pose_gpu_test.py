@@ -64,7 +64,7 @@ def main():
             owner.transform.position = Vector3(100, 100, 100)
             renderer = owner.get_component(inx.MeshRenderer)
             material = inx.Material.from_shader(str(source))
-            assert material.vert_shader_name == "Standard"
+            assert material.vert_shader_name == "infernux/standard"
             material.cull_mode = 0  # The shared built-in quad faces +Z; view it from -Z.
             material.alpha_clip_enabled, material.alpha_clip_threshold = True, 0.5
             renderer.set_material(material)
@@ -75,6 +75,7 @@ def main():
             # split on pose source, without leaking one source's descriptor.
             consumer_source = consumer_source.replace('picking.x == self.object_id and picking.y == 0',
                 f'(picking.x == self.object_id or picking.x == {cpu_owner.id}) and picking.y == 0')
+            consumer_source = consumer_source.replace("identity.x != self.object_id", "identity.x != picking.x")
             consumer.write_text(consumer_source, encoding="utf8")
             domain = inx.buffer(shape=3, dtype="int32", device="gpu")
             models = inx.buffer(shape=(3, 16), dtype="float32", device="gpu", data=np.zeros((3, 16), np.float32))

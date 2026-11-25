@@ -488,8 +488,10 @@ bool InxVkCoreModular::PrepareObjectBuffers(const DrawCall &draw)
     const auto &buffer = draw.meshVertexBuffer;
     if (binding->residentVertexBuffer == buffer)
         return true;
+    VkBuffer residentVertex = VK_NULL_HANDLE;
     if (buffer) {
-        if (buffer->GetHost().device.GetDeviceId() != m_backend.Device().GetDeviceId())
+        auto &device = m_backend.Device().GetRhiDevice();
+        if (buffer->GetHost().device.GetDeviceId() != device.GetDeviceId())
             throw std::invalid_argument("Resident mesh vertex buffer belongs to another rendering device");
         const uint64_t requiredBytes = static_cast<uint64_t>(binding->vertexCount) * sizeof(Vertex);
         const auto &desc = buffer->GetDesc();
@@ -497,12 +499,17 @@ bool InxVkCoreModular::PrepareObjectBuffers(const DrawCall &draw)
             buffer->GetByteSize() < requiredBytes || buffer->GetByteSize() % sizeof(Vertex) != 0)
             throw std::invalid_argument(
                 "Resident mesh vertex buffer must use canonical Vertex storage with capacity >= vertex_count");
+        // Indirect mesh batches capture vertex handles during view preparation,
+        // before frame submission registers the allocation's producer ticket.
+        residentVertex = device.Resolve(buffer->GetBuffer());
+        if (residentVertex == VK_NULL_HANDLE)
+            throw std::runtime_error("Resident mesh vertex buffer has no Vulkan allocation");
         m_residentVertexObjects.insert(draw.objectId);
     } else {
         m_residentVertexObjects.erase(draw.objectId);
     }
     binding->residentVertexBuffer = buffer;
-    binding->residentVertexHandle = VK_NULL_HANDLE;
+    binding->residentVertexHandle = residentVertex;
     ++m_objectBufferRevision;
     InvalidateDrawBufferCaches();
     return true;
