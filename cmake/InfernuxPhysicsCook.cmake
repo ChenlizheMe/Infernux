@@ -82,7 +82,8 @@ function(infernux_cook_scene_programs target format)
     infernux_cook_program_archive(${target} ${format} scene SceneShaderArchive.c
         "${_shaders}/scene_depth_resolve.slang" "${_shaders}/forward_plus_grid.slang"
         "${_shaders}/scene_mesh_visibility.slang" "${_shaders}/texture_region.slang"
-        "${_shaders}/ray_texture_page.slang" "${_shaders}/fullscreen_triangle.slang")
+        "${_shaders}/ray_texture_page.slang" "${_shaders}/fullscreen_triangle.slang"
+        "${_shaders}/../raytracing/shaders/ray_deformation.slang")
 endfunction()
 
 function(infernux_cook_particle_programs target format)

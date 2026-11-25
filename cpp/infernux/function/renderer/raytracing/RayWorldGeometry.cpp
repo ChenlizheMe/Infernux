@@ -1,7 +1,6 @@
 #include "RayWorldGeometry.h"
 
 #include "RayDeformation.h"
-#include "RayDeformationSource.h"
 #include "RayEmissive.h"
 #include "RayGeometry.h"
 #include "RayMaterial.h"
@@ -13,12 +12,12 @@
 #include <function/renderer/RenderWorld.h>
 #include <function/renderer/RendererParameterBlock.h>
 #include <function/renderer/rhi/RhiBuffer.h>
+#include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
 #include <function/resources/InxMesh/MeshArtifactReader.h>
 #include <function/resources/ShaderAsset/ShaderAsset.h>
-#include <function/resources/ShaderAsset/SlangCompiler.h>
 
 #include <algorithm>
 #include <array>
@@ -166,7 +165,6 @@ struct RayWorldMeshPage
     std::map<uint32_t, RaySkinTopology> skins;
     uint64_t skinStorage = 0;
     RayRefitPlan refit;
-    mutable std::shared_ptr<RayDeformationProgram> deformationProgram;
     // The frame owner caches the latest validated TLAS topology for this mesh set.
     mutable std::shared_ptr<const spatial::BvhTopology> topology;
     mutable RayShadowState shadowHistory;
@@ -216,7 +214,6 @@ class RayWorldGeometryBuild final
         UpdateShadows,
         BuildEmissiveTable,
         Upload,
-        CompileDeformation,
         Deform,
     };
 
@@ -235,15 +232,11 @@ class RayWorldGeometryBuild final
     {
         return (meshCandidate ? meshCandidate : sharedMeshes)->refit;
     }
-    void PrepareDeformation(rhi::Device &device)
+    void PrepareDeformation(rhi::Device &device, const std::shared_ptr<RayDeformationProgram> &program)
     {
         const auto &page = meshCandidate ? meshCandidate : sharedMeshes;
-        if (!page->deformationProgram) {
-            page->deformationProgram = std::make_shared<RayDeformationProgram>(device, *deformationCompilation);
-            deformationCompilation.reset();
-        }
         deformation = std::make_shared<RayDeformation>(
-            device, page->deformationProgram, page->refit, instancePage, world->DrawCalls().drawCalls,
+            device, program, page->refit, instancePage, world->DrawCalls().drawCalls,
             RayPageUpload(instancePage, RayGeometryStatus::Ready, shadowHistory.serial, shadowHistory.stamps),
             page->buffer);
     }
@@ -271,9 +264,6 @@ class RayWorldGeometryBuild final
     bool deformationSubmitted = false;
     uint64_t deformationTransferGrant = 0;
     uint64_t topologyUploadBytes = 0;
-    ShaderCodeTarget deformationTarget = ShaderCodeTarget::SpirV;
-    ShaderSourceModule deformationSource;
-    std::optional<ShaderCompilation> deformationCompilation;
 
   private:
     using SliceKey = std::tuple<size_t, MeshSlice, uintptr_t>;
@@ -412,8 +402,6 @@ bool RayWorldGeometryBuild::Plan(uint32_t window)
         rays.reserve(instances.size());
         shadowInstances.reserve(instances.size());
         meshCandidate = std::make_shared<RayWorldMeshPage>();
-        if (skinBasis)
-            meshCandidate->deformationProgram = skinBasis->deformationProgram;
         meshCandidate->draws.reserve(instances.size());
         step = recovery.empty() ? Step::BuildResident : Step::Open;
     }
@@ -435,7 +423,6 @@ FrameWorkResource RayWorldGeometryBuild::Resource() const
     case Step::BuildInstances:
     case Step::UpdateShadows:
     case Step::BuildEmissiveTable:
-    case Step::CompileDeformation:
         return FrameWorkResource::Cpu;
     case Step::Upload:
         return FrameWorkResource::Transfer;
@@ -678,12 +665,6 @@ void RayWorldGeometryBuild::Run(uint32_t window)
         case Step::Upload:
         case Step::Deform:
             std::terminate();
-        case Step::CompileDeformation:
-            deformationCompilation =
-                SlangCompiler::Get().CompileRootProgram(std::move(deformationSource), {}, {deformationTarget}, true);
-            deformationSource = {};
-            step = Step::Deform;
-            break;
         }
     } catch (...) {
         failure = std::current_exception();
@@ -736,10 +717,7 @@ bool RayWorldGeometryBuild::Upload(rhi::Device &device, uint64_t bytes)
         }
         meshPage = {};
         if (!meshCandidate->refit.meshes.empty()) {
-            step = meshCandidate->deformationProgram ? Step::Deform : Step::CompileDeformation;
-            if (step == Step::CompileDeformation)
-                deformationSource = {"inx_ray_deformation", "Infernux/RayDeformation.slang",
-                                     std::string(RayDeformationSource())};
+            step = Step::Deform;
             return false;
         }
         StartUpload(RayPageUpload(instancePage, RayGeometryStatus::Ready, shadowHistory.serial, shadowHistory.stamps));
@@ -942,9 +920,6 @@ bool RayWorldGeometry::Advance(bool gpu)
             auto build = std::make_shared<RayWorldGeometryBuild>();
             build->publication = publication;
             build->world = std::move(publication->world);
-            build->deformationTarget = m_device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl
-                                           ? ShaderCodeTarget::Wgsl
-                                           : ShaderCodeTarget::SpirV;
             build->sharedMeshes = publication->meshes;
             build->skinBasis = std::move(publication->skinBasis);
             if (build->sharedMeshes) {
@@ -987,7 +962,10 @@ bool RayWorldGeometry::Advance(bool gpu)
                 const auto before = std::chrono::steady_clock::now();
                 const auto opportunity = m_owner.Opportunity();
                 const auto grant = m_owner.RecordAcceptedResource(FrameWorkResource::Cpu, 0);
-                m_active->PrepareDeformation(m_device);
+                if (!m_deformationProgram)
+                    m_deformationProgram = std::make_shared<RayDeformationProgram>(
+                        m_device, LoadBuiltinSceneProgram(BuiltinSceneProgram::RayDeformation));
+                m_active->PrepareDeformation(m_device, m_deformationProgram);
                 const auto elapsed = std::chrono::steady_clock::now() - before;
                 m_owner.ObserveResource(FrameWorkResource::Cpu,
                                         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),

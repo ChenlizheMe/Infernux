@@ -107,9 +107,9 @@ inline RayRefitPlan UploadRayRefitPlan(rhi::Device &device, std::vector<RayDefor
 class RayDeformationProgram final
 {
   public:
-    RayDeformationProgram(rhi::Device &device, const ShaderCompilation &compiled) : m_device(device)
+    RayDeformationProgram(rhi::Device &device, const ShaderTargetCode &code) : m_device(device)
     {
-        m_shader = std::make_unique<DeviceShaderProgram>(device, compiled.targets.front(), std::vector<uint32_t>{0});
+        m_shader = std::make_unique<DeviceShaderProgram>(device, code, std::vector<uint32_t>{0});
         for (const auto &resource : m_shader->GetResources()) {
             if (resource.name == "vertex_source")
                 m_bindings[0] = resource.binding.binding;

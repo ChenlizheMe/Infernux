@@ -68,9 +68,6 @@ function(infernux_add_rt_slang_module compiler_target)
     _infernux_embed_ray_source("${_shader_dir}/ray_screen_trace.slang" _ray_screen_trace_source)
     _infernux_embed_ray_source("${_bsdf}" _ray_bsdf_source)
     _infernux_embed_ray_source("${_layout}" _ray_layout_source)
-    set(_deformation "${_shader_dir}/ray_deformation.slang")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_deformation}")
-    _infernux_embed_ray_source("${_deformation}" _ray_deformation_source)
     set(_output "${CMAKE_CURRENT_BINARY_DIR}/infernux-slang-modules")
     set(_header "${_output}/SlangRayModules.h")
     configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SlangRayModules.h.in" "${_header}" @ONLY)
@@ -96,12 +93,6 @@ function(infernux_add_rt_slang_module compiler_target)
         DEFINITION SLANG_COMPILER_ID)
     set_property(TARGET ${compiler_target} PROPERTY INFERNUX_SHADER_AUTHOR_CONTRACT
         "${_compiler_id}/${_author_contract}")
-    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RayDeformationSource.h.in"
-        "${_output}/RayDeformationSource.h" @ONLY)
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldGeometry.cpp"
-        APPEND PROPERTY OBJECT_DEPENDS "${_output}/RayDeformationSource.h")
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldGeometry.cpp"
-        APPEND PROPERTY INCLUDE_DIRECTORIES "${_output}")
     set_property(SOURCE "${_root}/cpp/infernux/function/resources/ShaderAsset/SlangCompiler.cpp"
         APPEND PROPERTY OBJECT_DEPENDS "${_header}" "${_lighting_header}")
     target_include_directories("${compiler_target}" PRIVATE "${_output}")

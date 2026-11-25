@@ -149,10 +149,13 @@ void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const
         regionVariant("inx_texture_region_color_ms", false, true),
         regionVariant("inx_texture_region_depth", true, false),
         regionVariant("inx_texture_region_depth_ms", true, true),
-        LoadModule(shaders, "inx_ray_texture_page", "ray_texture_page.slang")};
+        LoadModule(shaders, "inx_ray_texture_page", "ray_texture_page.slang"),
+        LoadModule(shaders / "../raytracing/shaders", "inx_ray_deformation", "ray_deformation.slang")};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinSceneProgram::Count));
     const std::vector<ShaderSourceModule> noLibraries;
     WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs), [&](unsigned index) {
+        if (index == static_cast<unsigned>(BuiltinSceneProgram::RayDeformation))
+            return SlangCompiler::Get().CompileRootProgram(programs[index], {}, {target}, true);
         const auto &libraries = index >= static_cast<unsigned>(BuiltinSceneProgram::TextureRegionColor)
                                     ? fullscreenLibraries
                                     : noLibraries;

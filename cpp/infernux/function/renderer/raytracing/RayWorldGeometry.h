@@ -18,6 +18,7 @@ class Device;
 
 namespace raytracing
 {
+class RayDeformationProgram;
 class RayWorldGeometryPublication;
 class RayWorldGeometryBuild;
 
@@ -59,6 +60,7 @@ class RayWorldGeometry final
     std::vector<std::weak_ptr<RayWorldGeometryPublication>> m_publications;
     std::shared_ptr<RayWorldGeometryBuild> m_active;
     std::shared_ptr<const rhi::BufferResource> m_unavailableBuffer, m_emptyMeshBuffer;
+    std::shared_ptr<RayDeformationProgram> m_deformationProgram;
     JobHandle m_job;
     FrameWorkResource m_workResource = FrameWorkResource::Cpu;
     uint64_t m_submittedOpportunity = 0;
