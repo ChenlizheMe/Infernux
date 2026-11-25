@@ -2,6 +2,7 @@
 
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/rhi/RhiCommand.h>
+#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
 #include <function/renderer/shader/ShaderViewBindings.h>
 
 #include <array>
@@ -65,6 +66,11 @@ class ParticleGpuOutputRenderer
     [[nodiscard]] virtual bool IsValid() const noexcept = 0;
     [[nodiscard]] virtual int32_t RenderQueue() const noexcept = 0;
     [[nodiscard]] virtual bool RequiresSceneDepth() const noexcept = 0;
+    [[nodiscard]] virtual bool PrepareDrawPipeline(const MaterialPassPipelineDescriptor &, rhi::BindingLayoutHandle,
+                                                    bool, const rhi::GraphicsPipelinePreparer &)
+    {
+        return true;
+    }
     [[nodiscard]] virtual bool CanCastShadows() const noexcept
     {
         return false;

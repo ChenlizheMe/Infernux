@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace infernux::particle
 {
@@ -163,8 +164,14 @@ ParticleGpuGraphicsProgram::~ParticleGpuGraphicsProgram()
 {
     // RHI release retains backend objects consumed by accepted submissions.
     // Keep stage entry names and modules alive through pipeline retirement.
-    for (const auto &pipeline : m_pipelines)
+    for (auto &pipeline : m_pipelines) {
+        auto &job = pipeline.preparation.completion;
+        if (job.IsValid() && !job.IsComplete()) {
+            job.Cancel();
+            JobSystem::Get().WaitPassiveCompletion(job);
+        }
         m_device.Release(pipeline.handle);
+    }
     m_pipelines.clear();
     for (const auto layout : m_geometryLayouts)
         m_device.Release(layout);
@@ -181,6 +188,40 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
                                                             rhi::BindingLayoutHandle perViewLayout,
                                                             uint8_t softDepthKind)
 {
+    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, nullptr);
+    return pipeline && Publish(*pipeline) ? pipeline->handle : rhi::GraphicsPipelineHandle{};
+}
+
+bool ParticleGpuGraphicsProgram::Prepare(const MaterialPassPipelineDescriptor &pass,
+                                         const GpuBillboardMaterialState &materialState,
+                                         rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
+                                         const rhi::GraphicsPipelinePreparer &prepare)
+{
+    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, &prepare);
+    return !pipeline || Publish(*pipeline);
+}
+
+bool ParticleGpuGraphicsProgram::Publish(Pipeline &pipeline)
+{
+    auto &preparation = pipeline.preparation;
+    if (preparation.completion.IsValid() && !preparation.completion.IsComplete())
+        return false;
+    if (preparation.publish) {
+        auto publish = std::exchange(preparation.publish, {});
+        preparation.completion = {};
+        pipeline.handle = publish();
+    }
+    if (!pipeline.handle.IsValid())
+        throw std::runtime_error("Particle graphics pipeline creation failed");
+    return true;
+}
+
+ParticleGpuGraphicsProgram::Pipeline *
+ParticleGpuGraphicsProgram::Acquire(const MaterialPassPipelineDescriptor &pass,
+                                    const GpuBillboardMaterialState &materialState,
+                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
+                                    const rhi::GraphicsPipelinePreparer *prepare)
+{
     const auto state = PassState(pass.target, materialState);
     const auto signature = StateSignature(state);
     const auto existing = std::find_if(m_pipelines.begin(), m_pipelines.end(), [&](const auto &pipeline) {
@@ -188,11 +229,11 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
                pipeline.state == signature && pipeline.softDepthKind == softDepthKind;
     });
     if (existing != m_pipelines.end())
-        return existing->handle;
+        return &*existing;
 
     const auto *variant = m_surface->FindPassCode(pass.target, m_surfaceTarget->target);
     if (!variant)
-        return {}; // This material has not declared this optional pass.
+        return nullptr; // This material has not declared this optional pass.
     const char *vertex = pass.target == ShaderCompileTarget::Motion   ? "vertex_motion"
                          : pass.target == ShaderCompileTarget::Shadow ? "vertex_shadow"
                                                                       : "vertex_main";
@@ -226,11 +267,13 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
         descriptor.colorTargets[index].colorBlend.source =
             state.premultipliedAlpha ? rhi::BlendFactor::One : rhi::BlendFactor::SourceAlpha;
     }
-    const auto pipeline = m_device.CreateGraphicsPipeline(descriptor);
-    if (!pipeline.IsValid())
-        throw std::runtime_error("Particle graphics pipeline creation failed");
-    m_pipelines.push_back({pass, perViewLayout, signature, softDepthKind, std::move(program), pipeline});
-    return pipeline;
+    auto &pipeline = m_pipelines.emplace_back(
+        Pipeline{pass, perViewLayout, signature, softDepthKind, std::move(program), {}, {}});
+    if (prepare)
+        pipeline.preparation = (*prepare)(descriptor);
+    else
+        pipeline.handle = m_device.CreateGraphicsPipeline(descriptor);
+    return &pipeline;
 }
 
 std::shared_ptr<ParticleGpuGraphicsProgram>

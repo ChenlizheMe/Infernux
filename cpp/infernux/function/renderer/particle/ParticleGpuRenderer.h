@@ -59,6 +59,9 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
     [[nodiscard]] size_t ViewBindingCount() const noexcept override;
     [[nodiscard]] const std::vector<GpuParticleStaticBuffer> &StaticVertexStorageBuffers() const noexcept override;
 
+    [[nodiscard]] bool PrepareDrawPipeline(const MaterialPassPipelineDescriptor &pass,
+                                           rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth,
+                                           const rhi::GraphicsPipelinePreparer &prepare) override;
     [[nodiscard]] bool RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
                                   const MaterialPassPipelineDescriptor &pass, rhi::BufferHandle indirectArguments,
                                   const GpuParticleViewConstants &view, const ShaderViewBindings &perView,
@@ -71,6 +74,9 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
                                          rhi::BufferHandle renderIndices = {}) override;
 
   private:
+    [[nodiscard]] MaterialPassPipelineDescriptor ResolveDrawPass(MaterialPassPipelineDescriptor pass) const;
+    [[nodiscard]] uint8_t DepthKind(ShaderCompileTarget target, bool sceneDepthIsDepth) const noexcept;
+
     struct ViewGroup
     {
         rhi::BufferHandle indices;

@@ -210,6 +210,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     m_sceneDepthResolver.RetireBindings(m_vkCore->GetRetirementQueue());
     m_renderGraph->Reset();
     m_pendingFullscreenPipelines.clear();
+    m_particlePipelinePasses.clear();
     m_graphBuilt = false;
     m_authorPassIndices.clear();
     m_authorShaderGuids.clear();
@@ -2088,6 +2089,13 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
             });
 
             trackAuthorPass(pass);
+            if (!particleEntries.empty()) {
+                ParticlePipelinePass pipelines{particlePass, {}, particleSceneDepthIsDepth, particleShadowPass};
+                pipelines.outputs.reserve(particleEntries.size());
+                for (const auto &entry : particleEntries)
+                    pipelines.outputs.emplace_back(entry.ownerLayerMask, entry.renderer);
+                m_particlePipelinePasses.emplace(pass.id, std::move(pipelines));
+            }
             for (const auto &written : writtenColorVersions)
                 publishResourceVersion(written);
             publishResourceVersion(writtenDepthVersion);

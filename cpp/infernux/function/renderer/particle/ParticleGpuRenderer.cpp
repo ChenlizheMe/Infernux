@@ -195,23 +195,41 @@ GpuParticleViewConstants ParticleGpuRenderer::DrawConstants(const GpuParticleVie
     return result;
 }
 
+MaterialPassPipelineDescriptor ParticleGpuRenderer::ResolveDrawPass(MaterialPassPipelineDescriptor pass) const
+{
+    if (pass.target == ShaderCompileTarget::ForwardPlus && !m_semantics.receiveSceneLighting)
+        pass.target = ShaderCompileTarget::Forward;
+    return pass;
+}
+
+uint8_t ParticleGpuRenderer::DepthKind(ShaderCompileTarget target, bool sceneDepthIsDepth) const noexcept
+{
+    const bool color = target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(target);
+    return color && m_semantics.softParticles ? (sceneDepthIsDepth ? 1 : 2) : 0;
+}
+
+bool ParticleGpuRenderer::PrepareDrawPipeline(const MaterialPassPipelineDescriptor &pass,
+                                              rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth,
+                                              const rhi::GraphicsPipelinePreparer &prepare)
+{
+    return m_program->Prepare(ResolveDrawPass(pass), m_surface.ResolveMaterialState(), perViewLayout,
+                              DepthKind(pass.target, sceneDepthIsDepth), prepare);
+}
+
 bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
                                      const MaterialPassPipelineDescriptor &pass, rhi::BufferHandle indirectArguments,
                                      const GpuParticleViewConstants &view, const ShaderViewBindings &perView,
                                      rhi::BufferHandle indices, rhi::TextureViewHandle sceneDepth,
                                      bool sceneDepthIsDepth)
 {
-    const bool color = pass.target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(pass.target);
-    const uint8_t depthKind = color && m_semantics.softParticles ? (sceneDepthIsDepth ? 1 : 2) : 0;
+    const uint8_t depthKind = DepthKind(pass.target, sceneDepthIsDepth);
     if (!m_surface.RefreshMaterialBuffer(false) || !m_surface.RefreshTextureBindings(false))
         return false;
     const bool readsDepth = m_program->DepthBinding(depthKind).has_value();
     if (readsDepth && !sceneDepth.IsValid())
         return false;
-    auto materialPass = pass;
-    if (pass.target == ShaderCompileTarget::ForwardPlus && !m_semantics.receiveSceneLighting)
-        materialPass.target = ShaderCompileTarget::Forward;
-    const auto pipeline = m_program->Get(materialPass, m_surface.ResolveMaterialState(), perView.layout, depthKind);
+    const auto pipeline =
+        m_program->Get(ResolveDrawPass(pass), m_surface.ResolveMaterialState(), perView.layout, depthKind);
     const auto geometry =
         GeometryGroup(indices, perView.globals, readsDepth ? sceneDepth : rhi::TextureViewHandle{}, depthKind);
     const auto surface = m_surface.ResolveBindGroup();

@@ -1228,6 +1228,16 @@ class SceneRenderGraph : public NativeLifetimeOwner
     rhi::RenderViewContext m_fullscreenPipelineView;
     std::vector<std::shared_ptr<FullscreenPipeline>> m_fullscreenPassPipelines;
     std::vector<std::shared_ptr<FullscreenPipeline>> m_pendingFullscreenPipelines;
+    struct ParticlePipelinePass
+    {
+        MaterialPassPipelineDescriptor descriptor;
+        std::vector<std::pair<uint32_t, std::shared_ptr<particle::ParticleGpuOutputRenderer>>> outputs;
+        bool sceneDepthIsDepth;
+        bool shadow;
+    };
+    [[nodiscard]] bool PrepareParticlePipelines();
+    std::unordered_map<uint32_t, ParticlePipelinePass> m_particlePipelinePasses;
+    bool m_particlePipelinesPending = false;
     SceneDepthResolver m_sceneDepthResolver;
     lighting::ForwardPlusLightGrid m_forwardPlusGeometryGrid;
     lighting::ForwardPlusLightGrid m_forwardPlusParticleGrid;

@@ -2,6 +2,7 @@
 
 #include "ParticleGpuSurfaceBinding.h"
 #include <function/renderer/MaterialPassPipeline.h>
+#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 
 #include <array>
@@ -35,6 +36,10 @@ class ParticleGpuGraphicsProgram final
     [[nodiscard]] rhi::GraphicsPipelineHandle Get(const MaterialPassPipelineDescriptor &pass,
                                                   const GpuBillboardMaterialState &materialState,
                                                   rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind);
+    [[nodiscard]] bool Prepare(const MaterialPassPipelineDescriptor &pass,
+                               const GpuBillboardMaterialState &materialState,
+                               rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
+                               const rhi::GraphicsPipelinePreparer &prepare);
 
     [[nodiscard]] rhi::BindingLayoutHandle MaterialLayout() const noexcept { return m_materialLayout; }
     [[nodiscard]] rhi::BindingLayoutHandle GeometryLayout(uint8_t kind) const noexcept
@@ -61,7 +66,14 @@ class ParticleGpuGraphicsProgram final
         uint8_t softDepthKind;
         std::unique_ptr<DeviceShaderProgram> program;
         rhi::GraphicsPipelineHandle handle;
+        rhi::GraphicsPipelinePreparation preparation;
     };
+
+    [[nodiscard]] Pipeline *Acquire(const MaterialPassPipelineDescriptor &pass,
+                                    const GpuBillboardMaterialState &materialState,
+                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
+                                    const rhi::GraphicsPipelinePreparer *prepare);
+    [[nodiscard]] static bool Publish(Pipeline &pipeline);
 
     rhi::Device &m_device;
     std::shared_ptr<const ShaderCompilation> m_geometry;

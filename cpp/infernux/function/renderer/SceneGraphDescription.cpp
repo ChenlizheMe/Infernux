@@ -31,6 +31,8 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
         if (m_renderGraph)
             m_renderGraph->Reset();
         m_pendingFullscreenPipelines.clear();
+        m_particlePipelinePasses.clear();
+        m_particlePipelinesPending = false;
         m_fullscreenPassPipelines.clear();
         m_liveBufferInputs.clear();
         m_pythonGraphDesc = std::move(attempted);

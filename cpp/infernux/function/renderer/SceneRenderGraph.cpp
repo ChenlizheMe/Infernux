@@ -444,7 +444,7 @@ bool SceneRenderGraph::HasPendingBufferInputs(bool forStep) const
     // revision is only a ready marker here; another view changing its bindings
     // must not withhold this view. Retry the retained plan after uploads finish
     // rather than publishing a clear-only image as the completed World frame.
-    return !m_pendingFullscreenPipelines.empty() || m_worldRayPending ||
+    return !m_pendingFullscreenPipelines.empty() || m_particlePipelinesPending || m_worldRayPending ||
            (m_hasCachedDrawCalls && m_cachedObjectBufferRevision == 0) ||
            HasPendingResultInputs(forStep);
 }
@@ -778,7 +778,7 @@ bool SceneRenderGraph::CanRetainEventBuffers(const GraphEventInterests &interest
 
 bool SceneRenderGraph::AdmitGraphEvents(const GraphEventInterests &interests)
 {
-    if (!m_graphBuilt || !m_pendingFullscreenPipelines.empty())
+    if (!m_graphBuilt || !m_pendingFullscreenPipelines.empty() || m_particlePipelinesPending)
         return false;
     m_graphStorageDeferred = !CanRetainEventBuffers(interests);
     if (m_graphStorageDeferred && !m_graphBuffersPublished) {
@@ -882,6 +882,8 @@ void SceneRenderGraph::Destroy()
         m_renderGraph->Destroy();
     }
     m_pendingFullscreenPipelines.clear();
+    m_particlePipelinePasses.clear();
+    m_particlePipelinesPending = false;
     m_fullscreenPassPipelines.clear();
     m_importedColorTarget = {};
     m_importedDepthTarget = {};
@@ -1406,6 +1408,30 @@ uint32_t SceneRenderGraph::GetShadowMapResolution() const
 // Execution (Pure RenderGraph)
 // ============================================================================
 
+bool SceneRenderGraph::PrepareParticlePipelines()
+{
+    if (m_particlePipelinePasses.empty())
+        return true;
+
+    auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
+    const rhi::GraphicsPipelinePreparer prepare = [&device](const auto &descriptor) {
+        return device.PrepareGraphicsPipeline(descriptor);
+    };
+    bool ready = true;
+    for (const auto passId : m_renderGraph->GetExecutionOrder()) {
+        const auto entry = m_particlePipelinePasses.find(passId);
+        if (entry == m_particlePipelinePasses.end())
+            continue;
+        const auto &pass = entry->second;
+        for (const auto &[layer, renderer] : pass.outputs) {
+            if (pass.shadow || (layer & m_cachedCameraView.cullingMask) != 0)
+                ready &= renderer->PrepareDrawPipeline(pass.descriptor, m_perViewLayout, pass.sceneDepthIsDepth,
+                                                       prepare);
+        }
+    }
+    return ready;
+}
+
 void SceneRenderGraph::EnsureGraphBuilt()
 {
     if (m_hasPythonGraph && (!m_pythonGraphValid || m_rejectedFullscreenSourceRevision.has_value())) {
@@ -1665,20 +1691,22 @@ void SceneRenderGraph::EnsureGraphBuilt()
         m_needsCompile = false;
     }
 
-    if (m_graphBuilt && !m_pendingFullscreenPipelines.empty()) {
+    if (m_graphBuilt) {
         try {
+            m_particlePipelinesPending = !PrepareParticlePipelines();
             const auto pending = std::remove_if(m_pendingFullscreenPipelines.begin(),
                                                 m_pendingFullscreenPipelines.end(),
                                                 [](const auto &pipeline) { return pipeline->TryPublish(); });
             m_pendingFullscreenPipelines.erase(pending, m_pendingFullscreenPipelines.end());
         } catch (const std::exception &error) {
-            INXLOG_ERROR("Scene fullscreen pipeline publication rejected: ", error.what());
+            INXLOG_ERROR("Scene graphics pipeline preparation rejected: ", error.what());
             m_pendingFullscreenPipelines.clear();
+            m_particlePipelinesPending = false;
             m_rejectedFullscreenSourceRevision = m_pythonGraphSourceRevision;
             m_graphBuilt = false;
             return;
         }
-        if (!m_pendingFullscreenPipelines.empty())
+        if (!m_pendingFullscreenPipelines.empty() || m_particlePipelinesPending)
             return;
     }
 
@@ -2155,6 +2183,8 @@ std::string SceneRenderGraph::GetDebugString() const
               ", deferred storage=" + std::string(m_graphStorageDeferred ? "Yes" : "No") + "\n";
     if (!m_pendingFullscreenPipelines.empty())
         result += "Preparing fullscreen pipelines: " + std::to_string(m_pendingFullscreenPipelines.size()) + "\n";
+    if (m_particlePipelinesPending)
+        result += "Preparing particle graphics pipelines\n";
     if (m_worldRayRequested) {
         result += "World Ray Pending: " + std::string(m_worldRayPending ? "Yes" : "No") + "\n";
         result += "World Ray Geometry: " + std::string(m_worldRayBuffers[0] ? "Ready" : "Unavailable") + "\n";
