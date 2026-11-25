@@ -16,7 +16,7 @@ class NoThreadPool(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoThreadPool())
 from infernux.particle import ParticleArtifactRegistry, particle_artifact_filename
 from infernux.components.particle_system import ParticleSystem
-assert ParticleArtifactRegistry._save_executor is None
+assert ParticleArtifactRegistry._artifact_executor is None
 assert 'concurrent.futures.thread' not in sys.modules
 assert particle_artifact_filename('test-guid') == 'test-guid.inxparticle'
 ParticleArtifactRegistry.clear()

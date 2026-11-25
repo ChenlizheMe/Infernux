@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from concurrent.futures import Future
 import os
 import threading
 import time
@@ -99,6 +100,7 @@ class SceneDocumentTransaction:
         self._ticket: Optional[_SceneDocumentReadTicket] = None
         self._file_state = None
         self._asset_load_tickets: list[Any] = []
+        self._particle_preload: Future[tuple[list[tuple[str, str]], list[str]]] | None = None
         self._linked_shader_ticket: Any = None
         self._linked_shader_preload_started = False
         self._resource_dependencies: tuple[tuple[str, str], ...] = ()
@@ -254,6 +256,7 @@ class SceneDocumentTransaction:
             ),
             "Audio": getattr(registry, "begin_load_audio_by_guid", None),
             "Mesh": getattr(registry, "begin_load_mesh_by_guid", None),
+            "Shader": getattr(registry, "begin_load_shader_by_guid", None),
         }
         tickets: list[Any] = []
         for guid, resource_type in self._resource_dependencies:
@@ -267,6 +270,9 @@ class SceneDocumentTransaction:
 
     def _release_preloads(self) -> None:
         self._asset_load_tickets.clear()
+        if self._particle_preload is not None:
+            self._particle_preload.cancel()
+            self._particle_preload = None
         self._model_meshes.clear()
         self._model_source_document = None
         self._reset_linked_shader_preload()
@@ -313,8 +319,52 @@ class SceneDocumentTransaction:
     def _start_resource_preflight(self, *, admit: bool) -> None:
         self._state = SceneDocumentTransactionState.RESOURCE_PREFLIGHTING
         self._start_asset_preloads(prefer_published=admit)
-        if not self._asset_load_tickets:
+        self._start_particle_preload()
+        if not self._asset_load_tickets and self._particle_preload is None:
             self._finish_resource_preflight()
+
+    def _start_particle_preload(self) -> None:
+        guids = [guid for guid, kind in self._resource_dependencies if kind == "ParticleGraph"]
+        if not guids or self._native_engine is None or not self._native_engine.has_renderer:
+            return
+        from infernux.application import Application
+
+        if not Application.is_editor():
+            return
+        from infernux.lib import AssetRegistry
+        from infernux.particle.artifact import ParticleArtifactRegistry
+
+        database = AssetRegistry.instance().get_asset_database()
+        sources = tuple((path, guid) for guid in guids if (path := database.get_path_from_guid(guid)))
+        if sources:
+            self._particle_preload = ParticleArtifactRegistry.begin_scene_preload(sources, database.project_root)
+
+    def _poll_particle_preload(self, *, admit: bool) -> bool:
+        future = self._particle_preload
+        if future is None:
+            return True
+        if not future.done():
+            return False
+        self._particle_preload = None
+        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+        from infernux.lib import AssetRegistry
+
+        errors, shaders = future.result()
+        for path, reason in errors:
+            report_asset_load_error(path, f"Particle artifact compile failed: {path}: {reason}")
+        database = AssetRegistry.instance().get_asset_database()
+        shader_dependencies = {
+            (guid, "Shader")
+            for shader in shaders
+            if (path := database.find_shader_path_by_id(shader, "fragment"))
+            and (guid := database.get_guid_from_path(path))
+        }
+        new_dependencies = shader_dependencies.difference(self._resource_dependencies)
+        if new_dependencies:
+            self._resource_dependencies += tuple(sorted(new_dependencies))
+            self._start_asset_preloads(prefer_published=admit)
+            return False
+        return True
 
     def _finish_resource_preflight(self) -> None:
         self._phase_timings_ms["resources"] = (
@@ -326,7 +376,7 @@ class SceneDocumentTransaction:
     def _poll_asset_preloads(self, *, admit: bool = False) -> bool:
         """Publish completed worker payloads; return true once all are resident."""
         if self._asset_load_tickets:
-            from infernux.lib import AssetLoadSuperseded, AssetRegistry
+            from infernux.lib import AssetLoadSuperseded, AssetRegistry, ResourceType
 
             registry = AssetRegistry.instance()
             if admit:
@@ -352,6 +402,12 @@ class SceneDocumentTransaction:
                     self._start_asset_preloads(prefer_published=admit)
                     return False
                 except Exception as exc:
+                    if ticket.resource_type == ResourceType.Shader:
+                        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+
+                        path = registry.get_asset_database().get_path_from_guid(ticket.guid)
+                        report_asset_load_error(path, f"Particle shader preload failed: {path}: {exc}")
+                        continue
                     raise RuntimeError(
                         "asset preload commit failed for "
                         f"{ticket.resource_type}:{ticket.guid}: {exc}"
@@ -513,6 +569,8 @@ class SceneDocumentTransaction:
 
             if self._state is SceneDocumentTransactionState.RESOURCE_PREFLIGHTING:
                 if not self._poll_asset_preloads(admit=admit_assets) or not self._poll_linked_shader_preload():
+                    return False
+                if not self._poll_particle_preload(admit=admit_assets):
                     return False
                 self._finish_resource_preflight()
                 return False

@@ -3112,11 +3112,14 @@ class ParticleSystem(InxComponent):
                 or material.frag_shader_name != output.shader
             ):
                 template = None if is_mesh else Material.get("ParticleSpriteMaterial")
-                material = template.clone() if template is not None else Material.create_unlit(
-                    f"ParticleOutput:{emitter_id}:{output.output_id}"
-                )
-                material.vert_shader_name = ""
-                material.frag_shader_name = str(output.shader)
+                if template is not None:
+                    material = template.clone()
+                    material.vert_shader_name = ""
+                    material.frag_shader_name = str(output.shader)
+                else:
+                    material = Material.from_shader(
+                        output.shader, f"ParticleOutput:{emitter_id}:{output.output_id}"
+                    )
                 Shader._apply_published_surface(material)
                 cache[cache_key] = material
             elif materials is not None:

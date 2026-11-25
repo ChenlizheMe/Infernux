@@ -162,7 +162,16 @@ class ParticleArtifactRegistry:
     # while waiting for disk. Request acceptance uses this same commit gate.
     _publication_lock = threading.RLock()
     # Cooked runtime readers never import the editor's thread-pool backend.
-    _save_executor = None
+    _artifact_executor = None
+
+    @classmethod
+    def _submit_artifact_work(cls, operation, *args, **kwargs):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with cls._lock:
+            if cls._artifact_executor is None:
+                cls._artifact_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="particle-artifact")
+            return cls._artifact_executor.submit(operation, *args, **kwargs)
 
     @classmethod
     def clear(cls) -> None:
@@ -436,6 +445,33 @@ class ParticleArtifactRegistry:
         return cls.compile_path(source_path, guid=guid, force_recompile=True)
 
     @classmethod
+    def begin_scene_preload(
+        cls, sources: tuple[tuple[str, str], ...], project_root: str
+    ) -> Future[tuple[list[tuple[str, str]], list[str]]]:
+        """Prepare the current scene's saved particle programs without creating emitters."""
+        from infernux.engine.project_context import using_project_root
+
+        def prepare():
+            errors = []
+            shaders = set()
+            with using_project_root(project_root):
+                for source_path, guid in sources:
+                    try:
+                        artifact = cls.ensure_source_compiled(source_path, guid=guid)
+                        if artifact is not None:
+                            metadata, _, _ = cls.decode_runtime_artifact(artifact)
+                            shaders.update(
+                                output.shader
+                                for emitter in metadata.emitters
+                                for output in emitter.outputs
+                            )
+                    except (OSError, ValueError) as exc:
+                        errors.append((source_path, str(exc)))
+            return errors, sorted(shaders)
+
+        return cls._submit_artifact_work(prepare)
+
+    @classmethod
     def ensure_project_compiled(
         cls,
         project_root: str,
@@ -645,15 +681,10 @@ class ParticleArtifactRegistry:
             raise TypeError("prepared particle graph artifact has an invalid type")
         write_scope, index_context = cls._prepared_write_scope(prepared)
         try:
-            with cls._lock:
-                if cls._save_executor is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    cls._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="particle-save")
-                future = cls._save_executor.submit(
-                    cls._commit_prepared_graph, prepared, expected_file_state=expected_file_state,
-                    index_context=index_context, write_scope=write_scope,
-                )
+            future = cls._submit_artifact_work(
+                cls._commit_prepared_graph, prepared, expected_file_state=expected_file_state,
+                index_context=index_context, write_scope=write_scope,
+            )
         except BaseException:
             write_scope.close()
             raise
