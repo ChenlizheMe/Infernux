@@ -323,7 +323,7 @@ class SceneDocumentTransaction:
         self._particle_texture_guids = ()
         self._start_asset_preloads(prefer_published=admit)
         self._start_particle_preload()
-        if not self._asset_load_tickets and self._particle_preload is None:
+        if not self._asset_load_tickets and self._particle_preload is None and not self._particle_texture_guids:
             self._finish_resource_preflight()
 
     def _start_particle_preload(self) -> None:
@@ -332,15 +332,24 @@ class SceneDocumentTransaction:
             return
         from infernux.application import Application
 
-        if not Application.is_editor():
-            return
         from infernux.lib import AssetRegistry
-        from infernux.particle.artifact import ParticleArtifactRegistry
+        from infernux.particle.artifact import ParticleArtifactError, ParticleArtifactRegistry
 
         database = AssetRegistry.instance().get_asset_database()
-        sources = tuple((path, guid) for guid in guids if (path := database.get_path_from_guid(guid)))
-        if sources:
-            self._particle_preload = ParticleArtifactRegistry.begin_scene_preload(sources, database.project_root)
+        if Application.is_editor():
+            sources = tuple((path, guid) for guid in guids if (path := database.get_path_from_guid(guid)))
+            if sources:
+                self._particle_preload = ParticleArtifactRegistry.begin_scene_preload(sources, database.project_root)
+            return
+
+        textures = set()
+        for guid in guids:
+            artifact = ParticleArtifactRegistry.get(guid=guid) or ParticleArtifactRegistry.load_runtime_reference(guid=guid)
+            if artifact is None:
+                raise ParticleArtifactError(f"Scene references a ParticleGraph without a cooked artifact: {guid}")
+            _, declared_textures = ParticleArtifactRegistry.scene_render_dependencies(artifact)
+            textures.update(declared_textures)
+        self._particle_texture_guids = tuple(sorted(guid for guid in textures if database.get_path_from_guid(guid)))
 
     def _poll_particle_preload(self, *, admit: bool) -> bool:
         future = self._particle_preload

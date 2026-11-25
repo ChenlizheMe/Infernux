@@ -458,6 +458,21 @@ class ParticleArtifactRegistry:
         return cls.get(source_path, guid=guid)
 
     @classmethod
+    def scene_render_dependencies(cls, artifact: ParticleArtifact) -> tuple[set[str], set[str]]:
+        metadata, _, _ = cls.decode_runtime_artifact(artifact)
+        outputs = [output for emitter in metadata.emitters for output in emitter.outputs]
+        properties = list(metadata.parameters)
+        for output in outputs:
+            properties.extend(output.shader_properties)
+        textures = set()
+        for binding in properties:
+            if binding.value_type.value_type is ValueType.TEXTURE2D:
+                reference = AssetReference.from_dict(binding.default)
+                if reference:
+                    textures.add(reference.guid)
+        return {output.shader for output in outputs}, textures
+
+    @classmethod
     def begin_scene_preload(
         cls, sources: tuple[tuple[str, str], ...], project_root: str
     ) -> _Future[tuple[list[tuple[str, str]], list[str], tuple[str, ...]]]:
@@ -474,17 +489,9 @@ class ParticleArtifactRegistry:
                         artifact = cls.ensure_source_compiled(source_path, guid=guid)
                         if artifact is None:
                             continue
-                        metadata, _, _ = cls.decode_runtime_artifact(artifact)
-                        properties = list(metadata.parameters)
-                        for emitter in metadata.emitters:
-                            for output in emitter.outputs:
-                                shaders.add(output.shader)
-                                properties.extend(output.shader_properties)
-                        for binding in properties:
-                            if binding.value_type.value_type is ValueType.TEXTURE2D:
-                                reference = AssetReference.from_dict(binding.default)
-                                if reference:
-                                    textures.add(reference.guid)
+                        artifact_shaders, artifact_textures = cls.scene_render_dependencies(artifact)
+                        shaders.update(artifact_shaders)
+                        textures.update(artifact_textures)
                     except (OSError, ValueError) as exc:
                         errors.append((source_path, str(exc)))
             return errors, sorted(shaders), tuple(sorted(textures))
