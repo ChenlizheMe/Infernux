@@ -25,14 +25,6 @@ constexpr size_t StageIndex(GpuKernelStage stage) noexcept
     return static_cast<size_t>(stage);
 }
 
-rhi::BindingLayoutHandle CreateGraphSpawnLayout(rhi::Device &device)
-{
-    rhi::BindingLayoutDesc desc;
-    for (uint32_t binding = 0; binding < 6; ++binding)
-        desc.entries[desc.entryCount++] = {binding, rhi::BindingType::StorageBuffer, rhi::ShaderStage::Compute, 1};
-    return device.CreateBindingLayout(desc);
-}
-
 bool CheckedBufferSize(uint32_t capacity, uint32_t stride, uint64_t &result) noexcept
 {
     result = static_cast<uint64_t>(capacity) * stride;
@@ -213,6 +205,7 @@ bool ParticleGpuRuntime::AdoptCompatibleRevision(ParticleGpuRuntime &replacement
     std::swap(m_dataInterfaces, replacement.m_dataInterfaces);
     std::swap(m_pendingUploads, replacement.m_pendingUploads);
     std::swap(m_vectorFields, replacement.m_vectorFields);
+    std::swap(m_programCache, replacement.m_programCache);
     std::swap(m_graphSpawnLayout, replacement.m_graphSpawnLayout);
     std::swap(m_collisionSceneLayout, replacement.m_collisionSceneLayout);
     std::swap(m_collisionSceneGroup, replacement.m_collisionSceneGroup);
@@ -247,6 +240,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     if (!HasParticleSimulationTargets(desc.shaderTargets, fusedUpdateRendering))
         return false;
     m_device = &device;
+    m_programCache = desc.programCache ? desc.programCache : std::make_shared<ParticleComputeProgramCache>(device);
     m_capacity = desc.capacity;
     m_stateStride = desc.stateStride;
     m_eventTypeCount = desc.eventTypeCount;
@@ -335,7 +329,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         return false;
     }
     if (desc.reflectedSpawnBindings.empty()) {
-        m_graphSpawnLayout = CreateGraphSpawnLayout(device);
+        m_graphSpawnLayout = m_programCache->AcquireStorageLayout(6);
         if (!m_graphSpawnLayout.IsValid()) {
             Destroy();
             return false;
@@ -343,11 +337,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     }
 
     if (desc.collisionEnabled) {
-        rhi::BindingLayoutDesc collisionLayoutDesc;
-        for (uint32_t binding = 0; binding < 7; ++binding)
-            collisionLayoutDesc.entries[collisionLayoutDesc.entryCount++] = {binding, rhi::BindingType::StorageBuffer,
-                                                                             rhi::ShaderStage::Compute, 1};
-        m_collisionSceneLayout = device.CreateBindingLayout(collisionLayoutDesc);
+        m_collisionSceneLayout = m_programCache->AcquireStorageLayout(7);
         if (!m_collisionSceneLayout.IsValid()) {
             Destroy();
             return false;
@@ -558,8 +548,9 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         m_contacts = std::make_unique<ParticleGpuContactRuntime>();
         const bool contactsCreated =
             previousContacts
-                ? m_contacts->CreateCompatible(device, desc.capacity, desc.continuation.capacity, *previousContacts)
-                : m_contacts->Create(device, desc.capacity, desc.continuation.capacity);
+                ? m_contacts->CreateCompatible(device, desc.capacity, desc.continuation.capacity, *previousContacts,
+                                               m_programCache)
+                : m_contacts->Create(device, desc.capacity, desc.continuation.capacity, m_programCache);
         if (!contactsCreated) {
             Destroy();
             return false;
@@ -581,6 +572,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         auto continuationDesc = desc.continuation;
         continuationDesc.particleCapacity = desc.capacity;
         continuationDesc.dispatchInputs = inputs;
+        continuationDesc.programCache = m_programCache;
         continuationDesc.graphSpawnLayout = m_graphSpawnLayout;
         continuationDesc.collisionSceneLayout = m_collisionSceneLayout;
         continuationDesc.collisionSceneGroup = m_collisionSceneGroup;
@@ -621,7 +613,7 @@ void ParticleGpuRuntime::PrepareReflectedStages(const GpuEmitterDesc &desc, cons
             !m_supportsFusedUpdateRendering)
             continue;
         reflected->stages[index] = std::make_unique<ReflectedParticleStage>(
-            *m_device, (*desc.shaderTargets)[index], inputs, publishedLayouts, sizeof(GpuParticlePushConstants));
+            *m_programCache, (*desc.shaderTargets)[index], inputs, publishedLayouts, sizeof(GpuParticlePushConstants));
     }
     m_reflectedStages = std::move(reflected);
 }
@@ -631,11 +623,9 @@ void ParticleGpuRuntime::Destroy() noexcept
     m_reflectedStages.reset();
     m_continuation.reset();
     m_contacts.reset();
-    if (m_device) {
-        m_device->Release(m_graphSpawnLayout);
+    if (m_device)
         m_device->Release(m_collisionSceneGroup);
-        m_device->Release(m_collisionSceneLayout);
-    }
+    m_programCache.reset();
     m_dataInterfaces.reset();
     m_vectorFields.reset();
     m_residentState.reset();

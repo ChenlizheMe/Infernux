@@ -97,10 +97,10 @@ struct ParticleGpuContinuationRuntime::ProgramRevision
         classify.reset();
         prepare.reset();
         device->Release(group);
-        device->Release(layout);
     }
 
     rhi::Device *device = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
     rhi::BindingLayoutHandle layout;
     rhi::BindGroupHandle group;
     ParticleStageGroups publishedGroups{};
@@ -220,11 +220,10 @@ try
 
     auto revision = std::make_unique<ProgramRevision>();
     revision->device = &device;
-    rhi::BindingLayoutDesc layoutDesc;
-    for (uint32_t binding = 0; binding < 10; ++binding)
-        layoutDesc.entries[binding] = {binding, rhi::BindingType::StorageBuffer, rhi::ShaderStage::Compute, 1};
-    layoutDesc.entryCount = 10;
-    revision->layout = device.CreateBindingLayout(layoutDesc);
+    revision->programCache =
+        desc.programCache ? desc.programCache : std::make_shared<ParticleComputeProgramCache>(device);
+    auto &programs = *revision->programCache;
+    revision->layout = programs.AcquireStorageLayout(10);
     if (!revision->layout.IsValid()) {
         Destroy();
         return false;
@@ -263,11 +262,11 @@ try
     revision->borrowsGraphSpawn = desc.graphSpawnLayout.IsValid();
     constexpr uint32_t constantCapacity = sizeof(GpuParticleContinuationConstants);
     const std::vector<rhi::BindingLayoutHandle> schedulerLayouts;
-    revision->prepare = std::make_unique<ReflectedParticleStage>(device, *desc.program.prepare, schedulerInputs,
+    revision->prepare = std::make_unique<ReflectedParticleStage>(programs, *desc.program.prepare, schedulerInputs,
                                                                 schedulerLayouts, constantCapacity);
-    revision->classify = std::make_unique<ReflectedParticleStage>(device, *desc.program.classify, schedulerInputs,
+    revision->classify = std::make_unique<ReflectedParticleStage>(programs, *desc.program.classify, schedulerInputs,
                                                                  schedulerLayouts, constantCapacity);
-    revision->dispatch = std::make_unique<ReflectedParticleStage>(device, *desc.program.dispatch, desc.dispatchInputs,
+    revision->dispatch = std::make_unique<ReflectedParticleStage>(programs, *desc.program.dispatch, desc.dispatchInputs,
                                                                  dispatchLayouts, constantCapacity);
     m_revision = std::move(revision);
     return true;

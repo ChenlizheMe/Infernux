@@ -1,7 +1,9 @@
 #pragma once
 
+#include "ParticleRuntimeApi.h"
 #include "ParticleShaderCode.h"
 
+#include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 
@@ -22,19 +24,29 @@ inline std::vector<rhi::BufferBinding> ParticleBufferBindings(std::initializer_l
     return result;
 }
 
-/// A device publication of one built-in Slang entry. It owns no frame,
+/// A device publication of one Slang entry. It owns no frame,
 /// emitter or view resources.
 struct ParticleComputeProgram
 {
-    ParticleComputeProgram(rhi::Device &owner, const ShaderTargetCode &code)
-        : device(owner), shader(owner, code, {0})
+    ParticleComputeProgram(rhi::Device &owner, const ShaderTargetCode &code,
+                           const std::vector<rhi::BindingLayoutHandle> &publishedLayouts = {})
+        : device(owner), shader(owner, code, {0}, publishedLayouts)
     {
+        const auto &name = code.entries.front().name;
+        const auto storageLimit = device.GetCapabilities().limits.maxStorageBuffersPerStage;
+        const auto &resources = shader.GetResources();
+        const auto storageCount = std::count_if(resources.begin(), resources.end(), [](const auto &resource) {
+            return resource.binding.type == rhi::BindingType::StorageBuffer;
+        });
+        if (storageLimit && storageCount > storageLimit)
+            throw std::runtime_error("Particle stage " + name + " requires " + std::to_string(storageCount) +
+                                     " storage buffers, device supports " + std::to_string(storageLimit));
         rhi::ComputePipelineDesc description;
         shader.Apply(description);
         rootConstantBytes = description.pushConstantBytes;
         pipeline = device.CreateComputePipeline(description);
         if (!pipeline.IsValid())
-            throw std::runtime_error("Particle compute pipeline creation failed");
+            throw std::runtime_error("Particle compute pipeline creation failed for " + name);
     }
 
     ~ParticleComputeProgram()
@@ -48,14 +60,26 @@ struct ParticleComputeProgram
     uint32_t rootConstantBytes = 0;
 };
 
-/// The particle manager retains built-in programs across scene and view
-/// changes. Acquisitions and publication run on the device owner thread.
+/// The particle manager retains programs and shared buffer layouts across
+/// Play sessions. Acquisitions run on the device owner thread.
 class ParticleComputeProgramCache
 {
   public:
     explicit ParticleComputeProgramCache(rhi::Device &device) : m_device(device)
     {
     }
+
+    INFERNUX_PARTICLE_RUNTIME_API ~ParticleComputeProgramCache();
+
+    ParticleComputeProgramCache(const ParticleComputeProgramCache &) = delete;
+    ParticleComputeProgramCache &operator=(const ParticleComputeProgramCache &) = delete;
+
+    // Reflected stages can be decoded again from the same archive. Compare
+    // executable code and reflection instead of their transient addresses.
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API std::shared_ptr<const ParticleComputeProgram>
+    Acquire(const ShaderTargetCode &code, const std::vector<rhi::BindingLayoutHandle> &publishedLayouts);
+
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BindingLayoutHandle AcquireStorageLayout(uint32_t bindingCount);
 
     [[nodiscard]] std::shared_ptr<const ParticleComputeProgram> Acquire(const CompiledParticleShader &code)
     {
@@ -68,8 +92,19 @@ class ParticleComputeProgramCache
     }
 
   private:
+    struct ReflectedProgram
+    {
+        ShaderTargetCode code;
+        std::vector<rhi::BindingLayoutHandle> layouts;
+        std::shared_ptr<const ParticleComputeProgram> program;
+        uint64_t lastUse;
+    };
+
     rhi::Device &m_device;
+    std::array<rhi::BindingLayoutHandle, rhi::BindingLayoutDesc::MaxEntries + 1> m_storageLayouts{};
     std::unordered_map<CompiledParticleShader, std::shared_ptr<const ParticleComputeProgram>> m_programs;
+    std::unordered_multimap<size_t, ReflectedProgram> m_reflected;
+    uint64_t m_sequence = 0;
 };
 
 /// Bindings for one workspace, using the ports retained by the prepared entry.

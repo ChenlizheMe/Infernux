@@ -153,6 +153,7 @@ struct GpuEmitterDesc
     bool collisionEnabled = false;
     bool supportsFusedUpdateRendering = false;
     const ParticleSimulationTargets *shaderTargets = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
     std::vector<GpuMeshInterfaceDesc> meshInterfaces;
     GpuVectorFieldLayoutDesc vectorFields;
     rhi::BufferHandle collisionSceneHeader;
@@ -394,6 +395,7 @@ class ParticleGpuRuntime
     std::unique_ptr<VectorFieldState> m_vectorFields;
     std::unique_ptr<ParticleGpuContinuationRuntime> m_continuation;
     std::unique_ptr<ParticleGpuContactRuntime> m_contacts;
+    std::shared_ptr<ParticleComputeProgramCache> m_programCache;
     rhi::BindingLayoutHandle m_graphSpawnLayout;
     rhi::BindingLayoutHandle m_collisionSceneLayout;
     rhi::BindGroupHandle m_collisionSceneGroup;

@@ -1,7 +1,7 @@
 #pragma once
 
+#include "ParticleComputePipeline.h"
 #include "ParticleStageResources.h"
-#include <function/renderer/shader/DeviceShaderProgram.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -12,35 +12,27 @@ namespace infernux::particle
 class ReflectedParticleStage
 {
   public:
-    ReflectedParticleStage(rhi::Device &device, const ShaderTargetCode &code, const ParticleStageInputs &inputs,
+    ReflectedParticleStage(ParticleComputeProgramCache &programs, const ShaderTargetCode &code,
+                           const ParticleStageInputs &inputs,
                            const std::vector<rhi::BindingLayoutHandle> &publishedLayouts, uint32_t constantCapacity)
-        : m_device(device), m_shader(device, code, {0}, publishedLayouts)
     {
-        const auto &name = code.entries.front().name;
-        const auto &layouts = m_shader.GetBindingLayouts();
+        const auto &entry = code.entries.front();
+        const auto &name = entry.name;
+        if (entry.rootConstants && entry.rootConstants->byteSize > constantCapacity)
+            throw std::runtime_error("Unexpected reflected particle constants for " + name);
+        m_program = programs.Acquire(code, publishedLayouts);
+        const auto &layouts = m_program->shader.GetBindingLayouts();
         std::vector<rhi::BindGroupDesc> groups(layouts.size());
         const auto isPublished = [&](size_t set) {
             return set < publishedLayouts.size() && publishedLayouts[set].IsValid();
         };
-        uint32_t storageCount = 0;
-        for (const auto &resource : m_shader.GetResources()) {
-            if (resource.binding.type == rhi::BindingType::StorageBuffer)
-                ++storageCount;
+        for (const auto &resource : m_program->shader.GetResources()) {
             if (isPublished(resource.set))
                 continue;
             if (resource.set >= inputs.size() || !AppendBinding(groups[resource.set], inputs[resource.set], resource))
                 throw std::runtime_error("Missing reflected particle resource for " + name + ": " + resource.name);
         }
-        const auto storageLimit = device.GetCapabilities().limits.maxStorageBuffersPerStage;
-        if (storageLimit && storageCount > storageLimit)
-            throw std::runtime_error("Particle stage " + name + " requires " + std::to_string(storageCount) +
-                                     " storage buffers, device supports " + std::to_string(storageLimit));
-        rhi::ComputePipelineDesc pipeline;
-        m_shader.Apply(pipeline);
-        if (pipeline.pushConstantBytes > constantCapacity)
-            throw std::runtime_error("Unexpected reflected particle constants for " + name);
-        m_constantBytes = pipeline.pushConstantBytes;
-        m_groupCount = pipeline.bindingLayoutCount;
+        auto &device = m_program->device;
 
         try {
             for (size_t set = 0; set < groups.size(); ++set) {
@@ -51,9 +43,6 @@ class ReflectedParticleStage
                 if (!m_groups[set].IsValid())
                     throw std::runtime_error("Reflected particle bindings creation failed for " + name);
             }
-            m_pipeline = device.CreateComputePipeline(pipeline);
-            if (!m_pipeline.IsValid())
-                throw std::runtime_error("Reflected particle pipeline creation failed for " + name);
         } catch (...) {
             Release();
             throw;
@@ -71,11 +60,13 @@ class ReflectedParticleStage
     void Bind(const rhi::ComputeCommandEncoder &encoder, const void *constants,
               const ParticleStageGroups &published = {}) const
     {
-        encoder.BindPipeline(m_pipeline);
-        for (uint32_t set = 0; set < m_groupCount; ++set)
-            encoder.BindGroup(m_pipeline, set, m_groups[set].IsValid() ? m_groups[set] : published[set]);
-        if (m_constantBytes)
-            encoder.PushConstants(m_pipeline, m_constantBytes, constants);
+        const auto pipeline = m_program->pipeline;
+        encoder.BindPipeline(pipeline);
+        const auto groupCount = m_program->shader.GetBindingLayouts().size();
+        for (uint32_t set = 0; set < groupCount; ++set)
+            encoder.BindGroup(pipeline, set, m_groups[set].IsValid() ? m_groups[set] : published[set]);
+        if (m_program->rootConstantBytes)
+            encoder.PushConstants(pipeline, m_program->rootConstantBytes, constants);
     }
 
   private:
@@ -110,17 +101,12 @@ class ReflectedParticleStage
 
     void Release() noexcept
     {
-        m_device.Release(m_pipeline);
-        for (uint32_t set = 0; set < m_groupCount; ++set)
-            m_device.Release(m_groups[set]);
+        for (const auto group : m_groups)
+            m_program->device.Release(group);
     }
 
-    rhi::Device &m_device;
-    DeviceShaderProgram m_shader;
+    std::shared_ptr<const ParticleComputeProgram> m_program;
     ParticleStageGroups m_groups{};
-    rhi::ComputePipelineHandle m_pipeline;
-    uint32_t m_groupCount = 0;
-    uint32_t m_constantBytes = 0;
 };
 
 } // namespace infernux::particle

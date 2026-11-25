@@ -1645,6 +1645,7 @@ int main()
         sharingDesc.collisionSceneMeshIndices = {0xfff5u, 1};
         sharingDesc.collisionSceneMeshBvhNodes = {0xfff6u, 1};
         sharingDesc.shaderTargets = &DefaultEmitterFixture();
+        sharingDesc.programCache = std::make_shared<particle::ParticleComputeProgramCache>(sharingDevice);
 
         particle::ParticleGpuRuntime previous;
         particle::ParticleGpuRuntime compatible;
@@ -1662,7 +1663,10 @@ int main()
         const auto state = previous.StateBuffer();
         const auto counters = previous.CounterBuffer();
         const auto visibility = previous.VisibilityBuffer();
+        auto decodedAgain = DefaultEmitterFixture();
+        sharingDesc.shaderTargets = &decodedAgain;
         assert(compatible.CreateCompatible(sharingDevice, sharingDesc, previous));
+        assert(sharingDevice.pipelineCreates == 1);
         assert(compatible.SharesStateWith(previous));
         assert(!compatible.NeedsBootstrap());
         assert(compatible.StateBuffer() == state && compatible.CounterBuffer() == counters &&
@@ -1677,8 +1681,10 @@ int main()
         previous.Destroy();
         assert(compatible.IsValid() && sharingDevice.bufferReleases == 0);
         compatible.Destroy();
-        assert(sharingDevice.bufferReleases == 13 &&
-               sharingDevice.pipelineReleases == 2u * RequiredGpuKernelStageCount &&
+        assert(sharingDevice.bufferReleases == 13 && sharingDevice.pipelineReleases == 0 &&
+               sharingDevice.groupReleases == sharingDevice.groupCreates);
+        sharingDesc.programCache.reset();
+        assert(sharingDevice.pipelineReleases == 1 &&
                sharingDevice.groupReleases == sharingDevice.groupCreates &&
                sharingDevice.layoutReleases == sharingDevice.layoutCreates &&
                sharingDevice.shaderReleases == sharingDevice.shaderCreates);
@@ -1719,7 +1725,7 @@ int main()
                           collisionRuntimeDevice.layoutEntryCounts.begin()));
         assert(std::equal(collisionGroups.begin(), collisionGroups.end(),
                           collisionRuntimeDevice.groupBufferCounts.begin()));
-        assert(collisionRuntimeDevice.computePipelineDescs.size() == RequiredGpuKernelStageCount);
+        assert(collisionRuntimeDevice.computePipelineDescs.size() == 1);
         for (const auto &pipeline : collisionRuntimeDevice.computePipelineDescs)
             assert(pipeline.bindingLayoutCount == 8);
 
@@ -2033,8 +2039,8 @@ int main()
     assert(runtime.AliveIndexBuffer(0).IsValid() && runtime.AliveIndexBuffer(1).IsValid() &&
            runtime.AliveIndexBuffer(0) != runtime.AliveIndexBuffer(1) && runtime.AliveDispatchBuffer().IsValid() &&
            runtime.AliveControlBuffer().IsValid() && !runtime.IsAliveListReady());
-    assert(device.shaderCreates == RequiredGpuKernelStageCount && device.shaderReleases == 0);
-    assert(device.pipelineCreates == RequiredGpuKernelStageCount && device.layouts[0].entryCount == 6 &&
+    assert(device.shaderCreates == 1 && device.shaderReleases == 0);
+    assert(device.pipelineCreates == 1 && device.layouts[0].entryCount == 6 &&
            device.layouts[1].entryCount == 1 && device.bindGroups[0].bufferCount == 1 &&
            device.bindGroups[1].bufferCount == 0 && device.bindGroups[2].bufferCount == 0);
 
@@ -2565,11 +2571,11 @@ int main()
     const uint32_t samplerReleasesBeforeRuntimeDestroy = device.samplerReleases;
     runtime.Destroy();
     assert(!runtime.IsValid() && runtime.StateStride() == 0);
-    assert(device.pipelineReleases == pipelineReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount);
+    assert(device.pipelineReleases == pipelineReleasesBeforeRuntimeDestroy + 1);
     assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 3u * FusedGpuKernelStageCount);
-    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 1u + 3u * FusedGpuKernelStageCount);
+    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 4);
     assert(device.bufferReleases == bufferReleasesBeforeRuntimeDestroy);
-    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount);
+    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + 1);
     assert(device.textureReleases == textureReleasesBeforeRuntimeDestroy);
     assert(device.samplerReleases == samplerReleasesBeforeRuntimeDestroy);
 
@@ -2648,13 +2654,12 @@ int main()
 
     fusedRuntime.Destroy();
     assert(!fusedRuntime.IsValid() && fusedRuntime.StateStride() == 0);
-    assert(device.pipelineReleases ==
-           pipelineReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount + RequiredGpuKernelStageCount);
+    assert(device.pipelineReleases == pipelineReleasesBeforeRuntimeDestroy + 2);
     const auto totalStages = FusedGpuKernelStageCount + RequiredGpuKernelStageCount;
     assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 3u * totalStages);
-    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 2u + 3u * totalStages);
+    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 8);
     assert(device.bufferReleases == bufferReleasesBeforeRuntimeDestroy + 13u);
-    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + totalStages);
+    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + 2);
     assert(device.textureReleases == textureReleasesBeforeRuntimeDestroy);
     assert(device.samplerReleases == samplerReleasesBeforeRuntimeDestroy);
     return 0;

@@ -11,6 +11,8 @@
 namespace infernux::particle
 {
 
+class ParticleComputeProgramCache;
+
 enum class GpuParticleContactLifecycle : uint32_t
 {
     Enter = 0,
@@ -123,10 +125,11 @@ class ParticleGpuContactRuntime
     ParticleGpuContactRuntime(const ParticleGpuContactRuntime &) = delete;
     ParticleGpuContactRuntime &operator=(const ParticleGpuContactRuntime &) = delete;
 
-    [[nodiscard]] bool Create(rhi::Device &device, uint32_t particleCapacity, uint32_t continuationSnapshotCapacity);
+    [[nodiscard]] bool Create(rhi::Device &device, uint32_t particleCapacity, uint32_t continuationSnapshotCapacity,
+                              const std::shared_ptr<ParticleComputeProgramCache> &programCache = {});
     [[nodiscard]] bool CreateCompatible(rhi::Device &device, uint32_t particleCapacity,
-                                        uint32_t continuationSnapshotCapacity,
-                                        const ParticleGpuContactRuntime &previous);
+                                        uint32_t continuationSnapshotCapacity, const ParticleGpuContactRuntime &previous,
+                                        const std::shared_ptr<ParticleComputeProgramCache> &programCache);
     void Destroy() noexcept;
 
     [[nodiscard]] bool IsValid() const noexcept;
@@ -139,9 +142,11 @@ class ParticleGpuContactRuntime
   private:
     struct ResidentStorage;
     [[nodiscard]] bool CreateInternal(rhi::Device &device, uint32_t particleCapacity,
-                                      uint32_t continuationSnapshotCapacity, std::shared_ptr<ResidentStorage> storage);
+                                      uint32_t continuationSnapshotCapacity, std::shared_ptr<ResidentStorage> storage,
+                                      const std::shared_ptr<ParticleComputeProgramCache> &programCache);
 
     rhi::Device *m_device = nullptr;
+    std::shared_ptr<ParticleComputeProgramCache> m_programCache;
     std::shared_ptr<ResidentStorage> m_storage;
     rhi::BindingLayoutHandle m_layout;
     rhi::BindGroupHandle m_group;

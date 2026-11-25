@@ -1371,6 +1371,7 @@ struct ParticleGpuSystemManager::Impl
         runtimeDesc.collisionEnabled = program.collisionEnabled;
         runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering;
         runtimeDesc.shaderTargets = program.shaderTargets.get();
+        runtimeDesc.programCache = computePrograms;
         runtimeDesc.continuation.capacity = program.continuationCapacity;
         if (program.continuationCapacity > 0) {
             runtimeDesc.continuation.recordStride = program.continuationRecordStride;

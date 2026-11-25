@@ -124,6 +124,7 @@ struct GpuParticleContinuationDesc
     uint32_t joinCount = 0;
     uint32_t initialProgramGeneration = 1;
     GpuParticleContinuationProgram program;
+    std::shared_ptr<ParticleComputeProgramCache> programCache;
     ParticleStageInputs dispatchInputs;
     rhi::BindingLayoutHandle graphSpawnLayout;
     rhi::BindingLayoutHandle collisionSceneLayout;

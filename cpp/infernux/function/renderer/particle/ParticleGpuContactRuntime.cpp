@@ -1,5 +1,7 @@
 #include "ParticleGpuContactRuntime.h"
 
+#include "ParticleComputePipeline.h"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -99,14 +101,16 @@ ParticleGpuContactRuntime::~ParticleGpuContactRuntime()
 }
 
 bool ParticleGpuContactRuntime::Create(rhi::Device &device, uint32_t particleCapacity,
-                                       uint32_t continuationSnapshotCapacity)
+                                       uint32_t continuationSnapshotCapacity,
+                                       const std::shared_ptr<ParticleComputeProgramCache> &programCache)
 {
-    return CreateInternal(device, particleCapacity, continuationSnapshotCapacity, {});
+    return CreateInternal(device, particleCapacity, continuationSnapshotCapacity, {}, programCache);
 }
 
 bool ParticleGpuContactRuntime::CreateCompatible(rhi::Device &device, uint32_t particleCapacity,
                                                  uint32_t continuationSnapshotCapacity,
-                                                 const ParticleGpuContactRuntime &previous)
+                                                 const ParticleGpuContactRuntime &previous,
+                                                 const std::shared_ptr<ParticleComputeProgramCache> &programCache)
 {
     if (!previous.IsValid() || previous.m_device != &device || previous.m_storage->particleCapacity != particleCapacity)
         return false;
@@ -114,12 +118,13 @@ bool ParticleGpuContactRuntime::CreateCompatible(rhi::Device &device, uint32_t p
         return false;
     if (previous.m_storage->contactsPerParticle != DefaultContactsPerParticle)
         return false;
-    return CreateInternal(device, particleCapacity, continuationSnapshotCapacity, previous.m_storage);
+    return CreateInternal(device, particleCapacity, continuationSnapshotCapacity, previous.m_storage, programCache);
 }
 
 bool ParticleGpuContactRuntime::CreateInternal(rhi::Device &device, uint32_t particleCapacity,
                                                uint32_t continuationSnapshotCapacity,
-                                               std::shared_ptr<ResidentStorage> storage)
+                                               std::shared_ptr<ResidentStorage> storage,
+                                               const std::shared_ptr<ParticleComputeProgramCache> &programCache)
 {
     Destroy();
     if (particleCapacity == 0 || particleCapacity > MaximumParticleCapacity)
@@ -199,11 +204,8 @@ bool ParticleGpuContactRuntime::CreateInternal(rhi::Device &device, uint32_t par
         m_storage = std::move(created);
     }
 
-    rhi::BindingLayoutDesc layoutDesc;
-    for (uint32_t binding = 0; binding < 9; ++binding)
-        layoutDesc.entries[layoutDesc.entryCount++] = {binding, rhi::BindingType::StorageBuffer,
-                                                       rhi::ShaderStage::Compute, 1};
-    m_layout = device.CreateBindingLayout(layoutDesc);
+    m_programCache = programCache ? programCache : std::make_shared<ParticleComputeProgramCache>(device);
+    m_layout = m_programCache->AcquireStorageLayout(9);
     if (!m_layout.IsValid()) {
         Destroy();
         return false;
@@ -235,10 +237,9 @@ bool ParticleGpuContactRuntime::CreateInternal(rhi::Device &device, uint32_t par
 
 void ParticleGpuContactRuntime::Destroy() noexcept
 {
-    if (m_device) {
+    if (m_device)
         m_device->Release(m_group);
-        m_device->Release(m_layout);
-    }
+    m_programCache.reset();
     m_storage.reset();
     m_device = nullptr;
     m_layout = {};
