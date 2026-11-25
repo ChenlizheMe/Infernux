@@ -246,8 +246,7 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
                     m_screenUIRenderer->RenderWorld(
                         ctx.GetCommandBuffer(), w, h, m_cachedProj * m_drawView, materialPass.RenderingSignature(),
                         vkCore->GetCurrentFrameSlot(), worldUILayerMask & (m_cachedCameraView.cullingMask),
-                        {GetPerViewDescriptorSet(), vkCore->GetDeviceContext().GetRhiDevice().Resolve(
-                                                        vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding()))},
+                        {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding())},
                         m_drawView, m_cachedProj, m_hasBillboardView ? m_billboardView : m_drawView, 0, 0xffffffffu,
                         m_worldUISnapshot);
                 break;
@@ -257,8 +256,7 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
                     const auto target = materialPass.RenderingSignature();
                     m_screenUIRenderer->Render(
                         ctx.GetCommandBuffer(), list, w, h, vkCore->GetCurrentFrameSlot(),
-                        {GetPerViewDescriptorSet(), vkCore->GetDeviceContext().GetRhiDevice().Resolve(
-                                                        vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding()))},
+                        {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding())},
                         m_screenUISnapshot, &target);
                 }
                 break;

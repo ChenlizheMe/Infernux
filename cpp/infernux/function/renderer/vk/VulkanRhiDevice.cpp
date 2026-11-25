@@ -1963,12 +1963,6 @@ rhi::GraphicsPipelineHandle VulkanRhiDevice::RegisterGraphicsPipeline(VkPipeline
                                                        GraphicsPipelinePayload{pipeline, layout});
 }
 
-VkPipelineLayout VulkanRhiDevice::GetGraphicsPipelineLayout(rhi::GraphicsPipelineHandle pipeline) const noexcept
-{
-    const auto *payload = ResolvePipeline(pipeline);
-    return payload ? payload->layout : VK_NULL_HANDLE;
-}
-
 rhi::ComputePipelineHandle VulkanRhiDevice::RegisterComputePipeline(VkPipeline pipeline, VkPipelineLayout layout)
 {
     return pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE
@@ -2751,6 +2745,21 @@ rhi::GraphicsCommandEncoder VulkanRhiDevice::MakeGraphicsCommandEncoder(VulkanGr
     context.ResetBindingState();
     context.ResetMetrics();
     return {&context, &s_graphicsDispatch};
+}
+
+void VulkanRhiDevice::BindExternalGraphicsGroup(VulkanGraphicsCommandContext &context, uint32_t setIndex,
+                                                VkDescriptorSet set)
+{
+    const auto *pipeline = ResolvePipeline(context.boundPipeline);
+    assert(context.device == this && pipeline && context.commandBuffer && set &&
+           setIndex < context.boundGroups.size());
+    vkdebug::CmdBindDescriptorSetsTracked("RHI.BindExternalGraphicsGroup", context.commandBuffer,
+                                          VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, setIndex, 1, &set, 0,
+                                          nullptr);
+    context.boundGroups[setIndex] = {};
+#if INFERNUX_FRAME_PROFILE
+    ++context.groupBinds;
+#endif
 }
 
 rhi::ComputeCommandEncoder VulkanRhiDevice::MakeComputeCommandEncoder(VulkanComputeCommandContext &context,

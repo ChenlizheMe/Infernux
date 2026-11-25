@@ -1759,9 +1759,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                     ctx.GetCommandBuffer(), width, height, m_cachedProj * m_drawView,
                                     uiMaterialPass.RenderingSignature(), vkCore->GetCurrentFrameSlot(),
                                     worldUILayerMask & (m_cachedCameraView.cullingMask),
-                                    {GetPerViewDescriptorSet(),
-                                     vkCore->GetDeviceContext().GetRhiDevice().Resolve(
-                                         vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding()))},
+                                    {GetPerViewBindGroup(), vkCore->ResolveViewGlobalsBinding(GetViewGlobalsBinding())},
                                     m_drawView, m_cachedProj, m_hasBillboardView ? m_billboardView : m_drawView,
                                     run.firstOrdinal, run.endOrdinal, m_worldUISnapshot);
                             };

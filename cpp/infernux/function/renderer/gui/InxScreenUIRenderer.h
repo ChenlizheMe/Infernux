@@ -4,9 +4,8 @@
  *
  * Renders screen-space UI elements (filled rects, text) directly into the
  * scene render target as a RenderGraph pass. Uses ImGui's ImDrawList for
- * command accumulation and font atlas for text rendering, but maintains its
- * own Vulkan pipeline and buffers to render inside scene render passes
- * (MSAA backbuffer) rather than the ImGui overlay pass.
+ * command accumulation and font atlas for text rendering. It records its
+ * RHI pipelines and buffers inside scene render passes.
  *
  * Two independent command lists are maintained:
  *   - Camera list: rendered before post-processing (Screen Space - Camera)
@@ -356,15 +355,15 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
      * @param height Render target height
      */
     // frameSlot is owned by VkCore: its previous GPU submission must be complete.
-    // Publish UI commands before rendering; all cameras consume that snapshot.
+    // The graph sets the viewport. All cameras consume the published UI snapshot.
     void Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint32_t width, uint32_t height, uint32_t frameSlot,
-                const std::array<VkDescriptorSet, 2> &viewSets, const Snapshot &snapshot = {},
+                const std::array<rhi::BindGroupHandle, 2> &viewGroups, const Snapshot &snapshot = {},
                 const rhi::GraphicsRenderingSignature *target = nullptr);
 
     /// Draw world-space UI against the current camera depth attachment.
     void RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, uint32_t height, const glm::mat4 &viewProjection,
                      const rhi::GraphicsRenderingSignature &target, uint32_t frameSlot, uint32_t cullingMask,
-                     const std::array<VkDescriptorSet, 2> &viewSets, const glm::mat4 &view, const glm::mat4 &projection,
+                     const std::array<rhi::BindGroupHandle, 2> &viewGroups, const glm::mat4 &view, const glm::mat4 &projection,
                      const glm::mat4 &billboardView, uint32_t firstOrdinal = 0, uint32_t endOrdinal = 0xffffffffu,
                      const Snapshot &snapshot = {});
 
@@ -407,10 +406,12 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                                                     bool alwaysOnTop = false);
     bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
                             rhi::GraphicsPipelineHandle &pipeline,
-                            VkDescriptorSet &descriptor, const rhi::GraphicsRenderingSignature *target = nullptr,
+                            rhi::BindGroupHandle &descriptor, const rhi::GraphicsRenderingSignature *target = nullptr,
                             bool alwaysOnTop = false);
-    VkDescriptorSet GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
-                                          const ShaderProgramArtifact &artifact);
+    rhi::BindGroupHandle GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
+                                                const ShaderProgramArtifact &artifact);
+    struct UIMaterialDescriptor;
+    void RetireMaterialResources(std::shared_ptr<UIMaterialDescriptor> resource);
     void RetireMaterialDescriptor(const std::string &guid);
     void RetireMaterialPipelineVariants(const ShaderProgramKey &key);
     void PruneUnusedMaterialPrograms();
@@ -504,10 +505,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     const std::vector<HDRColorRange> &GetHDRRanges(ScreenUIList list) const;
 
     // Device
-    VkDevice m_device = VK_NULL_HANDLE;
     vk::VulkanRhiDevice *m_rhiDevice = nullptr;
-    VmaAllocator m_allocator = VK_NULL_HANDLE;
-    vk::VkDescriptorManager *m_descriptorManager = nullptr;
 
     // Formats
     VkFormat m_colorFormat = VK_FORMAT_UNDEFINED;
@@ -515,8 +513,6 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     VkSampleCountFlagBits m_msaaSamples = VK_SAMPLE_COUNT_1_BIT;
 
     // Pipeline objects
-    VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout m_materialDescriptorSetLayout = VK_NULL_HANDLE;
     std::vector<rhi::BindingLayoutHandle> m_uiLayouts;
     std::unique_ptr<DeviceShaderProgram> m_screenProgram, m_worldProgram;
     rhi::GraphicsPipelineHandle m_pipeline, m_worldPipeline, m_worldTopPipeline;
@@ -560,7 +556,6 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         uint64_t textureGeneration = 0;
     };
     std::unordered_map<std::string, std::array<RejectedMaterial, 2>> m_rejectedMaterialGenerations;
-    struct UIMaterialDescriptor;
     std::unordered_map<std::string, std::shared_ptr<UIMaterialDescriptor>> m_materialDescriptors;
     std::unordered_set<ShaderProgramKey, ShaderProgramKeyHash> m_ownedMaterialPrograms;
     std::function<std::shared_ptr<const ShaderProgramArtifact>(const std::string &, uint64_t, ShaderProgramDomain)>

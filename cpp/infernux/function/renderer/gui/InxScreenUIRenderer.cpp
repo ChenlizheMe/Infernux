@@ -22,12 +22,9 @@
 #include <core/log/InxLog.h>
 #include <cstring>
 #include <function/renderer/shader/DeviceShaderProgram.h>
-#include <function/renderer/vk/DescriptorBindTrace.h>
+#include <function/renderer/shader/MaterialUniformLayout.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
-#include <function/renderer/vk/VkDescriptorManager.h>
 #include <function/renderer/vk/VkDeviceContext.h>
-#include <function/renderer/vk/VkPipelineHelpers.h>
-#include <function/renderer/vk/VkRenderUtils.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/scene/GameObject.h>
 #include <function/scene/SceneManager.h>
@@ -166,48 +163,6 @@ bool RefreshFontDescriptorSet(VkDescriptorSet &descriptorSet)
     return true;
 }
 
-VkAttachmentDescription MakeColorAttachmentDescription(VkFormat format, VkSampleCountFlagBits samples,
-                                                       VkImageLayout finalLayout)
-{
-    VkAttachmentDescription attachment{};
-    attachment.format = format;
-    attachment.samples = samples;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    attachment.finalLayout = finalLayout;
-    return attachment;
-}
-
-VkAttachmentReference MakeColorAttachmentReference(uint32_t attachmentIndex = 0)
-{
-    VkAttachmentReference colorRef{};
-    colorRef.attachment = attachmentIndex;
-    colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    return colorRef;
-}
-
-VkSubpassDescription MakeSingleColorSubpass(const VkAttachmentReference &colorRef)
-{
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &colorRef;
-    return subpass;
-}
-
-VkViewport MakeViewport(uint32_t width, uint32_t height)
-{
-    VkViewport viewport{};
-    viewport.width = static_cast<float>(width);
-    viewport.height = static_cast<float>(height);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    return viewport;
-}
-
 bool MakeClampedScissor(const ImDrawCmd &cmd, float frameWidth, float frameHeight, VkRect2D &outScissor)
 {
     const float clipMinX = std::clamp(cmd.ClipRect.x, 0.0f, frameWidth);
@@ -227,13 +182,13 @@ bool MakeClampedScissor(const ImDrawCmd &cmd, float frameWidth, float frameHeigh
 
 constexpr auto kUIRootStages = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
 constexpr auto kUIIndexFormat = sizeof(ImDrawIdx) == 2 ? rhi::IndexFormat::Uint16 : rhi::IndexFormat::Uint32;
+
 } // namespace
 
 struct InxScreenUIRenderer::UIMaterialDescriptor
 {
-    vk::DescriptorLease descriptorLease;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    std::unique_ptr<MaterialUBO> buffer;
+    rhi::BindGroupHandle group;
+    rhi::BufferHandle uniform;
     std::vector<MaterialDescriptorSet::TextureBinding> textures;
     std::vector<std::pair<std::string, uint64_t>> textureVersions;
     ShaderProgramKey program;
@@ -376,7 +331,7 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
         throw std::logic_error("Completed UI capture requires a sealed native command submission");
     if (SceneManager::Instance().CurrentWorld().id != world->WorldId())
         throw std::logic_error("Completed UI capture requires its actual World execution owner");
-    if (!m_deletionQueue || !m_descriptorManager)
+    if (!m_deletionQueue)
         throw std::logic_error("Completed UI capture requires existing GPU resource owners");
     auto snapshot = std::make_shared<CompletedSnapshot>(std::move(world));
     auto &data = *snapshot->m_data;
@@ -474,7 +429,7 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
                         }
                     }
                     if (found->second.artifact && !found->second.artifact->properties.empty() &&
-                        GetMaterialDescriptor(binding, *found->second.artifact) == VK_NULL_HANDLE)
+                        !GetMaterialDescriptor(binding, *found->second.artifact).IsValid())
                         return false; // Retain commands while this exact snapshot awaits its texture.
                     if (found->second.generation != binding.generation ||
                         (found->second.artifact && found->second.artifact->domain != domain))
@@ -494,7 +449,6 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
 void InxScreenUIRenderer::AdoptCompletedSnapshots(InxScreenUIRenderer &previous)
 {
     if (m_rhiDevice != previous.m_rhiDevice ||
-        m_descriptorManager != previous.m_descriptorManager ||
         m_frameBuffers.size() != previous.m_frameBuffers.size() || m_selectedSnapshot || previous.m_selectedSnapshot)
         throw std::logic_error("UI snapshot adoption requires the same existing device and frame slots");
     for (const auto &weak : previous.m_completedSnapshots) {
@@ -520,10 +474,8 @@ void InxScreenUIRenderer::RetireCompletedSnapshot(CompletedSnapshot::Data &data)
         }
     }
     data.frameBuffers.clear();
-    for (auto &[guid, descriptor] : data.descriptors) {
-        m_descriptorManager->Retire(descriptor->descriptorLease);
-        m_deletionQueue->Retire([resource = std::move(descriptor)] {});
-    }
+    for (auto &[guid, descriptor] : data.descriptors)
+        RetireMaterialResources(std::move(descriptor));
     data.descriptors.clear();
     for (const auto &key : data.ownedPrograms)
         m_materialProgramRelease(key);
@@ -782,10 +734,7 @@ bool InxScreenUIRenderer::Initialize(vk::VkDeviceContext &context, VkFormat colo
     if (m_initialized)
         return true;
 
-    m_device = context.GetDevice();
-    m_allocator = context.GetVmaAllocator();
     m_rhiDevice = &context.GetRhiDevice();
-    m_descriptorManager = &m_rhiDevice->GetDescriptorManager();
     m_colorFormat = colorFormat;
     m_depthFormat = depthFormat;
     m_msaaSamples = msaaSamples;
@@ -846,14 +795,11 @@ void InxScreenUIRenderer::Destroy()
         RetireMaterialPipelineVariants(key);
     m_resolvedMaterialPrograms.clear();
     m_rejectedMaterialGenerations.clear();
-    for (const auto &entry : m_materialDescriptors) {
-        const auto resource = entry.second;
-        m_descriptorManager->Retire(resource->descriptorLease);
-        m_deletionQueue->Retire([resource] {});
-    }
+    for (auto &[guid, descriptor] : m_materialDescriptors)
+        RetireMaterialResources(std::move(descriptor));
     m_materialDescriptors.clear();
 
-    if (m_device != VK_NULL_HANDLE) {
+    if (m_rhiDevice) {
         for (const auto &frame : m_frameBuffers) {
             for (const auto &buf : frame) {
                 m_rhiDevice->Release(buf.vertexBuffer, m_deletionQueue);
@@ -878,10 +824,6 @@ void InxScreenUIRenderer::Destroy()
         for (auto layout : m_uiLayouts)
             m_rhiDevice->Release(layout);
         m_uiLayouts.clear();
-        if (m_descriptorSetLayout)
-            vkDestroyDescriptorSetLayout(m_device, m_descriptorSetLayout, nullptr);
-        if (m_materialDescriptorSetLayout)
-            vkDestroyDescriptorSetLayout(m_device, m_materialDescriptorSetLayout, nullptr);
     }
 
     m_frameBuffers.clear();
@@ -894,13 +836,8 @@ void InxScreenUIRenderer::Destroy()
     m_pipeline = {};
     m_worldPipeline = {};
     m_worldTopPipeline = {};
-    m_descriptorSetLayout = VK_NULL_HANDLE;
-    m_materialDescriptorSetLayout = VK_NULL_HANDLE;
     m_fontDescriptorSet = VK_NULL_HANDLE;
-    m_device = VK_NULL_HANDLE;
     m_rhiDevice = nullptr;
-    m_allocator = VK_NULL_HANDLE;
-    m_descriptorManager = nullptr;
     m_initialized = false;
 }
 
@@ -1384,7 +1321,7 @@ bool InxScreenUIRenderer::UploadGeometry(ListBuffers &buf, ScreenUIList list, co
 }
 
 void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint32_t width, uint32_t height,
-                                 uint32_t frameSlot, const std::array<VkDescriptorSet, 2> &viewSets,
+                                 uint32_t frameSlot, const std::array<rhi::BindGroupHandle, 2> &viewGroups,
                                  const Snapshot &snapshot, const rhi::GraphicsRenderingSignature *target)
 {
     SnapshotScope selected(*this, snapshot);
@@ -1507,23 +1444,19 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
     vk::VulkanGraphicsCommandContext recording;
     const auto commands = m_rhiDevice->MakeGraphicsCommandEncoder(recording, cmdBuf);
     rhi::GraphicsPipelineHandle lastPipeline;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
 
     // ---- Bind vertex/index buffers ----
     commands.BindVertexBuffer(0, buf.vertexBuffer);
     commands.BindIndexBuffer(buf.indexBuffer, kUIIndexFormat);
 
-    const VkViewport viewport = MakeViewport(width, height);
-    vkCmdSetViewport(cmdBuf, 0, 1, &viewport);
-
     const ScreenUIPushConstants projection = MakeOrthoPushConstants(width, height);
     VkDescriptorSet lastBoundDescSet = VK_NULL_HANDLE;
-    VkDescriptorSet lastMaterialDescSet = VK_NULL_HANDLE;
+    rhi::BindGroupHandle lastMaterialDescSet;
     VkDescriptorSet checkedTexture = VK_NULL_HANDLE;
     const UIShaderMaterialBinding emptyBinding{};
     const UIShaderMaterialBinding *resolvedBinding = nullptr;
     rhi::GraphicsPipelineHandle pipeline;
-    VkDescriptorSet materialDescSet = VK_NULL_HANDLE;
+    rhi::BindGroupHandle materialDescSet;
     float encodeSample = 0.0f;
     ScreenUIPushConstants lastConstants{};
     VkRect2D lastScissor{};
@@ -1557,11 +1490,10 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
         }
         if (pipeline != lastPipeline) {
             commands.BindPipeline(pipeline);
-            layout = m_rhiDevice->GetGraphicsPipelineLayout(pipeline);
-            if (!lastPipeline.IsValid())
-                vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.View", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2,
-                                                      viewSets.data(), 0, nullptr);
+            if (!lastPipeline.IsValid()) {
+                commands.BindGroup(pipeline, 1, viewGroups[0]);
+                commands.BindGroup(pipeline, 2, viewGroups[1]);
+            }
             lastPipeline = pipeline;
         }
 
@@ -1581,15 +1513,11 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             encodeSample = list == ScreenUIList::Overlay && TextureNeedsDisplayEncoding(textureId) ? 1.0f : 0.0f;
         }
         if (texDescSet != lastBoundDescSet) {
-            vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.Set3Tex", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &texDescSet,
-                                                  0, nullptr);
+            m_rhiDevice->BindExternalGraphicsGroup(recording, 3, texDescSet);
             lastBoundDescSet = texDescSet;
         }
-        if (materialDescSet != VK_NULL_HANDLE && materialDescSet != lastMaterialDescSet) {
-            vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.Set0Material", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
-                                                  &materialDescSet, 0, nullptr);
+        if (materialDescSet.IsValid() && materialDescSet != lastMaterialDescSet) {
+            commands.BindGroup(pipeline, 0, materialDescSet);
             lastMaterialDescSet = materialDescSet;
         }
 
@@ -1638,29 +1566,24 @@ bool InxScreenUIRenderer::CreatePipelines(const std::array<VkDescriptorSetLayout
     if (m_depthFormat == VK_FORMAT_UNDEFINED)
         return false;
 
-    const VkDescriptorSetLayoutBinding binding = vkrender::MakeDescriptorSetLayoutBinding(
-        kFontTextureBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-    if (!vkrender::CreateDescriptorSetLayout(m_device, &binding, 1, m_descriptorSetLayout))
-        return false;
-
-    std::array<VkDescriptorSetLayoutBinding, 2 * kUIMaterialTextureCapacity + 1> materialBindings{};
-    materialBindings[0] = vkrender::MakeDescriptorSetLayoutBinding(
-        0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    rhi::BindingLayoutDesc imageLayout;
+    imageLayout.entries[imageLayout.entryCount++] =
+        {kFontTextureBinding, rhi::BindingType::CombinedTextureSampler, rhi::ShaderStage::Fragment};
+    rhi::BindingLayoutDesc materialLayout;
+    materialLayout.entries[materialLayout.entryCount++] = {0, rhi::BindingType::UniformBuffer, kUIRootStages};
     for (uint32_t slot = 0; slot < kUIMaterialTextureCapacity; ++slot) {
-        materialBindings[1 + 2 * slot] = vkrender::MakeDescriptorSetLayoutBinding(
-            1 + 2 * slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
-        materialBindings[2 + 2 * slot] = vkrender::MakeDescriptorSetLayoutBinding(
-            2 + 2 * slot, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+        materialLayout.entries[materialLayout.entryCount++] =
+            {1 + 2 * slot, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment};
+        materialLayout.entries[materialLayout.entryCount++] =
+            {2 + 2 * slot, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment};
     }
-    if (!vkrender::CreateDescriptorSetLayout(m_device, materialBindings.data(),
-                                             static_cast<uint32_t>(materialBindings.size()),
-                                             m_materialDescriptorSetLayout))
-        return false;
-
-    m_uiLayouts = {m_rhiDevice->RegisterBindingLayout(m_materialDescriptorSetLayout),
+    m_uiLayouts = {m_rhiDevice->CreateBindingLayout(materialLayout),
                    m_rhiDevice->RegisterBindingLayout(viewLayouts[0]),
                    m_rhiDevice->RegisterBindingLayout(viewLayouts[1]),
-                   m_rhiDevice->RegisterBindingLayout(m_descriptorSetLayout)};
+                   m_rhiDevice->CreateBindingLayout(imageLayout)};
+    if (std::any_of(m_uiLayouts.begin(), m_uiLayouts.end(), [](auto layout) { return !layout.IsValid(); }))
+        return false;
+
     const auto screen = LoadBuiltinUIProgram(BuiltinUIProgram::Screen);
     const auto world = LoadBuiltinUIProgram(BuiltinUIProgram::World);
     m_screenProgram = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(screen),
@@ -1773,7 +1696,13 @@ void InxScreenUIRenderer::RetireMaterialDescriptor(const std::string &guid)
         return;
     auto resource = std::move(found->second);
     m_materialDescriptors.erase(found);
-    m_descriptorManager->Retire(resource->descriptorLease);
+    RetireMaterialResources(std::move(resource));
+}
+
+void InxScreenUIRenderer::RetireMaterialResources(std::shared_ptr<UIMaterialDescriptor> resource)
+{
+    m_rhiDevice->Release(resource->group);
+    m_rhiDevice->Release(resource->uniform, m_deletionQueue);
     m_deletionQueue->Retire([resource = std::move(resource)] {});
 }
 
@@ -1849,7 +1778,7 @@ void InxScreenUIRenderer::PruneUnusedMaterialPrograms()
 }
 
 bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                             rhi::GraphicsPipelineHandle &pipeline, VkDescriptorSet &descriptor,
+                                             rhi::GraphicsPipelineHandle &pipeline, rhi::BindGroupHandle &descriptor,
                                              const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop)
 {
     const size_t domainIndex = domain == ShaderProgramDomain::ScreenUI ? 0 : 1;
@@ -1863,12 +1792,12 @@ bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &bind
     }
     try {
         pipeline = GetMaterialPipeline(binding, domain, target, alwaysOnTop);
-        descriptor = VK_NULL_HANDLE;
+        descriptor = {};
         if (!binding.materialGuid.empty()) {
             const auto &artifact = m_resolvedMaterialPrograms.at(binding.materialGuid).artifact;
             if (artifact && !artifact->properties.empty()) {
                 descriptor = GetMaterialDescriptor(binding, *artifact);
-                if (descriptor == VK_NULL_HANDLE)
+                if (!descriptor.IsValid())
                     return false;
             }
         }
@@ -2000,27 +1929,27 @@ rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UISha
     return pipeline;
 }
 
-VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
-                                                           const ShaderProgramArtifact &artifact)
+rhi::BindGroupHandle InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
+                                                                const ShaderProgramArtifact &artifact)
 {
     if (artifact.properties.empty())
-        return VK_NULL_HANDLE;
+        return {};
     if (!m_materialAssetResolver || !m_materialTextureResolver || !m_materialTextureGenerationResolver ||
-        !m_deletionQueue || !m_descriptorManager)
+        !m_deletionQueue)
         throw std::logic_error("UI material descriptors require GUID asset, texture, and GPU retirement owners");
     const auto previous = m_materialDescriptors.find(binding.materialGuid);
     if (previous != m_materialDescriptors.end() && previous->second->generation == binding.generation &&
         previous->second->program == artifact.key) {
         auto &cached = *previous->second;
         if (m_selectedSnapshot || cached.validatedRender == m_materialRenderSerial)
-            return cached.set;
+            return cached.group;
         const bool texturesUnchanged =
             std::all_of(cached.textureVersions.begin(), cached.textureVersions.end(), [&](const auto &entry) {
                 return entry.second != 0 && m_materialTextureGenerationResolver(entry.first) == entry.second;
             });
         if (texturesUnchanged) {
             cached.validatedRender = m_materialRenderSerial;
-            return cached.set;
+            return cached.group;
         }
     }
 
@@ -2052,9 +1981,9 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
             if (previous != m_materialDescriptors.end() && previous->second->generation == binding.generation &&
                 previous->second->program == artifact.key) {
                 previous->second->validatedRender = m_materialRenderSerial;
-                return previous->second->set;
+                return previous->second->group;
             }
-            return VK_NULL_HANDLE;
+            return {};
         }
         if (resolved.status != TextureResolveStatus::Ready || !resolved.binding.gpuView ||
             resolved.binding.imageView == VK_NULL_HANDLE || resolved.binding.sampler == VK_NULL_HANDLE)
@@ -2081,7 +2010,7 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
         if (resource.generation == binding.generation && resource.program == artifact.key && sameTextures) {
             resource.textureVersions = std::move(textureVersions);
             resource.validatedRender = m_materialRenderSerial;
-            return resource.set;
+            return resource.group;
         }
     }
 
@@ -2091,6 +2020,8 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
     resource->validatedRender = m_materialRenderSerial;
     resource->textures = std::move(textures);
     resource->textureVersions = std::move(textureVersions);
+    rhi::BindGroupDesc group;
+    group.layout = m_uiLayouts.front();
     if (artifact.materialBufferSize) {
         const auto linked = LinkShaderStages(
             SelectMaterialShaderEntries(artifact, ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV));
@@ -2098,60 +2029,34 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
             return entry.set == 0 && entry.binding.binding == 0 && entry.binding.type == rhi::BindingType::UniformBuffer;
         });
         if (uniform != linked.resources.end()) {
-            MaterialUBOLayout layout{0, static_cast<uint32_t>(uniform->value.byteSize), uniform->value.fields};
-            resource->buffer = std::make_unique<MaterialUBO>();
-            if (!resource->buffer->Create(m_allocator, m_device, layout))
-                throw std::runtime_error("UI material UBO allocation failed");
-            resource->buffer->Update(values);
+            const uint64_t byteSize = (uniform->value.byteSize + 15u) & ~uint64_t{15u};
+            std::vector<std::byte> bytes(byteSize);
+            MaterialUniformLayout(uniform->value.fields).Write(bytes.data(), values);
+            resource->uniform = m_rhiDevice->CreateBuffer(
+                {byteSize, rhi::BufferUsageFlags::Uniform, rhi::BufferMemory::Upload, bytes.data(), byteSize});
+            if (!resource->uniform.IsValid())
+                throw std::runtime_error("UI material uniform buffer allocation failed");
+            group.buffers[group.bufferCount++] = {0, rhi::BindingType::UniformBuffer, resource->uniform, 0, byteSize};
         }
     }
 
-    resource->descriptorLease =
-        m_descriptorManager->Allocate(m_materialDescriptorSetLayout, vk::DescriptorArena::Persistent);
-    if (!resource->descriptorLease.IsValid())
-        throw std::runtime_error("UI material descriptor allocation failed");
-    resource->set = resource->descriptorLease.set;
-
-    VkDescriptorBufferInfo bufferInfo{};
-    VkWriteDescriptorSet bufferWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    std::vector<VkDescriptorImageInfo> imageInfos(resource->textures.size());
-    std::vector<VkWriteDescriptorSet> writes;
-    writes.reserve(2 * imageInfos.size() + 1);
-    vk::SubmissionReads uploadSources;
-    if (resource->buffer) {
-        bufferInfo.buffer = resource->buffer->GetBuffer();
-        bufferInfo.range = resource->buffer->GetSize();
-        bufferWrite.dstSet = resource->set;
-        bufferWrite.dstBinding = 0;
-        bufferWrite.descriptorCount = 1;
-        bufferWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        bufferWrite.pBufferInfo = &bufferInfo;
-        writes.push_back(bufferWrite);
-    }
     for (uint32_t slot = 0; slot < resource->textures.size(); ++slot) {
-        const auto &texture = resource->textures[slot];
-        if (!texture.gpuView)
+        const auto &view = resource->textures[slot].gpuView;
+        if (!view)
             continue;
-        uploadSources.Add(texture.gpuView->GetUploadSubmission());
-        imageInfos[slot] = {texture.sampler, texture.imageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = resource->set;
-        write.dstBinding = 1 + 2 * slot;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        write.pImageInfo = &imageInfos[slot];
-        writes.push_back(write);
-        write.dstBinding = 2 + 2 * slot;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        writes.push_back(write);
+        group.textures[group.textureCount++] = {1 + 2 * slot, rhi::BindingType::SampledTexture, view->GetView(), {}};
+        group.textures[group.textureCount++] = {2 + 2 * slot, rhi::BindingType::Sampler, {}, view->GetSampler()};
     }
-    vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    m_descriptorManager->SetUploadSources(resource->descriptorLease, uploadSources);
+    resource->group = m_rhiDevice->CreateBindGroup(group);
+    if (!resource->group.IsValid()) {
+        m_rhiDevice->Release(resource->uniform, m_deletionQueue);
+        throw std::runtime_error("UI material resource binding failed");
+    }
     if (previous != m_materialDescriptors.end())
         RetireMaterialDescriptor(binding.materialGuid);
-    const VkDescriptorSet set = resource->set;
+    const auto result = resource->group;
     m_materialDescriptors.emplace(binding.materialGuid, std::move(resource));
-    return set;
+    return result;
 }
 
 // ============================================================================
@@ -2248,7 +2153,7 @@ std::vector<InxScreenUIRenderer::WorldDepthRun> InxScreenUIRenderer::GetWorldDep
 void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, uint32_t height,
                                       const glm::mat4 &viewProjection, const rhi::GraphicsRenderingSignature &target,
                                       uint32_t frameSlot, uint32_t cullingMask,
-                                      const std::array<VkDescriptorSet, 2> &viewSets, const glm::mat4 &view,
+                                      const std::array<rhi::BindGroupHandle, 2> &viewGroups, const glm::mat4 &view,
                                       const glm::mat4 &projection, const glm::mat4 &billboardView,
                                       uint32_t firstOrdinal, uint32_t endOrdinal, const Snapshot &snapshot)
 {
@@ -2358,14 +2263,11 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
     vk::VulkanGraphicsCommandContext recording;
     const auto commands = m_rhiDevice->MakeGraphicsCommandEncoder(recording, cmdBuf);
     rhi::GraphicsPipelineHandle lastPipeline;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
     commands.BindVertexBuffer(0, buffers.vertexBuffer);
     commands.BindIndexBuffer(buffers.indexBuffer, kUIIndexFormat);
-    const VkViewport viewport = MakeViewport(width, height);
-    vkCmdSetViewport(cmdBuf, 0, 1, &viewport);
     commands.SetScissor(0, 0, width, height);
     VkDescriptorSet lastDescriptor = VK_NULL_HANDLE;
-    VkDescriptorSet lastMaterialDescriptor = VK_NULL_HANDLE;
+    rhi::BindGroupHandle lastMaterialDescriptor;
     uint32_t submittedDraws = 0;
     uint64_t submittedIndices = 0;
 
@@ -2411,31 +2313,26 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
                                  ? m_commandBindings[ListIndex(ScreenUIList::World)][static_cast<size_t>(commandIndex)]
                                  : UIShaderMaterialBinding{};
         auto pipeline = alwaysOnTop ? topPipeline : depthPipeline;
-        VkDescriptorSet materialDescriptor = VK_NULL_HANDLE;
+        rhi::BindGroupHandle materialDescriptor;
         if (!binding.materialGuid.empty() && !TryResolveMaterial(binding, ShaderProgramDomain::WorldUI, pipeline,
                                                                  materialDescriptor, &target, alwaysOnTop))
             return;
         if (pipeline != lastPipeline) {
             commands.BindPipeline(pipeline);
-            layout = m_rhiDevice->GetGraphicsPipelineLayout(pipeline);
-            if (!lastPipeline.IsValid())
-                vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.View", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2,
-                                                      viewSets.data(), 0, nullptr);
+            if (!lastPipeline.IsValid()) {
+                commands.BindGroup(pipeline, 1, viewGroups[0]);
+                commands.BindGroup(pipeline, 2, viewGroups[1]);
+            }
             lastPipeline = pipeline;
         }
         if (!ValidateTextureUsage(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptor))))
             return;
         if (descriptor != lastDescriptor) {
-            vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.Set3Tex", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1,
-                                                  &descriptor, 0, nullptr);
+            m_rhiDevice->BindExternalGraphicsGroup(recording, 3, descriptor);
             lastDescriptor = descriptor;
         }
-        if (materialDescriptor != VK_NULL_HANDLE && materialDescriptor != lastMaterialDescriptor) {
-            vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.Set0Material", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
-                                                  &materialDescriptor, 0, nullptr);
+        if (materialDescriptor.IsValid() && materialDescriptor != lastMaterialDescriptor) {
+            commands.BindGroup(pipeline, 0, materialDescriptor);
             lastMaterialDescriptor = materialDescriptor;
         }
         WorldUIPushConstants constants{};

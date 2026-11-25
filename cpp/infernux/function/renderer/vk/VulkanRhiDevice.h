@@ -318,8 +318,6 @@ class VulkanRhiDevice final : public rhi::Device
                                                               size_t count) noexcept override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsPipelineHandle
     RegisterGraphicsPipeline(VkPipeline pipeline, VkPipelineLayout layout);
-    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkPipelineLayout
-    GetGraphicsPipelineLayout(rhi::GraphicsPipelineHandle pipeline) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     RegisterComputePipeline(VkPipeline pipeline, VkPipelineLayout layout);
     /// Create a compute pipeline from backend-neutral RHI handles. The
@@ -484,6 +482,9 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API void CheckpointPipelineCache();
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsCommandEncoder
     MakeGraphicsCommandEncoder(VulkanGraphicsCommandContext &context, VkCommandBuffer commandBuffer) noexcept;
+    /// Records a native descriptor set owned by an external producer such as ImGui.
+    INFERNUX_VULKAN_BACKEND_API void BindExternalGraphicsGroup(VulkanGraphicsCommandContext &context,
+                                                               uint32_t setIndex, VkDescriptorSet set);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputeCommandEncoder
     MakeComputeCommandEncoder(VulkanComputeCommandContext &context, VkCommandBuffer commandBuffer) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TransferCommandEncoder

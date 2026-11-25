@@ -42,7 +42,7 @@ struct ScreenUIVulkanTestAccess
         return renderer.GetMaterialPipeline(binding, domain, target);
     }
 
-    static VkDescriptorSet ResolveMaterialDescriptor(InxScreenUIRenderer &renderer,
+    static rhi::BindGroupHandle ResolveMaterialDescriptor(InxScreenUIRenderer &renderer,
                                                      const UIShaderMaterialBinding &binding,
                                                      const ShaderProgramArtifact &artifact)
     {
@@ -422,7 +422,7 @@ int main(int argc, char **argv)
     viewGroupDesc.buffers[0] = {0, rhi::BindingType::UniformBuffer, globalsBuffer, 0, sizeof(globalsData)};
     const auto globalsGroup = device.CreateBindGroup(viewGroupDesc);
     const std::array<VkDescriptorSetLayout, 2> viewLayouts{device.Resolve(cameraLayout), device.Resolve(globalsLayout)};
-    const std::array<VkDescriptorSet, 2> viewSets{device.Resolve(cameraGroup), device.Resolve(globalsGroup)};
+    const std::array<rhi::BindGroupHandle, 2> viewSets{cameraGroup, globalsGroup};
     InxScreenUIRenderer renderer;
     assert(renderer.Initialize(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 4,
                                viewLayouts));
@@ -1241,13 +1241,13 @@ int main(int argc, char **argv)
         propertyBinding.materialGuid = screenPropertyMaterial->GetGuid();
         propertyBinding.generation = screenPropertyMaterial->GetVersion();
         propertyBinding.pipelineKey = "ui-property-program";
-        const VkDescriptorSet descriptorBeforeReimport =
+        const auto descriptorBeforeReimport =
             ScreenUIVulkanTestAccess::ResolveMaterialDescriptor(renderer, propertyBinding, *screenProperties);
-        assert(descriptorBeforeReimport != VK_NULL_HANDLE);
+        assert(descriptorBeforeReimport.IsValid());
         ++textureGeneration;
         texturePending = true;
         renderPropertyList(ScreenUIList::Overlay);
-        const VkDescriptorSet descriptorWhilePending =
+        const auto descriptorWhilePending =
             ScreenUIVulkanTestAccess::ResolveMaterialDescriptor(renderer, propertyBinding, *screenProperties);
         assert(descriptorWhilePending == descriptorBeforeReimport);
         assert(pendingTextureResolutions == 1);
@@ -1350,7 +1350,7 @@ int main(int argc, char **argv)
             binding.materialGuid = material->GetGuid();
             binding.generation = material->GetVersion();
             binding.pipelineKey = "ui-dual-sampler-program";
-            assert(ScreenUIVulkanTestAccess::ResolveMaterialDescriptor(renderer, binding, artifact) != VK_NULL_HANDLE);
+            assert(ScreenUIVulkanTestAccess::ResolveMaterialDescriptor(renderer, binding, artifact).IsValid());
             assert(samplerResolutions.size() == firstResolution + 2);
             assert(textureSlot(artifact, "detailTex") != textureSlot(artifact, "iconTex"));
             const auto first = samplerResolutions.begin() + firstResolution;
