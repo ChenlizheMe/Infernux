@@ -45,6 +45,8 @@ struct SceneEnvironmentSettings
     glm::vec3 skyHorizonColor{0.651f, 0.725f, 0.816f};
     glm::vec3 skyGroundColor{0.345f, 0.345f, 0.345f};
     float skyExposure = 1.0f;
+    // SkySeason: Tiny Glade's spring/summer, autumn, winter and olden glades, or 4 = the colors above.
+    int skySeason = 0;
 
     int ambientSource = static_cast<int>(AmbientSource::Skybox);
     float ambientIntensity = 1.0f;
@@ -65,6 +67,7 @@ struct SceneEnvironmentSettings
         j["skyHorizonColor"] = {skyHorizonColor.r, skyHorizonColor.g, skyHorizonColor.b};
         j["skyGroundColor"] = {skyGroundColor.r, skyGroundColor.g, skyGroundColor.b};
         j["skyExposure"] = skyExposure;
+        j["skySeason"] = skySeason;
         j["ambientSource"] = ambientSource;
         j["ambientIntensity"] = ambientIntensity;
         j["ambientColor"] = {ambientColor.r, ambientColor.g, ambientColor.b};
@@ -92,6 +95,8 @@ struct SceneEnvironmentSettings
         readColor("skyGroundColor", env.skyGroundColor);
         if (j.contains("skyExposure") && j["skyExposure"].is_number())
             env.skyExposure = glm::clamp(j["skyExposure"].get<float>(), 0.0f, 8.0f);
+        if (j.contains("skySeason") && j["skySeason"].is_number_integer())
+            env.skySeason = glm::clamp(j["skySeason"].get<int>(), 0, 4);
         if (j.contains("ambientSource") && j["ambientSource"].is_number_integer())
             env.ambientSource = glm::clamp(j["ambientSource"].get<int>(), 0, 2);
         if (j.contains("ambientIntensity") && j["ambientIntensity"].is_number())

@@ -18,11 +18,9 @@
 #include "vk/VulkanComputeQueue.h"
 #include "vk/VulkanSubmissionExecutor.h"
 #include <function/renderer/shader/ShaderViewBindings.h>
-#if INFERNUX_FRAME_PROFILE
 #include "vk/GpuTimestampQueries.h"
-#endif
 #include <core/types/InxApplication.h>
-#include <function/renderer/lighting/CanonicalLightGpuBuffer.h>
+#include <core/threading/JobSystem.h>
 #include <function/scene/LightingData.h>
 
 #include <array>
@@ -45,13 +43,17 @@ namespace infernux
 
 class FullscreenPipelineCache;
 class RenderWorldFrame;
+struct RenderViewData;
+struct VkSceneMeshVisibility;
+class SceneMeshVisibilityProgram;
+class SceneMeshVisibilityFrame;
+class SceneShadowMeshDemand;
 struct FullscreenProgram;
 struct SceneDepthResolveProgram;
 namespace raytracing
 {
 class RayWorldGeometry;
 class RayWorldMaterials;
-class RayWorldTailCache;
 } // namespace raytracing
 namespace lighting
 {
@@ -103,6 +105,8 @@ class InxVkCoreModular
   public:
     friend class InxGUI;
     friend class InxRenderer;
+    friend struct VkSceneMeshVisibility;
+    friend class SceneRenderGraph;
 
     /**
      * @brief Construct with specified max frames in flight
@@ -185,6 +189,11 @@ class InxVkCoreModular
     /// Apply a pending resize before building GUI/render graphs or acquiring an
     /// image. Returns false while the surface is not ready (e.g. minimized).
     [[nodiscard]] bool RefreshPresentationSize();
+
+    [[nodiscard]] bool HasDisplayCompletionFeedback() const noexcept
+    {
+        return m_backend.Presentation().HasDisplayCompletionFeedback();
+    }
 
     /// @brief Change the swapchain present mode and recreate the swapchain.
     /// 0 = IMMEDIATE, 1 = MAILBOX, 2 = FIFO, 3 = FIFO_RELAXED
@@ -296,10 +305,12 @@ class InxVkCoreModular
     struct PresentationTiming
     {
         uint64_t acceptedNs = 0;
-        uint64_t hostWaitNs = 0;
     };
     PresentationTiming DrawFrame(WindowOutput output = WindowOutput::Display,
-                                 std::array<double, 6> *phaseTimings = nullptr);
+                                 std::array<double, 6> *phaseTimings = nullptr, bool asynchronous = false);
+    PresentationTiming PollQueuedPresentation();
+    void WaitForPresentation();
+    [[nodiscard]] bool HasQueuedPresentation() const noexcept { return m_presentJob.IsValid(); }
 
     /// Consume a platform-surface loss reported by acquire or present. A
     /// surface loss is stronger than an out-of-date swapchain: Android may
@@ -335,7 +346,8 @@ class InxVkCoreModular
                            GraphMaterialFilter materialFilter = GraphMaterialFilter::All,
                            const RendererSelection *selection = nullptr, uint64_t excludedObjectId = 0,
                            bool requireSourceDepthWrite = false, RenderInstanceHistory *motionHistory = nullptr,
-                           const std::shared_ptr<InxMaterial> &overridePublication = {});
+                           const std::shared_ptr<InxMaterial> &overridePublication = {},
+                           VkSceneMeshVisibility *meshVisibility = nullptr);
 
     /**
      * @brief Draw shadow casters into a depth-only shadow map.
@@ -464,7 +476,7 @@ class InxVkCoreModular
     /// Prepare the requested geometry and optional resident vertex stream as one binding.
     /// A pending upload leaves the previous complete binding available for drawing.
     [[nodiscard]] bool PrepareObjectBuffers(const DrawCall &draw);
-    void PrepareSceneAssets(const std::vector<DrawCall> &draws);
+    void PrepareSceneAssets(const std::vector<const DrawCall *> &draws);
 
     /// @brief Advance the frame counter for mesh preparation and retention.
     /// Call once per frame before any Render calls.
@@ -523,8 +535,6 @@ class InxVkCoreModular
     }
     [[nodiscard]] raytracing::RayWorldGeometry &GetWorldRayGeometry();
     [[nodiscard]] raytracing::RayWorldMaterials &GetWorldRayMaterials();
-    [[nodiscard]] raytracing::RayWorldTailCache &GetWorldRayTailCache();
-    [[nodiscard]] std::shared_ptr<vk::BudgetGpuTiming> AcquireRayTailGpuTiming();
     void PrepareWorldRayMaterialPages(vk::VulkanFrameSubmission &submission);
     [[nodiscard]] uint64_t GetStagingPoolBytes() const noexcept
     {
@@ -615,7 +625,7 @@ class InxVkCoreModular
     [[nodiscard]] uint64_t GetRuntimeMeshGpuResidentBytes() const;
 
     /// Mark the bindings of a requested view whose draw lists were reused.
-    void KeepObjectBuffers(const std::vector<DrawCall> &drawCalls);
+    void KeepObjectBuffers(const std::vector<DrawCall> &drawCalls, const SceneShadowMeshDemand *shadows = nullptr);
     /// Remove bindings that were neither prepared nor retained by a requested view.
     /// Returns the number of surviving object buffer entries after cleanup.
     [[nodiscard]] size_t CleanupUnusedBuffersByFrameStamp();
@@ -652,10 +662,11 @@ class InxVkCoreModular
     }
 
     /// Publish image initialization and queue-family releases before their
-    /// first consumers. Hidden views still emit the previous frame's releases
-    /// for exclusive particle buffers consumed by the next simulation.
+    /// first consumers. The particle flag also admits releases from hidden
+    /// views whose exclusive particle buffers the simulation can consume.
     using FramePreSetupCallback =
-        std::function<bool(vk::VulkanFrameSubmission &submission, std::vector<uint32_t> &extraSetupDependencies)>;
+        std::function<bool(vk::VulkanFrameSubmission &submission, std::vector<uint32_t> &extraSetupDependencies,
+                           bool particleComputeScheduled)>;
     void SetFramePreSetupBuilder(FramePreSetupCallback builder)
     {
         m_framePreSetupBuilder = std::move(builder);
@@ -692,7 +703,8 @@ class InxVkCoreModular
     void CaptureResidentGeometryReads(const std::vector<DrawCall> &draws, const std::vector<DrawCall> &shadowDraws);
     /// Alias a published pose's storage into the same geometry ABI used by all passes.
     [[nodiscard]] VkDescriptorSet ResolvePoseGlobalsBinding(VkDescriptorSet base, const RenderPoseBinding &current,
-                                                            const RenderPoseBinding &previous = {});
+                                                             const RenderPoseBinding &previous = {},
+                                                             const SceneMeshVisibilityFrame *instances = nullptr);
 
     /// Optional GPU work that precedes scene rendering. It is submitted as a
     /// typed Compute batch when Compute aliases the Graphics native lane; the
@@ -953,12 +965,6 @@ class InxVkCoreModular
     [[nodiscard]] MeshIndexFormat GetObjectIndexFormat(uint64_t objectId) const;
     [[nodiscard]] uint64_t GetObjectIndexBufferBytes(uint64_t objectId) const;
 
-    /// @brief Get the zero-initialized fallback material UBO.
-    [[nodiscard]] VkBuffer GetFallbackMaterialUbo() const;
-
-    /// @brief Get instance SSBO VkBuffer at given index.
-    [[nodiscard]] VkBuffer GetInstanceSSBO(size_t index) const;
-
     /// @brief Get shader module by name and type ("vertex" or "fragment")
     [[nodiscard]] VkShaderModule GetShaderModule(const std::string &name, const std::string &type);
 
@@ -982,7 +988,6 @@ class InxVkCoreModular
     /// Allocate a per-view descriptor lease. The owning RenderView retires the
     /// lease when its generation is replaced or destroyed.
     [[nodiscard]] vk::DescriptorLease AllocatePerViewDescriptorLease();
-    void UpdatePerViewTransparentLayer(VkDescriptorSet perViewDescSet, VkImageView layer);
 
     /// @brief Update a per-view descriptor set with shadow map resources.
     void UpdatePerViewShadowMap(VkDescriptorSet perViewDescSet, VkImageView shadowView, VkSampler shadowSampler,
@@ -990,6 +995,9 @@ class InxVkCoreModular
 
     /// @brief Clear a per-view descriptor set (bind default white texture).
     void ClearPerViewShadowMap(VkDescriptorSet perViewDescSet);
+
+    /// Bind the camera's screen-space sun visibility, or the default texture when unavailable.
+    void UpdatePerViewSunShadowMask(VkDescriptorSet perViewDescSet, VkImageView maskView);
 
     /// Bind the frame-local canonical lights and tiled Forward+ outputs.
     void UpdatePerViewForwardPlusBuffers(VkDescriptorSet perViewDescSet, rhi::BufferHandle canonicalLights,
@@ -1030,26 +1038,6 @@ class InxVkCoreModular
     [[nodiscard]] const vk::VulkanBindlessTextureTable &GetBindlessTextureTable() const noexcept
     {
         return m_bindlessTextureTable;
-    }
-
-    /// @brief Set ambient color (convenience method)
-    void SetAmbientColor(const glm::vec3 &color, float intensity = 1.0f);
-
-    /// @brief Rebuild scene lighting state and upload canonical lights.
-    void UpdateLightingState();
-
-    [[nodiscard]] const lighting::CanonicalLightGpuFrame *GetCanonicalLightGpuFrame() const noexcept
-    {
-        if (m_canonicalLightGpuBuffer.FrameCount() == 0)
-            return nullptr;
-        return &m_canonicalLightGpuBuffer.Frame(m_currentFrame % m_maxFramesInFlight);
-    }
-
-    [[nodiscard]] const lighting::CanonicalLightGpuFrame *GetCanonicalLightGpuFrame(uint32_t frameIndex) const noexcept
-    {
-        if (frameIndex >= m_canonicalLightGpuBuffer.FrameCount())
-            return nullptr;
-        return &m_canonicalLightGpuBuffer.Frame(frameIndex);
     }
 
     // ========================================================================
@@ -1146,11 +1134,9 @@ class InxVkCoreModular
     std::vector<rhi::SubmissionDependency> m_frameBufferReadDependencies;
     std::vector<std::unique_ptr<vk::RenderGraph>> m_additionalGuiRenderGraphs;
     std::vector<bool> m_guiRenderGraphReady;
-#if INFERNUX_FRAME_PROFILE
     vk::GpuTimestampQueries m_gpuTimestampQueries;
     // Setup and presentation delimit the frame's GPU timestamp region.
     rhi::TimestampRegionHandle m_frameTimestampRegion{};
-#endif
 
     // ========================================================================
     // Configuration
@@ -1162,6 +1148,14 @@ class InxVkCoreModular
     bool m_framebufferResized = false;
     bool m_firstVisiblePresentationPending = false;
     bool m_firstVisiblePresentationCompleted = false;
+    struct QueuedPresentation
+    {
+        vk::SwapchainResult result = vk::SwapchainResult::Error;
+        uint64_t acceptedNs = 0;
+    };
+    JobHandle m_presentJob;
+    QueuedPresentation m_queuedPresentation;
+    void ApplyPresentationResult(const QueuedPresentation &presentation);
     std::shared_ptr<vk::ImageReadbackTicket> m_presentationReadback;
     std::string m_presentationReadbackError;
 
@@ -1259,7 +1253,6 @@ class InxVkCoreModular
 
     // Scene light collector
     SceneLightCollector m_lightCollector;
-    lighting::CanonicalLightGpuBuffer m_canonicalLightGpuBuffer;
 
     // Shader cache (modules, SPIR-V code, render-state annotations, program cache)
     VkShaderCache m_shaderCache;
@@ -1291,11 +1284,13 @@ class InxVkCoreModular
     {
         const InxMaterial *material = nullptr;
         size_t pipelineHash = 0;
+        bool visibleInstances = false;
 
         friend bool operator==(const MaterialPassResolutionCacheKey &lhs,
                                const MaterialPassResolutionCacheKey &rhs) noexcept
         {
-            return lhs.material == rhs.material && lhs.pipelineHash == rhs.pipelineHash;
+            return lhs.material == rhs.material && lhs.pipelineHash == rhs.pipelineHash &&
+                   lhs.visibleInstances == rhs.visibleInstances;
         }
     };
 
@@ -1305,7 +1300,7 @@ class InxVkCoreModular
         {
             size_t hash = std::hash<const InxMaterial *>{}(key.material);
             hash ^= key.pipelineHash + static_cast<size_t>(0x9e3779b97f4a7c15ull) + (hash << 6u) + (hash >> 2u);
-            return hash;
+            return hash ^ static_cast<size_t>(key.visibleInstances);
         }
     };
 
@@ -1356,8 +1351,6 @@ class InxVkCoreModular
     FrameWorkOwner *m_frameWorkOwner = nullptr;
     std::unique_ptr<raytracing::RayWorldGeometry> m_worldRayGeometry;
     std::unique_ptr<raytracing::RayWorldMaterials> m_worldRayMaterials;
-    std::unique_ptr<raytracing::RayWorldTailCache> m_worldRayTailCache;
-    std::vector<std::shared_ptr<vk::BudgetGpuTiming>> m_rayTailGpuTimings;
     std::array<std::shared_ptr<vk::TextureUploadTicket>, 2> m_rayPlaceholderUploads;
     std::unordered_map<std::string, FailedTextureUpload> m_failedTextureUploads;
     std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> m_renderTextureAssetLoader;
@@ -1401,7 +1394,7 @@ class InxVkCoreModular
 
         [[nodiscard]] bool IsRegistryAsset() const noexcept
         {
-            return !assetGuid.empty() && !IsBuiltinMeshGuid(assetGuid);
+            return !assetGuid.empty() && !IsBuiltinMeshGuid(assetGuid) && assetGuid.rfind(CachedMeshGuidPrefix, 0) != 0;
         }
         [[nodiscard]] size_t IndexBytes() const noexcept
         {
@@ -1643,6 +1636,7 @@ class InxVkCoreModular
     std::vector<DrawListMetadata> m_drawListMetadata;
     std::vector<DrawListMetadata> m_shadowListMetadata;
     void InvalidateDrawBufferCaches() noexcept;
+    [[nodiscard]] static VkIndexType ToVkMeshIndexType(MeshIndexFormat format);
     // SkyboxPass has an explicit RenderDomain contract. Keep its indices so
     // the pass does not rescan the full camera list on every callback.
     const std::vector<DrawCall> *m_skyboxDrawListSource = nullptr;
@@ -1680,6 +1674,8 @@ class InxVkCoreModular
         MeshIndexFormat indexFormat = MeshIndexFormat::UInt32;
         rhi::SubmissionTicket vertexUpload{};
         rhi::SubmissionTicket indexUpload{};
+        uint32_t visibilityBatch = UINT32_MAX;
+        size_t visibilityFirst = 0;
 
         const RendererParameterBlock *ParameterIdentity() const noexcept
         {
@@ -1688,6 +1684,12 @@ class InxVkCoreModular
     };
     std::vector<SortableDrawCall> m_eligibleScratch;
     std::vector<const RenderInstanceHistory::Pose *> m_previousMotionScratch;
+    uint32_t PrepareMeshInstanceStream(const std::vector<SortableDrawCall> &eligibleDraws, bool needsInstanceAuxiliary,
+                                       RenderInstanceHistory *motionHistory, uint64_t staticFilteredSequenceKey,
+                                       uint64_t *uploadedBytes = nullptr);
+    void PrepareMeshVisibility(VkSceneMeshVisibility &output, const std::vector<DrawCall> &draws,
+                               const RenderViewData &camera, const RenderInstanceHistory &history, bool frustumCulling);
+    std::shared_ptr<const SceneMeshVisibilityProgram> m_meshVisibilityProgram;
 
     // Static renderer lists are immutable until SetDrawCalls activates a new
     // publication. Keep the expensive queue/material/buffer filter result so
@@ -1941,8 +1943,8 @@ class InxVkCoreModular
     struct PoseGlobalsBinding
     {
         VkDescriptorSet base = VK_NULL_HANDLE;
-        const RenderPoseValue *current = nullptr;
-        const RenderPoseValue *previous = nullptr;
+        RenderPoseAllocations pose;
+        const SceneMeshVisibilityFrame *instances = nullptr;
         vk::DescriptorLease lease;
     };
     std::vector<PoseGlobalsBinding> m_poseGlobalsBindings;
@@ -1987,7 +1989,6 @@ class InxVkCoreModular
     void UpdateInstanceBufferDescriptor(uint32_t frameIndex);
     void EnsureSkinBuffersCapacity(uint32_t frameIndex, size_t skinInstanceCount, size_t boneMatrixCount);
     void EnsureInstanceAuxBufferCapacity(uint32_t frameIndex, size_t instanceCount);
-    void UpdateSkinBufferDescriptors(uint32_t frameIndex);
     void UpdateInstanceAuxBufferDescriptor(uint32_t frameIndex);
     void ResetPerFrameGpuStreamOffsets();
 

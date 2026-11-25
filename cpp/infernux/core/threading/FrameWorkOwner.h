@@ -161,6 +161,25 @@ class FrameWorkOwner
         FrameWorkOwner &m_owner;
     };
 
+    class RequiredHostAllowanceScope
+    {
+      public:
+        RequiredHostAllowanceScope(FrameWorkOwner &owner, uint64_t nanoseconds) noexcept
+            : m_owner(owner), m_previous(std::exchange(owner.m_requiredHostAllowanceNanoseconds, nanoseconds))
+        {
+        }
+        ~RequiredHostAllowanceScope()
+        {
+            m_owner.m_requiredHostAllowanceNanoseconds = m_previous;
+        }
+        RequiredHostAllowanceScope(const RequiredHostAllowanceScope &) = delete;
+        RequiredHostAllowanceScope &operator=(const RequiredHostAllowanceScope &) = delete;
+
+      private:
+        FrameWorkOwner &m_owner;
+        uint64_t m_previous;
+    };
+
     /// Opt-in diagnostics for the renderer's existing finite performance window.
     INFERNUX_FOUNDATION_API void BeginSourceProfile();
     INFERNUX_FOUNDATION_API void EndSourceProfile() noexcept;
@@ -251,7 +270,7 @@ class FrameWorkOwner
     DrainRequired(SourceId id, const std::function<FrameGpuAvailability()> &gpuAvailability,
                   const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress = {});
     INFERNUX_FOUNDATION_API bool AdvanceLate(const std::function<FrameGpuAvailability()> &gpuAvailability);
-    INFERNUX_FOUNDATION_API void EndOpportunity(uint64_t hostIntervalNs = 0, uint64_t blockedHostNs = 0) noexcept;
+    INFERNUX_FOUNDATION_API void EndOpportunity() noexcept;
     void Stop() noexcept
     {
         m_admission.store(Admission::Closed, std::memory_order_release);
@@ -308,6 +327,10 @@ class FrameWorkOwner
     [[nodiscard]] bool IsLate() const noexcept
     {
         return m_late;
+    }
+    [[nodiscard]] bool IsRequiredService() const noexcept
+    {
+        return m_serviceKind == ServiceKind::Required;
     }
     [[nodiscard]] bool IsEarlyAdvanced() const noexcept
     {
@@ -381,7 +404,7 @@ class FrameWorkOwner
     class RequiredScope
     {
       public:
-        RequiredScope(FrameWorkOwner &owner, SourceId id, bool synchronous);
+        RequiredScope(FrameWorkOwner &owner, SourceId id, bool dependency);
         ~RequiredScope();
 
       private:
@@ -416,7 +439,8 @@ class FrameWorkOwner
     void RefreshSources();
     bool Drive(const std::function<FrameGpuAvailability()> &gpuAvailability = {});
     bool DriveRequired(SourceId id, ServiceKind kind, const std::function<FrameGpuAvailability()> &gpuAvailability,
-                       const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress);
+                       const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress,
+                       bool dependency = false);
     void DescribeSources(std::vector<Choice> &choices);
     std::optional<FrameWorkFacts> DescribeSource(const std::shared_ptr<Source> &source, bool interactive,
                                                  bool peerQuery = false);
@@ -442,8 +466,7 @@ class FrameWorkOwner
     uint64_t m_opportunity = 0;
     uint64_t m_ownerNanoseconds = 1'000'000;
     uint64_t m_allowanceNanoseconds = m_ownerNanoseconds;
-    uint64_t m_nextAllowanceNanoseconds = m_ownerNanoseconds;
-    bool m_ownerConfigured = false;
+    uint64_t m_requiredHostAllowanceNanoseconds = 0;
     uint64_t m_foregroundReserveNanoseconds = 0;
     uint64_t m_spentNanoseconds = 0;
     uint64_t m_totalNanoseconds = 0;

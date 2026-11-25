@@ -426,6 +426,8 @@ class Dependency(shader.vert):
         assert result, result.error
         material_guids.append(result.guid)
     try:
+        material = registry.load_material_by_guid(material_guids[0])
+        assert material is not None and engine.refresh_material_pipeline(material)
         shader.write_text(valid_shader.replace("vec3(0.0)", "vec3(0.0, 0.0, 0.0, 0.0)"), encoding="utf-8")
         # Shader sources reload as a grouped publication; retiring the resident
         # generation first is the 050 contract for a direct source reimport.
@@ -436,8 +438,7 @@ class Dependency(shader.vert):
         ticket.wait()
         with pytest.raises(RuntimeError) as rejected_program:
             registry.try_commit_asset_load(ticket)
-        material = registry.load_material_by_guid(material_guids[0])
-        assert material is not None
+        assert registry.load_material_by_guid(material_guids[1]) is None
         assert not engine.refresh_material_pipeline(material)
         # Material documents remain editable while their renderer rejects a
         # dependency. Exercise the failure ledger with that actual load error.

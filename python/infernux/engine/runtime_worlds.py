@@ -395,16 +395,21 @@ class RuntimeWorldSession:
         self._player_startup_records = player_startup_records
         self._preparations = deque()
         self._component_activations = deque()
+        # Authored Scene identity -> Play Mode runtime identity for every cloned
+        # object and component. The Editor keeps its selection across the Play
+        # boundary by translating through these tables.
+        self.object_id_remap = {}
+        self.component_id_remap = {}
         self._prefer_component_preparation = False
+        self._early_clone_opportunity = None
         self.initial_handle = None
         self.closed = False
         if engine._runtime_world_session is not None:
             raise RuntimeError('an initial-world template is already installed')
         self.identity = int(SceneManager.instance()._begin_runtime_world_management_session())
         engine._runtime_world_session = self
-        # The existing owner selects this ordinary background source between
-        # peer sources, repeats ready work while credit remains and retains its
-        # foreground reserve. Callbacks never keep a closed session alive.
+        # The owner charges preparation quanta to its existing host allowance.
+        # Callbacks never keep a closed session alive.
         import weakref
         reference = weakref.ref(self)
         from infernux.lib import _Infernux
@@ -515,6 +520,8 @@ class RuntimeWorldSession:
                     tokens.append(token)
                     object_map.update(token.object_id_remap)
                     component_map.update(token.component_id_remap)
+                    self.object_id_remap.update(token.object_id_remap)
+                    self.component_id_remap.update(token.component_id_remap)
                     scenes.append(scene)
                     if item.was_active:
                         manager.set_active_scene(scene)
@@ -617,6 +624,7 @@ class RuntimeWorldSession:
             if handle.pending_primary:
                 self.apply_primary(handle)
             if start_play:
+                self.engine._prepare_world_render_assets(identity)
                 domain.initializing = False
         except BaseException as error:
             if materialized:
@@ -647,6 +655,7 @@ class RuntimeWorldSession:
         """Seal the cold world's first Awake/Start/warmup declaration window."""
         from infernux.lib import SceneManager
         for identity in SceneManager.instance()._runtime_world_ids:
+            self.engine._prepare_world_render_assets(int(identity))
             self.engine._world_runtimes[int(identity)].initializing = False
 
     def apply_primary(self, handle):
@@ -681,7 +690,12 @@ class RuntimeWorldSession:
         component_first = bool(self._component_activations) and (not self._preparations or self._prefer_component_preparation)
         identity = (self._component_activations[0][0] if component_first else
                     self._preparations[0][0].id if self._preparations else 0)
-        candidate = (_Infernux._FrameWorkCandidate(identity, 0, True)
+        work = self.engine._frame_work
+        # Give a clone one budgeted quantum before rendering can spend the late
+        # allowance. Further preparation keeps its regular late service turn.
+        early_clone = (bool(self._preparations) and not component_first and not work.late
+                       and self._early_clone_opportunity != work.opportunity)
+        candidate = (_Infernux._FrameWorkCandidate(identity, 0, True, early_clone)
                      if pending else _Infernux._FrameWorkCandidate())
         return _Infernux._FrameWorkFacts(host=candidate, pending=pending)
 
@@ -719,6 +733,8 @@ class RuntimeWorldSession:
         if domain is not None:
             _assert_world_dispatch_safe_point(domain)
         self._preparations.popleft()
+        if not work.late:
+            self._early_clone_opportunity = work.opportunity
         if handle.destroy_requested:
             if handle.id in self.engine._world_runtimes:
                 preparation.close()

@@ -318,7 +318,7 @@ class TestPlayModeManager:
         assert mgr.step_sequence == 0
         assert scene_manager.admissions == []
 
-    def test_restore_scene_path_reasserts_authored_scene_persistence(self, monkeypatch, tmp_path):
+    def test_stop_remembers_the_scene_without_restoring_its_editor_camera(self, tmp_path):
         from infernux.engine.scene_manager import SceneFileManager
 
         authored = str(tmp_path / "racetrack.scene")
@@ -347,7 +347,7 @@ class TestPlayModeManager:
 
         assert manager.current_scene_path == authored
         assert manager.is_dirty is True
-        assert restored_cameras == [authored]
+        assert restored_cameras == []
         assert remembered_paths == [authored]
         assert scene_changed == [True]
 

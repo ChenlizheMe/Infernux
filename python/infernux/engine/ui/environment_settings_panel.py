@@ -32,6 +32,17 @@ _SKY_TOP = "sky_top_color"
 _SKY_HORIZON = "sky_horizon_color"
 _SKY_GROUND = "ground_color"
 _SKY_EXPOSURE = "exposure"
+_SKY_SEASON = "season"
+
+# Order must match SkySeason; the last one uses the authored sky colors.
+_SEASON_KEYS = (
+    "environment.season_flowery",
+    "environment.season_autumn",
+    "environment.season_winter",
+    "environment.season_olden",
+    "environment.season_custom",
+)
+_CUSTOM_SEASON = len(_SEASON_KEYS) - 1
 
 # Ambient sources — order must match SceneEnvironmentSettings::AmbientSource
 _SOURCE_KEYS = (
@@ -159,6 +170,8 @@ class EnvironmentSettingsPanel(EditorPanel):
 
         if isinstance(value, (list, tuple)):
             native.set_color(name, tuple(float(item) for item in value))
+        elif isinstance(value, int):
+            native.set_int(name, value)
         else:
             native.set_float(name, float(value))
         notify_material_document_restored(native)
@@ -251,8 +264,13 @@ class EnvironmentSettingsPanel(EditorPanel):
             # builtin material has no backing asset). Edit the environment
             # settings; the renderer syncs them onto the material each frame.
             ctx.spacing()
-            self._env_sky_color_row(ctx, scene, env, "sky_top_color", t("environment.sky_top_color"))
-            self._env_sky_color_row(ctx, scene, env, "sky_horizon_color", t("environment.sky_horizon_color"))
+            season = int(env.get("sky_season", 0))
+            new_season = self._season_row(ctx, season)
+            if new_season != season:
+                self._apply(scene, sky_season=new_season)
+            if new_season == _CUSTOM_SEASON:
+                self._env_sky_color_row(ctx, scene, env, "sky_top_color", t("environment.sky_top_color"))
+                self._env_sky_color_row(ctx, scene, env, "sky_horizon_color", t("environment.sky_horizon_color"))
             self._env_sky_color_row(ctx, scene, env, "sky_ground_color", t("environment.sky_ground_color"))
 
             exposure = float(env.get("sky_exposure", 1.0))
@@ -274,21 +292,30 @@ class EnvironmentSettingsPanel(EditorPanel):
 
         ctx.spacing()
 
-        top = mat.get_color(_SKY_TOP)
-        self._field_label(ctx, t("environment.sky_top_color"))
-        new = ctx.color_edit("##env_sky_top", top[0], top[1], top[2], 1.0)
-        if tuple(new[:3]) != tuple(top[:3]):
-            self._edit_sky_material(guid, mat, _SKY_TOP, tuple(new[:3]) + (1.0,))
-        else:
-            self._finish_sky_material_edit(guid, _SKY_TOP)
+        season = int(mat.get_int(_SKY_SEASON)) if native.has_property(_SKY_SEASON) else _CUSTOM_SEASON
+        if native.has_property(_SKY_SEASON):
+            new_season = self._season_row(ctx, season)
+            if new_season != season:
+                self._edit_sky_material(guid, mat, _SKY_SEASON, int(new_season))
+                self._finish_sky_material_edit(guid, _SKY_SEASON)
+                season = new_season
 
-        horizon = mat.get_color(_SKY_HORIZON)
-        self._field_label(ctx, t("environment.sky_horizon_color"))
-        new = ctx.color_edit("##env_sky_horizon", horizon[0], horizon[1], horizon[2], 1.0)
-        if tuple(new[:3]) != tuple(horizon[:3]):
-            self._edit_sky_material(guid, mat, _SKY_HORIZON, tuple(new[:3]) + (1.0,))
-        else:
-            self._finish_sky_material_edit(guid, _SKY_HORIZON)
+        if season == _CUSTOM_SEASON:
+            top = mat.get_color(_SKY_TOP)
+            self._field_label(ctx, t("environment.sky_top_color"))
+            new = ctx.color_edit("##env_sky_top", top[0], top[1], top[2], 1.0)
+            if tuple(new[:3]) != tuple(top[:3]):
+                self._edit_sky_material(guid, mat, _SKY_TOP, tuple(new[:3]) + (1.0,))
+            else:
+                self._finish_sky_material_edit(guid, _SKY_TOP)
+
+            horizon = mat.get_color(_SKY_HORIZON)
+            self._field_label(ctx, t("environment.sky_horizon_color"))
+            new = ctx.color_edit("##env_sky_horizon", horizon[0], horizon[1], horizon[2], 1.0)
+            if tuple(new[:3]) != tuple(horizon[:3]):
+                self._edit_sky_material(guid, mat, _SKY_HORIZON, tuple(new[:3]) + (1.0,))
+            else:
+                self._finish_sky_material_edit(guid, _SKY_HORIZON)
 
         ground = mat.get_color(_SKY_GROUND)
         self._field_label(ctx, t("environment.sky_ground_color"))
@@ -307,6 +334,15 @@ class EnvironmentSettingsPanel(EditorPanel):
             self._finish_sky_material_edit(guid, _SKY_EXPOSURE)
 
         self._sky_material_controller(guid, mat).flush_autosave()
+
+    def _season_row(self, ctx, season: int) -> int:
+        self._field_label(ctx, t("environment.sky_season"))
+        new_season = int(ctx.combo("##env_sky_season", season, [t(key) for key in _SEASON_KEYS]))
+        if new_season != _CUSTOM_SEASON:
+            ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DIM)
+            ctx.label(t("environment.sky_season_hint"))
+            ctx.pop_style_color(1)
+        return new_season
 
     def _env_sky_color_row(self, ctx, scene, env: dict, key: str, label: str) -> None:
         value = env.get(key, (0.5, 0.5, 0.5))

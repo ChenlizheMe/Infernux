@@ -606,15 +606,13 @@ class InputManager
     /// @brief Warp the visible cursor in logical window coordinates.
     /// @return false when the current host cannot perform a hardware cursor warp.
     bool WarpCursor(float x, float y);
-    [[nodiscard]] bool HasPendingCursorWarp() const
-    {
-        return m_warpMotionPending;
-    }
 
     /// @brief Enable/disable editor-only mouse capture for Scene view camera drag.
     ///        Uses the same SDL relative mouse mode backend but does not report
     ///        as gameplay cursor lock to Python game scripts or ImGui suppression.
     void SetEditorMouseCapture(bool captured);
+    [[nodiscard]] bool GetEditorMouseButton(int button) const;
+    [[nodiscard]] uint32_t GetPhysicalMouseButtons() const;
 
     /// @brief Consume all relative mouse movement received during editor capture.
     ///
@@ -705,7 +703,6 @@ class InputManager
     std::array<uint64_t, INPUT_MAX_MOUSE_BUTTONS> m_buttonWorlds{};
     uint64_t m_sealedPointerWorld = 0;
     uint64_t m_lockedPointerWorld = 0;
-    mutable size_t m_lastPointerView = 0;
     bool m_pointerOutsideWindow = false;
     void RequestMotionSensor(MotionSensorType type) const noexcept;
     void RefreshMotionSensorDemand() noexcept;

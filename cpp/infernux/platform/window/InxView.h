@@ -117,6 +117,11 @@ class InxView
     void SetWindowMaximized(bool maximized);
     void SetWindowResizable(bool resizable);
 
+    [[nodiscard]] std::chrono::steady_clock::duration GetDisplayRefreshPeriod() const noexcept
+    {
+        return m_displayRefreshPeriod;
+    }
+
     /// Close-request interception: SDL_EVENT_QUIT sets this flag instead of
     /// immediately terminating.  Python checks the flag each frame and may
     /// show a "save before exit?" dialog before calling ConfirmClose().
@@ -167,6 +172,7 @@ class InxView
     {
         return m_idling;
     }
+    [[nodiscard]] std::chrono::steady_clock::time_point GetPlayFrameDeadline() const noexcept;
     const FramePacingSample &GetLastPacingSample() const
     {
         return m_lastPacingSample;
@@ -249,9 +255,6 @@ class InxView
     bool m_eventWatchInstalled = false;
     bool m_ownsMotionSensors = false;
     bool m_isPlayMode = false;
-#ifdef _WIN32
-    bool m_viewportMouse = false;
-#endif
     bool m_activateWhenShown = true;
     bool m_revealAfterFirstPresentation = false;
     bool m_activateAfterFirstPresentation = false;
@@ -262,6 +265,8 @@ class InxView
     std::vector<const char *> m_vkInstanceExtensions;
 
     // ---- Power-save idle state ----
+    void UpdateDisplayRefreshPeriod();
+    std::chrono::steady_clock::duration m_displayRefreshPeriod{};
     FpsIdling m_idling;
     FramePacingSample m_lastPacingSample;
     // Keep editor activity time-based. A frame-count cooldown expires almost

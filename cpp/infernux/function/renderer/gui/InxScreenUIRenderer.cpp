@@ -2,15 +2,8 @@
  * @file InxScreenUIRenderer.cpp
  * @brief Implementation of GPU-based 2D screen-space UI renderer
  *
- * Uses ImGui's ImDrawList for command accumulation (provides text rendering
- * via font atlas for free) and renders with a standalone Vulkan pipeline
- * inside the scene render graph's MSAA render passes.
- *
- * The pipeline is a direct replica of ImGui's internal 2D pipeline:
- *   - Vertex format: ImDrawVert (pos, uv, col)
- *   - Push constants: vec2 scale + vec2 translate (orthographic projection)
- *   - Descriptor: single combined_image_sampler (font atlas)
- *   - Alpha blending, no depth test, no cull
+ * Records ImGui draw lists and uses the common UI raster layout with Vulkan
+ * descriptors and push constants in the scene render graph.
  *
  * Screen Overlay encodes linear sampled colors; Camera and World UI stay
  * linear until the graph's display-encoding
@@ -22,12 +15,15 @@
 #include "ImageFillDraw.h"
 #include "InxTextGeometry.h"
 #include "InxTextLayout.h"
+#include "UIMaterialValues.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <core/log/InxLog.h>
 #include <cstring>
+#include <function/renderer/shader/DeviceShaderProgram.h>
 #include <function/renderer/vk/DescriptorBindTrace.h>
+#include <function/renderer/vk/RenderStatisticsScope.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <function/renderer/vk/VkDescriptorManager.h>
 #include <function/renderer/vk/VkDeviceContext.h>
@@ -60,34 +56,6 @@ constexpr float kWorldUILogicalPixelsPerUnit = 100.0f;
 void WorldElementBoundaryCallback(const ImDrawList *, const ImDrawCmd *)
 {
 }
-
-struct alignas(16) ScreenUIPushConstants
-{
-    std::array<float, 2> scale{};
-    std::array<float, 2> translate{};
-    float encodeSample = 0.0f;
-    std::array<float, 3> materialPadding{};
-    std::array<float, 4> materialColor{1.0f, 1.0f, 1.0f, 1.0f};
-    float alphaClipThreshold = 0.0f;
-    float alphaClipEnabled = 0.0f;
-    std::array<float, 2> tailPadding{};
-};
-
-static_assert(offsetof(ScreenUIPushConstants, materialColor) == 32);
-static_assert(sizeof(ScreenUIPushConstants) == 64);
-
-struct alignas(16) WorldUIPushConstants
-{
-    glm::mat4 viewProjection{1.0f};
-    glm::vec4 materialColor{1.0f};
-    float alphaClipThreshold = 0.0f;
-    float alphaClipEnabled = 0.0f;
-    std::array<float, 2> screenScale{};
-    glm::vec4 cameraRight{1.0f, 0.0f, 0.0f, 0.0f};
-    glm::vec4 cameraUp{0.0f, 1.0f, 0.0f, 0.0f};
-};
-
-static_assert(sizeof(WorldUIPushConstants) == 128);
 
 struct VertexTransform
 {
@@ -241,14 +209,6 @@ VkViewport MakeViewport(uint32_t width, uint32_t height)
     return viewport;
 }
 
-ScreenUIPushConstants MakeOrthoPushConstants(uint32_t width, uint32_t height)
-{
-    ScreenUIPushConstants constants{};
-    constants.scale = {2.0f / static_cast<float>(width), 2.0f / static_cast<float>(height)};
-    constants.translate = {-1.0f, -1.0f};
-    return constants;
-}
-
 bool MakeClampedScissor(const ImDrawCmd &cmd, float frameWidth, float frameHeight, VkRect2D &outScissor)
 {
     const float clipMinX = std::clamp(cmd.ClipRect.x, 0.0f, frameWidth);
@@ -301,83 +261,6 @@ VkPushConstantRange MakeVertexPushConstantRange(uint32_t size)
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushConstantRange.size = size;
     return pushConstantRange;
-}
-
-using infernux::vkrender::MakeMultisampleState;
-using infernux::vkrender::MakeShaderStageInfo;
-using infernux::vkrender::MakeTriangleListInputAssembly;
-
-VkPipelineVertexInputStateCreateInfo MakeVertexInputState(const VkVertexInputBindingDescription &bindingDesc,
-                                                          const VkVertexInputAttributeDescription *attrDesc,
-                                                          uint32_t attrCount)
-{
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInput.vertexBindingDescriptionCount = 1;
-    vertexInput.pVertexBindingDescriptions = &bindingDesc;
-    vertexInput.vertexAttributeDescriptionCount = attrCount;
-    vertexInput.pVertexAttributeDescriptions = attrDesc;
-    return vertexInput;
-}
-
-VkPipelineViewportStateCreateInfo MakeDynamicViewportState()
-{
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.scissorCount = 1;
-    return viewportState;
-}
-
-VkPipelineRasterizationStateCreateInfo MakeRasterizationState()
-{
-    VkPipelineRasterizationStateCreateInfo rasterization{};
-    rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterization.cullMode = VK_CULL_MODE_NONE;
-    rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE;
-    rasterization.lineWidth = 1.0f;
-    return rasterization;
-}
-
-VkPipelineColorBlendAttachmentState MakeAlphaBlendAttachment()
-{
-    VkPipelineColorBlendAttachmentState attachment{};
-    attachment.blendEnable = VK_TRUE;
-    attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    attachment.colorBlendOp = VK_BLEND_OP_ADD;
-    attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    attachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    return attachment;
-}
-
-VkPipelineColorBlendStateCreateInfo MakeColorBlendState(const VkPipelineColorBlendAttachmentState &attachment)
-{
-    VkPipelineColorBlendStateCreateInfo colorBlend{};
-    colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlend.attachmentCount = 1;
-    colorBlend.pAttachments = &attachment;
-    return colorBlend;
-}
-
-VkPipelineDepthStencilStateCreateInfo MakeDisabledDepthStencilState()
-{
-    VkPipelineDepthStencilStateCreateInfo depthStencil{};
-    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    return depthStencil;
-}
-
-VkPipelineDynamicStateCreateInfo MakeDynamicStateInfo(const VkDynamicState *dynamicStates, uint32_t dynamicStateCount)
-{
-    VkPipelineDynamicStateCreateInfo dynamicState{};
-    dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamicState.dynamicStateCount = dynamicStateCount;
-    dynamicState.pDynamicStates = dynamicStates;
-    return dynamicState;
 }
 
 bool UploadAllocation(VmaAllocator allocator, VmaAllocation allocation, const void *data, size_t size)
@@ -493,7 +376,7 @@ struct InxScreenUIRenderer::CommandPacket::Data
 // One native renderer still owns the device and pipelines. A retained UI
 // publication owns its values and upload buffers; scoped selection lets the
 // established draw path consume them without replacing the editor's live data.
-struct CompletedUISnapshot::Data
+struct InxScreenUIRenderer::CompletedSnapshot::Data
 {
     InxScreenUIRenderer::TexturePublications textures;
     InxScreenUIRenderer *renderer = nullptr;
@@ -530,10 +413,11 @@ struct CompletedUISnapshot::Data
     }
 };
 
-CompletedUISnapshot::CompletedUISnapshot() : m_data(std::make_unique<Data>())
+InxScreenUIRenderer::CompletedSnapshot::CompletedSnapshot(std::shared_ptr<const RenderWorldFrame> world)
+    : CompletedUISnapshot(std::move(world)), m_data(std::make_unique<Data>())
 {
 }
-CompletedUISnapshot::~CompletedUISnapshot() = default;
+InxScreenUIRenderer::CompletedSnapshot::~CompletedSnapshot() = default;
 
 class InxScreenUIRenderer::SnapshotScope
 {
@@ -542,7 +426,7 @@ class InxScreenUIRenderer::SnapshotScope
     {
         if (!snapshot)
             return;
-        m_data = snapshot->m_data.get();
+        m_data = static_cast<const CompletedSnapshot &>(*snapshot).m_data.get();
         if (m_data->renderer != &renderer || renderer.m_selectedSnapshot)
             throw std::logic_error("Completed UI snapshot belongs to a retired renderer or a nested consumer");
         Swap();
@@ -607,9 +491,8 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
         throw std::logic_error("Completed UI capture requires its actual World execution owner");
     if (!m_deletionQueue || !m_descriptorManager)
         throw std::logic_error("Completed UI capture requires existing GPU resource owners");
-    auto snapshot = std::shared_ptr<CompletedSnapshot>(new CompletedSnapshot());
+    auto snapshot = std::make_shared<CompletedSnapshot>(std::move(world));
     auto &data = *snapshot->m_data;
-    snapshot->m_world = std::move(world);
     data.renderer = this;
     data.retire = [this](auto &resources) { RetireCompletedSnapshot(resources); };
     data.width = m_cachedWidth;
@@ -664,7 +547,7 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
 
 bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
 {
-    if (!snapshot || snapshot->m_data->renderer != this)
+    if (!snapshot || static_cast<const CompletedSnapshot &>(*snapshot).m_data->renderer != this)
         throw std::logic_error("UI preparation requires its actual retained renderer owner");
     // Resolve each selected material while source assets still belong to F.
     // The resulting UBO, sampled views, artifact and descriptor lease remain
@@ -1225,16 +1108,6 @@ bool UploadAllocationRange(VmaAllocator allocator, VmaAllocation allocation, siz
     return result == VK_SUCCESS;
 }
 
-VkPipelineDepthStencilStateCreateInfo MakeWorldDepthStencilState()
-{
-    VkPipelineDepthStencilStateCreateInfo depthStencil{};
-    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depthStencil.depthTestEnable = VK_TRUE;
-    depthStencil.depthWriteEnable = VK_FALSE;
-    depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    return depthStencil;
-}
-
 void InxScreenUIRenderer::PushClipRect(ScreenUIList list, float minX, float minY, float maxX, float maxY)
 {
     if (ImDrawList *drawList = GetDrawList(list))
@@ -1345,13 +1218,14 @@ bool InxScreenUIRenderer::ResolveScreenPose(ScreenElementSpan &span)
     return changed;
 }
 
-void InxScreenUIRenderer::ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source, ImVec2 &target)
+void InxScreenUIRenderer::ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source,
+                                          std::array<float, 2> &target)
 {
     if (span.currentScaleX == 1.0f && span.currentScaleY == 1.0f) {
         // R(current) * I * inverse(R(capture)) is the existing delta rotation.
         const float cs = std::cos(span.deltaRotation), sn = std::sin(span.deltaRotation);
         const float x = source.x - span.pivotX, y = source.y - span.pivotY;
-        target = ImVec2(span.pivotX + x * cs - y * sn + span.delta.x, span.pivotY + x * sn + y * cs + span.delta.y);
+        target = {span.pivotX + x * cs - y * sn + span.delta.x, span.pivotY + x * sn + y * cs + span.delta.y};
         return;
     }
     // Source vertices already include capture rotation. Undo that rotation
@@ -1363,7 +1237,7 @@ void InxScreenUIRenderer::ApplyScreenPose(const ScreenElementSpan &span, const I
     const float y = (-dx * oldSin + dy * oldCos) * span.currentScaleY;
     const float current = captured + span.deltaRotation;
     const float cs = std::cos(current), sn = std::sin(current);
-    target = ImVec2(span.pivotX + x * cs - y * sn + span.delta.x, span.pivotY + x * sn + y * cs + span.delta.y);
+    target = {span.pivotX + x * cs - y * sn + span.delta.x, span.pivotY + x * sn + y * cs + span.delta.y};
 }
 
 void InxScreenUIRenderer::BeginScreenObject(GameObject *object, ScreenUIList list, float pivotX, float pivotY,
@@ -1707,8 +1581,8 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             const ImDrawVert &src = dl->VtxBuffer[i];
             localPositions[static_cast<size_t>(i)] = src.pos;
             GPUVertex &dst = gpuVertices[static_cast<size_t>(i)];
-            dst.pos = src.pos;
-            dst.uv = src.uv;
+            dst.position = {src.pos.x, src.pos.y};
+            dst.uv = {src.uv.x, src.uv.y};
 
             const ImVec4 unpacked = ImGui::ColorConvertU32ToFloat4(src.col);
             dst.color[0] = unpacked.x * rgbScale;
@@ -1739,7 +1613,7 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             for (int i = std::max(0, span.vertexStart); i < end; ++i) {
                 if (i < static_cast<int>(localPositions.size()))
                     ApplyScreenPose(span, localPositions[static_cast<size_t>(i)],
-                                    gpuVertices[static_cast<size_t>(i)].pos);
+                                    gpuVertices[static_cast<size_t>(i)].position);
             }
         }
     }
@@ -1832,7 +1706,7 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             resolvedBinding = &binding;
         }
         if (pipeline != lastPipeline) {
-            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
             lastPipeline = pipeline;
         }
 
@@ -1886,6 +1760,7 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
         }
 
         vkCmdDrawIndexed(cmdBuf, cmd.ElemCount, 1, cmd.IdxOffset, static_cast<int32_t>(cmd.VtxOffset), 0);
+        vk::RenderStatisticsScope::Draw(cmdBuf);
         ++submittedDraws;
         submittedIndices += cmd.ElemCount;
     }
@@ -1963,69 +1838,14 @@ bool InxScreenUIRenderer::CreateScreenPipeline(VkShaderModule vertex, VkShaderMo
                                                const rhi::GraphicsRenderingSignature *target, const char *vertexEntry,
                                                const char *fragmentEntry)
 {
-    // ---- Graphics pipeline (replicates ImGui's pipeline for scene render target) ----
-    const std::array<VkPipelineShaderStageCreateInfo, 2> stages = {
-        MakeShaderStageInfo(VK_SHADER_STAGE_VERTEX_BIT, vertex, vertexEntry),
-        MakeShaderStageInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragment, fragmentEntry),
-    };
-
-    VkVertexInputBindingDescription bindingDesc{};
-    bindingDesc.stride = sizeof(GPUVertex);
-    bindingDesc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-
-    VkVertexInputAttributeDescription attrDesc[3]{};
-    attrDesc[0].location = 0;
-    attrDesc[0].format = VK_FORMAT_R32G32_SFLOAT;
-    attrDesc[0].offset = offsetof(GPUVertex, pos);
-    attrDesc[1].location = 1;
-    attrDesc[1].format = VK_FORMAT_R32G32_SFLOAT;
-    attrDesc[1].offset = offsetof(GPUVertex, uv);
-    attrDesc[2].location = 2;
-    attrDesc[2].format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    attrDesc[2].offset = offsetof(GPUVertex, color);
-
-    const VkPipelineVertexInputStateCreateInfo vertInput = MakeVertexInputState(bindingDesc, attrDesc, 3);
-    const VkPipelineInputAssemblyStateCreateInfo iaInfo = MakeTriangleListInputAssembly();
-    const VkPipelineViewportStateCreateInfo vpInfo = MakeDynamicViewportState();
-    const VkPipelineRasterizationStateCreateInfo rsInfo = MakeRasterizationState();
-    const VkPipelineMultisampleStateCreateInfo msInfo =
-        MakeMultisampleState(target ? rhi::ToVkSampleCount(target->samples) : m_msaaSamples);
-    const VkPipelineColorBlendAttachmentState blendAttach = MakeAlphaBlendAttachment();
-    const VkPipelineColorBlendStateCreateInfo cbInfo = MakeColorBlendState(blendAttach);
-    const VkPipelineDepthStencilStateCreateInfo dsInfo = MakeDisabledDepthStencilState();
-    const std::array<VkDynamicState, 2> dynStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    const VkPipelineDynamicStateCreateInfo dynInfo = MakeDynamicStateInfo(dynStates.data(), dynStates.size());
-
-    VkGraphicsPipelineCreateInfo pipeInfo{};
-    pipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipeInfo.stageCount = static_cast<uint32_t>(stages.size());
-    pipeInfo.pStages = stages.data();
-    pipeInfo.pVertexInputState = &vertInput;
-    pipeInfo.pInputAssemblyState = &iaInfo;
-    pipeInfo.pViewportState = &vpInfo;
-    pipeInfo.pRasterizationState = &rsInfo;
-    pipeInfo.pMultisampleState = &msInfo;
-    pipeInfo.pDepthStencilState = &dsInfo;
-    pipeInfo.pColorBlendState = &cbInfo;
-    pipeInfo.pDynamicState = &dynInfo;
-    pipeInfo.layout = m_pipelineLayout;
-    VkPipelineRenderingCreateInfo renderingInfo{};
-    renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    const VkFormat colorFormat = target ? rhi::ToVkFormat(target->colorFormats[0]) : m_colorFormat;
-    renderingInfo.colorAttachmentCount = 1;
-    renderingInfo.pColorAttachmentFormats = &colorFormat;
-    if (target) {
-        if (target->colorFormatCount != 1)
-            throw std::logic_error("Screen UI requires one color attachment");
-        renderingInfo.depthAttachmentFormat = rhi::ToVkFormat(target->depthFormat);
-        renderingInfo.stencilAttachmentFormat = rhi::ToVkFormat(target->stencilFormat);
-        renderingInfo.viewMask = target->viewMask;
-    }
-    pipeInfo.pNext = &renderingInfo;
-    pipeInfo.renderPass = VK_NULL_HANDLE;
-    pipeInfo.subpass = 0;
-
-    return m_rhiDevice->CreateNativeGraphicsPipeline(pipeInfo, pipeline) == VK_SUCCESS;
+    rhi::GraphicsRenderingSignature standard;
+    standard.colorFormatCount = 1;
+    standard.colorFormats[0] = rhi::FromVkFormat(m_colorFormat);
+    standard.samples = rhi::FromVkSampleCount(m_msaaSamples);
+    auto desc = DescribeUIRasterPipeline(target ? *target : standard, false);
+    desc.vertexEntryPoint = vertexEntry;
+    desc.fragmentEntryPoint = fragmentEntry;
+    return m_rhiDevice->CreateNativeGraphicsPipeline(desc, vertex, fragment, m_pipelineLayout, pipeline);
 }
 
 bool InxScreenUIRenderer::CreateWorldPipeline()
@@ -2061,80 +1881,12 @@ bool InxScreenUIRenderer::CreateWorldPipeline(const rhi::GraphicsRenderingSignat
                                               bool alwaysOnTop, VkShaderModule vertex, VkShaderModule fragment,
                                               const char *vertexEntry, const char *fragmentEntry)
 {
-
-    if (vertex == VK_NULL_HANDLE)
-        vertex = m_worldVertShader;
-    if (fragment == VK_NULL_HANDLE)
-        fragment = m_worldFragShader;
-
-    const std::array<VkPipelineShaderStageCreateInfo, 2> stages = {
-        MakeShaderStageInfo(VK_SHADER_STAGE_VERTEX_BIT, vertex, vertexEntry),
-        MakeShaderStageInfo(VK_SHADER_STAGE_FRAGMENT_BIT, fragment, fragmentEntry),
-    };
-    VkVertexInputBindingDescription bindingDescription{};
-    bindingDescription.stride = sizeof(WorldGPUVertex);
-    bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[7]{};
-    attributes[0].location = 0;
-    attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributes[0].offset = offsetof(WorldGPUVertex, pos);
-    attributes[1].location = 1;
-    attributes[1].format = VK_FORMAT_R32G32_SFLOAT;
-    attributes[1].offset = offsetof(WorldGPUVertex, uv);
-    attributes[2].location = 2;
-    attributes[2].format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    attributes[2].offset = offsetof(WorldGPUVertex, color);
-    attributes[3].location = 3;
-    attributes[3].format = VK_FORMAT_R32G32_SFLOAT;
-    attributes[3].offset = offsetof(WorldGPUVertex, localPos);
-    attributes[4].location = 4;
-    attributes[4].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributes[4].offset = offsetof(WorldGPUVertex, anchor);
-    attributes[5].location = 5;
-    attributes[5].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributes[5].offset = offsetof(WorldGPUVertex, localOffset);
-    attributes[6].location = 6;
-    attributes[6].format = VK_FORMAT_R32_SFLOAT;
-    attributes[6].offset = offsetof(WorldGPUVertex, policy);
-
-    const VkPipelineVertexInputStateCreateInfo vertexInput = MakeVertexInputState(bindingDescription, attributes, 7);
-    const VkPipelineInputAssemblyStateCreateInfo inputAssembly = MakeTriangleListInputAssembly();
-    const VkPipelineViewportStateCreateInfo viewport = MakeDynamicViewportState();
-    const VkPipelineRasterizationStateCreateInfo rasterization = MakeRasterizationState();
-    const VkPipelineMultisampleStateCreateInfo multisample = MakeMultisampleState(rhi::ToVkSampleCount(target.samples));
-    const VkPipelineColorBlendAttachmentState blendAttachment = MakeAlphaBlendAttachment();
-    const VkPipelineColorBlendStateCreateInfo blend = MakeColorBlendState(blendAttachment);
-    VkPipelineDepthStencilStateCreateInfo depth = MakeWorldDepthStencilState();
-    // Keep the same attachment and no-write contract; only the explicit
-    // policy changes comparison so scene depth cannot reject this element.
-    if (alwaysOnTop)
-        depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-    const std::array<VkDynamicState, 2> dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    const VkPipelineDynamicStateCreateInfo dynamic = MakeDynamicStateInfo(dynamicStates.data(), dynamicStates.size());
-
-    VkPipelineRenderingCreateInfo rendering{};
-    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering.colorAttachmentCount = 1;
-    const VkFormat color = rhi::ToVkFormat(target.colorFormats[0]);
-    rendering.pColorAttachmentFormats = &color;
-    rendering.depthAttachmentFormat = rhi::ToVkFormat(target.depthFormat);
-    rendering.stencilAttachmentFormat = rhi::ToVkFormat(target.stencilFormat);
-
-    VkGraphicsPipelineCreateInfo pipeline{};
-    pipeline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipeline.pNext = &rendering;
-    pipeline.stageCount = static_cast<uint32_t>(stages.size());
-    pipeline.pStages = stages.data();
-    pipeline.pVertexInputState = &vertexInput;
-    pipeline.pInputAssemblyState = &inputAssembly;
-    pipeline.pViewportState = &viewport;
-    pipeline.pRasterizationState = &rasterization;
-    pipeline.pMultisampleState = &multisample;
-    pipeline.pDepthStencilState = &depth;
-    pipeline.pColorBlendState = &blend;
-    pipeline.pDynamicState = &dynamic;
-    pipeline.layout = m_worldPipelineLayout;
-    return m_rhiDevice->CreateNativeGraphicsPipeline(pipeline, result) == VK_SUCCESS;
+    auto desc = DescribeUIRasterPipeline(target, true, alwaysOnTop);
+    desc.vertexEntryPoint = vertexEntry;
+    desc.fragmentEntryPoint = fragmentEntry;
+    return m_rhiDevice->CreateNativeGraphicsPipeline(
+        desc, vertex ? vertex : m_worldVertShader, fragment ? fragment : m_worldFragShader,
+        m_worldPipelineLayout, result);
 }
 
 VkPipeline InxScreenUIRenderer::GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop)
@@ -2471,7 +2223,7 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
                                     binding.materialGuid);
     InxMaterial values(*material);
     // Shader defaults belong to the draw snapshot, not to the authored asset generation.
-    values.SynchronizeShaderPropertyDefaults(artifact);
+    PrepareUIMaterialValues(values, artifact);
 
     uint32_t textureCount = 0;
     for (const auto &property : artifact.properties)
@@ -2483,20 +2235,9 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
     std::vector<std::pair<std::string, uint64_t>> textureVersions;
     textureVersions.reserve(textureCount);
     for (const auto &property : artifact.properties) {
-        const MaterialProperty *authored = material->GetProperty(property.name);
-        const auto expectedType = [&]() -> MaterialPropertyType {
-            const auto type = MaterialPropertyTypeFromName(property.type);
-            if (!type)
-                throw UIShaderMaterialError("Unsupported UI material property type: " + property.type);
-            return *type;
-        }();
-        if (authored && authored->type != expectedType)
-            throw UIShaderMaterialError("UI material property has a mismatched type: " + property.name);
         if (!property.textureSlot)
             continue;
-        const auto &authoredGuid = std::get<std::string>(values.GetProperty(property.name)->value);
-        const std::string textureGuid =
-            authoredGuid.empty() ? std::string(values.GetTextureDefault(property.name)) : authoredGuid;
+        const auto textureGuid = ResolveUIMaterialTextureGuid(values, property.name);
         auto resolved =
             m_materialTextureResolver(textureGuid, property.name, material->GetTextureSampler(property.name));
         if (resolved.status == TextureResolveStatus::Pending) {
@@ -2544,17 +2285,18 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
     resource->textures = std::move(textures);
     resource->textureVersions = std::move(textureVersions);
     if (artifact.materialBufferSize) {
-        MaterialUBOLayout layout{0, artifact.materialBufferSize, {}};
-        ShaderReflection reflection;
-        const auto *forward = artifact.FindPassCode(ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV);
-        reflection.LoadTargetLayout(*forward->module, forward->fragment->name);
-        for (const auto &buffer : reflection.GetUniformBuffers())
-            if (buffer.set == 0 && buffer.binding == 0)
-                layout.members = buffer.members;
-        resource->buffer = std::make_unique<MaterialUBO>();
-        if (!resource->buffer->Create(m_allocator, m_device, layout))
-            throw std::runtime_error("UI material UBO allocation failed");
-        resource->buffer->Update(values);
+        const auto linked = LinkShaderStages(
+            SelectMaterialShaderEntries(artifact, ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV));
+        const auto uniform = std::find_if(linked.resources.begin(), linked.resources.end(), [](const auto &entry) {
+            return entry.set == 0 && entry.binding.binding == 0 && entry.binding.type == rhi::BindingType::UniformBuffer;
+        });
+        if (uniform != linked.resources.end()) {
+            MaterialUBOLayout layout{0, static_cast<uint32_t>(uniform->value.byteSize), uniform->value.fields};
+            resource->buffer = std::make_unique<MaterialUBO>();
+            if (!resource->buffer->Create(m_allocator, m_device, layout))
+                throw std::runtime_error("UI material UBO allocation failed");
+            resource->buffer->Update(values);
+        }
     }
 
     resource->descriptorLease =
@@ -2764,18 +2506,16 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
                                   depth / kWorldUILogicalPixelsPerUnit, 1.0f);
             const glm::vec4 world = element.localToWorld * local;
             WorldGPUVertex &target = vertices[static_cast<size_t>(vertexIndex)];
-            target.pos[0] = world.x;
-            target.pos[1] = world.y;
-            target.pos[2] = world.z;
+            target.position = {world.x, world.y, world.z};
             const glm::vec3 anchor = glm::vec3(element.localToWorld[3]);
             target.anchor[0] = anchor.x;
             target.anchor[1] = anchor.y;
             target.anchor[2] = anchor.z;
-            target.localOffset = glm::vec3(local);
+            target.localOffset = {local.x, local.y, local.z};
             target.policy = float((element.billboard ? WorldUIBillboard : 0u) |
                                   (element.constantScreenSize ? WorldUIConstantScreenSize : 0u));
-            target.uv = source.uv;
-            target.localPos = source.pos;
+            target.uv = {source.uv.x, source.uv.y};
+            target.localPosition = {source.pos.x, source.pos.y};
             const ImVec4 color = ImGui::ColorConvertU32ToFloat4(source.col);
             target.color[0] = color.x * rgbScale;
             target.color[1] = color.y * rgbScale;
@@ -2861,7 +2601,7 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
                                                                  materialDescriptor, &target, alwaysOnTop))
             return;
         if (pipeline != lastPipeline) {
-            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
             lastPipeline = pipeline;
         }
         if (!ValidateTextureUsage(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptor))))
@@ -2890,6 +2630,7 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
         vkCmdPushConstants(cmdBuf, m_worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(constants), &constants);
         vkCmdDrawIndexed(cmdBuf, command.ElemCount, 1, command.IdxOffset, static_cast<int32_t>(command.VtxOffset), 0);
+        vk::RenderStatisticsScope::Draw(cmdBuf);
         ++submittedDraws;
         submittedIndices += command.ElemCount;
     };
@@ -2971,7 +2712,7 @@ InxScreenUIRenderer::GetRenderTextureReadGeneration(const std::shared_ptr<rhi::R
 {
     if (!snapshot)
         return texture->Acquire();
-    const auto &generations = snapshot->m_data->generations;
+    const auto &generations = static_cast<const CompletedSnapshot &>(*snapshot).m_data->generations;
     const auto found = generations.find(texture.get());
     if (found == generations.end())
         throw std::logic_error("UI texture dependency is absent from its completed publication");

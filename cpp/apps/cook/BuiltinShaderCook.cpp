@@ -127,8 +127,10 @@ void CookUI(ShaderCodeTarget target, const std::filesystem::path &output)
 void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const std::filesystem::path &output)
 {
     const auto shaders = root / "cpp/infernux/function/renderer/shaders";
-    const ShaderSourceModule programs[] = {LoadModule(shaders, "inx_scene_depth_resolve", "scene_depth_resolve.slang"),
-                                           LoadModule(shaders, "inx_forward_plus_grid", "forward_plus_grid.slang")};
+    const ShaderSourceModule programs[] = {
+        LoadModule(shaders, "inx_scene_depth_resolve", "scene_depth_resolve.slang"),
+        LoadModule(shaders, "inx_forward_plus_grid", "forward_plus_grid.slang"),
+        LoadModule(shaders, "inx_scene_mesh_visibility", "scene_mesh_visibility.slang")};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinSceneProgram::Count));
     WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs),
                   [&](unsigned index) { return SlangCompiler::Get().Compile(programs[index], {}, {target}); });

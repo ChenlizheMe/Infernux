@@ -24,6 +24,7 @@
 #include <core/log/InxLog.h>
 #include <core/threading/FrameWorkOwner.h>
 #include <exception>
+#include <limits>
 #include <optional>
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
 #include <function/audio/AudioEngine.h>
@@ -34,6 +35,8 @@ namespace infernux
 {
 namespace
 {
+constexpr uint32_t MaxResidentFixedTicks = 4;
+
 using ProfileClock = std::chrono::high_resolution_clock;
 
 struct FixedSimulationExecutionScope
@@ -93,11 +96,10 @@ void UpdateCapturedEditorCamera(EditorCameraController &controller, float deltaT
 {
     InputManager &input = InputManager::Instance();
     const bool captured = input.IsEditorMouseCaptureActive();
-    const bool rightDown = captured && input.GetMouseButton(1);
-    const bool middleDown = captured && input.GetMouseButton(2);
-
     if (!captured)
         return;
+    const bool rightDown = input.GetEditorMouseButton(1);
+    const bool middleDown = input.GetEditorMouseButton(2);
     const auto [deltaX, deltaY] = input.ConsumeEditorMouseDelta();
     const auto key = [&input, rightDown](SDL_Scancode scancode) {
         return rightDown && input.GetKey(static_cast<int>(scancode));
@@ -497,7 +499,7 @@ void SceneManager::BeginRuntimeWorldRetirement(uint64_t id)
         world.handle->state = "retiring";
         world.handle->pendingPrimary = false;
         PhysicsWorld::Instance().BeginRetireDomain(world);
-        world.frame.pending.clear();
+        world.ClearPendingFrames();
         CloseRuntimeFrame(false);
         world.simulation.isPlaying = false;
         world.simulation.isPaused = false;
@@ -635,7 +637,6 @@ void SceneManager::CompleteShutdown()
     m_authoringWorld.reset();
     RefreshThreadDefaultRandomStorage();
     m_runtimeFramePublication = nullptr;
-    m_canBeginRenderFrame = nullptr;
     m_pausedAuthorPublication = nullptr;
     m_runtimeFrameRetirement = nullptr;
     m_runtimeWorldBeginRetirementCallback = nullptr;
@@ -666,8 +667,6 @@ void SceneManager::PublishPhysicsStateToRenderer()
     const auto publication = PhysicsWorld::Instance().PublishRenderPoses();
     m_lastFrameProfile.rigidbodySyncCandidates += static_cast<double>(publication.syncedBodies);
     m_lastFrameProfile.interpolationCandidates += static_cast<double>(publication.interpolatedBodies);
-    if (publication.changed)
-        NotifyPhysicsPresentation();
 }
 
 void SceneManager::NotifyPhysicsPresentation()
@@ -782,7 +781,7 @@ void SceneManager::StartRuntimeClock()
 void SceneManager::ResetFrameTime()
 {
     auto &world = CurrentWorld();
-    world.frame.pending.clear();
+    world.ClearPendingFrames();
     CloseRuntimeFrame(false);
     world.frame.stepInput.reset();
     world.frame.stepLogicalFrameTarget = 0;
@@ -902,7 +901,7 @@ void SceneManager::Shutdown()
     for (uint64_t id : ids) {
         RetireRuntimeWorldScenes(id);
     }
-    world.frame.pending.clear();
+    world.ClearPendingFrames();
     CloseRuntimeFrame(false);
     const InputReadScope hostInput({}, 0);
     PhysicsWorld::Instance().BeginRetireDomain(world);
@@ -1212,6 +1211,7 @@ void SceneManager::UnbindRuntimeFrameWork() noexcept
 FrameWorkFacts SceneManager::DescribeRuntimeFrames()
 {
     const bool early = !m_runtimeFrameWork->IsLate();
+    const bool serviceWorlds = !early || m_runtimeFrameWork->IsRequiredService();
     auto &physics = PhysicsWorld::Instance();
     FrameWorkFacts facts;
     if (physics.HasReadyInxPhyGpuBatch()) {
@@ -1231,10 +1231,9 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
         facts.pending = true;
         if (failed)
             return true;
-        if (early)
+        if (!serviceWorlds)
             return false;
-        const auto &admission = world->physics->nativeFixedAdmission;
-        return (!admission || admission->batch) && !IsRuntimeFrameWaitingForPhysics(*world);
+        return !world->physics->HasUnsealedGpuWork() && !IsRuntimeFrameWaitingForPhysics(*world);
     };
     const auto end = m_runtimeWorlds.end();
     const auto cursor = m_runtimeWorlds.begin() + PublishedWorldSlot(m_nextRuntimeWorldId);
@@ -1243,8 +1242,8 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
     if (selected == end) {
         selected = std::find_if(m_runtimeWorlds.begin(), first, eligible);
         if (selected == first) {
-            if (!early && !physics.m_pendingGpuFixed.empty())
-                facts.host = {0, 0, true, false};
+            if (serviceWorlds && physics.HasQueuedInxPhyGpuWork())
+                facts.host = {0, 0, true, early};
             return facts;
         }
     }
@@ -1258,16 +1257,16 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
     if (gpu || !work || !work->IsActive() || !work->IsAccepting() || work->ServiceRemaining() <= 0)
         return false;
     auto &physics = PhysicsWorld::Instance();
+    const bool serviceWorlds = work->IsLate() || work->IsRequiredService();
     bool progressed = false;
     if (!worldId) {
         using BatchProgress = PhysicsWorld::GpuSceneBatchProgress;
         const auto batch = physics.AdvanceReadyInxPhyGpuBatch();
         if (batch == BatchProgress::None)
-            return work->IsLate() && physics.DispatchInxPhyGpuFixed();
-        if (batch == BatchProgress::Advanced || m_runtimeFrameWork != work || !work->IsLate())
+            return serviceWorlds && physics.DispatchQueuedInxPhyGpuWork();
+        if (batch == BatchProgress::Advanced || m_runtimeFrameWork != work || !serviceWorlds)
             return true;
-        // The receipt is settled. Resume ready Worlds from the normal
-        // round-robin position in this same late service visit.
+        // Resume worlds whose receipt settled in this service visit.
         progressed = true;
     }
     // Serve the ready members of a native GPU batch in one owner visit. Each
@@ -1302,7 +1301,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
             world->simulation.stepFrameOpen = false;
             world->frame.stepInput.reset();
             world->frame.stepLogicalFrameTarget = 0;
-            world->frame.pending.clear();
+            world->ClearPendingFrames();
             INXLOG_ERROR("World ", world->id, " physical step ", world->simulation.fixedStepIndex,
                          " failed before publication; last complete Fixed ", world->simulation.publishedFixedStepIndex,
                          ". ", world->handle->error);
@@ -1318,11 +1317,9 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         if (!step && !frame && !world->pausedAuthor.Pending())
             continue;
         const auto &admission = world->physics->nativeFixedAdmission;
-        if (admission && !admission->batch)
-            continue; // This world's fixed inputs are sealed until the late scan dispatches them.
-        // Receipts are handled once per cohort. Only the late path resumes
-        // the logical frame and runs the World's authoring and callbacks.
-        if (!work->IsLate() || IsRuntimeFrameWaitingForPhysics(*world))
+        if (world->physics->HasUnsealedGpuWork())
+            continue; // Finish collecting other worlds before sealing their shared work.
+        if (!serviceWorlds || IsRuntimeFrameWaitingForPhysics(*world))
             continue;
         const bool nativeFixed = m_runtimeFrameBarrierTracksWorldWork && m_runtimeResultConsumerTracksWorldWork &&
                                  !world->lifecycle.HasTransformConsumers() &&
@@ -1339,7 +1336,8 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
                 world->simulation.fixedPhase, world->simulation.fixedStepIndex,
                 world->simulation.completedFixedStepIndex, world->simulation.publishedFixedStepIndex,
                 world->simulation.runtimeFrameCount, world->simulation.pausedStepPending, world->physics->fixedGpuPhase,
-                bool(world->physics->nativeEdit || world->physics->nativeTopology), world->physics->stepPending,
+                bool(world->physics->nativeEdit || world->physics->nativeTopology ||
+                     world->physics->nativeTopologyQueued), world->physics->stepPending,
                 world->physics->stepCompleted, world->physics->solverStarted, world->pausedAuthor.requested,
                 world->pausedAuthor.published);
         };
@@ -1361,8 +1359,8 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
     }
     // The visit has finished admitting ready Worlds. Seal their shared batch
     // now, while this service opportunity still has host budget.
-    const bool dispatched = work->IsLate() && work->IsAccepting() && work->ServiceRemaining() > 0 &&
-                            physics.DispatchInxPhyGpuFixed();
+    const bool dispatched =
+        serviceWorlds && work->IsAccepting() && work->ServiceRemaining() > 0 && physics.DispatchQueuedInxPhyGpuWork();
     return progressed || dispatched;
 }
 
@@ -1373,23 +1371,23 @@ void SceneManager::SetRuntimeInputCallback(std::function<void()> callback)
 
 double SceneManager::GetQueuedSimulationSeconds() const noexcept
 {
-    double seconds = 0.0;
-    if (const auto *world = QueryWorld())
-        for (const auto &record : world->frame.pending)
-            seconds +=
-                record.automaticHost ? record.automaticScaledDebt : double(record.deltaTime) * record.explicitFrames;
+    const auto *world = QueryWorld();
+    if (!world)
+        return 0.0;
+    double seconds = world->queuedAutomaticSeconds;
+    for (const auto &record : world->frame.pending)
+        if (!record.automaticHost)
+            seconds += double(record.deltaTime) * record.explicitFrames;
     return seconds;
 }
 
 void SceneManager::SetRuntimeFramePublicationCallbacks(std::function<bool(RuntimeWorld &)> publish,
                                                        std::function<void(uint64_t)> retire,
-                                                       std::function<bool(RuntimeWorld &)> pausedAuthor,
-                                                       std::function<bool(const RuntimeWorld &)> canBeginFrame)
+                                                       std::function<bool(RuntimeWorld &)> pausedAuthor)
 {
     m_runtimeFramePublication = std::move(publish);
     m_runtimeFrameRetirement = std::move(retire);
     m_pausedAuthorPublication = std::move(pausedAuthor);
-    m_canBeginRenderFrame = std::move(canBeginFrame);
 }
 
 void SceneManager::BeginPresentationAssetObservation()
@@ -1478,14 +1476,25 @@ bool SceneManager::TryPublishRuntimeFrame()
     if (world.frame.phase != RuntimeWorld::FramePhase::Publish || !CanContinueRuntimeFrame())
         return false;
     const auto admittedState = GetSimulationState();
-    PublishSkeletonPoses();
     const auto publish = m_runtimeFramePublication;
-    if (publish && !publish(world))
-        return false;
+    if (publish && !world.render.initialPhysicsPosesReady)
+        world.render.initialPhysicsPosesReady = world.simulation.publishedFixedStepIndex != 0 ||
+                                                PhysicsWorld::Instance().ServiceInitialRenderPoses();
+    const bool publishView = publish && world.render.initialPhysicsPosesReady;
+    if (publish && !publishView) {
+        // Automatic Play can finish a logical frame while the first display
+        // poses are prepared. Explicit steps own the matching render snapshot.
+        if (!world.inputTimeline || !world.inputTimeline->automaticFrame || world.simulation.stepFrameOpen)
+            return false;
+    } else {
+        PublishSkeletonPoses();
+        if (publishView && !publish(world))
+            return false;
+    }
     if (GetSimulationState() != admittedState)
         return false;
     CloseRuntimeFrame(true);
-    if (publish)
+    if (publishView)
         EmitRuntimeFrameBarrier(RuntimeFrameBarrier::SnapshotPublication);
     return GetSimulationState() == admittedState;
 }
@@ -1513,33 +1522,16 @@ void SceneManager::RecordHostFrame(RuntimeWorld &world, float deltaTime, bool au
     if (!world.simulation.isPlaying || world.simulation.isPaused ||
         (world.scenes.loaded.empty() && !world.scenes.persistent))
         return;
-    if (automaticHost && world.inputTimeline && world.inputTimeline->automaticFrame &&
-        world.simulation.fixedPhase != RuntimeWorld::FixedPhase::Idle)
-        world.inputTimeline->currentFixedWaitSeconds += deltaTime;
     const auto *primary = GetPrimaryRuntimeWorld();
     auto input = InputManager::Instance().CaptureWorldFrame(world.id, primary ? primary->id : m_authoringWorld->id);
-    bool inputBoundary = false;
-    if (automaticHost) {
-        const auto previous = !world.frame.pending.empty() ? world.frame.pending.back().input
-                                                           : InputManager::Instance().GetWorldExternalInput(world.id);
-        inputBoundary = !previous || (previous->sampleIdentity != input->sampleIdentity &&
-                                      !InputManager::CanCoalesceFrames(*previous, *input));
-        if (deltaTime == 0.0f && !inputBoundary)
-            return;
-    }
-    RuntimeWorld::FrameAdmission admission{
-        deltaTime,
-        std::clamp(deltaTime * world.simulation.timeScale, 0.0f, world.simulation.maxFixedDeltaTime),
-        std::move(input),
-        automaticHost,
-        world.simulation.timeScale,
-        world.simulation.maxFixedDeltaTime,
-        world.simulation.fixedTimeStep};
+    const auto &simulation = world.simulation;
+    // Limit each logical frame's Fixed catch-up. Frames queued behind a real
+    // dependency retain the elapsed simulation time sampled on their Host.
+    const float scaledTime = std::clamp(deltaTime * simulation.timeScale, 0.0f, simulation.maxFixedDeltaTime);
+    RuntimeWorld::FrameAdmission admission{deltaTime, scaledTime, std::move(input), automaticHost};
     if (automaticHost)
-        admission.InitializeAutomatic(inputBoundary);
-    // Coalesce only continuous identical input. A real input/routing boundary
-    // seals the preceding time segment, so new controls never drive old debt.
-    if (!world.frame.pending.empty() && world.frame.pending.back().TryAppend(admission))
+        world.queuedAutomaticSeconds += scaledTime;
+    if (!world.frame.pending.empty() && world.frame.pending.back().AppendIdenticalExplicit(admission))
         return;
     world.frame.pending.push_back(std::move(admission));
 }
@@ -1563,30 +1555,25 @@ void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
         if (!world.inputTimeline) {
             world.inputTimeline = std::make_unique<RuntimeWorld::InputTimeline>();
             world.inputTimeline->acceptedTime = world.simulation.fixedTimeAccumulator;
-            world.inputTimeline->held = previous ? previous : admission.inputSpans.front().input;
+            world.inputTimeline->held = previous ? previous : admission.input;
             world.inputTimeline->latest = world.inputTimeline->held;
         }
         auto &timeline = *world.inputTimeline;
         timeline.automaticFrame = true;
-        timeline.zeroScaledFrame = admission.automaticScaledDebt == 0;
+        timeline.zeroScaledFrame = admission.deltaTime == 0;
         timeline.fixedInput.reset();
-        auto first = timeline.latest;
-        const double frameStart = timeline.acceptedTime;
+        const auto first = timeline.zeroScaledFrame ? admission.input : timeline.latest;
+        timeline.acceptedTime += admission.deltaTime;
+        if (timeline.zeroScaledFrame && !timeline.points.empty() && !timeline.points.back().deliverEvents)
+            timeline.points.back().input = admission.input;
+        else
+            timeline.points.push_back({timeline.acceptedTime, admission.input, !timeline.zeroScaledFrame});
+        timeline.latest = admission.input;
         std::vector<InputFrameLease> initial;
         std::vector<InputFrameLease> updates;
-        for (const auto &span : admission.inputSpans) {
-            if (span.sampleOffset) {
-                const double at = timeline.acceptedTime + *span.sampleOffset;
-                timeline.points.push_back({at, span.input, !timeline.zeroScaledFrame});
-                timeline.latest = span.input;
-                if (at <= frameStart)
-                    first = span.input;
-                if (timeline.lastUpdateSource != span.input->sampleIdentity) {
-                    updates.push_back(span.input);
-                    timeline.lastUpdateSource = span.input->sampleIdentity;
-                }
-            }
-            timeline.acceptedTime += span.deltaTime;
+        if (timeline.lastUpdateSource != admission.input->sampleIdentity) {
+            updates.push_back(admission.input);
+            timeline.lastUpdateSource = admission.input->sampleIdentity;
         }
         if (timeline.lastInitialSource != first->sampleIdentity)
             initial.push_back(first);
@@ -1594,8 +1581,6 @@ void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
         world.frame.input = input.ComposeWorldInput(world.id, first, initial, world.simulation.frameTime.frameCount);
         timeline.updateInput =
             input.ComposeWorldInput(world.id, timeline.latest, updates, world.simulation.frameTime.frameCount);
-        world.simulation.frameTime.time += admission.automaticScaledDebt - admission.deltaTime;
-        world.simulation.frameTime.unscaledTime += admission.automaticUnscaledDebt - admission.unscaledDeltaTime;
     } else {
         world.inputTimeline.reset();
     }
@@ -1733,16 +1718,7 @@ void SceneManager::ContinueRuntimeUpdate()
             return;
         auto &pending = world.frame.pending.front();
         RuntimeWorld::FrameAdmission admission;
-        double scaledLimit = 0.0;
-        if (pending.automaticHost) {
-            const double fixedWait = world.inputTimeline ? world.inputTimeline->recentFixedWaitSeconds : 0.0;
-            scaledLimit = pending.ScaledCatchUpLimit(fixedWait);
-            admission = pending.coalescedHostTime
-                            ? pending.TakeNextAutomatic(std::numeric_limits<double>::infinity(), scaledLimit)
-                            : pending.TakeNextAutomatic();
-            if (!pending.HasAutomaticDemand())
-                world.frame.pending.pop_front();
-        } else if (pending.explicitFrames > 1) {
+        if (pending.explicitFrames > 1) {
             --pending.explicitFrames;
             admission = pending;
             admission.explicitFrames = 1;
@@ -1750,32 +1726,9 @@ void SceneManager::ContinueRuntimeUpdate()
             admission = std::move(pending);
             world.frame.pending.pop_front();
         }
-        if (admission.automaticHost) {
-            const double limit = admission.sampledMaximumDeltaTime;
-            while (!world.frame.pending.empty() && CanContinueRuntimeFrame()) {
-                auto &next = world.frame.pending.front();
-                const double remainingUnscaled = limit - admission.automaticUnscaledDebt;
-                const double remainingScaled = scaledLimit - admission.automaticScaledDebt;
-                if (!next.automaticHost || next.sampledTimeScale != admission.sampledTimeScale ||
-                    next.sampledMaximumDeltaTime != admission.sampledMaximumDeltaTime ||
-                    next.sampledFixedTimeStep != admission.sampledFixedTimeStep ||
-                    (next.automaticUnscaledDebt > 0 && remainingUnscaled <= 0) ||
-                    (next.automaticScaledDebt > 0 && remainingScaled <= 0) ||
-                    !InputManager::CanShareContinuousFrame(*admission.input, *next.input))
-                    break;
-                auto part = next.TakeNextAutomatic(remainingUnscaled, remainingScaled);
-                if (!next.HasAutomaticDemand())
-                    world.frame.pending.pop_front();
-                admission.automaticUnscaledDebt += part.automaticUnscaledDebt;
-                admission.automaticScaledDebt += part.automaticScaledDebt;
-                admission.unscaledDeltaTime = static_cast<float>(admission.automaticUnscaledDebt);
-                admission.deltaTime = static_cast<float>(admission.automaticScaledDebt);
-                admission.input = part.input;
-                admission.inputSpans.insert(admission.inputSpans.end(),
-                                            std::make_move_iterator(part.inputSpans.begin()),
-                                            std::make_move_iterator(part.inputSpans.end()));
-            }
-        }
+        if (admission.automaticHost)
+            world.queuedAutomaticSeconds =
+                (std::max)(0.0, world.queuedAutomaticSeconds - admission.deltaTime);
         AdmitRuntimeFrame(std::move(admission));
     }
     if (world.frame.phase == RuntimeWorld::FramePhase::Ready ||
@@ -1992,11 +1945,6 @@ bool SceneManager::ServiceCurrentWorldFrame()
         return false;
     if (world.simulation.isPaused && !world.simulation.pausedStepPending)
         return false;
-    // Leave time and input queued. Repeated host polls must not open a lifecycle or retire scene objects.
-    if (!world.simulation.isPaused && world.frame.phase == RuntimeWorld::FramePhase::Idle &&
-        !world.frame.pending.empty() && world.frame.pending.front().automaticHost && m_canBeginRenderFrame &&
-        !m_canBeginRenderFrame(world))
-        return false;
     if (pausedAuthorPending && IsRuntimeFrameWaitingForPhysics(world))
         return false;
     RuntimeLifecycleScopeEnd lifecycleEnd{world, m_runtimeLifecycleEnd};
@@ -2016,14 +1964,10 @@ bool SceneManager::ServiceCurrentWorldFrame()
     return published;
 }
 
-void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta)
-{
-    ServiceRuntimeFrames(work, hostDeltaTime, explicitDelta, 0, 0.0f);
-}
-
 void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta,
-                                        uint64_t automaticClockWorld, float automaticClockDelta)
+                                        float logicalFrameRateLimit)
 {
+    m_runtimeContinuationNanoseconds = 0;
     BindRuntimeFrameWork(work);
     if (!work.IsAccepting())
         return;
@@ -2034,14 +1978,11 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     UpdateHostFrame(hostDeltaTime);
     const auto consumeDelta = [&](RuntimeWorld &world) {
         auto &simulation = world.simulation;
-        if (!explicitDelta && world.id != automaticClockWorld)
+        if (!explicitDelta)
             return ConsumeFrameDeltaTime(world, hostDeltaTime);
-        // The graphical startup clock owns this transition's time origin.
-        // Consume its reset even when Play happened in this same Host, so
-        // the first post-presentation interval is not discarded a second time.
         simulation.resetDeltaTimeOnNextFrame = false;
         simulation.deltaResetHostOpportunity = 0;
-        return explicitDelta ? hostDeltaTime : automaticClockDelta;
+        return hostDeltaTime;
     };
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     const auto audioStart = ProfileClock::now();
@@ -2057,11 +1998,95 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
         EndRuntimeFrame(false);
         return;
     }
-    // Admission stays at the original Host/input boundary. Actual runtime work
-    // competes with preparation/physics through the same late owner chooser.
-    for (const auto &world : m_runtimeWorlds)
+    double requiredPeriod = (std::numeric_limits<double>::max)();
+    for (const auto &world : m_runtimeWorlds) {
+        const auto &simulation = world->simulation;
+        if (!explicitDelta && simulation.isPlaying && !simulation.isPaused) {
+            requiredPeriod = (std::min)(requiredPeriod, static_cast<double>(simulation.fixedTimeStep));
+            if (simulation.runtimeFrameCount == 0 && simulation.fixedStepIndex == 0 &&
+                world->frame.phase == RuntimeWorld::FramePhase::Idle && world->frame.pending.empty()) {
+                // Initial layout and pipeline preparation belongs to scene
+                // loading. Start recording wall time once Fixed can run.
+                const WorldExecutionScope scope(world.get());
+                if (!PhysicsWorld::Instance().PrepareInitialGpuFixed())
+                    continue;
+            }
+        }
         RecordHostFrame(*world, consumeDelta(*world), !explicitDelta);
+    }
+    // Admit ready gameplay dependencies within one logical period. A GPU
+    // ticket can still defer to the next Host, and the display refresh has no
+    // role in this allowance. All spent time is shared with late service.
+    uint64_t requiredNanoseconds = 0;
+    if (requiredPeriod != (std::numeric_limits<double>::max)()) {
+        if (logicalFrameRateLimit > 0.0f)
+            requiredPeriod = (std::min)(requiredPeriod, 1.0 / logicalFrameRateLimit);
+        constexpr auto maxNanoseconds = (std::numeric_limits<int64_t>::max)();
+        const double nanoseconds = requiredPeriod * 1'000'000'000.0;
+        requiredNanoseconds = nanoseconds < maxNanoseconds ? static_cast<uint64_t>(nanoseconds) : maxNanoseconds;
+    }
+    const FrameWorkOwner::RequiredHostAllowanceScope required(work, requiredNanoseconds);
     work.Wake(m_runtimeFrameSource);
+    PhysicsWorld::Instance().ServiceAdmittedGpuBatches();
+    if (work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; }))
+        m_runtimeContinuationNanoseconds = requiredNanoseconds;
+}
+
+void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
+                                         bool graphicsOpportunityUnused)
+{
+    const auto allowance = std::exchange(m_runtimeContinuationNanoseconds, 0);
+    if (!allowance || m_runtimeFrameWork != &work || !work.IsAccepting())
+        return;
+    // Pick up receipts that settled while graphics was recorded. Reuse this
+    // Host's allowance and admissions so callbacks and Fixed are never replayed.
+    const FrameWorkOwner::RequiredHostAllowanceScope required(work, allowance);
+    auto &physics = PhysicsWorld::Instance();
+    const auto advance = [&] {
+        physics.ServiceAdmittedGpuBatches();
+        return work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; });
+    };
+    using Clock = std::chrono::steady_clock;
+    const bool yieldToPublication = graphicsOpportunityUnused && pacingDeadline == Clock::time_point{} &&
+                                    static_cast<bool>(m_runtimeFramePublication);
+    const auto completedFrames = [&] {
+        uint64_t count = 0;
+        for (const auto &world : m_runtimeWorlds)
+            count += world->simulation.runtimeFrameCount;
+        return count;
+    };
+    const auto publishedBefore = yieldToPublication ? completedFrames() : 0;
+    const auto publicationReady = [&] { return yieldToPublication && completedFrames() != publishedBefore; };
+
+    // Give an uncapped renderer its next opportunity as soon as a world can
+    // supply a new snapshot. An admitted Fixed step can finish next time.
+    bool pending = advance();
+    if (!pending || publicationReady())
+        return;
+    // A cap or an unused graphics opportunity can leave time for accepted
+    // Fixed work without opening a new opportunity or waiting for a display receipt.
+    if (pacingDeadline == Clock::time_point{}) {
+        if (!graphicsOpportunityUnused)
+            return;
+        pacingDeadline = Clock::time_point::max();
+    }
+    const auto start = Clock::now();
+    if (start >= pacingDeadline)
+        return;
+    const auto deadline = start + std::min(pacingDeadline - start, std::chrono::duration_cast<Clock::duration>(
+                                                                      std::chrono::nanoseconds(allowance)));
+    while (pending && work.IsAccepting()) {
+        const auto now = Clock::now();
+        if (now >= deadline)
+            break;
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+        if (!physics.WaitForSubmittedFixedBatch(static_cast<uint64_t>(remaining)))
+            break;
+        const auto progress = work.ProgressSerial();
+        pending = advance();
+        if (work.ProgressSerial() == progress || publicationReady())
+            break;
+    }
 }
 
 void SceneManager::CompleteRuntimeFrame()
@@ -2162,6 +2187,7 @@ void SceneManager::PlayCurrentWorld()
     if (fresh) {
         if (m_runtimeFrameRetirement)
             m_runtimeFrameRetirement(world.id);
+        world.render.initialPhysicsPosesReady = false;
         world.simulation.fixedTimeAccumulator = 0.0;
         world.inputTimeline.reset();
         world.simulation.fixedTime = 0.0;
@@ -2332,7 +2358,7 @@ void SceneManager::StopCurrentWorld()
     {
         RuntimeLifecycleScopeEnd lifecycleEnd{world, m_runtimeLifecycleEnd};
     }
-    world.frame.pending.clear();
+    world.ClearPendingFrames();
     world.pausedAuthor = {};
     CloseRuntimeFrame(false);
     const InputReadScope hostInput({}, 0);
@@ -2393,7 +2419,9 @@ void SceneManager::PauseCurrentWorld()
     world.simulation.isPaused = true;
     // Explicit Pause ends observations which were never admitted to a WorldFrame.
     // The open F and accepted physics/NN requests keep their own retained owners.
-    world.frame.pending.clear();
+    world.ClearPendingFrames();
+    if (world.simulation.runtimeFrameCount != 0 && !world.render.initialPhysicsPosesReady)
+        RequestPausedAuthorPresentation();
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     AudioEngine::Instance().RefreshWorldState(world);
 #endif
@@ -2783,7 +2811,7 @@ void SceneManager::PrepareActiveSceneReplacement()
     world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
     world.simulation.pausedStepPending = false;
     world.simulation.stepFrameOpen = false;
-    world.frame.pending.clear();
+    world.ClearPendingFrames();
     CloseRuntimeFrame(false);
     world.frame.stepInput.reset();
     world.frame.stepLogicalFrameTarget = 0;
@@ -2908,18 +2936,15 @@ void SceneManager::PublishAuthoredTransformsToPhysics()
     PhysicsWorld::Instance().RefreshRenderPoses();
 }
 
-uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
+bool SceneManager::CanBatchResidentFixedTicks(RuntimeWorld &world)
 {
-    const auto &simulation = world.simulation;
     const auto &lifecycle = world.lifecycle;
-    const float dt = simulation.admittedFixedDeltaTime;
-    const double due = simulation.fixedTimeAccumulator / dt;
-    if (due < 2.0 || !world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
+    if (!world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
         world.frame.hadRuntimeLifecycleScope || lifecycle.runtimeLifecycleWorkAvailable ||
         lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
         (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
         (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || lifecycle.HasTransformConsumers())))
-        return 1;
+        return false;
 
     const auto hasFixedObserver = [](Scene *scene) {
         if (!scene)
@@ -2929,8 +2954,16 @@ uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
     };
     for (const auto &scene : world.scenes.loaded)
         if (hasFixedObserver(scene.get()))
-            return 1;
-    if (hasFixedObserver(world.scenes.persistent.get()))
+            return false;
+    return !hasFixedObserver(world.scenes.persistent.get());
+}
+
+uint32_t SceneManager::ResidentFixedTickLimit(RuntimeWorld &world)
+{
+    const auto &simulation = world.simulation;
+    const float dt = simulation.admittedFixedDeltaTime;
+    const double due = simulation.fixedTimeAccumulator / dt;
+    if (due < 2.0 || !CanBatchResidentFixedTicks(world))
         return 1;
 
     // A resident window may consume already-admitted time up to the next
@@ -2954,7 +2987,6 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
     if (world.inputTimeline && world.inputTimeline->automaticFrame &&
         world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Idle) {
         auto &timeline = *world.inputTimeline;
-        timeline.currentFixedWaitSeconds = 0;
         std::vector<InputFrameLease> events;
         while (!timeline.points.empty() && timeline.points.front().time <= timeline.fixedTime) {
             auto sample = std::move(timeline.points.front().input);
@@ -3090,8 +3122,6 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         accountFixed(completedTicks, false);
         if (world.simulation.fixedHasPhysics)
             world.physics->stepIndex = world.simulation.fixedStepIndex;
-        if (world.inputTimeline && world.inputTimeline->automaticFrame)
-            world.inputTimeline->currentFixedWaitSeconds /= completedTicks;
         // Mark before user collision callbacks: a Pause or delayed publication
         // must never repeat the solver or dispatch this batch a second time.
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Publication;
@@ -3131,14 +3161,6 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
     }
     if (!RuntimeResultsReady(RuntimeFrameBarrier::PhysicsPostScript) || !current())
         return false;
-    if (world.inputTimeline && world.inputTimeline->automaticFrame) {
-        auto &timeline = *world.inputTimeline;
-        // React to a slow completed step immediately, then recover the larger
-        // catch-up batches as subsequent steps spend less time across Hosts.
-        const double observed = timeline.currentFixedWaitSeconds;
-        const double smoothed = timeline.recentFixedWaitSeconds + 0.25 * (observed - timeline.recentFixedWaitSeconds);
-        timeline.recentFixedWaitSeconds = (std::max)(observed, smoothed);
-    }
     world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
     return true;
 }

@@ -77,12 +77,93 @@ def _project_path_for_target(target) -> str:
     return f"{asset_path}{token}{target.target_id}" if asset_path else ""
 
 
+def _translate_selection_targets(snapshot, object_map, component_map, resolves):
+    """Translate only the targets that do not resolve in the destination world.
+
+    Play Mode clones the authored Scenes under new ids, so a selection may hold
+    ids from either side of the boundary. A target that already resolves keeps
+    its identity; the rest are translated through the Play id table. Targets
+    with no mapping at all do not exist in the destination and are dropped.
+    """
+    from infernux.engine.interaction import SelectionDomain, SelectionSnapshot, SelectionTarget
+
+    if snapshot is None:
+        return SelectionSnapshot()
+    if not object_map and not component_map:
+        return snapshot
+
+    def translate(target):
+        if resolves(target):
+            return target
+        if target.domain is SelectionDomain.SCENE_OBJECT:
+            object_id = object_map.get(target.scene_object_id())
+            return None if object_id is None else SelectionTarget.scene_object(int(object_id))
+        if target.domain is SelectionDomain.COMPONENT:
+            object_id, component_id = target.component_ids()
+            new_object = object_map.get(object_id, object_id)
+            new_component = component_map.get(component_id, component_id)
+            if new_object <= 0 or new_component <= 0:
+                return None
+            return SelectionTarget.component(int(new_object), int(new_component))
+        return target
+
+    mapped = {target: translate(target) for target in snapshot.targets}
+    targets = tuple(target for target in mapped.values() if target is not None)
+    if not targets:
+        return SelectionSnapshot()
+    return SelectionSnapshot.create(
+        targets,
+        owner_id=snapshot.owner_id,
+        primary=mapped.get(snapshot.primary),
+        anchor=mapped.get(snapshot.anchor),
+    )
+
+
+def _inverse_id_map(mapping):
+    inverse = {}
+    for key, value in mapping.items():
+        inverse.setdefault(int(value), int(key))
+    return inverse
+
+
 class BootstrapSelectionMixin:
     """BootstrapSelectionMixin method group for EditorBootstrap."""
+
+    def _present_play_mode_selection(self, snapshot) -> None:
+        """Carry the authored selection onto the freshly cloned runtime Scenes."""
+        from infernux.engine.interaction import SelectionDomain, SelectionService
+        from infernux.engine.play_mode import PlayModeManager
+        from infernux.lib import SceneManager
+
+        play_mode = PlayModeManager.instance()
+        if play_mode is None:
+            return
+        manager = SceneManager.instance()
+        scene = manager.get_active_scene() if manager is not None else None
+
+        def resolves(target):
+            if target.domain not in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT):
+                return True
+            object_id = (
+                target.scene_object_id()
+                if target.domain is SelectionDomain.SCENE_OBJECT
+                else target.component_ids()[0]
+            )
+            return scene is not None and scene.find_by_id(object_id) is not None
+
+        translated = _translate_selection_targets(
+            snapshot, play_mode.play_object_id_map, play_mode.play_component_id_map, resolves
+        )
+        selection = SelectionService.instance()
+        if not translated.targets:
+            selection.clear(reason="scene_changed", record_history=False)
+            return
+        selection.apply_snapshot(translated, reason="play_enter_restore", record_history=False)
 
     def _reconcile_restored_scene_selection(self, snapshot) -> None:
         """Retain Stop-time selection against the fully restored authored world."""
         from infernux.engine.interaction import SelectionDomain, SelectionService
+        from infernux.engine.play_mode import PlayModeManager
         from infernux.lib import SceneManager
 
         manager = SceneManager.instance()
@@ -100,6 +181,17 @@ class BootstrapSelectionMixin:
             # Asset and other document selections are independent of this
             # Scene replacement and retain their own invalidation owners.
             return True
+
+        # Selection picked during Play carries runtime ids. Translate the ones the
+        # restored authored world does not contain before deciding what survives.
+        play_mode = PlayModeManager.instance()
+        if play_mode is not None:
+            snapshot = _translate_selection_targets(
+                snapshot,
+                _inverse_id_map(play_mode.play_object_id_map),
+                _inverse_id_map(play_mode.play_component_id_map),
+                survives,
+            )
 
         selection = SelectionService.instance()
         restored = selection.reconciled_snapshot(snapshot, survives)

@@ -44,11 +44,12 @@ Usage::
 from __future__ import annotations
 
 from enum import IntEnum
-from operator import attrgetter
 from typing import TYPE_CHECKING
 
+from infernux.renderstack._forward_indirect import add_sun_shadow_mask
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 from infernux.renderstack.default_ray_tracer import DefaultRayTracer
-from infernux.renderstack.ray_tracer import RayTracer, RayTracingContext, RayTracingQuality
+from infernux.renderstack.ray_tracer import RayTracer
 from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack.geometry_buffers import geometry_buffer
 from infernux.renderstack._platform_quality import effective_shadow_resolution
@@ -84,7 +85,7 @@ class DeferredMSAA(IntEnum):
     OFF = 1
 
 
-class DefaultDeferredPipeline(RenderPipeline):
+class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
     """Standard deferred rendering pipeline.
 
     Uses GBuffer multi-target rendering to separate geometry and lighting,
@@ -105,13 +106,12 @@ class DefaultDeferredPipeline(RenderPipeline):
     inserted by ``graph.screen_ui_section()``.
 
     ``global_illumination`` enables diffuse indirect light. With GI active,
-    ``ray_specular`` adds traced reflections. ``ray_quality`` sets the diffuse tracing rate.
+    ``ray_quality`` sets the diffuse tracing rate.
     At zero GI saturation, bounced light keeps its luminance and takes on the
     receiver's color. SSAO runs independently when enabled, and always guides GI
     reconstruction. Strength and contrast apply to the indirect lighting.
     Light transport samples stay on their native grid through reconstruction.
-    Lighting resolves them against the full-resolution surface; specular
-    paths use the full-resolution grid at every quality.
+    Lighting resolves them against the full-resolution surface.
     """
 
     name: str = "Default Deferred"
@@ -126,40 +126,10 @@ class DefaultDeferredPipeline(RenderPipeline):
         tooltip="Shadow map resolution (width & height)",
         header="Shadows",
     )
-    ssao: bool = serialized_field(
-        default=False, header="Ambient Occlusion", display_name_key="renderstack.ssao",
-        tooltip="Screen-space ambient occlusion. Automatically enabled with Global Illumination.",
-        visible_when=lambda p: not p.global_illumination,
-    )
-    ssao_strength: float = serialized_field(
-        default=0.5, range=(0.0, 1.0), slider=True, display_name_key="renderstack.ssao_strength",
-        tooltip="Adjusts how strongly SSAO affects indirect lighting.",
-        visible_when=lambda p: p.ssao or p.global_illumination,
-    )
-    ssao_contrast: float = serialized_field(
-        default=1.0, range=(0.25, 4.0), slider=True, display_name_key="renderstack.ssao_contrast",
-        visible_when=lambda p: p.ssao or p.global_illumination,
-    )
-    global_illumination: bool = serialized_field(
-        default=False, header="Ray Tracing", display_name_key="renderstack.global_illumination",
-    )
-    gi_intensity: float = serialized_field(
-        default=1.0, range=(0.0, 4.0), slider=True, display_name_key="renderstack.gi_intensity",
-        visible_when=attrgetter("global_illumination"),
-    )
-    gi_saturation: float = serialized_field(
-        default=1.0, range=(0.0, 1.0), slider=True, display_name_key="renderstack.gi_saturation",
-        visible_when=attrgetter("global_illumination"),
-    )
-    ray_specular: bool = serialized_field(
-        default=False, display_name_key="renderstack.ray_specular", visible_when=attrgetter("global_illumination"),
-    )
-    ray_transparency: bool = serialized_field(
-        default=False, display_name_key="renderstack.ray_transparency", visible_when=attrgetter("global_illumination"),
-    )
-    ray_quality: RayTracingQuality = serialized_field(
-        default=RayTracingQuality.HIGH, display_name_key="renderstack.ray_quality",
-        visible_when=attrgetter("global_illumination"),
+    temporal_aa: bool = serialized_field(
+        default=True,
+        tooltip="Temporal anti-aliasing. Always enabled while ray-traced GI is active.",
+        header="Anti-Aliasing",
     )
 
     def __init__(self, ray_tracer: RayTracer | None = None):
@@ -208,6 +178,8 @@ class DefaultDeferredPipeline(RenderPipeline):
         # Deferred pipeline does not support MSAA on GBuffer
         if graph.set_msaa_samples(1) != 1:
             raise ValueError("Default Deferred requires a single-sample Camera target")
+        temporal_aa = self.global_illumination or self.temporal_aa
+        graph._builtin_anti_aliasing = True
 
         shadow_res = effective_shadow_resolution(self.shadow_resolution)
 
@@ -246,6 +218,9 @@ class DefaultDeferredPipeline(RenderPipeline):
             clear=True,
         )
         raw_gbuffer = current
+        # Every lit pass reads the Sun's screen shadow mask through the per-view lighting bindings.
+        sun_shadow = add_sun_shadow_mask(graph, raw_gbuffer)
+        lit_reads = (sun_shadow,)
 
         with graph.pass_result(current):
             resources = result_resources(current)
@@ -259,19 +234,14 @@ class DefaultDeferredPipeline(RenderPipeline):
 
         frame = None
         if self.global_illumination:
-            ctx = RayTracingContext(
-                graph, surface=current, geometry=raw_gbuffer,
-                diffuse=True, specular=self.ray_specular, transparency=self.ray_transparency,
-                quality=self.ray_quality,
-                gi_intensity=self.gi_intensity, gi_saturation=self.gi_saturation,
-                ssao_strength=self.ssao_strength, ssao_contrast=self.ssao_contrast,
-            )
+            ctx = self._ray_context(graph, current, raw_gbuffer)
             frame = self.ray_tracer.build(ctx)
             ctx.shade_deferred(frame, graph.get_texture(COLOR_TEXTURE),
                                name="Ray Scene Color" if frame.scene_color is not None else "DeferredLightingPass")
         else:
             visibility = raw_gbuffer.sample("ambient_visibility") if self.ssao else None
             with graph.add_pass("DeferredLightingPass") as p:
+                p.read(sun_shadow)
                 p.write_color(COLOR_TEXTURE)
                 p.set_clear(color=DEFERRED_LIGHTING_CLEAR_COLOR)
                 draw_deferred_lighting(p, current.snapshot, visibility=visibility,
@@ -279,6 +249,8 @@ class DefaultDeferredPipeline(RenderPipeline):
         whole_scene = frame is not None and frame.scene_color is not None
         if not whole_scene:
             with graph.add_pass("DeferredForwardFallbackPass") as p:
+                for texture in lit_reads:
+                    p.read(texture)
                 p.write_color(COLOR_TEXTURE)
                 p.write_depth(DEPTH_TEXTURE)
                 p.draw_renderers(
@@ -325,8 +297,7 @@ class DefaultDeferredPipeline(RenderPipeline):
             )
             current = graph.current_pass_result
 
-        if frame is None or not frame.after_sky(current):
-            add_transparent_pass(graph, material_pass="forward_plus")
+        add_transparent_pass(graph, material_pass="forward_plus", reads=lit_reads)
         current = graph.derive_pass_result(
             "transparent", current, {"color": graph.get_texture(COLOR_TEXTURE)}
         )
@@ -340,8 +311,8 @@ class DefaultDeferredPipeline(RenderPipeline):
             )
             current = graph.current_pass_result
 
-        # ---- Camera UI + post-process + Screen UI tail ----
+        # ---- Camera UI + temporal AA + post-process + Screen UI tail ----
         with graph.pass_result(current):
-            add_standard_post_process_section(graph, current)
+            add_standard_post_process_section(graph, current, temporal_aa=temporal_aa)
 
         graph.set_output(COLOR_TEXTURE)

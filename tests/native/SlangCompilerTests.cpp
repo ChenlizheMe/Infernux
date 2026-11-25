@@ -191,22 +191,30 @@ void derivative(uint3 id : SV_DispatchThreadID)
         const ShaderSourceModule unused{"unused", "Assets/unused.shaderlib.py", "this is not valid Slang"};
         const ShaderSourceModule imported{"imports", "Assets/imports.compute.py", R"(
 import top;
+import inx_camera;
 RWStructuredBuffer<float> values;
 [shader("compute")][numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) { values[id.x] = apply(float(id.x)); }
+void main(uint3 id : SV_DispatchThreadID) { values[id.x] = apply(float(id.x) + inx_view.depth_params.x); }
 )"};
-        const auto transitive =
-            compiler.Compile(imported, {top, unused, leaf}, {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl});
+        const std::vector importTargets{ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl};
+        const auto transitive = compiler.Compile(imported, {top, unused, leaf}, importTargets);
         Require(transitive.targets.size() == 2 && transitive.targets[0].entries.size() == 1,
                 "Unordered transitive imports did not compile to both targets");
+        const auto warmImports = compiler.Compile(imported, {top, unused, leaf}, importTargets);
+        for (size_t i = 0; i < importTargets.size(); ++i) {
+            Require(warmImports.targets[i].entries[0].code == transitive.targets[i].entries[0].code &&
+                        warmImports.targets[i].reflection == transitive.targets[i].reflection,
+                    "Reusing a built-in module changed code or reflection");
+        }
         leaf.source = "public float twice(float x) { return x * 5.0; }";
-        const auto changedImport = compiler.Compile(imported, {top, unused, leaf}, {ShaderCodeTarget::SpirV});
-        Require(changedImport.targets[0].entries[0].code != transitive.targets[0].entries[0].code,
-                "A dependency edit reused a module from another source snapshot");
+        const auto changedImport = compiler.Compile(imported, {top, unused, leaf}, importTargets);
+        for (size_t i = 0; i < importTargets.size(); ++i)
+            Require(changedImport.targets[i].entries[0].code != transitive.targets[i].entries[0].code,
+                    "A dependency edit reused a module from another source snapshot");
         leaf.source = "public float twice(float x) {\n    return missing_value;\n}";
         bool libraryLocated = false;
         try {
-            compiler.Compile(imported, {top, unused, leaf}, {ShaderCodeTarget::SpirV});
+            compiler.Compile(imported, {top, unused, leaf}, importTargets);
         } catch (const ShaderCompilationError &error) {
             libraryLocated = std::any_of(error.diagnostics.begin(), error.diagnostics.end(),
                                          [&](const auto &item) { return item.path == leaf.path && item.line == 2; });

@@ -3,6 +3,9 @@
 #include <core/log/InxLog.h>
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/particle/ParticleGpuPublicationStatus.h>
+#if !defined(INFERNUX_PYBIND_WEB_PLAYER)
+#include <function/renderer/vk/GpuPassTiming.h>
+#endif
 
 PYBIND11_MODULE(_Infernux, module)
 {
@@ -131,6 +134,23 @@ PYBIND11_MODULE(_Infernux, module)
     infernux::RegisterPhysicsBindings(module);
     infernux::RegisterAudioBindings(module);
     infernux::RegisterBatchBindings(module);
+    module.def(
+        "set_gpu_pass_timing", [](bool enabled) { infernux::vk::gpu_pass_timing::SetEnabled(enabled); },
+        pybind11::arg("enabled"), "Record a GPU timestamp pair around every Graphics RenderGraph pass.");
+    module.def(
+        "gpu_pass_timings",
+        [](bool reset) {
+            pybind11::list result;
+            for (const auto &entry : infernux::vk::gpu_pass_timing::Snapshot(reset)) {
+                pybind11::dict item;
+                item["name"] = entry.name;
+                item["total_ms"] = entry.totalMs;
+                item["samples"] = entry.samples;
+                result.append(std::move(item));
+            }
+            return result;
+        },
+        pybind11::arg("reset") = false, "Per-pass GPU totals since the last reset, keyed by 'V<view>/<pass>'.");
 #endif
     infernux::RegisterRenderPipelineBindings(module);
     infernux::RegisterCommandBufferBindings(module);

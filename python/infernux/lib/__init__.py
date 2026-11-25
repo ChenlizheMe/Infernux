@@ -322,6 +322,8 @@ _collect_scene_resource_dependencies = (
     _native_module._collect_scene_resource_dependencies
 )
 _schedule_scene_document_read = _native_module._schedule_scene_document_read
+_resolve_imported_scene_meshes = _native_module._resolve_imported_scene_meshes
+_cook_scene_mesh_artifacts = _native_module._cook_scene_mesh_artifacts
 _pump_inline_jobs = _native_module._pump_inline_jobs
 
 # `import *` skips underscore-prefixed names.  Re-export internal C++

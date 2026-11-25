@@ -303,13 +303,8 @@ class ScriptableRenderContext
     /// Runtime views require their sealed owner; authoring/preview use live UI.
     [[nodiscard]] bool UsesPublishedWorldUI() const;
 
-    /// @brief Get the scene associated with this render context.
-    /// Returns the gizmo context's active scene, or falls back to
-    /// SceneManager::GetActiveScene().
-    [[nodiscard]] Scene *GetScene() const
-    {
-        return m_scene;
-    }
+    /// Scene captured with the view's owning World.
+    [[nodiscard]] Scene *GetScene() const noexcept;
 
   private:
     void MarkSubmitted(uint64_t objectBindingIdentity, bool reusesObjectBindings);

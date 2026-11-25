@@ -20,8 +20,10 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 using namespace infernux;
@@ -277,7 +279,7 @@ Vertex vertex_main(uint id : SV_VulkanVertexID) {
 class FullscreenTestHost final : public FullscreenRendererHost
 {
   public:
-    FullscreenTestHost(rhi::Device &device, std::shared_ptr<const FullscreenProgram> program)
+    FullscreenTestHost(vk::VulkanRhiDevice &device, std::shared_ptr<const FullscreenProgram> program)
         : device(device), program(std::move(program))
     {
     }
@@ -297,7 +299,11 @@ class FullscreenTestHost final : public FullscreenRendererHost
     {
         return 0;
     }
-    rhi::Device &device;
+    rhi::GraphicsPipelinePreparation PreparePipeline(const rhi::GraphicsPipelineDesc &desc) override
+    {
+        return device.PrepareGraphicsPipeline(desc);
+    }
+    vk::VulkanRhiDevice &device;
     std::shared_ptr<const FullscreenProgram> program;
 };
 
@@ -321,6 +327,15 @@ Output fragment_main(Vertex input) {
 
 static void CheckSharedFullscreenPipelines(vk::VkDeviceContext &context)
 {
+    JobSystem::Initialize(2);
+    struct StopWorkers
+    {
+        ~StopWorkers()
+        {
+            JobSystem::Shutdown();
+        }
+    } workers;
+
     auto host = std::make_shared<FullscreenTestHost>(context.GetRhiDevice(), CompileRasterState());
     auto cache = std::make_shared<FullscreenPipelineCache>(host, 2);
     FullscreenPipelineKey first;
@@ -350,6 +365,21 @@ static void CheckSharedFullscreenPipelines(vk::VkDeviceContext &context)
     const auto replacement = cache->EnsurePipeline(first).pipeline;
     cache->InvalidateShader(first.program->assetGuid);
     assert(cache->EnsurePipeline(first).pipeline != replacement);
+
+    cache->InvalidateShader(first.program->assetGuid);
+    const auto active = cache->PreparePipeline(first);
+    assert(cache->PreparePipeline(first) == active);
+    assert(!active->Entry().pipeline.IsValid());
+    const auto next = cache->PreparePipeline(second);
+    const auto last = cache->PreparePipeline(third); // Evicts first's cache entry.
+    const auto thirdHandle = cache->EnsurePipeline(third).pipeline;
+    const auto secondHandle = cache->EnsurePipeline(second).pipeline;
+    assert(thirdHandle.IsValid() && thirdHandle == last->Entry().pipeline);
+    assert(secondHandle.IsValid() && secondHandle == next->Entry().pipeline);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!active->TryPublish() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    assert(active->Entry().pipeline.IsValid()); // The graph still owns its queued pipeline.
 }
 
 static void CheckFullscreenRasterState(vk::VkDeviceContext &context, VkCommandBuffer command, VkFence fence,

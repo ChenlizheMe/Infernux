@@ -1,4 +1,5 @@
 #include "Scene.h"
+#include "SceneAssetSavePreparation.h"
 #include "Collider.h"
 #include "ComponentFactory.h"
 #include "ComponentRecord.h"
@@ -2490,6 +2491,7 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
 bool Scene::SaveToFile(const std::string &path) const
 {
     try {
+        PrepareSceneAssetReferencesForSave(*this);
         const std::string jsonStr = SerializeAuthoring();
         DocumentStore::Instance().WriteAndWait(path, jsonStr);
         return true;

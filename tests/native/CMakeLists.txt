@@ -56,7 +56,8 @@ if(INFERNUX_BUILD_TESTS)
 
     infernux_add_native_test(infernux_ray_geometry_tests
         tests/native/RayGeometryTests.cpp
-        cpp/infernux/function/renderer/raytracing/RayGeometry.cpp)
+        cpp/infernux/function/renderer/raytracing/RayGeometry.cpp
+        cpp/infernux/function/renderer/raytracing/RayWideBvh.cpp)
     target_link_libraries(infernux_ray_geometry_tests PRIVATE InfernuxFoundation glm::glm)
     add_test(NAME infernux.ray_geometry COMMAND infernux_ray_geometry_tests)
 
@@ -1050,6 +1051,16 @@ if(INFERNUX_BUILD_TESTS)
         TIMEOUT 60
         RUN_SERIAL TRUE
         FAIL_REGULAR_EXPRESSION "Vulkan Validation Error:;SYNC-HAZARD"
+    )
+    add_test(NAME infernux.presentation_sequence_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/presentation_sequence_gpu_test.py
+    )
+    set_tests_properties(infernux.presentation_sequence_gpu PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>;VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+        LABELS "requires_vulkan_device"
+        TIMEOUT 60
+        RUN_SERIAL TRUE
+        FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD"
     )
     foreach(_shared_camera_pipeline forward forward_plus deferred)
         set(_shared_camera_test "infernux.shared_camera_${_shared_camera_pipeline}_gpu")

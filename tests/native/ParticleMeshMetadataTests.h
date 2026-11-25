@@ -5,7 +5,7 @@ bool VerifyParticleMeshMetadata(TestResources &resources,
                                 const infernux::particle::GpuParticleBoundsProgram &boundsProgram)
 {
     using namespace infernux;
-    const auto code = CompileTestCompute(R"slang(
+    const auto code = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint> output_words;
 [[vk::binding(0, 1)]] StructuredBuffer<uint> metadata_words;
@@ -16,8 +16,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                          "Tests/ParticleMeshMetadata.comp.slang");
-    if (!Require(!code.empty(), "Particle metadata probe compilation failed"))
-        return false;
     auto &device = resources.context.GetRhiDevice();
     struct Owners
     {
@@ -42,9 +40,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     particle::GpuEmitterDesc desc;
     desc.capacity = 32;
     desc.stateStride = 16;
-    for (auto &kernel : desc.kernels)
-        kernel = {code.data(), code.size()};
-    desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    particle::ParticleSimulationTargets targets;
+    targets.fill(code);
+    desc.shaderTargets = &targets;
     particle::GpuMeshInterfaceDesc mesh;
     mesh.stableId = "moving-skinned-source";
     mesh.vertexBinding = 1;

@@ -3,9 +3,10 @@
 RESOURCE_TYPES = {kind: "Inx" + kind for kind in (
     "Color2D", "Depth2D", "UInt2D", "History2D", "Color3D", "Color2DMS", "Depth2DMS", "UInt2DMS",
 )}
+RESOURCE_TYPES["_UInt2DGather"] = "InxUInt2DGather"
 RESOURCE_BINDINGS = RESOURCE_TYPES | {"History2D": "InxColor2D"}
-RESOURCE_ELEMENTS = {value: "uint4" if key.startswith("UInt") else "float" if key.startswith("Depth") else "float4"
-                     for key, value in RESOURCE_TYPES.items()}
+RESOURCE_ELEMENTS = {kind: "uint4" if kind.startswith("InxUInt") else "float" if kind.startswith("InxDepth") else "float4"
+                     for kind in RESOURCE_TYPES.values()}
 RESOURCE_DIMENSIONS = {value: 3 if "3D" in key else 2 for key, value in RESOURCE_TYPES.items()}
 MULTISAMPLED_TYPES = {value for key, value in RESOURCE_TYPES.items() if key.endswith("MS")}
 BUFFER_TYPES = {kind + (str(width) if width > 1 else ""): "InxBuffer_" + kind + str(width)
@@ -18,7 +19,7 @@ SURFACE_FIELDS = {
     "shading_param0": ("float", "0.0"), "shading_param1": ("float", "0.0"),
 }
 STRUCT_TYPES = {"ParticleContext": "InxParticleInput", "fragment_input": "InxFragmentInput", "multisample_input": "InxMultisampleInput", "mesh_input": "InxMeshInput", "SurfaceContext": "InxMeshInput",
-                "SurfaceData": "InxSurfaceData", "ThinSheetData": "InxThinSheetData",
+                "SurfaceData": "InxSurfaceData",
                 "RaySurfaceHit": "InxRaySurfaceHit",
                 "ShadingContext": "InxShadingContext", "LightData": "InxLight",
                 "VertexData": "InxVertexData", "VertexContext": "InxVertexContext", "ViewContext": "InxViewContext",
@@ -42,7 +43,6 @@ STRUCT_FIELDS = {"InxParticleInput": {'position': 'float4', 'position_ws': 'floa
                                   "view_depth": "float", "line_color": "float4", "object_id": "uint2",
                                   "object_flags": "uint", "layer_mask": "uint"},
                  "InxSurfaceData": {name: kind for name, (kind, _) in SURFACE_FIELDS.items()},
-                 "InxThinSheetData": {"ior": "float", "thickness": "float", "absorption": "float3"},
                  "InxRaySurfaceHit": {"available": "bool", "found": "bool", "distance": "float",
                                       "position_ws": "float3", "surface_id": "uint", "surface": "InxSurfaceData"},
                  "InxSurfaceDifferentials": {"position_dx": "float3", "position_dy": "float3",
@@ -60,10 +60,9 @@ STRUCT_TYPES.update(UIContext="InxUIContext", WorldUIContext="InxWorldUIContext"
 STRUCT_FIELDS["InxUIContext"] = {"position": "float4", "uv": "float2", "color": "float4",
                                 "texture_color": "float4", "material_color": "float4"}
 STRUCT_FIELDS["InxWorldUIContext"] = dict(STRUCT_FIELDS["InxUIContext"], local_position="float2")
-STRUCT_FIELDS["InxRayTailRequest"] = {name: "uint4" for name in ("identity", "anchor", "outgoing", "normal")}
 STRUCT_FIELDS["InxRaySignal"] = {"radiance": "float4", "witness": "uint2"}
-STRUCT_FIELDS["InxRayPathEstimate"] = {"signal": "InxRaySignal", "reservoir": "uint4",
-                                      "selected_radiance": "float3", "replayed_radiance": "float3"}
+STRUCT_FIELDS["InxDiffuseCandidate"] = {"ray": "uint4", "hit": "uint4"}
+STRUCT_FIELDS["InxProbeHit"] = {"witness": "uint4", "distance_bits": "uint"}
 
 # A logical image carries its sampler through typed library calls. Slang
 # flattens the pair for each target; neither authors nor helpers name slots.
@@ -75,33 +74,6 @@ public struct InxRaySignal
     public float4 radiance;
     public uint2 witness;
 };
-
-public struct InxRayPathEstimate
-{
-    public InxRaySignal signal;
-    public uint4 reservoir;
-    public float3 selected_radiance;
-    public float3 replayed_radiance;
-};
-
-public struct InxRayTailRequest
-{
-    public uint4 identity;
-    public uint4 anchor;
-    public uint4 outgoing;
-    public uint4 normal;
-};
-
-public struct InxThinSheetData
-{
-    public float ior;
-    public float thickness;
-    public float3 absorption;
-};
-public InxThinSheetData inx_thin_sheet_data(float ior, float thickness, float3 absorption)
-{
-    return {ior, thickness, absorption};
-}
 
 public struct InxRaySurfaceHit
 {
@@ -140,6 +112,11 @@ public struct InxDepth2D
 public struct InxUInt2D
 {
     [format("unknown")] public Texture2D<uint4> texture;
+};
+public struct InxUInt2DGather
+{
+    [format("unknown")] public Texture2D<uint4> texture;
+    [InxNonFilteringSampler] public SamplerState sampler;
 };
 public struct InxFragmentInput
 {

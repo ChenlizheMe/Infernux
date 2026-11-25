@@ -248,23 +248,40 @@ class RenderPipeline(SerializedFieldCollectorMixin):
 
     @geometry_buffer("ray_primary_surface", dependencies={"depth", "surface", "surface_frame", "ray_surface_motion", "ray_surface_depth"})
     def _provide_ray_primary_surface(self, context):
+        from infernux.rendergraph.graph import Format
         from infernux.renderstack.default_ray_tracer import provide_ray_primary_surface
 
-        return provide_ray_primary_surface(context)
+        # Write the surface straight into its history; reprojection reads the previous one.
+        graph = context.graph
+        stem = f"_result/{context.source}/ray_primary"
+        previous = graph.get_texture(f"{stem}/read")
+        if previous is None:
+            previous, _ = graph.create_temporal_history(stem, format=Format.RGBA32_UINT)
+        fuse = (
+            RenderPipeline._provide_ray_surface_reprojection in context._planned
+            and (
+                RenderPipeline._provide_previous_ray_surface in context._planned
+                or (context.has("ray_previous_primary_surface")
+                    and context.sample("ray_previous_primary_surface") is previous)
+            )
+        )
+        return provide_ray_primary_surface(context, previous=previous if fuse else None)
 
-    @geometry_buffer("ray_previous_primary_surface")
+    @geometry_buffer("ray_previous_primary_surface", dependencies={"ray_primary_surface"})
     def _provide_previous_ray_surface(self, context):
         from infernux.rendergraph.graph import Format
 
         graph = context.graph
-        previous, target = graph.create_temporal_history(f"_result/{context.source}/ray_primary", format=Format.RGBA32_UINT)
-        primary = graph.get_pass_result(context.source).sample("ray_primary_surface")
-        if primary is not target:
+        stem = f"_result/{context.source}/ray_primary"
+        primary = context.sample("ray_primary_surface")
+        previous = graph.get_texture(f"{stem}/read")
+        if previous is None:
+            previous, target = graph.create_temporal_history(stem, format=Format.RGBA32_UINT)
             # The author may have produced the surface before temporal history was requested.
             graph.add_copy_pass(f"{context.source}/Record Ray Primary").copy_texture(primary, target)
         return previous
 
-    @geometry_buffer("ray_diffuse_guide", dependencies={"depth", "surface_frame"})
+    @geometry_buffer("ray_diffuse_guide", dependencies={"depth", "surface_frame", "emission"})
     def _provide_ray_diffuse_guide(self, context):
         from infernux.renderstack._diffuse_irradiance import provide_diffuse_guide
 
@@ -282,7 +299,12 @@ class RenderPipeline(SerializedFieldCollectorMixin):
     def _provide_ambient_visibility(self, context):
         from infernux.renderstack._diffuse_irradiance import provide_ambient_visibility
 
-        return provide_ambient_visibility(context)
+        return provide_ambient_visibility(context, self._ambient_visibility_radius)
+
+    @property
+    def _ambient_visibility_radius(self) -> float:
+        """World-space reach of screen-space ambient occlusion."""
+        return 0.5
 
     def _required_geometry_buffers(
         self, graph, *, phase: GeometryStagePhase | str = GeometryStagePhase.OPAQUE,
@@ -303,8 +325,13 @@ class RenderPipeline(SerializedFieldCollectorMixin):
         msaa_samples: int = 1,
         sort_mode: str = "front_to_back",
         clear: bool = False,
+        materialize_requirements: bool = True,
     ) -> PassResult:
-        """Publish one geometry result and lazily materialize requested buffers."""
+        """Publish one geometry result and lazily materialize requested buffers.
+
+        Private captures can defer eager stage-effect requirements to the
+        pipeline's public geometry result.
+        """
 
         normalized_phase = GeometryStagePhase(phase)
         specs = provider_specs(type(self))
@@ -312,7 +339,7 @@ class RenderPipeline(SerializedFieldCollectorMixin):
         # materialize(). Only explicit demand belongs to the graph: expanding
         # it here would leak another phase's inputs and run providers whose
         # semantic is already supplied by the caller.
-        requirements = graph.geometry_buffer_requirements
+        requirements = graph.geometry_buffer_requirements if materialize_requirements else ()
         result: PassResult | None = None
 
         def materialize(_result: PassResult, semantic: str):
@@ -335,6 +362,7 @@ class RenderPipeline(SerializedFieldCollectorMixin):
                 providers=specs,
                 source=_result.source,
             )
+            context._planned = tuple(getattr(type(self), spec.method_name) for spec in order)
             for spec in order:
                 if context.has(spec.semantic):
                     continue

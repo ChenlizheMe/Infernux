@@ -28,7 +28,7 @@ def site_install(tmp_path, monkeypatch):
     manager = PluginManager(str(tmp_path / "project"))
     monkeypatch.setattr(manager, "_project_python_executable", lambda: sys.executable)
     environment = {}
-    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_args: dict(environment))
+    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_args, **_kwargs: dict(environment))
 
     def install(_command, cwd=None):
         if "--dry-run" in _command:
@@ -345,7 +345,7 @@ def test_startup_direct_url_uses_source_before_registry_pin(tmp_path, monkeypatc
             python_environment={name: "1.0"},
         )
     environment = {name: "1.0"}
-    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_: dict(environment))
+    monkeypatch.setattr(manager, "_python_environment_snapshot", lambda *_, **_kwargs: dict(environment))
     with pytest.raises(RuntimeError, match="prepare"):
         manager._reconcile_python_requirements_for_startup()
     operation = manager._plan_startup_python()

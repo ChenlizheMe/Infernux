@@ -291,19 +291,15 @@ struct ShaderModuleDesc
     ShaderSourceLanguage language = ShaderSourceLanguage::SpirV;
     const void *code = nullptr;
     size_t byteSize = 0;
-    // Explicitly opt in only for compute kernels whose existing layout grants
-    // write access to every storage buffer. Graphics inputs retain WGSL access.
-    bool widenReadOnlyStorage = false;
 
     [[nodiscard]] static constexpr ShaderModuleDesc FromSpirV(const uint32_t *words, size_t wordCount) noexcept
     {
         return {ShaderSourceLanguage::SpirV, words, wordCount * sizeof(uint32_t)};
     }
 
-    [[nodiscard]] static constexpr ShaderModuleDesc FromWgsl(const char *text, size_t byteSize,
-                                                             bool widenReadOnlyStorage = false) noexcept
+    [[nodiscard]] static constexpr ShaderModuleDesc FromWgsl(const char *text, size_t byteSize) noexcept
     {
-        return {ShaderSourceLanguage::Wgsl, text, byteSize, widenReadOnlyStorage};
+        return {ShaderSourceLanguage::Wgsl, text, byteSize};
     }
 };
 

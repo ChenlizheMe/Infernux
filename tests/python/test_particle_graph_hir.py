@@ -582,8 +582,8 @@ def test_particle_graph_compiler_builds_multi_emitter_schedule_and_render_plan()
     assert smoke.render_plan.outputs[0].shader == "infernux/particle/six_way_smoke"
     assert {item.name for item in smoke.render_plan.outputs[0].shader_properties} >= {
         "base_color",
-        "positiveAxesMap",
-        "negativeAxesMap",
+        "positive_axes_map",
+        "negative_axes_map",
     }
     assert smoke.render_plan.outputs[0].receive_scene_lighting is True
     assert smoke.render_plan.outputs[0].receive_shadows is True

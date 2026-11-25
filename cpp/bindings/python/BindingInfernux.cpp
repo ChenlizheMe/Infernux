@@ -4,7 +4,6 @@
 #include "MatrixPyBridge.h"
 #include "PythonCallback.h"
 #include "ShaderDiagnosticPyBridge.h"
-#include "SpirvPyBridge.h"
 #include "function/renderer/GameScreenOutput.h"
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
@@ -29,6 +28,7 @@
 #include <function/renderer/gui/InxTextGeometry.h>
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
 #include <function/renderer/particle/ParticleSceneSources.h>
+#include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/renderer/vk/VkResourceManager.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/EditorCameraController.h>
@@ -189,6 +189,15 @@ const char *ParticleSortModeName(particle::ParticleSortMode value)
     return "none";
 }
 
+ShaderTargetCode DecodeParticleStage(const py::handle &value, const char *stage)
+{
+    auto target = DecodeShaderTarget(py::cast<std::string>(value));
+    if (target.target != ShaderCodeTarget::SpirV || target.entries.size() != 1 ||
+        target.entries.front().stage != rhi::ShaderStage::Compute || target.entries.front().code.empty())
+        throw std::invalid_argument(std::string("Invalid Vulkan particle stage archive: ") + stage);
+    return target;
+}
+
 particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &value)
 {
     static constexpr std::array<const char *, static_cast<size_t>(particle::GpuKernelStage::Count)> StageNames = {
@@ -232,12 +241,10 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &val
         program.continuationRecordStride = py::cast<uint32_t>(continuation["record_stride"]);
         program.continuationLaneCount = py::cast<uint32_t>(continuation["lane_count"]);
         program.continuationJoinCount = py::cast<uint32_t>(continuation["join_count"]);
-        program.continuationKernels[static_cast<size_t>(particle::GpuParticleContinuationKernelStage::Prepare)] =
-            bindings::DecodeSpirvBytes(continuation["prepare"], "particle continuation prepare");
-        program.continuationKernels[static_cast<size_t>(particle::GpuParticleContinuationKernelStage::Classify)] =
-            bindings::DecodeSpirvBytes(continuation["classify"], "particle continuation classify");
-        program.continuationKernels[static_cast<size_t>(particle::GpuParticleContinuationKernelStage::Dispatch)] =
-            bindings::DecodeSpirvBytes(continuation["dispatch"], "particle continuation dispatch");
+        const auto decode = [&](const char *stage) {
+            return std::make_shared<const ShaderTargetCode>(DecodeParticleStage(continuation[stage], stage));
+        };
+        program.continuationProgram = {decode("prepare"), decode("classify"), decode("dispatch")};
     }
     if (value.contains("preserve_state"))
         program.preserveState = py::cast<bool>(value["preserve_state"]);
@@ -454,6 +461,7 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &val
         static_cast<size_t>(particle::GpuKernelStage::Count) - (program.supportsFusedUpdateRendering ? 0u : 1u);
     if (py::len(stages) != expectedStageCount)
         throw std::invalid_argument("GPU particle stages do not match update_render_fusion eligibility");
+    auto shaderTargets = std::make_shared<particle::ParticleSimulationTargets>();
     for (size_t index = 0; index < StageNames.size(); ++index) {
         const char *stage = StageNames[index];
         const bool isFusedStage =
@@ -462,8 +470,9 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &val
             continue;
         if (!stages.contains(stage))
             throw std::invalid_argument(std::string("GPU particle program is missing stage ") + stage);
-        program.kernels[index] = bindings::DecodeSpirvBytes(stages[stage], std::string("particle stage ") + stage);
+        (*shaderTargets)[index] = DecodeParticleStage(stages[stage], stage);
     }
+    program.shaderTargets = std::move(shaderTargets);
     const py::sequence outputs = py::cast<py::sequence>(value["outputs"]);
     program.outputs.reserve(outputs.size());
     for (const py::handle item : outputs) {
@@ -1033,6 +1042,45 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def("_game_screen_live_image", [](Infernux &engine, uint64_t world) {
             return RequireRenderer(engine).GetGameScreenLiveTextureId(world);
         })
+        .def("_game_screen_statistics", [](Infernux &engine, uint64_t world) -> py::object {
+            auto &renderer = RequireRenderer(engine);
+            renderer.SetGameStatisticsWorld(world);
+            if (!world)
+                return py::none();
+            const auto sample = renderer.AcquireGameScreenOutput(world);
+            if (!sample)
+                return py::none();
+            py::dict result;
+            result["generation"] = sample->generation;
+            result["sequence"] = sample->sequence;
+            result["width"] = sample->admission->config.width;
+            result["height"] = sample->admission->config.height;
+            result["samples"] = static_cast<uint32_t>(sample->admission->samples);
+            const auto counters = renderer.GetGameScreenStatistics(world);
+            if (const auto &stats = counters.totals; stats && counters.generation == sample->generation) {
+                result["counter_sequence"] = counters.sequence;
+                result["draw_calls"] = stats->drawCalls;
+                result["indirect_draws"] = stats->indirectDrawCalls;
+                result["pipeline_binds"] = stats->graphicsPipelineBinds;
+                result["shadow_draws"] = stats->shadowDrawCalls;
+                result["cpu_record_ms"] = stats->commandRecordingMs;
+                result["cpu_mesh_candidates"] = stats->cpuMeshCandidates;
+                result["cpu_mesh_visible"] = stats->cpuMeshVisible;
+                if (stats->meshCountsComplete) {
+                    result["saved_draws"] = stats->savedMeshDrawCalls;
+                    result["mesh_triangles"] = stats->meshTriangles;
+                    result["mesh_indices"] = stats->meshIndices;
+                    result["gpu_mesh_candidates"] = stats->gpuMeshCandidates;
+                    result["gpu_mesh_culled"] = stats->gpuMeshCandidates - stats->gpuMeshVisible;
+                }
+                result["scene_mesh_upload_bytes"] = stats->sceneMeshUploadBytes;
+                result["graph_buffer_copy_bytes"] = stats->graphBufferCopyBytes;
+                result["graphics_passes"] = stats->graphicsPasses;
+                result["compute_passes"] = stats->computePasses;
+                result["cameras"] = stats->cameras;
+            }
+            return result;
+        }, py::arg("world"))
         .def("_game_screen_status", [](Infernux &engine, uint64_t world) {
             const auto status = RequireRenderer(engine).GetGameScreenOutputStatus(world);
             py::dict value;
@@ -1384,9 +1432,17 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                                        renderer ? renderer->GetFrameTelemetrySnapshot() : RendererFrameTelemetrySnapshot{};
                                    py::dict result;
                                    result["frame"] = snapshot.frame;
-                                   result["shader_compile_attempt_count"] = snapshot.shaderCompileAttemptCount;
-                                   result["graphics_pipeline_create_attempt_count"] = snapshot.graphicsPipelineCreateAttemptCount;
-                                   result["compute_pipeline_create_attempt_count"] = snapshot.computePipelineCreateAttemptCount;
+                                   const auto &build = snapshot.shaderBuild;
+                                   result["shader_compile_attempt_count"] = build.compilationAttempts;
+                                   result["graphics_pipeline_create_attempt_count"] = build.graphicsPipelineCreationAttempts;
+                                   result["compute_pipeline_create_attempt_count"] = build.computePipelineCreationAttempts;
+                                   result["shader_build_time_ms"] = py::dict(
+                                       py::arg("slang_wait") = build.Milliseconds(ShaderBuildPhase::SlangWait),
+                                       py::arg("slang_module") = build.Milliseconds(ShaderBuildPhase::SlangModule),
+                                       py::arg("slang_link") = build.Milliseconds(ShaderBuildPhase::SlangLink),
+                                       py::arg("slang_target") = build.Milliseconds(ShaderBuildPhase::SlangTarget),
+                                       py::arg("graphics_pipeline") = build.Milliseconds(ShaderBuildPhase::GraphicsPipeline),
+                                       py::arg("compute_pipeline") = build.Milliseconds(ShaderBuildPhase::ComputePipeline));
                                    result["scene_view_visible"] = snapshot.sceneViewVisible;
                                    result["scene_target_ready"] = snapshot.sceneTargetReady;
                                    result["game_camera_enabled"] = snapshot.gameCameraEnabled;
@@ -1410,13 +1466,6 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                                    result["scene_shadow_resource_identity"] = snapshot.sceneShadowResourceIdentity;
                                    result["game_shadow_resource_identity"] = snapshot.gameShadowResourceIdentity;
                                    result["light_count"] = snapshot.lightCount;
-                                   result["canonical_light_gpu_buffer_ready"] =
-                                       snapshot.canonicalLightGpuBufferReady;
-                                   result["canonical_light_gpu_bytes"] = snapshot.canonicalLightGpuBytes;
-                                   result["canonical_light_generation"] = snapshot.canonicalLightGeneration;
-                                   result["canonical_directional_light_count"] =
-                                       snapshot.canonicalDirectionalLightCount;
-                                    result["canonical_local_light_count"] = snapshot.canonicalLocalLightCount;
                                     result["scene_temporal_discontinuity_revision"] =
                                         snapshot.sceneTemporalDiscontinuityRevision;
                                      result["temporal_history_invalidation_count"] =
@@ -2269,8 +2318,13 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     r->WaitForGpuIdle();
             },
             "Drain pending GPU work before destructive scene replacement")
-        .def("_prepare_scene_render_assets", [](Infernux &self) { RequireRenderer(self).PrepareSceneAssets(); },
-             py::call_guard<py::gil_scoped_release>())
+        .def("_prepare_scene_render_assets", [](Infernux &self, uint64_t worldId) {
+            auto *world = worldId ? SceneManager::Instance().FindRuntimeWorld(worldId) : nullptr;
+            if (worldId && !world)
+                throw std::invalid_argument("Cannot prepare render assets for an unknown World");
+            const WorldExecutionScope scope(world);
+            RequireRenderer(self).PrepareSceneAssets();
+        }, py::arg("world_id") = 0, py::call_guard<py::gil_scoped_release>())
         .def(
             "resize_scene_render_target",
             [](Infernux &self, uint32_t width, uint32_t height) {

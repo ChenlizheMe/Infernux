@@ -23,6 +23,13 @@ def report_font_asset_error(error: FontAssetUnavailable) -> None:
     key = (_font_asset_revision, error.guid, str(error))
     if key not in _reported_font_errors:
         _reported_font_errors.add(key)
+        from infernux.application import Application
+
+        if Application.is_player():
+            from infernux.debug import Debug
+
+            Debug.log_error(str(error))
+            return
         from infernux.engine.ui.asset_load_errors import report_asset_load_error
 
         report_asset_load_error(error.path or f"Font GUID {error.guid}", str(error))

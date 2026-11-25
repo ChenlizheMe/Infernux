@@ -7,6 +7,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from infernux.plugins.platform_releases import PLAYER_SOURCE_REVISION
 from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
 
@@ -113,6 +115,8 @@ def _toolchain(tmp_path: Path) -> dict[str, str]:
 
 
 def _write_native_payload(root: Path, *, abi: str) -> Path:
+    from infernux.lib import _Infernux
+
     payload = importlib.import_module("infernux_android.native_payload")
     native = root / abi / "jniLibs"
     native.mkdir(parents=True)
@@ -124,6 +128,7 @@ def _write_native_payload(root: Path, *, abi: str) -> Path:
                 "engine_version": ENGINE_VERSION,
                 "engine_release": ENGINE_RELEASE,
                 "engine_source_revision": PLAYER_SOURCE_REVISION,
+                "shader_author_contract": _Infernux._shader_author_contract(),
                 "platform": "android",
                 "abi": abi,
                 "python_abi": "cp313",
@@ -181,6 +186,18 @@ def test_android_native_payload_stages_without_build_tools(monkeypatch, tmp_path
     activity_text = (staging / "app/src/main/java/org/libsdl/app/SDLActivity.java").read_text(encoding="utf-8")
     assert "imm.restartInput(mTextEdit);" in activity_text
     assert "mTextEdit.post(() ->" in activity_text
+
+
+def test_android_native_payload_rejects_mismatched_cook_compiler(monkeypatch, tmp_path):
+    _android_module(monkeypatch)
+    module = importlib.import_module("infernux_android.native_payload")
+    root = _write_native_payload(tmp_path / "player", abi="arm64-v8a")
+    manifest_path = root / "arm64-v8a/Player.inxmanifest"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shader_author_contract"] += "/different-author-modules"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Slang shader contract"):
+        module.inspect_native_payload(root, abi="arm64-v8a")
 
 
 def test_android_exporter_registration_plan_and_removal(monkeypatch, tmp_path):

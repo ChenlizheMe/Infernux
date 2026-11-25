@@ -36,7 +36,6 @@
 #include "lighting/ViewLighting.h"
 #include "particle/ParticleGpuViewDiagnostics.h"
 #include "raytracing/RayHistoryWorldState.h"
-#include "raytracing/RayWorldTailCache.h"
 #include "rhi/CameraViewportTarget.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiRenderTexture.h"
@@ -62,7 +61,6 @@ namespace infernux
 {
 namespace vk
 {
-class BudgetGpuTiming;
 }
 namespace raytracing
 {
@@ -75,7 +73,9 @@ namespace rhi
 class BufferResource;
 }
 struct RenderViewPlan;
+struct VkSceneMeshVisibility;
 struct GameScreenAdmission;
+struct GameScreenStatisticsCapture;
 class InxVkCoreModular;
 class InxMaterial;
 class InxScreenUIRenderer;
@@ -105,7 +105,8 @@ enum class CameraClearFlags;
  * @param width Render target width
  * @param height Render target height
  */
-using ScenePassRenderCallback = std::function<void(vk::RenderContext &ctx, uint32_t width, uint32_t height)>;
+using ScenePassRenderCallback =
+    std::function<void(vk::RenderContext &ctx, uint32_t width, uint32_t height, rhi::BindGroupHandle viewGroup)>;
 
 /**
  * @brief RenderGraph-based scene rendering system
@@ -333,6 +334,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     /// Prepare mutable per-frame state before the backend records the
     /// compiler-produced submission batches on their native queues.
     [[nodiscard]] bool PrepareSubmissionExecution();
+    void RecordMeshStatistics(VkCommandBuffer commandBuffer, GameScreenStatisticsCapture &capture);
 
     /// Record diagnostics after the view's batches.
     [[nodiscard]] bool CompleteSubmissionExecution(VkCommandBuffer commandBuffer);
@@ -396,6 +398,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_fullscreenRenderer.InvalidateShader(shaderName);
         if (m_authorShaderGuids.count(shaderName)) {
             m_rejectedFullscreenSourceRevision.reset();
+            m_fullscreenPassPipelines.clear();
             InvalidateTemporalHistory();
             m_needsRebuild = true;
             return;
@@ -407,6 +410,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
             for (const auto &command : pass.commands) {
                 if (command.type == GraphCommandType::FullscreenQuad && command.shaderName == shaderName) {
                     m_rejectedFullscreenSourceRevision.reset();
+                    m_fullscreenPassPipelines.clear();
                     InvalidateTemporalHistory();
                     m_needsRebuild = true;
                     return;
@@ -569,6 +573,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     {
         return m_hasCachedShadowDrawCalls;
     }
+    void KeepGeometryResident() const;
 
     /// @brief True when the current Python graph contains a shadow-caster pass.
     [[nodiscard]] bool HasShadowCasterPass() const
@@ -634,8 +639,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
     /// pipeline description when it builds the per-camera shadow layout.
     void ClearCachedViewSubmission()
     {
-        if (m_worldRayTail.batch && !m_worldRayTail.batch->Accepted())
-            m_worldRayTail.batch.reset();
         m_cachedRenderers.Clear();
         m_hasCachedDrawCalls = false;
         m_cachedShadowRenderers.Clear();
@@ -683,15 +686,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
         return m_worldRayRequested;
     }
     void SetWorldRayGeometry(const std::shared_ptr<const RenderWorldFrame> &world);
-    [[nodiscard]] const auto &GetRayTailBatch() const noexcept
-    {
-        return m_worldRayTail.batch;
-    }
-    [[nodiscard]] bool AllowsRayTailPass(uint32_t gate) const noexcept
-    {
-        return gate == 0 || (m_worldRayTail.batch && m_worldRayTail.batch->Allows(gate));
-    }
-    void RecordRayTailTiming(VkCommandBuffer commands, const std::string &name, bool begin, bool last);
     [[nodiscard]] const auto &GetWorldRayMaterialPublication() const noexcept
     {
         return m_worldRayMaterial;
@@ -699,6 +693,11 @@ class SceneRenderGraph : public NativeLifetimeOwner
     [[nodiscard]] bool HasRejectedWorldRayMaterials() const noexcept
     {
         return m_hasPythonGraph && m_worldRayLitProgram && !m_worldRayMaterial && !m_worldRayPending;
+    }
+
+    [[nodiscard]] bool HasRejectedOutput() const noexcept
+    {
+        return m_rejectedFullscreenSourceRevision.has_value() || HasRejectedWorldRayMaterials();
     }
 
     /// @brief Clear cached draw calls and camera state.
@@ -721,8 +720,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_worldRayPending = false;
         m_worldRayMaterialRequest.reset();
         m_worldRayMaterial.reset();
-        m_worldRayTail = {};
-        m_worldRayTailRequest.reset();
         InvalidateParticleViews();
         RetireWorkInstances();
         InvalidatePerViewShadowBindings();
@@ -740,6 +737,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_hasPythonGraph = false;
         m_pythonGraphValid = false;
         m_rejectedFullscreenSourceRevision.reset();
+        m_fullscreenPassPipelines.clear();
         m_viewShadowAtlas = nullptr;
         m_parameterBlocks.clear();
         m_submittedParameterBlocks.clear();
@@ -870,6 +868,10 @@ class SceneRenderGraph : public NativeLifetimeOwner
     bool RefreshComputeBufferBindings(bool &prepared);
     void RetireComputeBufferBindings();
     void DeclareMaterialBufferReads(vk::PassBuilder &builder, const std::string &passName);
+    static rhi::QueueRole GraphBufferWriter(const rhi::ComputeBufferAllocation &allocation);
+    static void ValidateFullscreenHistories(const FullscreenProgram &program, const FullscreenParameters &parameters,
+                                            const GraphCommandDesc &command, const GraphPassDesc &pass,
+                                            const RenderGraphDescription &graph);
     bool ValidateOutputTextureAliases(const RenderGraphDescription &description) const;
     std::optional<GraphPassDesc> ResolveCameraClearOverride() const;
     std::shared_ptr<rhi::ComputeBuffer> ResolveGraphBufferOwner(const GraphBufferDesc &buffer) const;
@@ -905,7 +907,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     /// @brief Update this frame's per-view shadow descriptor before recording.
     void RefreshPerViewShadowDescriptor();
-    void RefreshPerViewTransparentLayerDescriptor();
+    rhi::BindGroupHandle GetSunMaskViewGroup(rhi::TextureViewHandle mask, bool particles);
     void InvalidatePerViewShadowBindings() noexcept;
     [[nodiscard]] bool UsesForwardPlus() const;
     void RefreshForwardPlusParticleRequirement();
@@ -1104,12 +1106,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
     std::shared_ptr<const raytracing::RayWorldMaterialPublication> m_worldRayMaterial;
     bool m_worldRayRequested = false;
     bool m_worldRayPending = false;
-    raytracing::RayTailCacheBinding m_worldRayTail;
-    std::weak_ptr<raytracing::RayTailCacheBatch> m_timedRayTail;
-    std::weak_ptr<vk::BudgetGpuTiming> m_rayTailTiming;
-    GraphRayTailUse m_worldRayTailUse = GraphRayTailUse::None;
-    std::shared_ptr<raytracing::RayTailCacheRequest> m_worldRayTailRequest;
-    std::array<vk::ResourceHandle, 4> m_worldRayTailHandles;
     const GraphTextureDesc *m_viewShadowAtlas = nullptr; // Owned by the current graph description.
     // Shadow attachments belong to one camera graph and survive across graph
     // executions. Static scenes can therefore preserve the atlas until an
@@ -1137,6 +1133,9 @@ class SceneRenderGraph : public NativeLifetimeOwner
     bool m_cameraHistoryValid = false;
     RenderViewData m_cachedCameraView;
     std::shared_ptr<const RenderViewPlan> m_appliedPlan;
+    std::unique_ptr<VkSceneMeshVisibility> m_meshVisibility;
+    void PrepareMeshVisibility();
+    void DeclareMeshVisibility();
     uint32_t m_temporalSampleIndex = 0;
     glm::vec2 m_temporalJitterNdc{0.0f};
     glm::vec2 m_previousJitterNdc{0.0f};
@@ -1167,6 +1166,12 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     struct PerViewFrameState
     {
+        struct SunMaskViewGroup
+        {
+            rhi::TextureViewHandle mask;
+            bool particles;
+            rhi::BindGroupHandle group;
+        };
         vk::ViewGlobalsBinding globals;
         vk::DescriptorLease geometryDescriptor;
         vk::DescriptorLease particleDescriptor;
@@ -1183,7 +1188,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
         PerViewBufferBindingState geometryBindings;
         PerViewBufferBindingState particleBindings;
         PerViewShadowBindingState shadowBinding;
-        VkImageView transparentLayer = VK_NULL_HANDLE;
+        std::vector<SunMaskViewGroup> sunMaskGroups;
 
         [[nodiscard]] VkDescriptorSet GeometrySet() const noexcept
         {
@@ -1213,11 +1218,16 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     // Camera atlas consumed by material or fullscreen view bindings.
     vk::ResourceHandle m_shadowMapInputHandle;
-    vk::ResourceHandle m_transparentLayerInputHandle;
 
     // Fullscreen effect renderer — manages pipeline cache, descriptor pool,
     // and linear sampler for FullscreenQuad graph passes.
     FullscreenRenderer m_fullscreenRenderer;
+    // One lease per authored pass. Prepare from the attachment contract before
+    // transient images and scene resources are needed by graph lowering.
+    void PrepareFullscreenPasses();
+    rhi::RenderViewContext m_fullscreenPipelineView;
+    std::vector<std::shared_ptr<FullscreenPipeline>> m_fullscreenPassPipelines;
+    std::vector<std::shared_ptr<FullscreenPipeline>> m_pendingFullscreenPipelines;
     SceneDepthResolver m_sceneDepthResolver;
     lighting::ForwardPlusLightGrid m_forwardPlusGeometryGrid;
     lighting::ForwardPlusLightGrid m_forwardPlusParticleGrid;

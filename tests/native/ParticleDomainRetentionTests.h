@@ -8,9 +8,9 @@ bool VerifyParticleDomainRetention(TestResources &resources,
 {
     using namespace infernux;
     using namespace infernux::particle;
-    const auto noop = CompileTestCompute("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
-                                         "Tests/DomainRetentionNoop.comp.slang");
-    const auto bootstrap = CompileTestCompute(R"slang(
+    const auto noop = CompileTestComputeTarget("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
+                                               "Tests/DomainRetentionNoop.comp.slang");
+    auto bootstrap = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> counters;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint4> indirectArgs;
@@ -24,7 +24,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                               "Tests/DomainRetentionBootstrap.comp.slang");
-    const auto update = CompileTestCompute(R"slang(
+    auto update = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint4> states;
 [[vk::binding(0, 3)]] RWStructuredBuffer<uint> bursts;
@@ -43,7 +43,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                            "Tests/DomainRetentionUpdate.comp.slang");
-    const auto rendering = CompileTestCompute(R"slang(
+    auto rendering = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] StructuredBuffer<uint4> states;
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint4> snapshots;
@@ -61,8 +61,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
 )slang",
                                                  "Tests/DomainRetentionReadback.comp.slang");
-    if (!Require(!noop.empty() && !bootstrap.empty() && !update.empty() && !rendering.empty() && !readbackCode.empty(),
-                 "Particle domain retention shaders failed"))
+    if (!Require(!readbackCode.empty(), "Particle domain retention readback shader failed"))
         return false;
 
     struct Owner
@@ -106,12 +105,12 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
     a.stableId = "retained";
     a.parameterWords = {100, 0, 0, 0};
     a.outputs.front().id = 996011;
-    for (auto &kernel : a.kernels)
-        kernel = noop;
-    a.kernels[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
-    a.kernels[static_cast<size_t>(GpuKernelStage::Update)] = update;
-    a.kernels[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
-    a.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)].clear();
+    auto targets = std::make_shared<ParticleSimulationTargets>();
+    targets->fill(noop);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Bootstrap)] = std::move(bootstrap);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Update)] = std::move(update);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Rendering)] = std::move(rendering);
+    a.shaderTargets = std::move(targets);
     auto b = a;
     b.id = 99602;
     b.graphInstanceId = 9962;
@@ -125,9 +124,21 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
         return resources.PublishParticleGraph(owner.manager, {b.graphInstanceId, {}, {b.id}}, &error);
     };
     const bool published = publish(a);
-    if (!Require(published, error.c_str()))
+    if (!Require(published, error.c_str()) ||
+        !Require(owner.draws.Size() == 0, "Particle registration published a draw before its first render request"))
+        return false;
+    GpuParticleTransforms transforms;
+    GpuParticleFrameRequest frame;
+    frame.frameIndex = 100;
+    frame.boundsMode = GpuParticleBoundsMode::Manual;
+    frame.manualBoundsLower = {-1, -1, -1};
+    frame.manualBoundsUpper = {1, 1, 1};
+    if (!Require(owner.manager.BeginFrame(a.id, frame, transforms), "Initial retained frame rejected"))
         return false;
     const auto entries = owner.draws.SnapshotShared(0, 5000);
+    if (!Require(entries->size() == 1 && entries->front().id == a.outputs.front().id,
+                 "Initial particle frame did not publish its draw"))
+        return false;
     const auto instances = entries->front().instances;
     auto &device = resources.context.GetRhiDevice();
     rhi::BufferDesc readback;
@@ -224,18 +235,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
                       << '\n';
         return Require(actual == expected, label);
     };
-    GpuParticleTransforms transforms;
-    GpuParticleFrameRequest frame;
-    frame.frameIndex = 100;
-    frame.boundsMode = GpuParticleBoundsMode::Manual;
-    frame.manualBoundsLower = {-1, -1, -1};
-    frame.manualBoundsUpper = {1, 1, 1};
     const auto beginNext = [&] {
         ++frame.frameIndex;
         return owner.manager.BeginFrame(a.id, frame, transforms);
     };
-    if (!Require(owner.manager.BeginFrame(a.id, frame, transforms), "Initial retained frame rejected") ||
-        !execute({100, 1, 0, 0}, "Initial particle control state incorrect"))
+    if (!execute({100, 1, 0, 0}, "Initial particle control state incorrect"))
         return false;
     if (!Require(beginNext() && publish(b), "Unrelated graph creation failed") ||
         !execute({110, 0, 0, 0}, "Creation lost pending frame or GPU parameter/stop state") ||
@@ -263,9 +267,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
     ++invalid.artifactRevision;
     invalid.outputs.front().id = a.outputs.front().id;
     const auto registryRevision = owner.draws.Revision();
-    if (!Require(beginNext() && !publish(invalid) && error == "failed to publish GPU particle draw entries" &&
+    if (!Require(beginNext() && !publish(invalid) &&
+                     error == "GPU particle draw output IDs must be unique across emitters" &&
                      owner.draws.Revision() == registryRevision,
-                 "Draw collision did not reject the built candidate graph atomically") ||
+                 "Inactive emitter reused a reserved draw output identity") ||
         !execute({530, 1, 5, 15}, "Rejected graph publication damaged resident graph state"))
         return false;
 

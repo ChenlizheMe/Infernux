@@ -210,19 +210,17 @@ class SceneManager
     void Update(float deltaTime);
 
     /// One Host admission, then all ready logical phases within the existing allowance.
-    void ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta = false);
-    // Internal graphical Host entry: one starting World may have a later
-    // automatic clock origin. Sibling Worlds retain the full Host interval.
-    void ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta,
-                              uint64_t automaticClockWorld, float automaticClockDelta);
+    void ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta = false,
+                              float logicalFrameRateLimit = 0.0f);
+    void ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
+                               bool graphicsOpportunityUnused);
     /// Earliest fixed interval among running Worlds with already admitted work.
     /// Event-driven hosts can service it between presentation opportunities.
     [[nodiscard]] std::optional<float> PendingRuntimeServiceInterval() const noexcept;
     void BindRuntimeFrameWork(FrameWorkOwner &work);
     void SetRuntimeFramePublicationCallbacks(std::function<bool(RuntimeWorld &)> publish,
                                              std::function<void(uint64_t)> retire,
-                                             std::function<bool(RuntimeWorld &)> pausedAuthor = {},
-                                             std::function<bool(const RuntimeWorld &)> canBeginFrame = {});
+                                             std::function<bool(RuntimeWorld &)> pausedAuthor = {});
     [[nodiscard]] bool CanContinueRuntimeFrame() const noexcept;
     void ReportRuntimeFrameProgress() noexcept;
     void SetRuntimeInputCallback(std::function<void()> callback);
@@ -792,6 +790,7 @@ class SceneManager
     /// play and paused single-step use this path so transform synchronization,
     /// Jolt stepping and lifecycle callbacks cannot run twice in one step.
     bool RunFixedSimulationStep(bool useRuntimeScheduler, const SimulationState &admittedState);
+    bool CanBatchResidentFixedTicks(RuntimeWorld &world);
     uint32_t ResidentFixedTickLimit(RuntimeWorld &world);
     void InvalidatePhysicsSkeletonPoses();
 
@@ -833,10 +832,10 @@ class SceneManager
     uint64_t m_nextRuntimeWorldId = 0;
     FrameWorkOwner *m_runtimeFrameWork = nullptr;
     uint64_t m_runtimeFrameSource = 0;
+    uint64_t m_runtimeContinuationNanoseconds = 0;
     bool m_pausedStepObservationPending = false;
     std::function<void()> m_runtimeInput;
     std::function<bool(RuntimeWorld &)> m_runtimeFramePublication;
-    std::function<bool(const RuntimeWorld &)> m_canBeginRenderFrame;
     std::function<bool(RuntimeWorld &)> m_pausedAuthorPublication;
     std::function<void(uint64_t)> m_runtimeFrameRetirement;
     std::function<bool(RuntimeWorld &)> m_runtimeFramePresentation;

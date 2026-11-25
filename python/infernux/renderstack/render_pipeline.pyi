@@ -74,7 +74,7 @@ class RenderPipeline:
         self, graph: RenderGraph, source: str, *,
         phase: GeometryStagePhase | str = ..., buffers: Dict[str, Any],
         queue_range: tuple[int, int], msaa_samples: int = ...,
-        sort_mode: str = ..., clear: bool = ...,
+        sort_mode: str = ..., clear: bool = ..., materialize_requirements: bool = ...,
     ) -> PassResult: ...
 
     def prepare_world_ui(self, context: Any) -> bool: ...

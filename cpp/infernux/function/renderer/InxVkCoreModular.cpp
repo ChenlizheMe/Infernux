@@ -17,7 +17,7 @@
 #include "lighting/ForwardPlusLightGrid.h"
 #include "raytracing/RayWorldGeometry.h"
 #include "raytracing/RayWorldMaterials.h"
-#include "raytracing/RayWorldTailCache.h"
+#include "vk/GpuPassTiming.h"
 #include "vk/RenderGraph.h"
 #include "vk/RhiVulkanTypes.h"
 #include <function/renderer/shader/BuiltinSceneProgram.h>
@@ -131,31 +131,9 @@ raytracing::RayWorldGeometry &InxVkCoreModular::GetWorldRayGeometry()
     return *m_worldRayGeometry;
 }
 
-raytracing::RayWorldTailCache &InxVkCoreModular::GetWorldRayTailCache()
-{
-    if (!m_worldRayTailCache)
-        m_worldRayTailCache =
-            std::make_unique<raytracing::RayWorldTailCache>(*m_frameWorkOwner, GetDeviceContext().GetRhiDevice());
-    return *m_worldRayTailCache;
-}
-
-std::shared_ptr<vk::BudgetGpuTiming> InxVkCoreModular::AcquireRayTailGpuTiming()
-{
-    if (!m_backend.Device().GetCapabilities().timestampQueries.supported)
-        return {};
-    for (const auto &slot : m_rayTailGpuTimings)
-        if (slot.use_count() == 1) {
-            slot->Reset();
-            return slot;
-        }
-    auto slot = std::make_shared<vk::BudgetGpuTiming>(m_backend.Device());
-    m_rayTailGpuTimings.push_back(slot);
-    return slot;
-}
-
 InxVkCoreModular::~InxVkCoreModular()
 {
-    m_worldRayTailCache.reset();
+    WaitForPresentation();
     m_worldRayMaterials.reset();
     m_rayPlaceholderUploads = {};
     m_worldRayGeometry.reset();
@@ -262,16 +240,11 @@ InxVkCoreModular::~InxVkCoreModular()
     m_textureCache.Clear();
     m_shaderCache.Clear();
 
-    m_canonicalLightGpuBuffer.Shutdown();
+    m_meshVisibilityProgram.reset();
     m_materialUbo.reset();
     m_materialUboMapped = nullptr;
 
-#if INFERNUX_FRAME_PROFILE
     m_gpuTimestampQueries.Destroy();
-#endif
-    for (const auto &slot : m_rayTailGpuTimings)
-        slot->Destroy();
-    m_rayTailGpuTimings.clear();
     DestroyGuiRenderGraphs();
     m_backend.ReleasePresentation();
     m_submissionExecutor.Destroy();
@@ -430,11 +403,9 @@ bool InxVkCoreModular::PrepareSurface()
 
     // Initialize render graph
     m_renderGraph.Initialize(&m_backend.Device(), &m_deletionQueue, &m_backend.Queues());
-#if INFERNUX_FRAME_PROFILE
     if (!m_gpuTimestampQueries.Initialize(m_backend.Device(), m_maxFramesInFlight)) {
         INXLOG_WARN("GPU timestamp queries are unavailable on this device");
     }
-#endif
 
     // Get extent from surface capabilities
     auto swapchainSupport = m_backend.Device().QuerySwapchainSupport();
@@ -525,6 +496,8 @@ void InxVkCoreModular::SuspendPresentationSurface()
 {
     if (m_surface == VK_NULL_HANDLE)
         return;
+    WaitForPresentation();
+    m_presentJob = {};
     // SurfaceView destruction is a hard ownership boundary. Finish every
     // command that can reference a presentation image before releasing any
     // swapchain, framebuffer, or VkSurfaceKHR object. The resume path creates
@@ -931,8 +904,24 @@ void InxVkCoreModular::SetGuiRenderCallback(std::function<void(vk::RenderContext
 
 bool InxVkCoreModular::RefreshPresentationSize()
 {
-    if (m_windowWidth == 0 || m_windowHeight == 0)
+    if (m_windowWidth == 0 || m_windowHeight == 0 || m_presentationSurfaceLost)
         return false;
+    // Probe display readiness before admitting work for the window. This does
+    // not acquire an image or reserve its semaphore.
+    switch (m_backend.Presentation().WaitForDisplaySlot(0)) {
+    case vk::SwapchainResult::Success:
+        break;
+    case vk::SwapchainResult::SkipFrame:
+        return false;
+    case vk::SwapchainResult::NeedRecreate:
+        m_framebufferResized = true;
+        break;
+    case vk::SwapchainResult::SurfaceLost:
+        m_presentationSurfaceLost = true;
+        return false;
+    case vk::SwapchainResult::Error:
+        throw std::runtime_error("Failed to observe the window presentation slot");
+    }
     if (m_framebufferResized) {
         // OUT_OF_DATE is not guaranteed on resize: some presentation paths
         // keep accepting/scaling the old images (SUCCESS or SUBOPTIMAL).
@@ -1020,7 +1009,9 @@ void InxVkCoreModular::SetPresentMode(int mode)
     if (!m_backend.Presentation().SetPreferredPresentMode(kModes[mode])) {
         return;
     }
-    RecreateSwapchain();
+    // Project scripts can request this while a frame still owns acquired
+    // images. Reconfigure at the next pre-acquire presentation boundary.
+    m_framebufferResized = true;
 }
 
 vk::RenderGraph &InxVkCoreModular::GetGuiRenderGraph(uint32_t imageIndex)
@@ -1115,9 +1106,6 @@ void InxVkCoreModular::DestroyGuiRenderGraphs()
 
 void InxVkCoreModular::CreateUniformBuffers()
 {
-    if (!m_canonicalLightGpuBuffer.Initialize(m_backend.Device().GetRhiDevice(), m_maxFramesInFlight))
-        throw std::runtime_error("Failed to initialize canonical light GPU buffers");
-
     // Default material UBO (binding 2) — single buffer, persistently mapped.
     // 256 bytes is a safe default for the fallback material UBO; per-material
     // UBOs use reflection-derived sizes via MaterialDescriptorManager.
@@ -1198,10 +1186,13 @@ void InxVkCoreModular::PollFrameSlot(uint32_t slot, uint64_t timeoutNanoseconds)
     if (!m_backend.Queues().PollFrameCompletion(slot, timeoutNanoseconds))
         return;
     m_submissionExecutor.CompleteFrame(slot);
+    if (const auto timings = m_gpuTimestampQueries.CollectCompletedFrame(slot)) {
 #if INFERNUX_FRAME_PROFILE
-    if (const auto timings = m_gpuTimestampQueries.CollectCompletedFrame(slot))
         vk::RenderGraph::AccumulateGpuTimes(*timings);
 #endif
+        if (vk::gpu_pass_timing::Enabled())
+            vk::gpu_pass_timing::Accumulate(*timings);
+    }
 }
 
 void InxVkCoreModular::CollectRetiredGpuResources()

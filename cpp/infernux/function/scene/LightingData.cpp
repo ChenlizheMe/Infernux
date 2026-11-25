@@ -14,6 +14,7 @@
 #include <cstring>
 #include <function/renderer/RenderLightingSource.h>
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/SunSky.h>
 #include <limits>
 #include <stdexcept>
 
@@ -176,7 +177,16 @@ std::vector<RenderLightSource> CaptureRenderLights()
         value.shadowSoftness = light->GetShadowSoftness();
         value.cullingMask = light->GetCullingMask();
         value.influenceDomains = light->GetInfluenceDomains();
+        value.sun = light->IsSun() && light->GetLightType() == LightType::Directional;
+        value.timeOfDay = light->GetTimeOfDay();
         lights.push_back(value);
+    }
+    // The Sun drives the screen shadow mask and the sky: it is canonical directional light 0.
+    const auto sun = std::find_if(lights.begin(), lights.end(), [](const auto &light) { return light.sun; });
+    if (sun != lights.end()) {
+        std::rotate(lights.begin(), sun, sun + 1);
+        for (auto other = lights.begin() + 1; other != lights.end(); ++other)
+            other->sun = false;
     }
     return lights;
 }
@@ -191,12 +201,16 @@ void SceneLightCollector::CollectLights(Scene *scene, const glm::vec3 &cameraPos
     source.ambientSky = m_lightingUBO.ambientSkyColor;
     source.ambientEquator = m_lightingUBO.ambientEquatorColor;
     source.ambientGround = m_lightingUBO.ambientGroundColor;
+    const float hour = !source.lights.empty() && source.lights.front().sun ? source.lights.front().timeOfDay : 12.0f;
+    source.sky = EvaluateSkyLight(SkySeason::Flowery, hour, glm::vec3(0.0f), glm::vec3(0.0f),
+                                  glm::vec3(source.ambientGround));
     CollectLights(source, cameraPosition);
 }
 
 void SceneLightCollector::CollectLights(const RenderLightingSource &source, const glm::vec3 &cameraPosition)
 {
     Clear();
+    m_sky = source.sky;
     m_canonicalLightSnapshot.sampling = source.sampling;
     SetAmbientLinear(source.ambientSky, source.ambientEquator, source.ambientGround);
     SetCameraPosition(cameraPosition);
@@ -223,6 +237,12 @@ void SceneLightCollector::CollectLights(const RenderLightingSource &source, cons
         const glm::vec4 color(light.linearColor, light.intensity);
         const glm::vec4 shadow(light.shadowStrength, light.shadowBias, light.shadowNormalBias, float(light.shadows));
         const glm::uvec4 metadata(light.cullingMask, light.influenceDomains, 0u, 0u);
+        if (light.type == 0u && light.sun && m_sunDirectionSize.w < 0.0f) {
+            m_sunDirectionSize = glm::vec4(-direction, SunAngularRadius(light.shadowSoftness));
+            // Tiny Glade's disc keeps its own colors; it only fades with the Sun's color at night.
+            const float peak = std::max({light.linearColor.r, light.linearColor.g, light.linearColor.b});
+            m_sunRadiance = glm::vec4(light.linearColor * std::max(light.intensity, 0.0f), std::min(peak, 1.0f));
+        }
         if (light.type == 0u && m_directionalLightCount < MAX_DIRECTIONAL_LIGHTS) {
             auto &data = m_lightingUBO.directionalLights[m_directionalLightCount];
             data.direction = glm::vec4(direction, 0.0f);
@@ -273,6 +293,9 @@ void SceneLightCollector::Clear()
     m_lightingUBO = LightingUBO{};
     m_simpleLightingUBO = SimpleLightingUBO{};
     m_directionalLightCount = 0;
+    m_sunDirectionSize = glm::vec4(0.0f, 1.0f, 0.0f, -1.0f);
+    m_sunRadiance = glm::vec4(0.0f);
+    m_sky = EvaluateSkyLight(SkySeason::Flowery, 12.0f, glm::vec3(0.0f), glm::vec3(0.0f), glm::vec3(0.1f));
     m_pointLightCount = 0;
     m_spotLightCount = 0;
     m_areaLightCount = 0;
@@ -533,20 +556,21 @@ void SceneLightCollector::ComputeShadowVP(const RenderLightingSource &source, co
             if (!tiles)
                 continue;
             for (uint32_t cascade = 0; cascade < lighting::DirectionalCascadeCount; ++cascade) {
+                const float coverageNear =
+                    lighting::DirectionalCascadeCoverageNear(splits, cascade, shadowCamera.nearClip);
+                // Fit the rendered volume to the blend band as well. Keep the
+                // original split depths for selection, blending and far fade.
+                std::array<glm::vec3, 8> sliceCorners;
                 if (view.valid) {
-                    const auto nearSlice = frustumSliceAt(splits[cascade]);
+                    const auto nearSlice = frustumSliceAt(coverageNear);
                     const auto farSlice = frustumSliceAt(splits[cascade + 1]);
-                    const std::array<glm::vec3, 8> sliceCorners = {nearSlice[0], nearSlice[1], nearSlice[2],
-                                                                   nearSlice[3], farSlice[0],  farSlice[1],
-                                                                   farSlice[2],  farSlice[3]};
-                    m_shadowFrame.views.push_back(lighting::BuildStableDirectionalCascade(
-                        lightId, cascade, sliceCorners, direction, splits[cascade], splits[cascade + 1],
-                        (*tiles)[cascade]));
+                    sliceCorners = {nearSlice[0], nearSlice[1], nearSlice[2], nearSlice[3],
+                                    farSlice[0], farSlice[1], farSlice[2], farSlice[3]};
                 } else {
-                    m_shadowFrame.views.push_back(lighting::BuildStableDirectionalCascade(
-                        lightId, cascade, shadowCamera, direction, splits[cascade], splits[cascade + 1],
-                        (*tiles)[cascade]));
+                    sliceCorners = lighting::FrustumSliceCorners(shadowCamera, coverageNear, splits[cascade + 1]);
                 }
+                m_shadowFrame.views.push_back(lighting::BuildStableDirectionalCascade(
+                    lightId, cascade, sliceCorners, direction, splits[cascade], splits[cascade + 1], (*tiles)[cascade]));
             }
             mainDirectional = false;
         } else if (static_cast<LightType>(light->type) == LightType::Spot) {
@@ -612,6 +636,12 @@ void SceneLightCollector::BuildShaderLightingUBO()
 
     // Camera position
     m_shaderLightingUBO.cameraPos = m_lightingUBO.worldSpaceCameraPos;
+    m_shaderLightingUBO.sunDirectionSize = m_sunDirectionSize;
+    m_shaderLightingUBO.sunRadiance = m_sunRadiance;
+    m_shaderLightingUBO.skyHorizon = m_sky.horizon;
+    m_shaderLightingUBO.skyZenith = m_sky.zenith;
+    m_shaderLightingUBO.skyGround = m_sky.ground;
+    m_shaderLightingUBO.skyTint = m_sky.tint;
 
     // Copy directional lights
     for (uint32_t i = 0; i < MAX_DIRECTIONAL_LIGHTS; ++i) {

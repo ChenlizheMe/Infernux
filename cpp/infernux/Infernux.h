@@ -478,7 +478,7 @@ class Infernux
 
   private:
     void StartFrameDriver();
-    void TickFrame(float deltaTime);
+    void TickFrame(float deltaTime, bool explicitDelta);
     /// @brief Check if engine is valid for operations
     [[nodiscard]] bool CheckEngineValid(const char *operation) const;
     void RegisterAssetLoaders();

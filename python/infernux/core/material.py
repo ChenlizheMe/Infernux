@@ -28,10 +28,13 @@ Usage::
 from __future__ import annotations
 
 import time
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from infernux.lib import InxMaterial
 from infernux.core._resource_proxy import ResourceProxy
+
+if TYPE_CHECKING:
+    from infernux.compute import Buffer
 
 _EMBEDDED_MODEL_MAT_TOKEN = "::submat:"
 
@@ -657,6 +660,19 @@ class Material(ResourceProxy):
         """
         self._native.set_param(name, value)
         self._auto_save()
+
+    def set_buffer(self, name: str, buffer: Buffer | None) -> None:
+        """Bind a whole GPU Buffer to a shader material field for this run."""
+        if buffer is None:
+            self._native.set_buffer(name, None)
+            return
+        from infernux.compute import Buffer
+
+        if not isinstance(buffer, Buffer) or buffer.device != "gpu" or buffer._native is None:
+            raise TypeError("Material buffers require an open GPU Buffer")
+        if buffer._byte_offset or buffer.nbytes != buffer._native.byte_size:
+            raise ValueError("Material buffers require the whole typed allocation")
+        self._native.set_buffer(name, buffer._native)
 
     def set_texture(self, name: str | int, value):
         """Bind a RenderTexture, texture asset, builtin token, or None.

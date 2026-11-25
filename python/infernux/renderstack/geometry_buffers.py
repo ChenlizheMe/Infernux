@@ -104,6 +104,7 @@ class GeometryBufferProviderContext:
         self.sort_mode = str(sort_mode)
         self.clear = bool(clear)
         self._publish_resource = publish_resource
+        self._planned = ()
         self._buffers = {
             _semantic(name): texture
             for name, texture in dict(seed).items()

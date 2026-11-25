@@ -10,6 +10,33 @@ from .ui_render_dispatch import _UICommandDependencies, _can_retain_runtime_comm
 from .inx_ui_screen_component import _get_layout_revision
 
 
+class UIFrameViewCache:
+    """Retain only the views used by the current and preceding World frame."""
+
+    def __init__(self, create):
+        self._create = create
+        self._worlds = {}
+
+    def get(self, world, epoch, frame, camera):
+        source = epoch, frame
+        cached = self._worlds.get(world)
+        if cached is None or cached[0] != source:
+            previous = cached[2] if cached is not None and cached[0][0] == epoch else {}
+            cached = source, previous, {}
+            self._worlds[world] = cached
+        _, previous, current = cached
+        entry = current.get(camera)
+        if entry is None:
+            entry = previous.pop(camera, None)
+            if entry is None:
+                entry = self._create()
+            current[camera] = entry
+        return entry
+
+    def retire_world(self, world):
+        self._worlds.pop(world, None)
+
+
 class _CommandGroup:
     def __init__(self, elements, texture_cache):
         self.elements = tuple(elements)

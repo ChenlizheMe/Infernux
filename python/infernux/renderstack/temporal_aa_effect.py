@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import List, TYPE_CHECKING
 
 from infernux.components.fields import serialized_field
-from infernux.renderstack._pipeline_common import COLOR_TEXTURE, MOTION_TEXTURE
+from infernux.renderstack._pipeline_common import COLOR_TEXTURE, DEPTH_TEXTURE, MOTION_TEXTURE
 from infernux.renderstack.fullscreen_effect import FullScreenEffect
 
 if TYPE_CHECKING:
@@ -14,14 +14,19 @@ if TYPE_CHECKING:
 
 
 class TemporalAAEffect(FullScreenEffect):
-    """Reproject, clamp, and accumulate the previous view-local HDR frame."""
+    """Reproject, clamp, and accumulate the previous view-local HDR frame.
+
+    Superseded by the built-in pipeline setting (``temporal_aa`` on Default
+    Deferred, ``anti_aliasing`` on the Forward pipelines). Existing assets pass
+    through in the built-in pipelines and only resolve in custom pipelines.
+    """
 
     name = "Temporal Anti-Aliasing"
     injection_point = "before_post_process"
     default_order = 650
-    menu_path = "Post-processing/Temporal Anti-Aliasing"
+    menu_path = ""
 
-    requires = {COLOR_TEXTURE, MOTION_TEXTURE}
+    requires = {COLOR_TEXTURE, DEPTH_TEXTURE, MOTION_TEXTURE}
     modifies = {COLOR_TEXTURE}
 
     feedback: float = serialized_field(
@@ -38,36 +43,30 @@ class TemporalAAEffect(FullScreenEffect):
     def setup_passes(self, graph: "RenderGraph", bus: "ResourceBus") -> None:
         from infernux.rendergraph.graph import Format
 
-        color_in = bus.get(COLOR_TEXTURE)
-        motion = bus.get(MOTION_TEXTURE)
-        if color_in is None or motion is None:
-            missing = [
-                name
-                for name, handle in (
-                    (COLOR_TEXTURE, color_in),
-                    (MOTION_TEXTURE, motion),
-                )
-                if handle is None
-            ]
-            raise ValueError(
-                "Temporal Anti-Aliasing requires effect-stage resources: "
-                + ", ".join(missing)
-            )
+        if graph._builtin_anti_aliasing or graph.has_pass("TAA_Resolve"):
+            return
+        color_in = bus.require_texture(COLOR_TEXTURE)
+        depth = bus.require_texture(DEPTH_TEXTURE)
+        motion = bus.require_texture(MOTION_TEXTURE)
 
         graph.set_temporal_jitter()
         history_read, history_write = graph._unwritten_scene_radiance_history() or graph.create_temporal_history(
             "_taa_history",
             format=Format.RGBA16_SFLOAT,
         )
+        guide_read, guide_write = graph.create_temporal_history("_taa_surface_guide", format=Format.RG16_SFLOAT)
         with graph.add_pass("TAA_Resolve") as render_pass:
             render_pass.set_textures(
                 {
                     "source_tex": color_in,
                     "history_tex": history_read,
+                    "guide_tex": guide_read,
+                    "depth_tex": depth,
                     "motion_tex": motion,
                 }
             )
             render_pass.write_color(history_write)
+            render_pass.write_color(guide_write, slot=1)
             render_pass.set_param("feedback", self.feedback)
             render_pass.fullscreen_quad("infernux/post/temporal_aa")
 

@@ -1,5 +1,8 @@
 #include <SDL3/SDL.h>
+#include <function/renderer/Frustum.h>
 #include <function/renderer/SceneMaterialPass.h>
+#include <function/renderer/SceneMeshVisibility.h>
+#include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/ShaderAsset/ShaderAuthorMaterial.h>
@@ -54,6 +57,11 @@ struct Parameters { float4 signal; };
 [shader("vertex")] float4 vertex_main(uint id : SV_VulkanVertexID) : SV_Position {
     return float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0.5, 1.0);
 }
+[shader("vertex")] float4 vertex_main_visible(uint id : SV_VulkanVertexID,
+                                               [[vk::location(8)]] uint source : TEXCOORD8) : SV_Position {
+    float2 triangle = float2((id << 1) & 2, id & 2) * 2.0 - 1.0;
+    return float4(source == 1u ? triangle : triangle + 10.0, 0.5, 1.0);
+}
 [shader("fragment")] float4 fragment_main() : SV_Target0 { return inx_parameters.signal; }
 )"};
     source.schema = R"({"domain":"mesh", "inputs":[], "parameters":[
@@ -104,13 +112,23 @@ struct Parameters { float4 signal; };
     Require(vkAllocateCommandBuffers(native, &allocation, commandBuffers.data()) == VK_SUCCESS, "Commands failed");
     {
         SceneMaterialPass pass(device, artifact, state, contract);
+        SceneMaterialPass indirectPass(device, artifact, state, contract, true);
+        const auto visibility = std::make_shared<SceneMeshVisibilityProgram>(
+            device, LoadBuiltinSceneProgram(BuiltinSceneProgram::MeshVisibility));
+        std::array<SceneMeshVisibilityFrame, 2> meshViews{SceneMeshVisibilityFrame(visibility),
+                                                          SceneMeshVisibilityFrame(visibility)};
+        const std::array<uint32_t, 3> indices{0, 1, 2};
+        const auto indexStream = device.CreateBuffer(
+            {sizeof(indices), rhi::BufferUsageFlags::Index | rhi::BufferUsageFlags::Vertex, rhi::BufferMemory::Upload});
+        Require(device.WriteBuffer(indexStream, 0, indices.data(), sizeof(indices)), "Index upload failed");
         for (uint32_t frame = 0; frame < count; ++frame) {
             serial = frame + 1;
             material.SetVector4("signal", signals[frame]);
             auto values = material.CaptureRenderPublication();
             // CaptureRenderPublication deliberately has its own property version.
             // Successive immutable publications must still update the GPU value.
-            Require(pass.Prepare(
+            auto &materialPass = frame ? indirectPass : pass;
+            Require(materialPass.Prepare(
                         values, {},
                         [](const auto &, auto &) -> bool { throw std::runtime_error("Unexpected external resource"); }),
                     "Material preparation failed");
@@ -131,6 +149,31 @@ struct Parameters { float4 signal; };
             const auto commands = commandBuffers[frame];
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             Require(vkBeginCommandBuffer(commands, &begin) == VK_SUCCESS, "Begin failed");
+            if (frame) {
+                auto &visibilityFrame = meshViews[frame - 1];
+                Frustum frustum;
+                frustum.ExtractFromMatrix(glm::mat4(1));
+                const uint32_t visibleLayer = 1u << frame;
+                visibilityFrame.Prepare({{{2, 0, .25f, 0}, {3, 1, .75f, 0}, 19, visibleLayer, 1},
+                                         {{0, 0, .25f, 0}, {1, 1, .75f, 0}, 1, visibleLayer, 1},
+                                         {{0, 0, .25f, 0}, {1, 1, .75f, 0}, 27, 1, 1}},
+                                        {{3, 3, 0, 0}}, frustum, visibleLayer, (1u << Frustum::Count) - 1u);
+                vk::VulkanComputeCommandContext compute;
+                const auto encoder = device.MakeComputeCommandEncoder(compute, commands);
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                for (const auto stage : {SceneVisibilityStage::Classify, SceneVisibilityStage::PrepareDraws,
+                                         SceneVisibilityStage::Scatter}) {
+                    visibilityFrame.Record(stage, encoder);
+                    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+                }
+                barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1,
+                                     &barrier, 0, nullptr, 0, nullptr);
+            }
             Barrier(commands, device.Resolve(images[frame]), VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
@@ -149,8 +192,14 @@ struct Parameters { float4 signal; };
             vkCmdSetScissor(commands, 0, 1, &scissor);
             vk::VulkanGraphicsCommandContext graphics;
             const auto draw = device.MakeGraphicsCommandEncoder(graphics, commands);
-            pass.Bind(draw);
-            draw.Draw(3);
+            materialPass.Bind(draw);
+            if (frame) {
+                draw.BindVertexBuffer(0, indexStream, 0, sizeof(indices));
+                draw.BindIndexBuffer(indexStream, rhi::IndexFormat::Uint32);
+                meshViews[frame - 1].DrawIndexed(0, draw);
+            } else {
+                draw.Draw(3);
+            }
             vkCmdEndRendering(commands);
             Barrier(commands, device.Resolve(images[frame]), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -181,6 +230,7 @@ struct Parameters { float4 signal; };
                     Require(pixel == expected[frame], "Queued material publication changed its recorded value");
                 }
         }
+        device.Release(indexStream);
     }
     for (uint32_t frame = 0; frame < count; ++frame) {
         device.Release(readbacks[frame]);

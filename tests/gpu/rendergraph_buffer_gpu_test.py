@@ -2,6 +2,7 @@
 import argparse
 import tempfile
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import infernux as inx
@@ -93,7 +94,7 @@ def main():
             assert imported, imported.error
             camera = scene.create_game_object('Buffer Camera')
             camera.transform.position = Vector3(0, 0, -5)
-            camera.add_component('Camera')
+            scene.main_camera = camera.add_component('Camera')
             engine.set_game_camera_enabled(True)
             initial = np.array([51,102,153,255], dtype=np.uint32)
             changed = np.array([153,51,102,255], dtype=np.uint32)
@@ -116,15 +117,22 @@ def main():
             pipeline.values, pipeline.build_count = values, 0
             pipeline.copy_values = args.check == 'copy'
             frontend.set_render_pipeline(RenderStackPipeline())
-            frame, ticket, update_frame, phase = 0, None, 0, 0
+            world = SceneManager.instance()._authoring_runtime_world_id
+            previous_sequence = engine._game_screen_status(world)["accepted_sequence"]
+            ticket, phase = None, 0
+            deadline = monotonic() + 30
             builds = None
             def after_draw():
-                nonlocal frame, ticket, update_frame, phase, completed, builds
+                nonlocal ticket, previous_sequence, phase, completed, builds
                 try:
-                    frame += 1
-                    if ticket is None and frame >= update_frame + 8:
+                    engine.request_full_speed_frame()
+                    screen = engine._game_screen_status(world)
+                    if monotonic() > deadline:
+                        raise AssertionError(f'Graph buffer readback timed out in phase {phase}: {screen}')
+                    if ticket is None and engine.game_presentation_ready and screen["completed_sequence"] > previous_sequence:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
+                        assert not ticket.error, ticket.error
                         pixels = ticket.result_numpy().copy().astype(np.float32)
                         expected = expected_color(initial if phase % 2 == 0 else changed)
                         print('Graph Buffer',phase,'center',pixels[24,32].tolist(),'builds',pipeline.build_count,flush=True)
@@ -142,12 +150,11 @@ def main():
                                 # A collected upload still needs GPU visibility
                                 # when another queue later consumes the buffer.
                                 np.testing.assert_array_equal(values.get_data().numpy(), storage(next_values))
-                            ticket, update_frame, phase = None, frame, phase + 1
+                            previous_sequence = engine._game_screen_status(world)["accepted_sequence"]
+                            ticket, phase = None, phase + 1
                         else:
                             completed = True
                             engine.exit()
-                    if frame > 120:
-                        raise AssertionError('Graph buffer readback timed out')
                 except BaseException as error:
                     failures.append(error)
                     engine.exit()

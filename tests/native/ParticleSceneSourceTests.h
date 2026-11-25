@@ -98,9 +98,9 @@ try {
                  "Live skin source in a nonactive loaded scene could not be resolved"))
         return false;
 
-    const auto noop = CompileTestCompute("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
+    const auto noop = CompileTestComputeTarget("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
                                          "Tests/SceneSourceNoop.comp.slang");
-    const auto bootstrap = CompileTestCompute(R"slang(
+    const auto bootstrap = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint4> states;
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> counters;
@@ -116,7 +116,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                               "Tests/SceneSourceBootstrap.comp.slang");
-    const auto rendering = CompileTestCompute(R"slang(
+    const auto rendering = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4> snapshots;
 [[vk::binding(0, 1)]] StructuredBuffer<uint> metadata;
@@ -136,7 +136,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
 )slang",
                                                  "Tests/SceneSourceReadback.comp.slang");
-    if (!Require(!noop.empty() && !bootstrap.empty() && !rendering.empty() && !readbackCode.empty(),
+    if (!Require(!noop.entries.empty() && !bootstrap.entries.empty() && !rendering.entries.empty() && !readbackCode.empty(),
                  "Scene source probe shaders failed"))
         return false;
     struct Owner
@@ -180,11 +180,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
     program.id = 99701;
     program.graphInstanceId = 9971;
     program.outputs.front().id = 997011;
-    for (auto &kernel : program.kernels)
-        kernel = noop;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
-    program.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)].clear();
+    auto targets = std::make_shared<ParticleSimulationTargets>();
+    targets->fill(noop);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
+    (*targets)[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
+    program.shaderTargets = std::move(targets);
     GpuParticleMeshInterfaceProgram meshInterface;
     meshInterface.stableId = "scene-source";
     meshInterface.mesh = mesh;

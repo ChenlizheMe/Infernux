@@ -261,6 +261,7 @@ class SceneSaveMixin:
             from infernux.engine.prefab_manager import _read_resolved_prefab_document
             if _read_resolved_prefab_document(prefab_path, self._asset_database) != self.prefab_envelope:
                 raise RuntimeError("Prefab source or base changed since opening; reopen before saving")
+            scene._prepare_asset_references_for_save()
             prefab_document, _, _, _ = self.capture_prefab_mode_document()
             serialized_token = document_content_token(prefab_document)
             registry.capture_save_revision(
@@ -370,6 +371,7 @@ class SceneSaveMixin:
                 raise ValueError("Scenes must be saved under the project's Assets directory")
             title = os.path.splitext(os.path.basename(target))[0]
             if scene is not None:
+                scene._prepare_asset_references_for_save()
                 scene.name = title
                 payload = json.loads(scene.serialize_asset())
             else:

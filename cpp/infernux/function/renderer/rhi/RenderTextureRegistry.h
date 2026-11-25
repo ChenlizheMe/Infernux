@@ -72,6 +72,11 @@ class RenderTextureRegistry final
 
     void Resize(std::optional<uint64_t> world, uint32_t width, uint32_t height)
     {
+        ResizeWhere(width, height, [world](uint64_t owner) { return !world || owner == *world; });
+    }
+
+    template <typename WorldPredicate> void ResizeWhere(uint32_t width, uint32_t height, WorldPredicate includes)
+    {
         std::vector<std::shared_ptr<RenderTexture>> live;
         live.reserve(m_relative.size());
         m_relative.erase(std::remove_if(m_relative.begin(), m_relative.end(),
@@ -79,7 +84,7 @@ class RenderTextureRegistry final
                                             auto target = entry.texture.lock();
                                             if (!target)
                                                 return true;
-                                            if (!world || entry.world == *world)
+                                            if (includes(entry.world))
                                                 live.push_back(std::move(target));
                                             return false;
                                         }),

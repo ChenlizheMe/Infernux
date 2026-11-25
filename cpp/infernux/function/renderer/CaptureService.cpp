@@ -462,6 +462,9 @@ CaptureService::CaptureService(FrameWorkOwner &owner, std::chrono::milliseconds 
     if (gpuTimeout.count() < 0)
         throw std::invalid_argument("Capture GPU timeout cannot be negative");
     FrameWorkSource work;
+    // An explicitly requested capture must finish while the foreground is
+    // busy. Encoding remains sliced and worker-only; it is not idle upkeep.
+    work.interactive = true;
     work.observe = [this] { Poll(); };
     work.refresh = work.observe;
     work.describe = [this] {

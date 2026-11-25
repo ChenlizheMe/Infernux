@@ -580,7 +580,7 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
         }
         assert(graph.GetSubmissionPlan().batches.front().queue == producer);
         assert(graph.GetSubmissionPlan().batches.back().queue == consumer);
-        const bool crossFamily = queues.GetSnapshot(producer).family != queues.GetSnapshot(consumer).family;
+        const bool crossLane = queues.GetSnapshot(producer).nativeLane != queues.GetSnapshot(consumer).nativeLane;
         assert(!graph.HasExternalQueueOwnershipReleases(consumer));
         for (; frame < 6; ++frame) {
             if (upload.IsValid()) {
@@ -591,19 +591,19 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
             if (frame == 2) {
                 vk::RenderGraph moved(std::move(graph));
                 assert(!graph.HasExternalQueueOwnershipReleases(consumer));
-                assert(moved.HasExternalQueueOwnershipReleases(consumer) == crossFamily);
+                assert(moved.HasExternalQueueOwnershipReleases(consumer) == crossLane);
                 graph = std::move(moved);
                 assert(!moved.HasExternalQueueOwnershipReleases(consumer));
             }
             if (frame == 3)
                 assert(graph.Compile()); // Recompile without replacing the physical allocation.
             const bool pendingRelease = graph.HasExternalQueueOwnershipReleases(consumer);
-            if (pendingRelease != (crossFamily && frame != 0))
+            if (pendingRelease != (crossLane && frame != 0))
                 std::cerr << "Release mismatch kind=" << static_cast<int>(kind)
                           << " producer=" << static_cast<int>(producer) << " consumer=" << static_cast<int>(consumer)
                           << " frame=" << frame << " transfers=" << graph.GetQueueOwnershipTransfers().size()
                           << " pending=" << pendingRelease << std::endl;
-            assert(pendingRelease == (crossFamily && frame != 0));
+            assert(pendingRelease == (crossLane && frame != 0));
             vk::VulkanFrameSubmission submission;
             submission.Reset();
             std::vector<uint32_t> releases;
@@ -668,6 +668,195 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
         device.Release(upload);
 }
 
+static void ReplayAliasGraph(vk::RenderGraph &graph, vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
+                             vk::VulkanSubmissionExecutor &executor, VkFence fence, uint32_t slot)
+{
+    vk::VulkanFrameSubmission submission;
+    submission.Reset();
+    std::vector<uint32_t> releases;
+    for (const auto role : {rhi::QueueRole::Graphics, rhi::QueueRole::Compute, rhi::QueueRole::Transfer})
+        if (graph.HasExternalQueueOwnershipReleases(role))
+            releases.push_back(submission.AddWork(context.GetDeviceId(), role, rhi::SubmissionDomain::Frame,
+                rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {},
+                [&, role](VkCommandBuffer commands) { return graph.RecordExternalQueueOwnershipReleases(role, commands); },
+                "AliasReplayRelease"));
+    assert(!submission.AppendRenderGraph(graph, releases).Empty());
+    rhi::SubmissionPlan plan;
+    std::string error;
+    assert(submission.Build(plan, error));
+    assert(vkResetFences(context.GetDevice(), 1, &fence) == VK_SUCCESS);
+    vk::VulkanSubmissionExecutor::ExternalSync sync{};
+    sync.completionFence = fence;
+    sync.completionEpoch = queues.ReserveCompletionEpoch();
+    assert(executor.Execute(slot, plan, [&](uint32_t batch, VkCommandBuffer commands) {
+        return submission.RecordBatch(plan, batch, commands);
+    }, sync).Succeeded());
+    assert(vkWaitForFences(context.GetDevice(), 1, &fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS);
+    executor.CompleteFrame(slot);
+    queues.CompleteCompletionEpoch(sync.completionEpoch);
+}
+
+static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
+                                     vk::VulkanSubmissionExecutor &executor, VkFence fence,
+                                     VkSampleCountFlagBits samples, bool partialResolve = false)
+{
+    auto &device = context.GetRhiDevice();
+    rhi::BufferDesc description;
+    description.byteSize = 8;
+    description.memory = rhi::BufferMemory::Readback;
+    description.usage = rhi::BufferUsageFlags::TransferDestination;
+    description.queueAccess = rhi::QueueAccessFlags::Transfer;
+    const auto readback = device.CreateBuffer(description);
+    assert(readback.IsValid());
+    {
+        vk::RenderGraph graph;
+        graph.Initialize(&context, nullptr, &queues);
+        const bool multisampled = samples != VK_SAMPLE_COUNT_1_BIT;
+        auto resolved = multisampled ? graph.RegisterTransientTexture("AliasResolve", 8, 8, VK_FORMAT_R8G8B8A8_UNORM)
+                                     : vk::ResourceHandle{};
+        std::array<vk::ResourceHandle, 2> images;
+        vk::PassHandle previousRead;
+        for (size_t index = 0; index < images.size(); ++index) {
+            const auto clear = graph.AddPass("Clear transient", [&](vk::PassBuilder &builder) {
+                images[index] = builder.WriteColor(builder.CreateTexture(
+                    "Transient" + std::to_string(index), 8, 8, VK_FORMAT_R8G8B8A8_UNORM, samples));
+                if (multisampled)
+                    resolved = builder.WriteResolve(resolved);
+                builder.SetClearColor(index == 0 ? 1.f : 0.f, index == 1 ? 1.f : 0.f, 0.f, 1.f);
+                builder.SetRenderArea(partialResolve && index == 1 ? 4 : 8, 8);
+                return [](vk::RenderContext &) {};
+            });
+            if (partialResolve && index == 0)
+                continue;
+            if (previousRead.IsValid())
+                graph.AddPassDependency(clear, previousRead);
+            previousRead = graph.AddTransferPass("Read transient on Transfer", [&](vk::PassBuilder &builder) {
+                const auto source = multisampled ? resolved : images[index];
+                builder.TransferRead(source);
+                builder.TransferWrite(builder.ImportBuffer("Readback", readback, description.byteSize));
+                builder.SetSideEffect();
+                return [&, index, source](vk::RenderContext &commands) {
+                    const auto commandBuffer = commands.GetCommandBuffer();
+                    std::array<VkBufferImageCopy, 2> copies{};
+                    for (auto &copy : copies) {
+                        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        copy.imageExtent = {1, 1, 1};
+                    }
+                    copies[0].bufferOffset = partialResolve ? 0 : index * 4;
+                    copies[0].imageOffset.x = partialResolve ? 5 : 0;
+                    copies[1].bufferOffset = 4;
+                    vkCmdCopyImageToBuffer(commandBuffer, device.Resolve(commands.GetTextureHandle(source)),
+                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, device.Resolve(readback),
+                                           partialResolve ? 2 : 1, copies.data());
+                    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barrier.buffer = device.Resolve(readback);
+                    barrier.offset = copies[0].bufferOffset;
+                    barrier.size = partialResolve ? 8 : 4;
+                    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                         0, nullptr, 1, &barrier, 0, nullptr);
+                };
+            });
+        }
+        assert(graph.Compile());
+        if (!partialResolve) {
+            assert(graph.GetTransientAllocationCount() == (multisampled ? 2 : 1));
+            assert(graph.ResolveTextureView(images[0]) == graph.ResolveTextureView(images[1]));
+        }
+        for (int frame = 0; frame < 3; ++frame) {
+            ReplayAliasGraph(graph, context, queues, executor, fence, frame % 2);
+            std::array<uint8_t, 8> pixels{};
+            assert(device.ReadBuffer(readback, 0, pixels.data(), pixels.size()));
+            assert((pixels == std::array<uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
+        }
+    }
+    device.Release(readback);
+    if (partialResolve)
+        std::cout << "Partial resolve retained the preceding pixels outside its render area over three frames\n";
+    else
+        std::cout << "Transient alias verified at " << uint32_t(samples)
+                  << " samples across Graphics and Transfer: two logical images, one allocation, exact readback over three frames\n";
+}
+
+static void CheckTransientBufferAlias(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
+                                       vk::VulkanSubmissionExecutor &executor, VkFence fence, bool ordered)
+{
+    auto &device = context.GetRhiDevice();
+    constexpr uint64_t bytes = 256;
+    using rhi::BufferUsageFlags;
+    const std::array readbacks{
+        device.CreateBuffer({bytes, BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback, nullptr, 0,
+                             rhi::QueueAccessFlags::Transfer}),
+        device.CreateBuffer({bytes, BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback})};
+    assert(readbacks[0].IsValid() && readbacks[1].IsValid());
+    {
+        vk::RenderGraph graph;
+        graph.Initialize(&context, nullptr, &queues);
+        const std::array<uint32_t, 2> values{0xacc0cafe, 0x01234567};
+        std::array<vk::ResourceHandle, 2> scratch;
+        vk::PassHandle previousRead;
+        for (size_t index = 0; index < scratch.size(); ++index) {
+            const auto queue = index ? rhi::QueueRole::Graphics : rhi::QueueRole::Transfer;
+            const auto write = graph.AddTransferPass("Replace scratch", [&](vk::PassBuilder &builder) {
+                builder.SetQueueRole(queue);
+                scratch[index] = builder.TransferWrite(builder.CreateBuffer("Scratch", bytes,
+                    BufferUsageFlags::TransferSource | BufferUsageFlags::TransferDestination));
+                return [&, index](vk::RenderContext &commands) {
+                    vkCmdFillBuffer(commands.GetCommandBuffer(), commands.GetBuffer(scratch[index]), 0, bytes,
+                                    values[index]);
+                };
+            });
+            if (ordered && previousRead.IsValid())
+                graph.AddPassDependency(write, previousRead);
+            previousRead = graph.AddTransferPass("Read scratch", [&](vk::PassBuilder &builder) {
+                builder.SetQueueRole(queue);
+                builder.TransferRead(scratch[index]);
+                const auto target = builder.ImportBuffer("Readback", readbacks[index], bytes);
+                graph.SetResourceInitialState(target, rhi::TextureLayout::Undefined, rhi::Access::TransferWrite,
+                                              rhi::PipelineStage::Transfer, queue);
+                const auto destination = builder.TransferWrite(target);
+                builder.SetSideEffect();
+                return [&, index, destination](vk::RenderContext &commands) {
+                    VkBufferCopy copy{0, 0, bytes};
+                    const auto output = commands.GetBuffer(destination);
+                    const auto commandBuffer = commands.GetCommandBuffer();
+                    vkCmdCopyBuffer(commandBuffer, commands.GetBuffer(scratch[index]), output, 1, &copy);
+                    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barrier.buffer = output;
+                    barrier.size = bytes;
+                    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                         0, nullptr, 1, &barrier, 0, nullptr);
+                };
+            });
+        }
+        assert(graph.Compile());
+        const bool share = ordered || queues.GetSnapshot(rhi::QueueRole::Graphics).nativeLane ==
+                                          queues.GetSnapshot(rhi::QueueRole::Transfer).nativeLane;
+        assert(graph.GetTransientAllocationCount() == (share ? 1 : 2));
+        assert((graph.ResolveBuffer(scratch[0]) == graph.ResolveBuffer(scratch[1])) == share);
+        for (int frame = 0; frame < 3; ++frame) {
+            const bool crossLane = queues.GetSnapshot(rhi::QueueRole::Graphics).nativeLane !=
+                                   queues.GetSnapshot(rhi::QueueRole::Transfer).nativeLane;
+            assert(graph.HasExternalQueueOwnershipReleases(rhi::QueueRole::Graphics) ==
+                   (ordered && crossLane && frame > 0));
+            ReplayAliasGraph(graph, context, queues, executor, fence, frame % 2);
+            for (size_t index = 0; index < readbacks.size(); ++index) {
+                std::array<uint32_t, bytes / sizeof(uint32_t)> data{};
+                assert(device.ReadBuffer(readbacks[index], 0, data.data(), sizeof(data)));
+                assert(std::all_of(data.begin(), data.end(), [&](uint32_t value) { return value == values[index]; }));
+            }
+        }
+    }
+    for (const auto readback : readbacks)
+        device.Release(readback);
+    std::cout << "Transient buffer replay passed with " << (ordered ? "ordered" : "independent") << " queue lifetimes\n";
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -721,6 +910,13 @@ float4 parameter_color() : SV_Target0 { return parameters[0]; }
     VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
     assert(vkCreateFence(context.GetDevice(), &info, nullptr, &fence) == VK_SUCCESS);
+    CheckTransientImageAlias(context, queues, executor, fence, VK_SAMPLE_COUNT_1_BIT);
+    if (device.GetCapabilities().CheckSampleCount(rhi::PixelFormat::RGBA8UNorm, rhi::SampleCount::Four).IsSupported()) {
+        CheckTransientImageAlias(context, queues, executor, fence, VK_SAMPLE_COUNT_4_BIT);
+        CheckTransientImageAlias(context, queues, executor, fence, VK_SAMPLE_COUNT_4_BIT, true);
+    }
+    CheckTransientBufferAlias(context, queues, executor, fence, true);
+    CheckTransientBufferAlias(context, queues, executor, fence, false);
     CheckRendererParameterBuffer(context, queues, executor, fence, rendererParameterCompute, rendererParameterGraphics);
     for (auto kind : {ResourceKind::Color, ResourceKind::Buffer}) {
         for (auto producer : {rhi::QueueRole::Graphics, rhi::QueueRole::Compute, rhi::QueueRole::Transfer}) {

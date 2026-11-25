@@ -326,9 +326,9 @@ bool RayTexturePageCandidate::Accept(const RayTexturePageBatch &batch) noexcept
 
 bool RayTexturePageCandidate::Observe()
 {
-    if (!m_pending || (!m_pending->complete && !m_pending->failed))
+    if (!m_pending || !m_pending->IsSettled())
         return false;
-    m_failed |= m_pending->failed;
+    m_failed |= m_pending->Failed();
     m_completion = m_pending->submission;
     if (!m_failed && m_cursor.Done())
         Publish();

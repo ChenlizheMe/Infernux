@@ -106,16 +106,13 @@ def release_engine(project_path: str, engine_log_level=LogLevel.Info):
             "Complete the pending dependency installation by opening this project "
             "from Hub or running 'python -m infernux_editor <project>'."
         )
-    from .bootstrap import EditorBootstrap, _signal_progress
-
-    from .library_sync import sync_resources
-    # The launcher splash must become informative before project mirroring,
-    # which may touch many files on a cold machine.  Previously the first
-    # progress message arrived only after this work had already blocked.
-    _signal_progress(0, 13, "Synchronizing engine resources…")
     lock_path, lock_token = _acquire_project_lock(project_path, "editor")
     bootstrap = None
     try:
+        from .bootstrap import EditorBootstrap, _TOTAL_STEPS, _signal_progress
+        from .library_sync import sync_resources
+
+        _signal_progress(0, _TOTAL_STEPS, "Synchronizing engine resources…")
         sync_resources(project_path)
         _resources.activate_library(project_path)
         bootstrap = EditorBootstrap(project_path, engine_log_level)

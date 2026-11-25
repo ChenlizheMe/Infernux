@@ -296,6 +296,37 @@ int main()
         assert(std::abs(glm::dot(cornerDirectional.viewRight, glm::normalize(glm::vec3(0.2f, -1.0f, 0.3f)))) < 0.001f);
         assert(std::abs(glm::dot(cornerDirectional.viewUp, glm::normalize(glm::vec3(0.2f, -1.0f, 0.3f)))) < 0.001f);
 
+        // Grazing split: the transition band reaches outside the second
+        // cascade's nominal projection even at a constant tile resolution.
+        infernux::lighting::ShadowCamera grazingCamera = camera;
+        const auto directionAt = [](float yawDegrees, float pitchDegrees) {
+            const float yaw = glm::radians(yawDegrees);
+            const float pitch = glm::radians(pitchDegrees);
+            return glm::vec3(std::sin(yaw) * std::cos(pitch), -std::sin(pitch), std::cos(yaw) * std::cos(pitch));
+        };
+        grazingCamera.forward = directionAt(112.0f, -70.0f);
+        grazingCamera.right = glm::normalize(glm::cross(glm::vec3(0, 1, 0), grazingCamera.forward));
+        grazingCamera.up = glm::cross(grazingCamera.forward, grazingCamera.right);
+        const std::array<float, 5> grazingSplits{1.0f, 2.1f, 4.46f, 9.4f, 20.0f};
+        const infernux::lighting::ShadowAtlasRect grazingTile{0, 0, 1024, 4};
+        const float transitionNear =
+            grazingSplits[1] - (grazingSplits[1] - grazingSplits[0]) * 0.1f;
+        const auto overlapCorners =
+            infernux::lighting::FrustumSliceCorners(grazingCamera, transitionNear, grazingSplits[1]);
+        const float coverageNear =
+            infernux::lighting::DirectionalCascadeCoverageNear(grazingSplits, 1, grazingCamera.nearClip);
+        const auto fittedCorners =
+            infernux::lighting::FrustumSliceCorners(grazingCamera, coverageNear, grazingSplits[2]);
+        const auto blended = infernux::lighting::BuildStableDirectionalCascade(
+            7, 1, fittedCorners, directionAt(20.0f, 20.0f), grazingSplits[1], grazingSplits[2], grazingTile);
+        for (const auto &corner : overlapCorners) {
+            const glm::vec4 clip = blended.viewProjection * glm::vec4(corner, 1.0f);
+            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            assert(std::abs(ndc.x) <= 1.0001f && std::abs(ndc.y) <= 1.0001f);
+            assert(ndc.z >= 0.0f && ndc.z <= 1.0f);
+        }
+        assert(blended.splitNear == grazingSplits[1] && blended.atlas.size == grazingTile.size);
+
         infernux::lighting::ShadowCamera movedCamera = camera;
         movedCamera.position.x += directional.worldUnitsPerTexel * 0.25f;
         const auto movedDirectional = infernux::lighting::BuildStableDirectionalCascade(
@@ -309,7 +340,7 @@ int main()
         orthographicCamera.orthographicHalfHeight = 7.0f;
         orthographicCamera.aspect = 2.0f;
         const auto orthographicCascade = infernux::lighting::BuildStableDirectionalCascade(
-            10, 1, orthographicCamera, glm::vec3(0.2f, -1.0f, 0.3f), 15.0f, 40.0f, *second);
+            10, 1, orthographicCamera, glm::vec3(0.2f, -1.0f, 0.02f), 15.0f, 40.0f, *second);
         for (const glm::vec3 &corner : infernux::lighting::FrustumSliceCorners(orthographicCamera, 15.0f, 40.0f)) {
             const glm::vec4 clip = orthographicCascade.viewProjection * glm::vec4(corner, 1.0f);
             const glm::vec3 ndc = glm::vec3(clip) / clip.w;
@@ -317,6 +348,12 @@ int main()
             assert(std::abs(ndc.y) <= 1.001f);
             assert(ndc.z >= -0.001f && ndc.z <= 1.001f);
         }
+        const auto &orthographicVP = orthographicCascade.viewProjection;
+        const glm::mat4 vpRows = glm::transpose(orthographicVP);
+        const float lightScaleX = glm::length(glm::vec3(vpRows[0]));
+        const float lightScaleY = glm::length(glm::vec3(vpRows[1]));
+        assert(std::max(lightScaleX, lightScaleY) > 1.1f * std::min(lightScaleX, lightScaleY));
+        assert(orthographicCascade.atlas.size == second->size);
 
         const auto spot = infernux::lighting::BuildSpotShadowView(8, {}, {0, 0, -1}, 45.0f, 10.0f, *local);
         assert(spot.lightVectorIsPosition && glm::length(spot.lightVector) < 0.0001f);

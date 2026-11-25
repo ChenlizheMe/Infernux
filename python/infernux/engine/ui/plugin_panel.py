@@ -898,10 +898,15 @@ class PluginPanel(_PluginFeedback, EditorPanel):
             label=t("plugins.refresh_catalog"),
             work=lambda report: refresh_official_registry(manager.project_root),
             complete=complete,
+            requires_edit_mode=False,
         ):
             self._set_message(t("plugins.install_progress.busy"), "info")
 
     def _begin_reload(self, manager: PluginManager, references: tuple[str, ...]) -> None:
+        from .plugin_install_progress import PluginInstallProgressService
+
+        if PluginInstallProgressService.instance().reject_during_play(t("plugins.reload")):
+            return
         if not references:
             self._set_message(t("plugins.reload_none"), "info")
             return
@@ -1008,6 +1013,10 @@ class PluginPanel(_PluginFeedback, EditorPanel):
         mutations inline violates the runtime safe-point contract.  Queue the
         complete operation for the engine's post-present owner-thread drain.
         """
+        from .plugin_install_progress import PluginInstallProgressService
+
+        if PluginInstallProgressService.instance().reject_during_play(action):
+            return
         if self._pending_action:
             return
         from infernux.engine.runtime_event_queue import enqueue

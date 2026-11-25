@@ -98,6 +98,122 @@ def playing_author(engine, scene, tmp_path, monkeypatch, play_host):
         project_context.set_project_root(previous_root)
 
 
+def test_renderstack_effect_undo_replays_in_its_play_world(playing_author):
+    from infernux.core.asset_ref import RenderEffectRef
+    from infernux.engine.interaction import ContextRestoreStatus
+    from infernux.engine.undo import LambdaCommand
+    from infernux.renderstack import EffectSlot, RenderStack
+
+    state = playing_author
+    core = EditorInteractionCore.instance()
+    undo = UndoManager.instance()
+    earlier = []
+    assert undo.execute(LambdaCommand("Earlier edit", earlier.pop, lambda: earlier.append("edited"), marks_dirty=False))
+    effect = RenderEffectRef(guid="1234567890abcdef1234567890abcdef")
+    slot = EffectSlot(effect=effect)
+    with _Infernux._RuntimeWorldScope(state.runtime_world_id):
+        owner = state.runtime_scene.find_by_id(state.runtime_object_id)
+        stack = owner.add_component(RenderStack)
+        assert core.render_stacks.set_effect_stage_slots(stack, "final", [slot])
+        undo.undo(defer=True)
+
+    # Editor safe-point replay runs under the authoring World even when the
+    # Inspector submitted the edit from a Play World.
+    with _Infernux._RuntimeWorldScope(state.native._authoring_runtime_world_id):
+        assert state.native.find_runtime_object_by_id(owner.id) is None
+        assert undo.process_pending_replay() is ContextRestoreStatus.READY
+        assert stack.get_effect_stage_slots("final") == ()
+        undo.redo()
+        restored, = stack.get_effect_stage_slots("final")
+        assert restored.slot_id == slot.slot_id
+        assert restored.effect_ref.guid == effect.guid
+
+    assert state.manager.exit_play_mode()
+    state.runner.tick()
+    assert state.manager.is_edit_mode
+    assert state.runtime_world_id not in state.native._runtime_world_ids
+    assert undo.undo_description == "Earlier edit"
+    undo.undo()
+    assert earlier == []
+    assert undo.redo_description == "Earlier edit"
+
+
+def test_play_world_component_history_keeps_its_scope(playing_author):
+    from infernux.components import InxComponent, serialized_field
+    from infernux.engine.interaction import ContextRestoreStatus
+    from infernux.engine.undo import LambdaCommand, SetPropertyCommand
+    from infernux.lib import Vector3
+
+    class PlayHistoryProbe(InxComponent):
+        count: int = serialized_field(default=1)
+
+    state = playing_author
+    core = EditorInteractionCore.instance()
+    undo = UndoManager.instance()
+    persistent = []
+    replay_worlds = []
+    undo.set_context_hooks(
+        core.capture_context,
+        lambda _context, phase: replay_worlds.append((phase, state.native._current_runtime_world_id)),
+    )
+    with _Infernux._RuntimeWorldScope(state.runtime_world_id):
+        owner = state.runtime_scene.find_by_id(state.runtime_object_id)
+        light = core.components.add(owner, "Light")
+        light_id = light.component_id
+        script = owner.add_py_component(PlayHistoryProbe())
+        old_position = Vector3(*owner.transform.position)
+        new_position = Vector3(1.0, 2.0, 3.0)
+        with undo.user_action("Edit Play components"):
+            assert undo.execute(SetPropertyCommand(light, "enabled", True, False))
+            assert core.components.set_field(script, "count", 4)
+            owner.transform.position = new_position
+            assert core.components.record_applied_property_changes(
+                [(owner.transform, "position", old_position, new_position, "Move")], description="Move",
+            )
+        assert undo.execute(LambdaCommand(
+            "Edit asset", persistent.pop, lambda: persistent.append("asset"), marks_dirty=False,
+        ))
+
+    with _Infernux._RuntimeWorldScope(state.native._authoring_runtime_world_id):
+        undo.undo()
+        assert persistent == []
+        undo.undo(defer=True)
+        assert undo.process_pending_replay() is ContextRestoreStatus.READY
+        assert replay_worlds[-2:] == [("prepare_undo", state.runtime_world_id), ("undo_complete", state.runtime_world_id)]
+        assert light.enabled and script.count == 1
+        assert tuple(owner.transform.position) == tuple(old_position)
+        undo.undo()
+        assert owner.get_component("Light") is None
+        undo.redo()
+        assert owner.get_component("Light").component_id == light_id
+        undo.redo()
+        assert not owner.get_component("Light").enabled and script.count == 4
+        assert tuple(owner.transform.position) == tuple(new_position)
+        undo.redo()
+        assert persistent == ["asset"]
+
+    with _Infernux._RuntimeWorldScope(state.runtime_world_id):
+        assert core.components.remove(owner, owner.get_component("Light"))
+        undo.undo(defer=True)
+    with _Infernux._RuntimeWorldScope(state.native._authoring_runtime_world_id):
+        assert undo.process_pending_replay() is ContextRestoreStatus.READY
+        assert owner.get_component("Light").component_id == light_id
+        assert undo.can_redo
+
+    assert state.manager.exit_play_mode()
+    state.runner.tick()
+    assert state.manager.is_edit_mode
+    assert not undo.can_redo
+    assert [entry.action.description for entry in undo.action_journal.entries] == ["Edit asset"]
+    undo.undo()
+    assert persistent == []
+    undo.undo()
+    assert not undo.can_undo
+    undo.redo()
+    assert persistent == ["asset"]
+    assert state.author_object.get_component("Light") is None
+
+
 @pytest.fixture
 def selection_author(playing_author):
     """Real Stop and scene callbacks; only panel display sinks are isolated."""
@@ -132,7 +248,7 @@ def selection_author(playing_author):
         core.selection.remove_listener(project)
 
 
-@pytest.mark.parametrize('case', ['single', 'multiple', 'mixed', 'runtime_only', 'empty', 'asset', 'component', 'runtime_component'])
+@pytest.mark.parametrize('case', ['single', 'multiple', 'mixed', 'runtime_clone', 'runtime_only', 'empty', 'asset', 'component', 'runtime_component'])
 @pytest.mark.parametrize('paused', [False, True])
 def test_stop_preserves_current_selection_by_authored_identity(selection_author, case, paused):
     from infernux.engine.interaction import SelectionSnapshot, SelectionTarget
@@ -145,6 +261,9 @@ def test_stop_preserves_current_selection_by_authored_identity(selection_author,
     expected = targets = [second]
     if case == 'multiple':
         expected = targets = [second, first]
+    elif case == 'runtime_clone':
+        targets = [SelectionTarget.scene_object(state.runtime_object_id)]
+        expected = [first]
     elif case in ('mixed', 'runtime_only'):
         runtime = state.runtime_scene.create_game_object('RuntimeSelection')
         runtime_target = SelectionTarget.scene_object(runtime.id)

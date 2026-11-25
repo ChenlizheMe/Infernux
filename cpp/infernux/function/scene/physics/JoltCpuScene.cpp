@@ -202,7 +202,7 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
     if (record.poseUpdateIndex != UINT32_MAX) {
         const auto tail = m_poseUpdates.back();
         m_poseUpdates[record.poseUpdateIndex] = tail;
-        m_bodies.at(tail).poseUpdateIndex = record.poseUpdateIndex;
+        tail.record->poseUpdateIndex = record.poseUpdateIndex;
         m_poseUpdates.pop_back();
     }
     m_bodies.erase(bodyId);
@@ -602,7 +602,7 @@ void JoltCpuScene::MarkPoseUpdate(uint32_t bodyId, BodyRecord &record)
 {
     if (record.poseUpdateIndex != UINT32_MAX)
         return;
-    m_poseUpdates.push_back(bodyId);
+    m_poseUpdates.push_back({bodyId, &record});
     record.poseUpdateIndex = static_cast<uint32_t>(m_poseUpdates.size() - 1);
 }
 
@@ -637,7 +637,7 @@ void JoltCpuScene::OnBodyDeactivated(const JPH::BodyID &native, JPH::uint64 user
     }
 }
 
-std::vector<JoltCpuScene::PoseUpdate> JoltCpuScene::TakePoseUpdates()
+void JoltCpuScene::TakePoseUpdates(std::vector<PoseUpdate> &updates)
 {
     const auto &bodies = m_system.GetBodyLockInterfaceNoLock();
     {
@@ -655,19 +655,20 @@ std::vector<JoltCpuScene::PoseUpdate> JoltCpuScene::TakePoseUpdates()
         m_deactivatedPoses.clear();
     }
 
-    constexpr auto fields = static_cast<PhysicsStateFields>(static_cast<uint32_t>(PhysicsStateFields::Position) |
-                                                            static_cast<uint32_t>(PhysicsStateFields::Rotation));
-    std::vector<PoseUpdate> updates;
+    updates.clear();
     updates.reserve(m_poseUpdates.size());
-    for (const auto id : m_poseUpdates) {
-        auto &record = m_bodies.at(id);
-        bool sleeping;
-        const auto state = SampleMotionState(id, record, *bodies.TryGetBody(record.native), fields, &sleeping);
-        updates.push_back({{id, state.position, state.rotation}, sleeping});
+    for (const auto &[id, pending] : m_poseUpdates) {
+        auto &record = *pending;
+        const auto &body = *bodies.TryGetBody(record.native);
+        const auto position = body.GetPosition();
+        const auto rotation = body.GetRotation();
+        updates.push_back({{id,
+                            {float(position.GetX()), float(position.GetY()), float(position.GetZ())},
+                            {rotation.GetW(), rotation.GetX(), rotation.GetY(), rotation.GetZ()}},
+                           !AcceptedAwake(record, body)});
         record.poseUpdateIndex = UINT32_MAX;
     }
     m_poseUpdates.clear();
-    return updates;
 }
 
 JPH::ValidateResult JoltCpuScene::OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg,

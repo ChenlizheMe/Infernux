@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SunSky.h"
 #include <array>
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -36,10 +37,16 @@ struct RenderLightSource
     float shadowSoftness = 1.0f;
     uint32_t cullingMask = 0xFFFFFFFFu;
     uint32_t influenceDomains = 3u;
+    // At most one captured directional light; it is ordered first.
+    bool sun = false;
+    // The Sun's hour (0-24), which also picks the sky's colors.
+    float timeOfDay = 12.0f;
 
     bool operator==(const RenderLightSource &other) const noexcept
     {
-        return id == other.id && type == other.type && position == other.position && direction == other.direction &&
+        return id == other.id && type == other.type && sun == other.sun && timeOfDay == other.timeOfDay &&
+               position == other.position &&
+               direction == other.direction &&
                right == other.right && up == other.up && linearColor == other.linearColor &&
                intensity == other.intensity && range == other.range && innerSpotAngle == other.innerSpotAngle &&
                outerSpotAngle == other.outerSpotAngle && areaSize == other.areaSize &&
@@ -58,6 +65,12 @@ struct alignas(16) LightSamplingStratum
     uint32_t flags = 0; // bit 0: contains directional; bit 1: equal power
 };
 static_assert(sizeof(LightSamplingStratum) == 32);
+
+/// Shadow softness 1 is the real sun's apparent radius; soft shadows and the sky disc share it.
+inline float SunAngularRadius(float softness) noexcept
+{
+    return 0.004654f * softness;
+}
 
 // Canonical directional-first order. Shared by every View of this immutable World publication.
 struct LightSamplingDistribution
@@ -100,6 +113,7 @@ struct RenderLightingSource
     glm::vec4 ambientSky{0.0f};
     glm::vec4 ambientEquator{0.0f};
     glm::vec4 ambientGround{0.0f};
+    SkyLight sky;
     std::optional<RenderEnvironmentPanorama> environmentPanorama;
     // Render-owned material copy: source authoring cannot mutate its values.
     std::shared_ptr<InxMaterial> skyboxMaterial;
@@ -107,8 +121,8 @@ struct RenderLightingSource
     bool SameValues(const RenderLightingSource &other) const noexcept
     {
         return lights == other.lights && ambientSky == other.ambientSky && ambientEquator == other.ambientEquator &&
-               ambientGround == other.ambientGround && environmentPanorama == other.environmentPanorama &&
-               skyboxMaterial == other.skyboxMaterial;
+               ambientGround == other.ambientGround && sky == other.sky &&
+               environmentPanorama == other.environmentPanorama && skyboxMaterial == other.skyboxMaterial;
     }
 };
 // Scene-side capture boundary. Call only in the intended World scope.

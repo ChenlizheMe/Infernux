@@ -40,9 +40,7 @@ from infernux.engine.build import (
     platform_support_catalog,
 )
 from infernux.engine.project_context import get_project_root
-from infernux.engine.game_builder import (
-    BuildOutputDirectoryError,
-)
+from infernux.engine.build.contracts import BuildOutputDirectoryError
 from infernux.engine.i18n import t
 from infernux.engine.interaction import (
     BoundPanelCommand,
@@ -281,6 +279,8 @@ class BuildSettingsPanel(EditorPanel):
         self._lto = data["lto"]
         self._splash_items = list(data["splash_items"])
         self._render_output = dict(data["render_output"])
+        self._frame_pacing = dict(data["frame_pacing"])
+        self._player_initial_world_count = data["player_initial_world_count"]
 
     def _capture_build_settings(self) -> dict:
         return normalize_build_settings({
@@ -294,6 +294,8 @@ class BuildSettingsPanel(EditorPanel):
             "lto": self._lto,
             "splash_items": self._splash_items,
             "render_output": self._render_output,
+            "frame_pacing": self._frame_pacing,
+            "player_initial_world_count": self._player_initial_world_count,
         }, project_path=get_project_root())
 
     def _save(self):
@@ -432,6 +434,9 @@ class BuildSettingsPanel(EditorPanel):
                     ctx.separator()
                     self._render_display_section(ctx)
                     ctx.separator()
+                    if self._build_target.startswith(("windows-", "linux-", "android-")):
+                        self._render_frame_pacing_section(ctx)
+                        ctx.separator()
                     self._render_game_output_section(ctx)
                     ctx.separator()
                     self._render_splash_section(ctx)
@@ -479,7 +484,12 @@ class BuildSettingsPanel(EditorPanel):
             return
 
         if not selected_id:
-            selected_id = str(target.id) if target is not None else target_ids[0]
+            from infernux.engine.build.host_player_export import current_host_platform
+
+            host_id = f"{current_host_platform()}-x64"
+            selected_id = str(target.id) if target is not None else (
+                host_id if host_id in target_ids else target_ids[0]
+            )
             self._build_target = selected_id
             self._save()
         selected_index = target_ids.index(selected_id)
@@ -772,7 +782,12 @@ class BuildSettingsPanel(EditorPanel):
                 reserved=(),
             )
         except KeyError:
-            return
+            from infernux.engine.build.host_player_export import desktop_window_options
+
+            descriptors = desktop_window_options(target_id)
+            configured = self._platform_options.get(target_id, {})
+            values = {option.key: option.normalize(configured.get(option.key, option.default))
+                      for option in descriptors}
         visible = tuple(item for item in descriptors if item.is_visible(values))
         if not visible:
             return
@@ -847,6 +862,23 @@ class BuildSettingsPanel(EditorPanel):
     # ------------------------------------------------------------------
     # GAME OUTPUT
     # ------------------------------------------------------------------
+
+    def _render_frame_pacing_section(self, ctx):
+        render_section_kicker(ctx, t("build.frame_pacing"))
+        pacing = self._frame_pacing
+        field_label(ctx, t("build.vsync"), ctx.inspector_label_width())
+        vsync = bool(ctx.checkbox_field("##build_vsync", pacing["vsync"]))
+        ctx.record_semantic_item("checkbox", t("build.vsync"), True,
+                                 "build_settings.frame_pacing.vsync", bool_value=vsync)
+        field_label(ctx, t("build.max_fps"), ctx.inspector_label_width())
+        max_fps = max(0, int(ctx.input_int("##build_max_fps", pacing["max_fps"], 1)))
+        ctx.record_semantic_item("int_input", t("build.max_fps"), True,
+                                 "build_settings.frame_pacing.max_fps", numeric_value=float(max_fps))
+        ctx.text_wrapped(t("build.frame_pacing_details"))
+        following = {"vsync": vsync, "max_fps": max_fps}
+        if following != pacing:
+            self._frame_pacing = following
+            self._save()
 
     def _render_game_output_section(self, ctx):
         render_section_kicker(ctx, t("build.render_output"))

@@ -71,7 +71,8 @@ class VulkanQueueManager
     /// Consumes a reservation that will never reach Vulkan, preserving the
     /// submission order without claiming that any GPU work completed.
     INFERNUX_VULKAN_BACKEND_API bool CancelReservation(rhi::SubmissionTicket ticket) noexcept;
-    /// Serializes presentation with every submit, including aliased graphics/present queues.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool HasIndependentPresentationQueue() const noexcept;
+    /// Serializes queue access. An independent present lane leaves work queues available.
     [[nodiscard]] VkResult Present(const VkPresentInfoKHR &presentInfo) noexcept;
     /// Drain only queues that can reference presentation resources. This is
     /// used for swapchain replacement and deliberately does not idle the device.
@@ -160,12 +161,14 @@ class VulkanQueueManager
     }
 
     [[nodiscard]] VkResult WaitIdleQueues(const std::array<rhi::QueueRole, 4> &roles, size_t roleCount) noexcept;
+    [[nodiscard]] bool HasIndependentPresentationQueueLocked() const noexcept;
     [[nodiscard]] rhi::SubmissionSerial ReserveCompletionEpochLocked() noexcept;
     void CompleteCompletionEpochLocked(rhi::SubmissionSerial epoch) noexcept;
 
     std::vector<std::shared_ptr<rhi::WorkCompletionReceipt>> m_workCompletions;
     uint64_t m_workObservation = uint64_t(-1);
     mutable std::mutex m_mutex;
+    std::mutex m_presentMutex;
     std::condition_variable m_submitCv;
     VkDevice m_device = VK_NULL_HANDLE;
     rhi::DeviceId m_deviceId = rhi::InvalidDeviceId;

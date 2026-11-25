@@ -148,8 +148,6 @@ int main() {
             std::array<vk::NativeQueueBinding, static_cast<size_t>(rhi::QueueRole::Count)> topology;
             topology.fill({0, 0}); // All stages intentionally run on one queue/family.
             graph.SetQueueTopology(topology);
-            std::array<uint32_t, 5> words{0x07230203u, 0, 0, 0, 0};
-            particle::ShaderBytecode shader{words.data(), words.size()};
             const auto compile = [](std::string_view source) {
                 return std::make_shared<const ShaderTargetCode>(CompileSlangNativeModule(
                     {"particle_contact", "<test/particle_contact>", std::string(source)}, ShaderCodeTarget::SpirV));
@@ -160,8 +158,9 @@ int main() {
             desc.collisionSceneGridOffsets = {0xffd2u, 1}; desc.collisionSceneGridColliderIndices = {0xffd3u, 1};
             desc.collisionSceneMeshVertices = {0xffd4u, 1}; desc.collisionSceneMeshIndices = {0xffd5u, 1};
             desc.collisionSceneMeshBvhNodes = {0xffd6u, 1};
-            for (auto& kernel : desc.kernels) kernel = shader;
-            desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+            particle::ParticleSimulationTargets targets;
+            targets.fill(*compile(R"slang([shader("compute")] [numthreads(256, 1, 1)] void main() {})slang"));
+            desc.shaderTargets = &targets;
             if (!runtime.Create(device, desc)) throw std::runtime_error("runtime Create");
             particle::GpuParticleBoundsDesc bd;
             bd.capacity = desc.capacity; bd.visibility = runtime.VisibilityBuffer();

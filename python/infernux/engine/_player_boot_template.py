@@ -124,11 +124,24 @@ def _start():
     os.makedirs(_PLAYER_PERSISTENT_DATA_ROOT, exist_ok=True)
     os.environ["_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT"] = _PLAYER_PERSISTENT_DATA_ROOT
     from infernux.engine.platform_player_bootstrap import prepare_platform_player
-    _DATA_DIR = prepare_platform_player(
-        _DATA_ROOT,
-        os.path.join(_PLAYER_STATE_ROOT, "Cache"),
-    )
-    _mark_boot_phase("content_ready")
+
+    _CACHE_ROOT = os.path.join(_PLAYER_STATE_ROOT, "Cache")
+    _RUNTIME_MODULE_DIR = os.path.join(_DATA_ROOT, "Modules", "Parallel")
+    _PARALLEL_ARCHIVE = os.path.join(_DATA_ROOT, "Modules", "Parallel.inxmod")
+    if os.path.isfile(_PARALLEL_ARCHIVE) and not os.path.isdir(_RUNTIME_MODULE_DIR):
+        from concurrent.futures import ThreadPoolExecutor
+        from infernux.engine.platform_player_bootstrap import _parallel_module_cache
+
+        # The two cooked packages have separate cache generations. Join the
+        # Parallel worker before exposing its import paths to game scripts.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Player packages") as _worker:
+            _parallel = _worker.submit(_parallel_module_cache, _DATA_ROOT, _CACHE_ROOT)
+            _DATA_DIR = prepare_platform_player(_DATA_ROOT, _CACHE_ROOT)
+            _mark_boot_phase("content_ready")
+            _RUNTIME_MODULE_DIR = _parallel.result()
+    else:
+        _DATA_DIR = prepare_platform_player(_DATA_ROOT, _CACHE_ROOT)
+        _mark_boot_phase("content_ready")
     _DEBUG_MODE = os.environ["_INFERNUX_PLAYER_DEBUG_BUILD"] == "1"
     if _DEBUG_MODE:
         _debug_fh = open(os.path.join(_LOGS_DIR, _SAFE_GAME_NAME + "_debug.log"), "w", encoding="utf-8")
@@ -140,17 +153,6 @@ def _start():
             "Player package has no BuildManifest.json: " + _BUILD_MANIFEST_PATH
         )
 
-    # Optional CPU/JIT support is shipped as one compressed archive.  Materialize
-    # it only on first use into the Player-owned cache; keeping the delivery tree
-    # sealed avoids duplicating the archive's expanded payload in every build.
-    _RUNTIME_MODULE_DIR = os.path.join(_DATA_ROOT, "Modules", "Parallel")
-    _PARALLEL_ARCHIVE = os.path.join(_DATA_ROOT, "Modules", "Parallel.inxmod")
-    if os.path.isfile(_PARALLEL_ARCHIVE) and not os.path.isdir(_RUNTIME_MODULE_DIR):
-        from infernux.engine.platform_player_bootstrap import _parallel_module_cache
-        _RUNTIME_MODULE_DIR = _parallel_module_cache(
-            _DATA_ROOT,
-            os.path.join(_PLAYER_STATE_ROOT, "Cache"),
-        )
     if os.path.isdir(_RUNTIME_MODULE_DIR):
         from infernux.lib import _native_loader_path
 

@@ -19,14 +19,17 @@ class GTAOTemporal(shader.fullscreen):
 
         size = shader.ivec2(shader.dimensions(self.visibility, 0))
         mask = shader.uint(15)
+        clamp_strength = 1.0
         if self.use_reprojection:
             reprojection = shader.load(self.reprojection, pixel, 0)
             mask = reprojection.y & shader.uint(15)
             if mask == 0:
                 return shader.vec4(center)
             # Match the previous raster footprint used to generate the coverage bits.
+            delta = diffuse_previous_uv_delta(reprojection.x)
+            clamp_strength = shader.smoothstep(0.02, 0.24, shader.length(delta * shader.vec2(size)))
             previous_uv = (shader.vec2(pixel) + 0.5) / shader.vec2(size)
-            previous_uv = previous_uv + diffuse_previous_uv_delta(reprojection.x) - shader._view_jitter_delta_uv()
+            previous_uv = previous_uv + delta - shader._view_jitter_delta_uv()
         else:
             previous_uv = ctx.uv - shader.load(self.motion, pixel, 0).xy
         if shader.any(previous_uv < shader.vec2(0.0)) or shader.any(previous_uv >= shader.vec2(1.0)):
@@ -62,4 +65,7 @@ class GTAOTemporal(shader.fullscreen):
         mean /= total
         deviation = 2.5 * shader.sqrt(shader.max(0.0, square / total - mean * mean))
         bound = shader.mix(center, mean, 0.25)
-        return shader.vec4(shader.mix(shader.clamp(previous, bound - deviation, bound + deviation), center, 0.125))
+        # A half-resolution phase can miss an occluder on a stationary surface.
+        # Retain darker history in that case while still accepting new occlusion.
+        lower = shader.max(0.0, bound - deviation) * clamp_strength
+        return shader.vec4(shader.mix(shader.clamp(previous, lower, bound + deviation), center, 0.125))

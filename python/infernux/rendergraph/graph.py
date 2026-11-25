@@ -76,8 +76,6 @@ _PASS_TYPES = {
     }),
     "compute": (GraphPassType.COMPUTE, {
         "compute_work": GraphCommandType.COMPUTE_WORK,
-        "ray_tail_prepare": GraphCommandType.RAY_TAIL_PREPARE,
-        "ray_tail_merge": GraphCommandType.RAY_TAIL_MERGE,
     }),
     "present": (GraphPassType.PRESENT, {"present": GraphCommandType.PRESENT}),
 }
@@ -424,7 +422,6 @@ class RenderPassBuilder:
         self._copy_width = self._copy_height = 0
         self._copy_buffer_offset = 0
         self._work_binding = ""
-        self._ray_tail_batch = 0
         self._side_effect = False
         self._events: list[GraphEventDesc] = []
 
@@ -528,15 +525,7 @@ class RenderPassBuilder:
     def write_buffer(self, buffer, usage: str = "storage") -> "RenderPassBuilder":
         """Declare a storage or transfer buffer write."""
         handle = self._resolve_buffer(buffer)
-        tail_write = (
-            self._ray_tail_batch == 1
-            and self._action in ("ray_tail_prepare", "ray_tail_merge")
-            and handle._frame_buffer in (
-                _GraphFrameBuffer.WORLD_RAY_TAIL_WRITE,
-                _GraphFrameBuffer.WORLD_RAY_TAIL_REQUESTS,
-            )
-        )
-        if handle._read_only and not tail_write:
+        if handle._read_only:
             raise ValueError(f"Imported buffer '{handle.name}' is read-only in the render graph")
         access = f"{str(usage).strip().lower()}_write"
         if access not in _BUFFER_ACCESSES:
@@ -589,13 +578,13 @@ class RenderPassBuilder:
     ) -> "RenderPassBuilder":
         """Bind a graph texture to a shader sampler.
 
-        Fullscreen shaders declare ``Texture2DMS`` (or ``Texture2DMSUInt``)
-        in ShaderInfo Resources to read individual MSAA samples with
-        ``texelFetch``. These inputs retain the multisampled color/depth image;
-        ordinary ``Texture2D`` inputs receive resolved data. A multisampled
-        input cannot bind a single-sample texture. Use the effective count
-        returned by ``set_msaa_samples`` when selecting a shader for a Camera
-        with a fixed RenderTexture target. Categorical IDs must not be averaged.
+        Declare a ``shader.Color2DMS``, ``shader.Depth2DMS``, or
+        ``shader.UInt2DMS`` input to access an individual sample with
+        ``shader.load(image, pixel, sample_index)``. Single-sample color
+        and depth inputs receive resolved data. Use the effective sample count
+        from ``set_msaa_samples`` to select the matching shader for each camera.
+        Bind unsigned integer textures to ``shader.UInt2D`` at one sample
+        and ``shader.UInt2DMS`` at multiple samples to read the stored IDs.
 
         Args:
             sampler_name: Sampler name in the shader
@@ -680,8 +669,6 @@ class RenderPassBuilder:
             material_pass: Linked material program used by this pass. Supported
             values are ``forward``, ``forward_plus``, ``gbuffer``, ``depth``,
                            ``picking``, ``motion``, ``normal``, ``base_color``, and ``ray_surface``.
-                           ``transparent_behind`` and ``transparent_front`` use a shared
-                           ``transparent_layer`` input and a read-only opaque depth attachment.
             material_filter: Select all materials, only Deferred-compatible
                              materials, or only models that declare
                              ``Unsupported [Deferred]``.
@@ -706,16 +693,13 @@ class RenderPassBuilder:
             "normal",
             "base_color",
             "ray_surface",
-            "transparent_behind",
-            "transparent_front",
-            "thin_surface",
         }:
             raise ValueError(f"Unknown material pass '{material_pass}'")
         self._action = "draw_renderers"
         self._material_pass = normalized_pass
         normalized_filter = str(material_filter).strip().lower()
         if normalized_filter not in {
-            "all", "deferred_compatible", "deferred_unsupported", "thin_sheet", "ordinary_transparent",
+            "all", "deferred_compatible", "deferred_unsupported",
         }:
             raise ValueError(f"Unknown material filter '{material_filter}'")
         self._material_filter = normalized_filter
@@ -742,9 +726,10 @@ class RenderPassBuilder:
         fragment variant (auto-generated).  Front-face culling and depth bias
         are applied for shadow acne prevention.
 
-        Hard vs. soft shadows are NOT configured here: the shadow map only
-        stores depth. Filtering (16-tap Vogel-disk PCF) is selected per light
-        via ``light.shadows = LightShadows.Soft``.
+        The pass stores light-space depth. Lighting selects the depth
+        comparison filter from each light's ``shadows`` mode. Soft directional
+        shadows estimate their penumbra from the blocker distance scaled by the
+        light's ``shadow_softness``; local lights use it in shadow-map texels.
 
         Args:
             queue_range: (min, max) inclusive render queue range for shadow casters.
@@ -1027,6 +1012,11 @@ class RenderGraph:
         self._msaa_samples: int = output_samples  # 0 = pipeline-owned screen MSAA
         self._temporal_jitter = False
         self._scene_radiance = None
+        # Diffuse GI may record a corrected image: (shader id, textures, parameters).
+        self._scene_radiance_feedback = None
+        # Built-in TAA writes the scene radiance history itself.
+        # Built-in pipelines own anti-aliasing; the legacy TAA effect passes through.
+        self._builtin_anti_aliasing = False
         # Topology auto-recording
         self._topology: list[tuple[tuple[int, ...], str, str]] = []
         self._topology_serial = 0
@@ -1429,8 +1419,9 @@ class RenderGraph:
         """Import a persistent RenderTexture attachment or a sampled Texture asset.
 
         A Texture asset is imported by GUID and is sample-only. Its sampler and
-        immutable GPU publication come from the asset import pipeline, including
-        Texture3D assets. ``attachment`` only applies to RenderTexture.
+        immutable GPU publication come from the asset import pipeline.
+        Bind a Texture3D asset to a ``shader.Color3D`` input.
+        ``attachment`` only applies to RenderTexture.
 
         For RenderTexture, ``color`` is the raster attachment; with MSAA, write it together with
         ``resolve`` using ``write_resolve`` and sample the resolve handle.
@@ -1565,10 +1556,13 @@ class RenderGraph:
         if color is None:
             scene = self.current_pass_result
             color = scene.sample("color") if scene is not None and scene.has("color") else self.get_texture("color")
+        shader_id, textures, params = self._scene_radiance_feedback or ("infernux/internal/fullscreen_copy", {}, {})
         with self.add_pass("Record Scene Radiance") as record:
-            record.set_texture("source_tex", color)
+            record.set_textures({"source_tex": color, **textures})
+            for key, value in params.items():
+                record.set_param(key, value)
             record.write_color(history[1])
-            record.fullscreen_quad("infernux/internal/fullscreen_copy")
+            record.fullscreen_quad(shader_id)
 
     def get_texture(self, name: str) -> Optional[TextureHandle]:
         """Look up a texture by its string alias.
@@ -1661,20 +1655,6 @@ class RenderGraph:
             if buffer._frame_buffer == source:
                 return buffer
         return self._create_frame_buffer(name, source)
-
-    def _world_ray_tail_read(self) -> BufferHandle:
-        return self._create_world_buffer("ray_tail_read", _GraphFrameBuffer.WORLD_RAY_TAIL_READ)
-
-    def _create_world_ray_tail(self) -> dict[str, BufferHandle]:
-        return {
-            name: self._create_world_buffer(name, source)
-            for name, source in (
-                ("ray_tail_read", _GraphFrameBuffer.WORLD_RAY_TAIL_READ),
-                ("ray_tail_write", _GraphFrameBuffer.WORLD_RAY_TAIL_WRITE),
-                ("ray_tail_requests", _GraphFrameBuffer.WORLD_RAY_TAIL_REQUESTS),
-                ("ray_tail_control", _GraphFrameBuffer.WORLD_RAY_TAIL_CONTROL),
-            )
-        }
 
     def _create_frame_buffer(self, name: str, source) -> BufferHandle:
         handle = self.create_buffer(name, 16)
@@ -2556,8 +2536,6 @@ class RenderGraph:
             "all": GraphMaterialFilter.ALL,
             "deferred_compatible": GraphMaterialFilter.DEFERRED_COMPATIBLE,
             "deferred_unsupported": GraphMaterialFilter.DEFERRED_UNSUPPORTED,
-            "thin_sheet": GraphMaterialFilter.THIN_SHEET,
-            "ordinary_transparent": GraphMaterialFilter.ORDINARY_TRANSPARENT,
         }
 
         pass_list = []
@@ -2578,7 +2556,6 @@ class RenderGraph:
                 accesses.append(access)
             pd.buffer_accesses = accesses
             pd.side_effect = p._side_effect
-            pd.ray_tail_batch = p._ray_tail_batch
             pd.events = p._events
 
             if p._clear_color is not None:

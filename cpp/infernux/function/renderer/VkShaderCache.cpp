@@ -5,6 +5,7 @@
 
 #include "VkShaderCache.h"
 #include "InxError.h"
+#include "shader/DeviceShaderProgram.h"
 #include "vk/VkCore.h"
 #include <platform/filesystem/InxPath.h>
 
@@ -281,7 +282,8 @@ std::shared_ptr<const ShaderProgramArtifact> VkShaderCache::TakeProgramArtifact(
 
 ShaderProgramPublication
 VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgramArtifact> &artifact,
-                                         ShaderCompileTarget target, ShaderProgramPublication forwardLayoutOwner)
+                                         ShaderCompileTarget target, ShaderProgramPublication forwardLayoutOwner,
+                                         bool visibleInstances)
 {
     if (!artifact)
         return nullptr;
@@ -289,7 +291,8 @@ VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgr
     if (!variant || !variant->vertex)
         return nullptr;
 
-    const bool borrowsForward = target != ShaderCompileTarget::Forward && artifact->domain == ShaderProgramDomain::Mesh;
+    const bool borrowsForward =
+        (target != ShaderCompileTarget::Forward || visibleInstances) && artifact->domain == ShaderProgramDomain::Mesh;
     if (borrowsForward && (!forwardLayoutOwner || !forwardLayoutOwner->IsValid() ||
                            forwardLayoutOwner->GetCompileTarget() != ShaderCompileTarget::Forward ||
                            forwardLayoutOwner->GetVariantKey().program != artifact->key)) {
@@ -297,13 +300,15 @@ VkShaderCache::MaterializeProgramVariant(const std::shared_ptr<const ShaderProgr
         return nullptr;
     }
     const ShaderProgramVariantKey key{artifact->key, target,
-                                      forwardLayoutOwner ? forwardLayoutOwner->GetVariantKey().deviceContract : 0};
-    ShaderProgramMetadata metadata{artifact->domain, variant->vertex->name, variant->fragment->name, *variant->module,
+                                      forwardLayoutOwner ? forwardLayoutOwner->GetVariantKey().deviceContract : 0,
+                                      visibleInstances};
+    const auto &vertex = *SelectMaterialVertexEntry(*variant, visibleInstances);
+    ShaderProgramMetadata metadata{artifact->domain, vertex.name, variant->fragment->name, *variant->module,
                                    *variant->module};
     if (borrowsForward)
         metadata.materialLayoutOwner = forwardLayoutOwner;
     ShaderProgramPublication program =
-        m_programCache.GetOrCreateProgram(key, variant->vertex->code, variant->fragment->code, metadata);
+        m_programCache.GetOrCreateProgram(key, vertex.code, variant->fragment->code, metadata);
     if (!program || !program->IsValid() || program->GetVariantKey().program != artifact->key ||
         program->GetCompileTarget() != target) {
         INXLOG_ERROR("VkShaderCache: failed to materialize committed shader variant '", key.ToString(), "'");

@@ -20,7 +20,8 @@ class SceneMaterialPass final
     using ResolveResource = std::function<bool(const ShaderResourceLayout &, rhi::BindGroupDesc &)>;
 
     SceneMaterialPass(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> artifact,
-                      const RenderState &state, const MaterialPassPipelineDescriptor &pass);
+                      const RenderState &state, const MaterialPassPipelineDescriptor &pass,
+                      bool visibleInstances = false);
     ~SceneMaterialPass();
     SceneMaterialPass(const SceneMaterialPass &) = delete;
     SceneMaterialPass &operator=(const SceneMaterialPass &) = delete;

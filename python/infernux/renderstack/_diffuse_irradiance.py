@@ -4,15 +4,18 @@ from functools import partial
 
 from infernux.rendergraph.graph import Format, GraphTextureRole
 from infernux.renderstack._pipeline_common import bind_ray_world
+from infernux.renderstack._probe_volume import update_probe_volume
 from infernux.renderstack.ray_tracer import RayTracingQuality, RayTracingSignal
 from infernux.resources import _SH_BLUE_NOISE_GUID
 
 
-# Trace-grid and reconstruction divisors. Each trace site emits one direction.
-_GRIDS = {
-    RayTracingQuality.LIGHTWEIGHT: (8, 4),
-    RayTracingQuality.STANDARD: (4, 4),
-    RayTracingQuality.HIGH: (4, 2),
+# The recurrent SH filters and the geometry guide use the same texel grid.
+_HALF_RESOLUTION = 2
+# Each trace site emits one direction.
+_TRACE_DIVISORS = {
+    RayTracingQuality.LIGHTWEIGHT: 8,
+    RayTracingQuality.STANDARD: 6,
+    RayTracingQuality.HIGH: 4,
 }
 
 
@@ -48,12 +51,15 @@ def _read_observations(ctx, guides, observations, *, full_resolution=False):
     return output
 
 
-def _resolve(ctx, guides, coefficients, divisor):
+def _resolve(ctx, guides, coefficients, state, divisor, reprojection):
     graph = ctx.graph
-    output = graph.create_texture(f"{ctx.name}/diffuse/resolved", format=Format.RGBA16_SFLOAT, samples=1)
+    geometry = ctx.geometry or guides.surface
+    previous, output = ctx.view.history("diffuse/resolved", format=Format.RGBA16_SFLOAT, respond_to_lighting=True)
     with graph.add_pass("Ray Diffuse Resolved Irradiance") as p:
-        p.set_textures({**_sh_inputs(coefficients), "primary": guides.primary,
-                        "frame": guides.surface.sample("surface_frame")})
+        p.set_textures({**_sh_inputs(coefficients), "primary": guides.primary, "state": state,
+                        "frame": guides.surface.sample("surface_frame"), "reprojection": reprojection,
+                        "previous_primary": geometry.sample("ray_previous_primary_surface"),
+                        "previous_resolved": previous})
         p.set_param("divisor", divisor)
         p.write_color(output)
         p.fullscreen_quad("infernux/internal/ray_diffuse_resolve")
@@ -70,13 +76,13 @@ class DiffuseObservation(RayTracingSignal):
 
 
 def trace_grid(quality):
-    return _GRIDS[quality][0]
+    return _TRACE_DIVISORS[quality]
 
 
-def _add_diffuse_guide(graph, name, depth, frame, *, temporal=True):
-    output = graph.create_texture(name, format=Format.RG32_UINT, size_divisor=2, samples=1)
+def _add_diffuse_guide(graph, name, depth, frame, emission, *, temporal=True):
+    output = graph.create_texture(name, format=Format.RG32_UINT, size_divisor=_HALF_RESOLUTION, samples=1)
     with graph.add_pass("Ray Diffuse Half Geometry") as p:
-        p.set_textures({"depth": depth, "frame": frame})
+        p.set_textures({"depth": depth, "frame": frame, "emission": emission})
         p.set_param("temporal", temporal)
         p.write_color(output)
         p.fullscreen_quad("infernux/internal/ray_diffuse_guide")
@@ -85,7 +91,7 @@ def _add_diffuse_guide(graph, name, depth, frame, *, temporal=True):
 
 def provide_diffuse_guide(context):
     return _add_diffuse_guide(context.graph, f"_result/{context.source}/ray_diffuse_guide",
-                              context.sample("depth"), context.sample("surface_frame"))
+                              context.sample("depth"), context.sample("surface_frame"), context.sample("emission"))
 
 
 def provide_surface_reprojection(context):
@@ -101,7 +107,7 @@ def provide_surface_reprojection(context):
     return output
 
 
-def provide_ambient_visibility(context):
+def provide_ambient_visibility(context, radius=0.5):
     graph = context.graph
     stem = f"_result/{context.source}/gtao"
     guide = context.sample("ray_diffuse_guide")
@@ -115,6 +121,7 @@ def provide_ambient_visibility(context):
     previous, current = graph.create_temporal_history(f"{stem}/history", format=Format.R8_UNORM)
     with graph.add_pass(f"{context.source}/GTAO") as p:
         p.set_texture("guide", guide)
+        p.set_param("radius", float(radius))
         p.write_color(half)
         p.fullscreen_quad("infernux/internal/gtao")
     with graph.add_pass(f"{context.source}/GTAO Upsample") as p:
@@ -143,20 +150,70 @@ def trace_diffuse(ctx, guides, divisor):
     else:
         reprojection = guides.primary
         screen_depth = _add_diffuse_guide(graph, f"{stem}/guide", guides.surface.sample("depth"),
-                                          guides.surface.sample("surface_frame"), temporal=False)
+                                          guides.surface.sample("surface_frame"), guides.surface.sample("emission"),
+                                          temporal=False)
         visibility = None
     packet = graph.create_texture(f"{stem}/observation", format=Format.RGBA32_UINT,
                                   size_divisor=divisor, samples=1)
+    records = guides.surface.sample("surface_records")
+    probes = update_probe_volume(ctx, records)
+    history = None
+    if ctx.reconstruct:
+        sh_divisor = _HALF_RESOLUTION
+        history = _sh_history(ctx, sh_divisor)
+        previous_sh = history[0]
+    else:
+        # Without a coefficient history the rays stay unguided; any texture fills the slots.
+        previous_sh = (guides.surface.sample("surface_frame"),) * 3
+    # Each stage uses two RGBA32_UINT attachments. A completed observation
+    # passes through; unresolved rays carry their exact direction and payload.
+    prepared = {part: graph.create_texture(f"{stem}/{part}", format=Format.RGBA32_UINT,
+                                           size_divisor=divisor, samples=1)
+                for part in ("prepared_ray", "prepared_payload")}
+    candidates = {part: graph.create_texture(f"{stem}/{part}", format=Format.RGBA32_UINT,
+                                             size_divisor=divisor, samples=1)
+                  for part in ("candidate_ray", "candidate_hit")}
+    receiver = {"primary": guides.primary, "screen_depth": screen_depth,
+                **dict(zip(("old_red", "old_green", "old_blue"), previous_sh))}
+    sample_params = {"divisor": divisor or 1, "temporal": ctx.reconstruct, "guided": ctx.reconstruct}
+    if ctx.reconstruct:
+        sample_params["sh_divisor"] = sh_divisor
+    with graph.add_pass("Ray Diffuse Candidates") as p:
+        bind_ray_world(p, ctx.world.materials)
+        p.set_textures({**receiver, "previous_radiance": previous_radiance, "reprojection": reprojection})
+        for name, value in sample_params.items():
+            p.set_param(name, value)
+        for slot, state in enumerate(prepared.values()):
+            p.write_color(state, slot=slot)
+        p.fullscreen_quad("infernux/internal/ray_diffuse_candidates")
+    with graph.add_pass("Ray Diffuse World Trace") as p:
+        bind_ray_world(p, ctx.world.materials)
+        p.set_textures(prepared)
+        for slot, state in enumerate(candidates.values()):
+            p.write_color(state, slot=slot)
+        p.fullscreen_quad("infernux/internal/ray_diffuse_world_trace")
     with graph.add_pass("Ray Diffuse Irradiance") as p:
         bind_ray_world(p, ctx.world.materials)
-        p.set_textures({"primary": guides.primary, "screen_depth": screen_depth,
-                        "previous_radiance": previous_radiance, "reprojection": reprojection})
-        p.set_buffer("surface_records", guides.surface.sample("surface_records"))
-        p.set_param("divisor", divisor or 1)
-        p.set_param("temporal", ctx.reconstruct)
+        p.set_textures({**receiver, **candidates})
+        p.set_buffer("surface_records", records)
+        probes.bind(p)
+        for name, value in sample_params.items():
+            p.set_param(name, value)
         p.write_color(packet)
         p.fullscreen_quad("infernux/internal/ray_diffuse_observation")
-    return DiffuseObservation(ctx, guides, packet, reprojection, visibility, screen_depth)
+    observation = DiffuseObservation(ctx, guides, packet, reprojection, visibility, screen_depth)
+    observation.probes = probes
+    observation.sh_history = history
+    return observation
+
+
+def _sh_history(ctx, divisor):
+    """Filtered L1 coefficients and their state: (old SH, new SH, old state, new state)."""
+    old, filtered = zip(*(ctx.view.history(f"diffuse/{key}", format=Format.RGBA16_SFLOAT, size_divisor=divisor,
+                                           respond_to_lighting=True) for key in _CHANNELS))
+    old_state, state = ctx.view.history("diffuse/state", format=Format.RGBA16_SFLOAT, size_divisor=divisor,
+                                       respond_to_lighting=True)
+    return old, filtered, old_state, state
 
 
 def reconstruct_diffuse(ctx, guides, observation):
@@ -164,16 +221,17 @@ def reconstruct_diffuse(ctx, guides, observation):
         return RayTracingSignal(partial(_read_observations, ctx, guides, observation.witness, full_resolution=True))
 
     graph = ctx.graph
-    divisor = _GRIDS[ctx.quality][1]
+    divisor = _HALF_RESOLUTION
     stem = f"{ctx.name}/diffuse"
-    old, filtered = zip(*(ctx.view.history(f"diffuse/{key}", format=Format.RGBA16_SFLOAT, size_divisor=divisor,
-                                           respond_to_lighting=True) for key in _CHANNELS))
-    old_state, state = ctx.view.history("diffuse/state", format=Format.RG16_SFLOAT, size_divisor=divisor,
-                                       respond_to_lighting=True)
+    old, filtered, old_state, state = observation.sh_history
     fresh = _sh_textures(graph, f"{stem}/gathered", divisor)
     reprojection = _sh_textures(graph, f"{stem}/reprojected", divisor)
-    reprojected_state = graph.create_texture(f"{stem}/reprojected/state", format=Format.RG16_SFLOAT,
+    reprojected_state = graph.create_texture(f"{stem}/reprojected/state", format=Format.RGBA16_SFLOAT,
                                              size_divisor=divisor, samples=1)
+    old_lag, lag = ctx.view.history("diffuse/lag", format=Format.RGBA16_SFLOAT, size_divisor=divisor,
+                                    respond_to_lighting=True)
+    old_previous, previous = ctx.view.history("diffuse/previous", format=Format.RGBA16_SFLOAT,
+                                              size_divisor=divisor, respond_to_lighting=True)
     filled = _sh_textures(graph, f"{stem}/filled", divisor)
     visibility = observation.visibility or guides.surface.sample("surface_frame")
     noise = graph.create_texture(f"{stem}/blue_noise", format=Format.UNDEFINED, size=(256, 256), samples=1)
@@ -181,23 +239,25 @@ def reconstruct_diffuse(ctx, guides, observation):
     noise.asset_guid = _SH_BLUE_NOISE_GUID
     with graph.add_pass("Ray Diffuse SH Gather") as p:
         p.set_textures({"observations": observation.witness, "primary": guides.primary,
-                        "guide": observation.half_geometry, "ambient_visibility": visibility, "blue_noise": noise})
+                        "guide": observation.half_geometry, "ambient_visibility": visibility, "blue_noise": noise,
+                        "old_state": old_state, "reprojection": observation.reprojection})
         p.set_param("use_visibility", observation.visibility is not None)
-        p.set_param("divisor", divisor)
         p.set_param("trace_divisor", observation.witness.size_divisor)
         _write_slots(p, fresh)
         p.fullscreen_quad("infernux/internal/ray_diffuse_gather")
     with graph.add_pass("Ray Diffuse Reconstruction") as p:
         p.set_textures({**dict(zip(("fresh_red", "fresh_green", "fresh_blue"), fresh)),
                         **dict(zip(("old_red", "old_green", "old_blue"), old)),
+                        "old_lag": old_lag, "old_previous": old_previous,
                         "old_state": old_state, "primary": guides.primary,
                         "guide": observation.half_geometry,
                         "reprojection": observation.reprojection})
-        _write_slots(p, (*reprojection, reprojected_state))
+        observation.probes.bind(p)
+        _write_slots(p, (*reprojection, reprojected_state, lag, previous))
         p.fullscreen_quad("infernux/internal/ray_diffuse_history")
     with graph.add_pass("Ray Diffuse Fill Disocclusion") as p:
         p.set_textures({**_sh_inputs(reprojection), "state": reprojected_state, "old_state": old_state,
-                        "primary": guides.primary, "guide": observation.half_geometry})
+                        "guide": observation.half_geometry})
         _write_slots(p, (*filled, state))
         p.fullscreen_quad("infernux/internal/ray_diffuse_fill")
     with graph.add_pass("Ray Diffuse Recurrent Blur") as p:
@@ -206,4 +266,8 @@ def reconstruct_diffuse(ctx, guides, observation):
         p.set_param("use_visibility", observation.visibility is not None)
         _write_slots(p, filtered)
         p.fullscreen_quad("infernux/internal/ray_diffuse_blur")
-    return RayTracingSignal(partial(_resolve, ctx, guides, filtered, divisor))
+    graph._scene_radiance_feedback = ("infernux/internal/ray_feedback_radiance", {
+        "base_color": guides.surface.sample("base_color"), "frame": guides.surface.sample("surface_frame"),
+        "primary": guides.primary, "lag": lag, **_sh_inputs(filtered),
+    }, {"divisor": divisor})
+    return RayTracingSignal(partial(_resolve, ctx, guides, filtered, state, divisor, observation.reprojection))

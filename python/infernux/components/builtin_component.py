@@ -173,6 +173,7 @@ class CppProperty:
             native_getter=native_getter, native_setter=native_setter,
             related_components=related_components,
             slider=bool(attributes.get("slider", True)),
+            hdr=bool(attributes.get("hdr", False)),
         )
         result.metadata.hidden = bool(attributes.get("hidden", False))
         result.metadata.former_names = tuple(attributes.get("former_names", ()))

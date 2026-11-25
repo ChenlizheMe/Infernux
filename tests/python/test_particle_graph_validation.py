@@ -194,7 +194,7 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
     decoded = decode_gpu_particle_spirv(graph_artifact.gpu_spirv, 0)
     assert decoded["stable_id"] == "smoke"
     assert set(decoded["stages"]) == set(graph_artifact.gpu_source["emitters"][0]["stages"])
-    assert all(binary[:4] == b"\x03\x02#\x07" for binary in decoded["stages"].values())
+    assert all(archive.startswith(b"INXSTGT1") for archive in decoded["stages"].values())
     assert script_artifact.hir["emitters"][0]["render_plan"][0]["receive_scene_lighting"] is True
     assert script_artifact.hir["emitters"][0]["render_plan"][0]["cast_shadows"] is False
     runtime_metadata = decode_particle_runtime_metadata(script_artifact.hir)

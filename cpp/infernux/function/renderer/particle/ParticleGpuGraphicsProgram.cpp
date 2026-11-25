@@ -39,8 +39,6 @@ GpuBillboardMaterialState PassState(ShaderCompileTarget target, const GpuBillboa
     switch (target) {
     case ShaderCompileTarget::Forward:
     case ShaderCompileTarget::ForwardPlus:
-    case ShaderCompileTarget::TransparentBehind:
-    case ShaderCompileTarget::TransparentFront:
         return surface;
     case ShaderCompileTarget::Depth:
     case ShaderCompileTarget::Shadow:

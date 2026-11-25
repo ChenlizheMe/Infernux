@@ -756,8 +756,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         This is called automatically after effect or pipeline changes.
         """
         self._clear_graph_cache()
-        if (_Infernux.__runtime_profile__ == "desktop"
-                and self._scene_instances.get(self._scene_key(self._owning_scene)) is self):
+        if self._scene_instances.get(self._scene_key(self._owning_scene)) is self:
             owner = self._try_get_game_object()
             if owner is not None:
                 _Infernux._notify_presentation_author_edit(owner)

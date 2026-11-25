@@ -339,6 +339,12 @@ class SlangEmitter(ast.NodeVisitor):
                 self.error(node, "GPU floor division requires int, uint or float scalars or vectors")
             self.required_modules.add("inx_math")
             return f"inx_math::floor_div({kind}({self.visit(node.left)}), {kind}({self.visit(node.right)}))"
+        if isinstance(node.op, ast.Mod) and self.infer(node).startswith("int"):
+            # Python semantics, paired with //; GPU % on negative signed vectors is not reliable.
+            kind = self.infer(node)
+            self.required_modules.add("inx_math")
+            left, right = f"{kind}({self.visit(node.left)})", f"{kind}({self.visit(node.right)})"
+            return f"({left} - inx_math::floor_div({left}, {right}) * {right})"
         if isinstance(node.op, ast.Div):
             left, right = self.visit(node.left), self.visit(node.right)
             kind = common_type(self.infer(node.left), self.infer(node.right))

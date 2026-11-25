@@ -160,13 +160,12 @@ struct GpuParticleEmitterProgram
         std::vector<uint32_t> defaultStateWords;
     };
     std::optional<StateMigration> migration;
-    std::array<std::vector<uint32_t>, static_cast<size_t>(GpuKernelStage::Count)> kernels;
+    std::shared_ptr<const ParticleSimulationTargets> shaderTargets;
     uint32_t continuationCapacity = 0;
     uint32_t continuationRecordStride = 0;
     uint32_t continuationLaneCount = 0;
     uint32_t continuationJoinCount = 0;
-    std::array<std::vector<uint32_t>, static_cast<size_t>(GpuParticleContinuationKernelStage::Count)>
-        continuationKernels;
+    GpuParticleContinuationProgram continuationProgram;
     std::vector<GpuParticleMeshInterfaceProgram> meshInterfaces;
     GpuParticleVectorFieldLayoutProgram vectorFields;
     std::vector<GpuParticleOutputProgram> outputs;

@@ -175,6 +175,7 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
     presentation = {
         "display_mode": mode, "window_width": 960, "window_height": 540,
         "render_output": render_output,
+        "frame_pacing": {"vsync": False, "max_fps": 144},
     }
     exporter._assemble_web_host(
         request,
@@ -200,6 +201,7 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
     assert "Module.infernuxPresentation = " in html
     assert f'"mode": "{mode}"' in html
     assert f'"render_output": {json.dumps(render_output)}' in html
+    assert f'"frame_pacing": {json.dumps(presentation["frame_pacing"])}' in html
     assert f"fetch('infernux-player.{revision}.inxpkg')" in html
     assert "addRunDependency('infernux-project-content')" in html
     assert "Module.FS.writeFile" in html
@@ -715,6 +717,7 @@ def test_web_export_publishes_versioned_cooked_player(monkeypatch, tmp_path):
         "window_width": 1280,
         "window_height": 720,
         "render_output": {"width": 0, "height": 0, "filter": "linear"},
+        "frame_pacing": {"vsync": True, "max_fps": 0},
     }
     capability_manifest = result.manifest["webgpu_capabilities"]
     assert capability_manifest["path"] == "infernux-webgpu-capabilities.json"

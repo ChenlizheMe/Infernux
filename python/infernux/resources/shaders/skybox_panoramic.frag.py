@@ -17,5 +17,5 @@ class PanoramicSky(shader.frag):
         direction = shader.normalize(ctx.position_ws)
         uv = shader.vec2(shader.frac(shader.atan2(direction.z, direction.x) / 6.28318530718 + 0.5 + self.rotation / 360.0),
                          shader.acos(shader.clamp(direction.y, -1.0, 1.0)) / 3.14159265359)
-        color = shader.sample(self.albedo_map, uv).rgb * self.tint.rgb * self.exposure
-        return shader.vec4(color, 1.0)
+        color = shader.lighting.sky_tint(shader.sample(self.albedo_map, uv).rgb * self.tint.rgb)
+        return shader.vec4((color + shader.lighting.sun_disc(direction)) * self.exposure, 1.0)

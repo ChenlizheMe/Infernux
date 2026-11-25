@@ -20,6 +20,43 @@ from infernux.engine.path_utils import resolve_project_path, resolved_path
 _OPTION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
+class BuildOutputDirectoryError(ValueError):
+    """The chosen Player output directory cannot be reused."""
+
+    def __init__(
+        self,
+        reason: str,
+        path: str,
+        *,
+        marker_filename: str,
+        entries: list[str] | None = None,
+    ):
+        self.reason = reason
+        self.path = path
+        self.marker_filename = marker_filename
+        self.entries = list(entries or [])
+
+        if reason == "required":
+            message = "Output directory is required."
+        elif reason == "path-is-file":
+            message = f"Output path is a file, not a directory: {path}"
+        elif reason == "path-not-directory":
+            message = f"Output path is not a directory: {path}"
+        else:
+            preview = ", ".join(self.entries[:5])
+            if len(self.entries) > 5:
+                preview += ", ..."
+            message = (
+                "Output directory must be empty before building, or belong to "
+                "a previous Infernux build of this project.\n"
+                f"Directory: {path}"
+            )
+            if preview:
+                message += f"\nFound: {preview}"
+
+        super().__init__(message)
+
+
 class BuildConfiguration(str, Enum):
     DEVELOPMENT = "development"
     RELEASE = "release"

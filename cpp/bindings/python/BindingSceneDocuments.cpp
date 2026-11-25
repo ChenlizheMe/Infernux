@@ -3,8 +3,11 @@
 #include "core/threading/JobSystem.h"
 #include "function/scene/GameObject.h"
 #include "function/scene/Scene.h"
+#include "function/scene/SceneAssetSavePreparation.h"
 #include "function/scene/SceneDocumentReadTask.h"
 #include "function/scene/SceneResourceDependencyPreflight.h"
+#include "function/resources/InxMesh/SceneMeshArtifacts.h"
+#include "function/resources/AssetImporter/AssetImporter.h"
 #include <string_view>
 
 namespace py = pybind11;
@@ -17,6 +20,7 @@ class ScenePlayModeSnapshot
   public:
     explicit ScenePlayModeSnapshot(nlohmann::json document) : m_document(std::move(document))
     {
+        m_meshAssets = SceneMeshArtifacts::Preload(m_document);
     }
 
     [[nodiscard]] py::tuple GetPythonComponentRecords() const
@@ -99,6 +103,7 @@ class ScenePlayModeSnapshot
 
   private:
     nlohmann::json m_document;
+    std::vector<std::shared_ptr<InxMesh>> m_meshAssets;
 };
 
 namespace scene_binding
@@ -131,6 +136,25 @@ void BindSceneDocumentTypes(py::module_ &m)
             "Consume and return the validated scene document");
     m.def("_schedule_scene_document_read", &ScheduleSceneDocumentRead, py::arg("path"),
           "Schedule scene file IO and structural validation on the native JobSystem");
+    m.def("_resolve_imported_scene_meshes", [](const std::string &path, py::handle document) {
+        auto projection = PythonToJson(document);
+        SceneMeshArtifacts::Apply(projection, SceneMeshArtifacts::Capture(path));
+        return JsonToPython(projection);
+    }, py::arg("path"), py::arg("document"));
+    m.def("_cook_scene_mesh_artifacts", [](py::handle document) {
+        auto projection = PythonToJson(document);
+        ImportArtifact artifact{InxResourceMeta{}};
+        {
+            py::gil_scoped_release release;
+            SceneMeshArtifacts::Cook(projection, artifact);
+            SceneMeshArtifacts::Apply(projection, nlohmann::json::parse(
+                artifact.metadata.GetDataAs<std::string>("inline_mesh_artifacts")).get<SceneMeshArtifacts::ComponentMap>());
+        }
+        py::dict products;
+        for (const auto &mesh : artifact.runtimeCpuArtifacts)
+            products[py::str(SceneMeshArtifacts::RelativePath(mesh.guid))] = py::bytes(mesh.bytes);
+        return py::make_tuple(JsonToPython(projection), std::move(products));
+    }, py::arg("document"), "Cook resolved scene/prefab geometry with the same importer used by Library");
     m.def(
         "_validate_resolved_scene_document",
         [](py::handle document) { ValidateResolvedSceneDocument(PythonToJson(document)); }, py::arg("document"),
@@ -194,7 +218,10 @@ void BindSceneDocuments(NativeClass<Scene> &cls)
             "Serialize scene to a Python document")
         .def(
             "_capture_play_mode_snapshot",
-            [](const Scene &scene) { return std::make_shared<ScenePlayModeSnapshot>(scene.SerializeDocument()); },
+            [](const Scene &scene) {
+                const SceneMeshArtifacts::SnapshotScope geometry;
+                return std::make_shared<ScenePlayModeSnapshot>(scene.SerializeDocument());
+            },
             "Capture an opaque native scene document for Play Mode restoration")
         .def(
             "_commit_document",
@@ -216,6 +243,7 @@ void BindSceneDocuments(NativeClass<Scene> &cls)
             py::arg("snapshot"), py::arg("new_instance_ids") = false,
             "Commit an opaque Play Mode snapshot without crossing the Python JSON bridge")
         .def("save_to_file", &Scene::SaveToFile, py::arg("path"), "Save scene to a JSON file")
+        .def("_prepare_asset_references_for_save", &PrepareSceneAssetReferencesForSave)
         .def("has_pending_py_components", &Scene::HasPendingPyComponents,
              "Check if there are pending Python components to restore")
         .def("get_pending_py_components", &Scene::GetPendingPyComponents,

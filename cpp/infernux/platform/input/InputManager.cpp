@@ -35,6 +35,10 @@ namespace
 thread_local InputFrameLease s_readInput;
 thread_local uint64_t s_readWorldId = 0;
 thread_local std::shared_ptr<InputFrameReadState> s_readState;
+
+// Engine/ImGui order: left, right, middle, X1, X2.
+constexpr std::array kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1,
+                                      SDL_BUTTON_X2};
 } // namespace
 
 InputReadScope::InputReadScope(InputFrameLease lease, uint64_t worldId) noexcept
@@ -244,15 +248,8 @@ uint64_t InputManager::PointerWorldAt(float x, float y) const noexcept
         return locked ? std::get<0>(view) == m_lockedPointerWorld
                       : x >= clip[0] && y >= clip[1] && x < clip[0] + clip[2] && y < clip[1] + clip[3];
     };
-    if (m_lastPointerView < views.size() && hit(views[m_lastPointerView]))
-        return std::get<0>(views[m_lastPointerView]);
-    for (size_t i = 0; i < views.size(); ++i) {
-        if (i != m_lastPointerView && hit(views[i])) {
-            m_lastPointerView = i;
-            return std::get<0>(views[i]);
-        }
-    }
-    return 0;
+    const auto view = std::find_if(views.begin(), views.end(), hit);
+    return view == views.end() ? 0 : std::get<0>(*view);
 }
 
 InputManager::WorldPointerEvents &InputManager::PointerEventsFor(uint64_t world)
@@ -959,6 +956,11 @@ void InputManager::ProcessPointerButtonEvent(int button, bool pressed, bool game
             AppendSampleEvent({SampleEventKind::MouseUp, button});
         }
         m_mouseButtons[index] = 0;
+        if (m_editorMouseCaptured && (button == 1 || button == 2) &&
+            !GetEditorMouseButton(1) && !GetEditorMouseButton(2)) {
+            SetEditorMouseCapture(false);
+            return;
+        }
     }
     if (wasHidden != IsCursorHidden())
         ApplyCursorState();
@@ -1815,6 +1817,7 @@ void InputManager::ResetAll()
     m_sampleEvents.clear();
     ++m_hostReadRevision;
     const bool wasHidden = IsCursorHidden();
+    const bool wasEditorCaptured = m_editorMouseCaptured;
     m_gameMouseButtonOwnership = 0;
     m_keys.fill(0);
     m_keyDown.fill(0);
@@ -1832,6 +1835,7 @@ void InputManager::ResetAll()
     m_buttonWorlds.fill(0);
     m_pointerOutsideWindow = false;
     m_editorMouseDX = m_editorMouseDY = 0.f;
+    m_editorMouseCaptured = false;
     m_scrollX = m_scrollY = 0.f;
     m_gameScroll = {};
     m_syntheticMouseX = m_syntheticMouseY = 0.f;
@@ -1847,7 +1851,7 @@ void InputManager::ResetAll()
     m_accelerationEvents.clear();
     m_droppedFiles.clear();
     m_warpMotionPending = false;
-    if (wasHidden != IsCursorHidden())
+    if (wasEditorCaptured || wasHidden != IsCursorHidden())
         ApplyCursorState();
 }
 
@@ -1968,6 +1972,7 @@ void InputManager::SetWindow(SDL_Window *window)
 {
     m_window = window;
     if (window == nullptr) {
+        m_editorMouseCaptured = false;
         m_editorCursorCaptureManaged = false;
         m_editorCursorCaptureAllowed = false;
         m_editorGameViewport = {};
@@ -2100,11 +2105,29 @@ void InputManager::SetEditorMouseCapture(bool captured)
     if (captured == m_editorMouseCaptured)
         return;
 
+    if (captured && IsCursorLocked())
+        return;
     m_editorMouseDX = 0.f;
     m_editorMouseDY = 0.f;
     m_editorMouseCaptured = captured;
     InvalidateCapture();
     ApplyCursorState();
+}
+
+bool InputManager::GetEditorMouseButton(int button) const
+{
+    return GetMouseButton(button) && (!m_editorCursorCaptureManaged || !IsGameMouseButtonOwned(button) ||
+                                      m_syntheticMouseButtons[static_cast<size_t>(button)] != 0);
+}
+
+uint32_t InputManager::GetPhysicalMouseButtons() const
+{
+    uint32_t held = 0;
+    for (size_t index = 0; index < kSDLMouseButtons.size(); ++index) {
+        if (m_mouseButtons[index] && !m_syntheticMouseButtons[index])
+            held |= SDL_BUTTON_MASK(kSDLMouseButtons[index]);
+    }
+    return held;
 }
 
 std::pair<float, float> InputManager::ConsumeEditorMouseDelta()
@@ -2118,9 +2141,11 @@ std::pair<float, float> InputManager::ConsumeEditorMouseDelta()
 std::pair<float, float> InputManager::CursorLockPosition(bool gameLocked) const
 {
     if (gameLocked && m_worldGameplayRouting && m_lockedPointerWorld) {
-        const auto world = PointerWorldAt(m_mouseX, m_mouseY);
-        if (world == m_lockedPointerWorld) {
-            const auto &[x, y, w, h] = std::get<1>(m_worldGameplayRouting->views[m_lastPointerView]);
+        const auto &views = m_worldGameplayRouting->views;
+        const auto view = std::lower_bound(views.begin(), views.end(), m_lockedPointerWorld,
+                                           [](const auto &entry, uint64_t id) { return std::get<0>(entry) < id; });
+        if (view != views.end() && std::get<0>(*view) == m_lockedPointerWorld) {
+            const auto &[x, y, w, h] = std::get<1>(*view);
             return {x + w * 0.5f, y + h * 0.5f};
         }
     }
@@ -2139,49 +2164,18 @@ void InputManager::ApplyCursorState()
     // logical state for that adapter.
     return;
 #else
-    const bool relativeMouseEnabled = IsCursorLocked() || m_editorMouseCaptured;
+    if (!m_window)
+        return;
+
+    const bool focused = (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool relativeMouseEnabled = focused && (IsCursorLocked() || m_editorMouseCaptured);
     const bool editorReleased = m_editorCursorCaptureManaged && !m_editorCursorCaptureAllowed;
-
-    if (!m_window) {
-        return;
-    }
-
-    const Uint64 windowFlags = SDL_GetWindowFlags(m_window);
-    const bool focused = (windowFlags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    if (!focused) {
-        SDL_SetWindowRelativeMouseMode(m_window, false);
-        SDL_SetWindowMouseRect(m_window, nullptr);
-        SDL_SetWindowMouseGrab(m_window, false);
-        SDL_ShowCursor();
-        return;
-    }
-
-    const bool wasRelative = SDL_GetWindowRelativeMouseMode(m_window);
-    const SDL_Rect *currentRect = SDL_GetWindowMouseRect(m_window);
-    if (relativeMouseEnabled) {
-        const auto [x, y] = CursorLockPosition(IsCursorLocked());
-        const SDL_Rect lockPoint{static_cast<int>(std::round(x)), static_cast<int>(std::round(y)), 1, 1};
-        const bool moved = !currentRect || !SDL_RectsEqual(currentRect, &lockPoint);
-        if (moved)
-            SDL_SetWindowMouseRect(m_window, &lockPoint);
-        if (moved || !wasRelative)
-            SDL_WarpMouseInWindow(m_window, x, y);
-        if (!wasRelative)
-            SDL_SetWindowRelativeMouseMode(m_window, true);
-    } else {
-        if (wasRelative) {
-            if (currentRect) {
-                m_mouseX = static_cast<float>(currentRect->x);
-                m_mouseY = static_cast<float>(currentRect->y);
-                SDL_WarpMouseInWindow(m_window, m_mouseX, m_mouseY);
-            }
-            SDL_SetWindowRelativeMouseMode(m_window, false);
-        }
-        if (currentRect)
-            SDL_SetWindowMouseRect(m_window, nullptr);
-    }
-    SDL_SetWindowMouseGrab(m_window, relativeMouseEnabled || (!editorReleased && m_cursorConfined));
-    if (IsCursorHidden())
+    // SDL owns the physical cursor for relative motion. Game code still sees
+    // the selected viewport's logical center through CursorLockPosition().
+    if (relativeMouseEnabled != SDL_GetWindowRelativeMouseMode(m_window))
+        SDL_SetWindowRelativeMouseMode(m_window, relativeMouseEnabled);
+    SDL_SetWindowMouseGrab(m_window, focused && !editorReleased && m_cursorConfined);
+    if (focused && IsCursorHidden())
         SDL_HideCursor();
     else
         SDL_ShowCursor();

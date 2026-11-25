@@ -12,6 +12,27 @@ SHADERS = Path(__file__).parents[2] / 'python/infernux/resources/shaders'
 STAGES = sorted((*SHADERS.glob('*.frag.py'), *SHADERS.glob('*.vert.py')))
 
 
+def test_mesh_material_buffer_compiles_on_both_targets(tmp_path):
+    path = str(tmp_path / "buffer_color.frag.py")
+    text = '''import infernux.shader as shader
+class BufferColor(shader.frag):
+    colors = shader.material.buffer(shader.vec3)
+
+    def main(self, ctx: shader.mesh_input) -> shader.vec4:
+        return shader.vec4(self.colors[len(self.colors) - 1], 1.0)
+'''
+    source, libraries, schema, ranges = _prepare_source(text, path, "buffer_color", None)
+    field = next(entry for entry in json.loads(schema)["parameters"] if entry["name"] == "colors")
+    assert (field["kind"], field["default"]) == ("buffer", "float3")
+    compiled = native._compile_shader_program(source, path, "buffer_color", libraries, ("spirv", "wgsl"),
+                                              source_ranges=ranges)
+    for target in compiled["targets"]:
+        fragment = next(entry for entry in target["entries"] if entry["name"] == "fragment_main")
+        assert (0, 1) in map(tuple, fragment["bindings"])
+        resource = next(entry for entry in target["resources"] if entry["set"] == 0 and entry["binding"] == 1)
+        assert resource["read_only"] is True
+
+
 @pytest.mark.parametrize('path', STAGES, ids=lambda path:path.name)
 def test_builtin_authored_stage_compiles(path):
     text = path.read_text(encoding='utf-8')

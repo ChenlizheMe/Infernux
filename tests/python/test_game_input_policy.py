@@ -47,3 +47,45 @@ def test_hovered_world_receives_mouse_motion_without_keyboard_focus(monkeypatch)
     assert not controls.get_key("d")
     sample._sampled_pointer_active = False
     assert controls.get_mouse_delta() == (0.0, 0.0)
+
+
+def test_game_view_reuses_screen_request_and_republishes_changed_pointer_geometry():
+    from infernux.engine.ui.game_view_panel import GameViewPanel
+
+    requests = []
+    published = []
+    panel = SimpleNamespace(
+        window_id="game_view",
+        _screen_consumers={},
+        _render_output={"filter": "linear"},
+        _engine=SimpleNamespace(
+            _request_game_screen=lambda consumer, world, width, height, *, nearest:
+                requests.append((consumer, world, width, height, nearest)),
+        ),
+        _world_view=SimpleNamespace(world_id=4, input_mode=0),
+        _published_game_routing=None,
+    )
+    for _ in range(2):
+        requested = set()
+        GameViewPanel._request_screen(panel, 4, 640, 360, requested)
+        assert requested == {4}
+    panel._render_output["filter"] = "nearest"
+    GameViewPanel._request_screen(panel, 4, 640, 360, set())
+    assert requests == [
+        ("game_view/world/4", 4, 640, 360, False),
+        ("game_view/world/4", 4, 640, 360, True),
+    ]
+
+    native = SimpleNamespace(_set_world_game_view=lambda *values: published.append(values))
+    rect = (0.0, 0.0, 640.0, 360.0)
+    routes = {4: (rect, 640, 360, rect)}
+    outputs = [(4, 640, 360)]
+    for _ in range(2):
+        GameViewPanel._publish_game_routing(panel, native, outputs, routes)
+    clip = (100.0, 0.0, 540.0, 360.0)
+    routes[4] = (rect, 640, 360, clip)
+    GameViewPanel._publish_game_routing(panel, native, outputs, routes)
+    assert published == [
+        (4, True, tuple(outputs), ((4, rect, rect),)),
+        (4, True, tuple(outputs), ((4, rect, clip),)),
+    ]

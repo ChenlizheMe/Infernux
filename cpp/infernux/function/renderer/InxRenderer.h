@@ -19,6 +19,7 @@
 #include <core/log/InxLog.h> // LogLevel enum (used in SetLogLevel)
 #include <core/threading/FrameWorkProfile.h>
 #include <core/types/InxApplication.h> // InxAppMetadata value type (public methods)
+#include <core/types/ShaderBuildStatistics.h>
 #include <cstdint>
 #include <functional>
 #include <glm/glm.hpp>
@@ -95,9 +96,7 @@ class ImageReadbackTicket;
 struct RendererFrameTelemetrySnapshot
 {
     uint64_t frame = 0;
-    uint64_t shaderCompileAttemptCount = 0;
-    uint64_t graphicsPipelineCreateAttemptCount = 0;
-    uint64_t computePipelineCreateAttemptCount = 0;
+    ShaderBuildStatistics shaderBuild;
     bool sceneViewVisible = false;
     bool sceneTargetReady = false;
     bool gameCameraEnabled = false;
@@ -121,11 +120,6 @@ struct RendererFrameTelemetrySnapshot
     uint64_t sceneShadowResourceIdentity = 0;
     uint64_t gameShadowResourceIdentity = 0;
     size_t lightCount = 0;
-    bool canonicalLightGpuBufferReady = false;
-    uint64_t canonicalLightGpuBytes = 0;
-    uint64_t canonicalLightGeneration = 0;
-    uint32_t canonicalDirectionalLightCount = 0;
-    uint32_t canonicalLocalLightCount = 0;
     uint64_t sceneTemporalDiscontinuityRevision = 0;
     uint64_t temporalHistoryInvalidationCount = 0;
     uint64_t sceneRenderViewId = 0;
@@ -307,7 +301,6 @@ struct RenderFrameResult
     bool foregroundReady = false;
     bool submitted = false;
     uint64_t presentationAcceptedNs = 0;
-    uint64_t presentationHostWaitNs = 0;
     bool pendingStepView = false;
 };
 
@@ -333,19 +326,7 @@ class InxRenderer
     InxRenderer &operator=(InxRenderer &&) = delete;
     InxRenderer(InxRenderer &&) = delete;
 
-    void SetCameraPos(float x, float y, float z);
-    void SetCameraLookAt(float x, float y, float z);
-    void SetCameraUp(float x, float y, float z);
-
-    float *GetCameraPos();
-    float *GetCameraLookAt();
-    float *GetCameraUp();
-
-    void TranslateCamera(float x, float y, float z);
-
     void SetAppMetadata(InxAppMetadata appMetaData);
-    InxAppMetadata GetAppMetadata();
-    InxAppMetadata GetRendererMetadata();
 
     void Init(int width, int height, InxAppMetadata appMetaData, const std::string &pipelineCacheDirectory = {});
     void PreparePipeline();
@@ -366,6 +347,7 @@ class InxRenderer
 
     /// @brief Drain GPU work before destructive scene/resource replacement.
     void WaitForGpuIdle();
+    void WaitForPresentation();
     void PrepareSceneAssets();
     [[nodiscard]] size_t GetPendingMeshUploadCount() const;
     [[nodiscard]] uint64_t GetSubmittedMeshUploadCount() const;
@@ -528,9 +510,6 @@ class InxRenderer
     void InitializeRuntimeScene();
     void UpdateSceneLighting();
 
-    // Get the material from the first MeshRenderer in the scene
-    std::shared_ptr<InxMaterial> GetFirstMeshRendererMaterial();
-
     // Scene render target for offscreen rendering. Replacements publish all
     // resources at one device completion epoch shared with their framebuffers.
     uint64_t GetSceneTextureId() const;
@@ -639,10 +618,11 @@ class InxRenderer
     /// Consumers keep this lease through GUI/capture/sensor use.
     void RequestGameScreenOutput(const std::string &consumerId, uint64_t worldId, const GameScreenOutputConfig &config,
                                  GameScreenConsumerKind kind = GameScreenConsumerKind::Presentation);
-    void RequestGameScreenSample(const std::string &consumerId, uint64_t worldId);
     void ReleaseGameScreenOutput(const std::string &consumerId);
     [[nodiscard]] std::shared_ptr<const GameScreenSample> AcquireGameScreenOutput(uint64_t worldId);
     [[nodiscard]] GameScreenOutputStatus GetGameScreenOutputStatus(uint64_t worldId) const;
+    void SetGameStatisticsWorld(uint64_t worldId) noexcept;
+    [[nodiscard]] GameScreenStatisticsSample GetGameScreenStatistics(uint64_t worldId) const noexcept;
     [[nodiscard]] uint64_t GetGameScreenTextureId(const std::shared_ptr<const GameScreenSample> &sample);
     uint64_t GetGameScreenLiveTextureId(uint64_t worldId);
 
@@ -806,6 +786,7 @@ class InxRenderer
 
     /// @brief Get the play/player-mode FPS cap.
     float GetPlayFpsCap() const;
+    [[nodiscard]] std::chrono::steady_clock::time_point GetPlayFrameDeadline() const noexcept;
 
     /// @brief Tell the renderer whether the engine is in play mode.
     /// In play mode, editor idling is disabled; an explicit play cap may remain.
@@ -828,19 +809,18 @@ class InxRenderer
     void UpdateParticleCollisionScene();
     void ConsumeSceneTemporalDiscontinuity();
     void InvalidateGpuViewStateForSceneBoundary();
-    void RecreateSceneRenderGraph();
     void EnsureScreenUIRenderer();
+    void ConfigureFrameSubmission();
+    static const RenderViewData *MainScreenCamera(const RenderWorldFrame &frame);
     void ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &renderer);
 
     InxAppMetadata m_appMetadata;
     InxAppMetadata m_rendererMetadata;
 
-    float m_cameraPos[3] = {2.0f, 2.0f, 2.0f};
-    float m_cameraLookAt[3] = {0.0f, 0.0f, 0.0f};
-    float m_cameraUp[3] = {0.0f, 1.0f, 0.0f};
-
     // Delta time tracking
     std::chrono::steady_clock::time_point m_lastFrameTime;
+    std::chrono::steady_clock::time_point m_nextBackgroundViewportFrame;
+    std::chrono::steady_clock::time_point m_nextPlayerScreenFrame;
     float m_deltaTime = 0.016f;
     /// Negative = no override. Consumed by the next DrawFrame().
     float m_nextFrameDeltaTimeOverride = -1.0f;
@@ -848,15 +828,6 @@ class InxRenderer
     float m_totalTime = 0.0f;
     float m_smoothDeltaTime = 0.016f;
     uint64_t m_frameCount = 0;
-    struct PlayerStartupClock
-    {
-        uint64_t world = 0, epoch = 0;
-        bool waiting = false;
-        std::chrono::steady_clock::time_point presentedAt{};
-    } m_playerStartupClock;
-    std::optional<float> PreparePlayerStartupClock(bool explicitDelta, bool allowPresentation,
-                                                   std::chrono::steady_clock::time_point sampledAt);
-    void FinishPlayerStartupClock(uint64_t presentationAcceptedNs);
 
     std::unique_ptr<InxVkCoreModular> m_vkCore;
     std::function<void(const std::shared_ptr<InxMaterial> &, std::optional<ShaderProgramDomain>)>
@@ -890,25 +861,13 @@ class InxRenderer
     std::unique_ptr<CaptureService> m_captureService;
     FrameWorkOwner *m_frameWorkOwner = nullptr;
     std::unique_ptr<ScenePickingService> m_scenePickingService;
-    struct GameImageGeneration
-    {
-        uint64_t target = 0;
-        uint64_t world = 0;
-        uint64_t simulationEpoch = 0;
-        uint64_t sceneRevision = 0;
-        bool operator==(const GameImageGeneration &other) const noexcept
-        {
-            return target == other.target && world == other.world && simulationEpoch == other.simulationEpoch &&
-                   sceneRevision == other.sceneRevision;
-        }
-    };
     struct PendingCapture
     {
         uint64_t id = 0;
         CaptureSource source = CaptureSource::Game;
         uint64_t sourceGeneration = 0;
         uint64_t cameraComponentId = 0;
-        GameImageGeneration gameImage{};
+        uint64_t gameWorldId = 0;
         std::shared_ptr<const GameScreenSample> gameSample;
     };
     [[nodiscard]] bool HasPendingCapture(CaptureSource source, uint64_t cameraId = 0) const;
@@ -922,6 +881,7 @@ class InxRenderer
     {
         uint64_t world = 0, epoch = 0, frame = 0;
         bool submitted = false;
+        glm::mat4 viewProjection{1.0f};
         bool Matches(uint64_t worldId, uint64_t simulationEpoch, uint64_t worldFrame) const noexcept
         {
             return world == worldId && epoch == simulationEpoch && frame == worldFrame;
@@ -958,10 +918,10 @@ class InxRenderer
     void RetireGameCameraGraph(uint64_t cameraId);
     void RetireUnrequestedScreenGraphs(uint64_t worldId);
     void RefreshPrimaryScreenAliases();
-    [[nodiscard]] GameImageGeneration CurrentGameImageGeneration() const;
     rhi::RenderTextureRegistry m_renderTextures;
     void ResizeRelativeRenderTextures(uint64_t worldId, uint32_t width, uint32_t height);
     std::unordered_map<uint64_t, std::unique_ptr<SceneRenderGraph>> m_gameRenderGraphs;
+    uint64_t m_gameStatisticsWorld = 0;
     SceneRenderGraph *m_gameRenderGraph = nullptr; ///< Representative graph for legacy single-view queries.
     struct ScheduledView
     {
@@ -1074,7 +1034,6 @@ class InxRenderer
     bool HasActiveGameViews(bool allowScreen = true);
     void PrepareWorldRenderInputs();
     bool PublishRuntimeRenderFrame(RuntimeWorld &world, bool pausedAuthor = false);
-    bool CanBeginRenderFrame(const RuntimeWorld &world) const;
     bool IsStepScreenComplete(RuntimeWorld &world);
     std::unordered_map<uint64_t, std::shared_ptr<const GameScreenSample>> m_stepScreenSamples;
     void RetireRuntimeRenderFrame(uint64_t worldId);

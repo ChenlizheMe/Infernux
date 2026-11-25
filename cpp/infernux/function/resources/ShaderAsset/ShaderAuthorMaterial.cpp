@@ -63,12 +63,14 @@ ShaderProgramArtifact CreateShaderAuthorMaterial(std::string guid,
     };
     uint32_t textureSlot = 0;
     for (const auto &parameter : source.at("parameters")) {
+        const auto kind = parameter.at("kind").get<std::string>();
+        if (kind == "buffer")
+            continue;
         ShaderProgramPropertyBinding property;
         property.name = parameter.at("name");
         for (const auto &stage : parameter.at("stages"))
             property.stages = property.stages |
                               (stage == "vertex" ? ShaderProgramStageMask::Vertex : ShaderProgramStageMask::Fragment);
-        const auto kind = parameter.at("kind").get<std::string>();
         if (kind == "texture_2d") {
             property.type = "Texture2D";
             property.defaultValue = "\"\"";
@@ -116,14 +118,6 @@ ShaderProgramArtifact CreateShaderAuthorMaterial(std::string guid,
         }
         result.variants.push_back(std::move(variant));
     };
-    const auto addPartitions = [&](const char *vertexName) {
-        const bool compiled = std::any_of(layout.entries.begin(), layout.entries.end(),
-                                          [](const auto &code) { return code.name == "fragment_transparent_behind"; });
-        if (compiled) {
-            addVariant(ShaderCompileTarget::TransparentBehind, vertexName, "fragment_transparent_behind");
-            addVariant(ShaderCompileTarget::TransparentFront, vertexName, "fragment_transparent_front");
-        }
-    };
     if (ui) {
         addVariant(ShaderCompileTarget::Forward, "vertex_main", "fragment_main");
         result.key.revision = ComputeShaderProgramArtifactRevision(result);
@@ -132,7 +126,6 @@ ShaderProgramArtifact CreateShaderAuthorMaterial(std::string guid,
     if (particle) {
         addVariant(ShaderCompileTarget::Forward, nullptr, "fragment_main");
         addVariant(ShaderCompileTarget::ForwardPlus, nullptr, "fragment_forward_plus");
-        addPartitions(nullptr);
         addVariant(ShaderCompileTarget::Depth, nullptr, "fragment_depth");
         addVariant(ShaderCompileTarget::Picking, nullptr, "fragment_picking");
         addVariant(ShaderCompileTarget::Motion, nullptr, "fragment_motion");
@@ -157,10 +150,7 @@ ShaderProgramArtifact CreateShaderAuthorMaterial(std::string guid,
     }
     addVariant(ShaderCompileTarget::Forward, "vertex_main", "fragment_main");
     addVariant(ShaderCompileTarget::ForwardPlus, "vertex_main", surface ? "fragment_forward_plus" : "fragment_main");
-    addPartitions("vertex_main");
     if (surface) {
-        if (source.at("thin_sheet").get<bool>())
-            addVariant(ShaderCompileTarget::ThinSurface, "vertex_motion", "fragment_thin_surface");
         if (source.at("info").at("cast_shadows").get<bool>())
             addVariant(ShaderCompileTarget::Shadow, "vertex_shadow", "fragment_shadow");
         if (!source.at("deferred_model").is_null()) {

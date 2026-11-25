@@ -392,8 +392,8 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
     if (b.worlds > 1)
         b.ClearOnInitialize("sweepFrames", geometry.frames);
     if (ng <= sweepTile) {
-        // The complete sweep fits in one workgroup per admitted World.
-        b.AddAdmitted("broadphase", "sap_single_tile", ng,
+        // Project and test the small domain in one workgroup per admitted World.
+        b.AddAdmitted("broadphase", "collide_candidate_tile", ng,
                       {{0, dimensions, R}, {1, output.settings, R}, {2, geometry.bounds, R},
                        {3, geometry.frames, W, true}, {9, output.rules, R}, {10, output.counts, W, true},
                        {11, output.pairs, W}, {14, geometry.geometries, R}, {15, bodyPose, R}});
@@ -434,13 +434,20 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
            {10, output.counts, W, true},
            {13, prefixes[0], W, true}});
     uint32_t currentScan = 0;
-    for (const auto settings : strides) {
-        sweep("sap_scan_tiles", tiles,
-              {{0, dimensions, R},
-               {1, settings, R},
-               {7, prefixes[currentScan], R},
-               {8, prefixes[1 - currentScan], W, true}});
-        currentScan = 1 - currentScan;
+    if (tiles > 2 && tiles <= sweepTile) {
+        // One workgroup has room for the complete world prefix.
+        sweep("sap_scan_world_tiles", tiles,
+              {{0, dimensions, R}, {7, prefixes[0], R}, {8, prefixes[1], W, true}});
+        currentScan = 1;
+    } else {
+        for (const auto settings : strides) {
+            sweep("sap_scan_tiles", tiles,
+                  {{0, dimensions, R},
+                   {1, settings, R},
+                   {7, prefixes[currentScan], R},
+                   {8, prefixes[1 - currentScan], W, true}});
+            currentScan = 1 - currentScan;
+        }
     }
     sweep("sap_emit_pairs", ng,
           {{0, dimensions, R},
@@ -478,7 +485,8 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const bool advanced = collision.convexPairs || collision.heightfields || collision.triangleMeshes;
     const auto convexWorkers =
         advanced ? static_cast<uint32_t>(std::min({batchCapacity, workerLimit, pairUpperBound})) : 0u;
-    constexpr uint32_t convexManifolds = 3;
+    // Box pairs use the dedicated SAT manifold in the primitive pass.
+    constexpr uint32_t convexManifolds = 2;
     const std::array<ModelWords, 2> narrowOptions{
         {{ng, capacity.candidatesPerWorld, capacity.contactsPerWorld, convexWorkers},
          {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, 0}}};
@@ -492,7 +500,7 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto status = b.Slot(b.worlds);
     const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
     const auto rowTileCount = b.Slot(1);
-    b.Add("primitive_contacts", "prepare_narrowphase", 1,
+    b.Add("primitive_contacts", b.worlds == 1 ? "prepare_single_world_narrowphase" : "prepare_narrowphase", 1,
           {{0, settings, R}, {4, spans, W, true}, {7, counts, W, true}, {8, arguments, W, true},
            {9, pairCounts, R}, {10, status, W, true}, {26, rowGrid, W, true}, {27, rowTileCount, W, true}});
     b.dispatches.back().groupCountY = 1;
@@ -852,6 +860,7 @@ struct SceneWakeWork
 };
 
 constexpr uint32_t CompactSceneActivityWidth = 64;
+constexpr uint32_t ContactSortTileSize = 256;
 
 struct ContactWorkSlots
 {
@@ -873,21 +882,28 @@ void SetContactWorkGrid(ComputeWorkDispatch &dispatch, ContactWorkSlots work, ui
 void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const ContactDynamics &dyn,
                       const SceneWakeWork &work, const ContactSlots *stream = nullptr, ContactWorkSlots contactWork = {},
                       uint32_t settings = NoModelIndex, uint32_t topology = NoModelIndex,
-                      uint32_t joints = NoModelIndex)
+                      uint32_t joints = NoModelIndex, bool compactContacts = false)
 {
     const auto nb = model.dimensions.state[2];
     const auto state = work.control->activity;
     const auto groups = work.groups;
     const auto jointCount = joints == NoModelIndex ? 0 : model.sceneJoints[0][0];
-    // With no contact edges the complete wake graph can fit in one workgroup.
-    if (!stream && nb <= CompactSceneActivityWidth && jointCount <= CompactSceneActivityWidth) {
+    // A bounded scene can resolve its complete wake graph in one workgroup.
+    if (compactContacts || (!stream && nb <= CompactSceneActivityWidth && jointCount <= CompactSceneActivityWidth)) {
         std::vector<Use> bindings{{34, state, RW}, {2, groups, RW}, {5, work.applied, R},
                                   {27, dyn.motionModel, R}, {28, dyn.bodyModel, R},
                                   {4, dyn.smoothAcceleration, RW}, {22, dyn.warmstart, RW}, {40, dyn.smoothForce, RW}};
+        if (compactContacts || jointCount != 0)
+            bindings.insert(bindings.end(), {{29, work.control->fixedSteps, R}, {30, work.control->prescribed, R}});
         if (jointCount != 0)
-            bindings.insert(bindings.end(), {{29, work.control->fixedSteps, R}, {30, work.control->prescribed, R},
-                                             {31, joints, R}});
-        const auto *entry = jointCount ? "propagate_compact_scene_joint_wakes" : "propagate_compact_scene_wakes";
+            bindings.push_back({31, joints, R});
+        if (compactContacts)
+            bindings.insert(bindings.end(), {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R},
+                                             {12, topology, R}});
+        const auto *entry = compactContacts ? (jointCount ? "propagate_compact_scene_contact_joint_wakes"
+                                                          : "propagate_compact_scene_contact_wakes")
+                                            : (jointCount ? "propagate_compact_scene_joint_wakes"
+                                                          : "propagate_compact_scene_wakes");
         b.dispatches.push_back(b.BindSelected("sleep", entry, 1, std::move(bindings), true));
         return;
     }
@@ -963,13 +979,27 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const auto columns = static_cast<uint32_t>(columnCapacity);
     const auto contacts = capacity.contactsPerWorld;
     const bool detectContacts = stream.rowGrid != NoModelIndex;
+    const auto sceneJointCount = sceneJoints == NoModelIndex ? 0u : model.sceneJoints[0][0];
+    constexpr uint32_t CompactContactWakeBindings = 15; // Includes the active-world selector.
+    const bool compactContactWake = wake.control && detectContacts && contacts <= 4 * ContactSortTileSize &&
+                                    nb <= 2 * CompactSceneActivityWidth && sceneJointCount <= CompactSceneActivityWidth &&
+                                    maxStorageBuffers >= CompactContactWakeBindings + (sceneJointCount != 0);
+    const bool singleTileContactRows = wake.control && detectContacts && contacts <= ContactSortTileSize;
+    const bool buildWithPrescribedMotion = dyn.prescribedMotion != NoModelIndex;
+    constexpr uint32_t TiledContactRowBindings = 14;
+    const bool tiledContactRows = detectContacts && contacts > 4 * ContactSortTileSize &&
+                                  maxStorageBuffers >= TiledContactRowBindings + 2 * buildWithPrescribedMotion;
+    uint32_t mergeLevels = 0;
+    for (uint64_t width = ContactSortTileSize; width < contacts; width *= 2)
+        ++mergeLevels;
+    const uint32_t rowPhase = tiledContactRows ? ContactMergeWork + mergeLevels : 0;
     constexpr uint32_t ellipticCone = 1;
     const ModelWords worldDefaults{FloatWord(timestep), FloatWord(1.0f), FloatWord(solver.tolerance),
                                    FloatWord(solver.lineTolerance)};
     std::vector<ModelWords> config(b.worlds + 3, worldDefaults);
     config[0] = {ng, contacts, rows, columns};
     config[1] = {nb, nv, b.worlds, ellipticCone};
-    config.back() = {swept.capacity, capacity.candidatesPerWorld, 0, 0};
+    config.back() = {swept.capacity, capacity.candidatesPerWorld, rowPhase, 0};
     const auto settings = b.Shared("constraintSettings", config);
 
     std::vector<ModelWords> topology(uint64_t{ng} + nb);
@@ -995,20 +1025,24 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     constexpr uint32_t LocalCgStorageBindings = 16;
     const bool packedLocalCg = wake.control && b.worlds > 1 && model.sceneBodyMotion.empty();
     const auto &massFactors = model.massFactors;
-    const bool localCg = nv <= LocalCgDofLimit && maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg &&
-                         massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    const bool smallMassBlocks = massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
+    const bool islandCg = wake.control && !model.sceneBodyMotion.empty() && smallMassBlocks &&
+                          maxStorageBuffers >= LocalCgStorageBindings;
+    const bool localCg = islandCg || (nv <= LocalCgDofLimit && smallMassBlocks &&
+                                      maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg);
     const bool compactSceneCg = localCg && wake.control;
-    const bool islandCg = compactSceneCg && !model.sceneBodyMotion.empty();
     const auto islandBlocks = static_cast<uint32_t>(massFactors.smallBlocks.size());
-    const auto remainingIslands = islandCg ? b.Zero("contactIslandCounts", uint64_t{b.worlds} + 2) : NoModelIndex;
+    const uint32_t largeIslandDofs = nv > LocalCgDofLimit ? nv : 0;
+    constexpr uint32_t LocalIslandPlanBlocks = 128; // contact_cg.slang workgroup planner capacity
+    const bool tiledIslandPlan = islandCg && islandBlocks > LocalIslandPlanBlocks;
+    // Completion counters, row/column/member counts per root, then transpose cursors.
+    const uint64_t globalIslandCounters = (tiledIslandPlan ? 3ull * islandBlocks : 0) + largeIslandDofs;
+    const auto remainingIslands = islandCg ? b.Zero("contactIslandCounts", b.worlds + 2ull + across(globalIslandCounters))
+                                           : NoModelIndex;
     const auto islandDispatch = islandCg ? b.Slot(8, BufferUsageFlags::Indirect) : NoModelIndex;
     ContactWorkSlots contactWork{};
-    uint32_t mergeLevels = 0;
-    if (detectContacts) {
-        constexpr uint32_t ContactTileSize = 256;
-        for (uint64_t width = ContactTileSize; width < contacts; width *= 2)
-            ++mergeLevels;
-        const auto phases = ContactMergeWork + mergeLevels;
+    if (detectContacts && (!singleTileContactRows || !compactContactWake)) {
+        const auto phases = ContactMergeWork + mergeLevels + tiledContactRows;
         contactWork = {b.Slot(uint64_t{phases} * (uint64_t{b.worlds} + 1)),
                        b.Slot(4 * uint64_t{phases}, BufferUsageFlags::Indirect)};
         std::vector<Use> plan{{0, settings, R}, {2, stream.counts, R}, {44, contactWork.offsets, W, true},
@@ -1018,10 +1052,14 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         const auto *entry = islandCg ? "plan_scene_island_contact_work" : "plan_contact_work";
         b.dispatches.push_back(b.Bind("contact_constraints", entry, phases, plan, true));
         b.dispatches.back().groupCountY = 1;
+    } else if (detectContacts && islandCg) {
+        const std::array<Use, 3> reset{{{0, settings, R}, {40, remainingIslands, W}, {41, islandDispatch, W, true}}};
+        b.dispatches.push_back(b.Bind("contact_constraints", "reset_contact_island_work", 1, reset, true));
+        b.dispatches.back().groupCountY = 1;
     }
     if (wake.control)
         AddSceneWakeWork(b, model, dyn, wake, detectContacts ? &stream : nullptr, contactWork, settings, contactTopology,
-                         sceneJoints);
+                         sceneJoints, compactContactWake);
     const auto counters = detectContacts && wake.control ? b.AdmittedScratch("constraintCounts", across(2))
                                                          : b.Slot(across(2));
     auto reservations = NoModelIndex;
@@ -1035,48 +1073,98 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
 
     if (detectContacts) {
         reservations = b.Zero("contactReservations", across(4 * uint64_t{contacts}));
-        const auto order = b.Zero("contactOrder", across(uint64_t{contacts} * (mergeLevels != 0 ? 2 : 1)));
-        b.Add("contact_constraints", "sort_contact_tiles", 1,
-              {{0, settings, R},
-               {1, stream.records, R},
-               {2, stream.counts, R},
-               {20, order, W},
-               {44, contactWork.offsets, R}});
-        SetContactWorkGrid(b.dispatches.back(), contactWork, ContactSortWork);
-        for (uint32_t level = 0; level < mergeLevels; ++level) {
-            const auto merge = b.Seed("contactMerge" + std::to_string(level), 1, &level);
-            b.Add("contact_constraints", "merge_contact_tiles", 1,
+        auto order = NoModelIndex;
+        if (!singleTileContactRows) {
+            order = b.Zero("contactOrder", across(uint64_t{contacts} * (mergeLevels != 0 ? 2 : 1)));
+            b.Add("contact_constraints", "sort_contact_tiles", 1,
                   {{0, settings, R},
                    {1, stream.records, R},
                    {2, stream.counts, R},
-                   {20, order, RW},
-                   {22, merge, R},
+                   {20, order, W},
                    {44, contactWork.offsets, R}});
-            SetContactWorkGrid(b.dispatches.back(), contactWork, ContactMergeWork + level);
+            SetContactWorkGrid(b.dispatches.back(), contactWork, ContactSortWork);
+            for (uint32_t level = 0; level < mergeLevels; ++level) {
+                const auto merge = b.Seed("contactMerge" + std::to_string(level), 1, &level);
+                b.Add("contact_constraints", "merge_contact_tiles", 1,
+                      {{0, settings, R},
+                       {1, stream.records, R},
+                       {2, stream.counts, R},
+                       {20, order, RW},
+                       {22, merge, R},
+                       {44, contactWork.offsets, R}});
+                SetContactWorkGrid(b.dispatches.back(), contactWork, ContactMergeWork + level);
+            }
         }
-        const bool buildWithPrescribedMotion = dyn.prescribedMotion != NoModelIndex;
-        const auto *buildEntry = buildWithPrescribedMotion ? "build_controlled_contact_rows" : "build_contact_rows";
-        const auto rowGroupSize = b.Resolve("contact_constraints", buildEntry).second.workgroupSize[0];
-        const auto rowTiles = b.Zero("contactRowTiles", across((contacts - 1) / rowGroupSize + 1));
-        std::vector<Use> reserve{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {3, contactTopology, R},
-                                 {4, dyn.dofs, R}, {5, counters, W, true}, {6, reservations, W}, {20, order, R},
-                                 {26, stream.rowGrid, RW}, {27, stream.rowTileCount, RW}, {28, rowTiles, W}};
-        if (wake.control) {
-            reserve.push_back({25, wake.control->activity, R});
-            b.dispatches.push_back(b.BindAdmitted("contact_constraints", "reserve_scene_contact_rows", 1, reserve));
+        const std::array<Use, 5> output{{{7, rowStore, W}, {8, columnStore, W},
+                                        {9, dyn.centeredDof, R}, {10, dyn.subtreeCom, R}, {11, dyn.velocities, R}}};
+        if (tiledContactRows) {
+            const auto *measureEntry = wake.control ? "measure_scene_contact_tiles" : "measure_contact_tiles";
+            const auto tileWidth = b.Resolve("contact_constraints", measureEntry).second.workgroupSize[0];
+            const auto prefixes = b.Zero("contactRowPrefixes", across(2ull * ((contacts - 1) / tileWidth + 1)));
+            const std::vector<Use> common{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R},
+                                          {3, contactTopology, R}, {4, dyn.dofs, R}, {20, order, R},
+                                          {44, contactWork.offsets, R}};
+            auto measure = common;
+            measure.insert(measure.end(), {{6, reservations, W}, {45, prefixes, W}});
+            if (wake.control)
+                measure.push_back({25, wake.control->activity, R});
+            b.dispatches.push_back(b.Bind("contact_constraints", measureEntry, 1, measure));
+            SetContactWorkGrid(b.dispatches.back(), contactWork, rowPhase);
+            const std::array<Use, 4> scan{{{0, settings, R}, {5, counters, W, true}, {44, contactWork.offsets, R},
+                                           {45, prefixes, RW}}};
+            b.dispatches.push_back(b.Bind("contact_constraints", "scan_contact_tiles", 1, scan, true));
+            auto build = common;
+            build.insert(build.end(), {{6, reservations, RW}, {45, prefixes, R}});
+            build.insert(build.end(), output.begin(), output.end());
+            if (buildWithPrescribedMotion)
+                build.insert(build.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
+            const auto *entry = buildWithPrescribedMotion ? "build_tiled_controlled_contact_rows" : "build_tiled_contact_rows";
+            b.dispatches.push_back(b.Bind("contact_constraints", entry, 1, build));
+            SetContactWorkGrid(b.dispatches.back(), contactWork, rowPhase);
         } else {
-            b.dispatches.push_back(b.Bind("contact_constraints", "reserve_contact_rows", 1, reserve));
+            // Include the packed world selector, prescribed motion and the row grid
+            // for worlds that exceed one contact sort tile.
+            constexpr uint32_t FusedContactRowBindings = 20;
+            const bool fuseLocalRows = compactContactWake && buildWithPrescribedMotion &&
+                                       maxStorageBuffers >= FusedContactRowBindings;
+            const bool needsRowDispatch = !fuseLocalRows || !singleTileContactRows;
+            const auto *buildEntry = buildWithPrescribedMotion ? "build_controlled_contact_rows" : "build_contact_rows";
+            auto rowTiles = NoModelIndex;
+            std::vector<Use> reserve{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {3, contactTopology, R},
+                                     {4, dyn.dofs, R}, {5, counters, W, true}, {6, reservations, W}};
+            if (needsRowDispatch) {
+                const auto rowGroupSize = b.Resolve("contact_constraints", buildEntry).second.workgroupSize[0];
+                rowTiles = b.Zero("contactRowTiles", across((contacts - 1) / rowGroupSize + 1));
+                reserve.insert(reserve.end(), {{26, stream.rowGrid, RW}, {27, stream.rowTileCount, RW}, {28, rowTiles, W}});
+            }
+            if (fuseLocalRows) {
+                reserve.insert(reserve.end(), output.begin(), output.end());
+                reserve.insert(reserve.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
+            }
+            if (order != NoModelIndex)
+                reserve.push_back({20, order, R});
+            if (wake.control) {
+                reserve.push_back({25, wake.control->activity, R});
+                const auto *entry = fuseLocalRows
+                    ? (singleTileContactRows ? "make_compact_scene_contact_rows" : "make_scene_contact_rows")
+                    : (singleTileContactRows ? "reserve_compact_scene_contact_rows" : "reserve_scene_contact_rows");
+                b.dispatches.push_back(b.BindAdmitted("contact_constraints", entry, 1, reserve));
+            } else {
+                b.dispatches.push_back(b.Bind("contact_constraints", "reserve_contact_rows", 1, reserve));
+            }
+            if (needsRowDispatch) {
+                std::vector<Use> buildRows{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R},
+                                           {3, contactTopology, R}, {4, dyn.dofs, R}, {6, reservations, R},
+                                           {27, stream.rowTileCount, R}, {28, rowTiles, R}};
+                buildRows.insert(buildRows.end(), output.begin(), output.end());
+                if (buildWithPrescribedMotion)
+                    buildRows.insert(buildRows.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
+                auto contactRows = b.Bind("contact_constraints", buildEntry, 1, buildRows);
+                contactRows.groupCountY = 1;
+                contactRows.indirectArguments = ComputeWorkRange{stream.rowGrid, 0, ComputeIndirectArguments::ByteSize};
+                b.dispatches.push_back(std::move(contactRows));
+            }
         }
-        std::vector<Use> buildRows{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {3, contactTopology, R},
-                                   {4, dyn.dofs, R}, {6, reservations, R}, {7, rowStore, W}, {8, columnStore, W},
-                                   {9, dyn.centeredDof, R}, {10, dyn.subtreeCom, R}, {11, dyn.velocities, R},
-                                   {27, stream.rowTileCount, R}, {28, rowTiles, R}};
-        if (buildWithPrescribedMotion)
-            buildRows.insert(buildRows.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
-        auto contactRows = b.Bind("contact_constraints", buildEntry, 1, buildRows);
-        contactRows.groupCountY = 1;
-        contactRows.indirectArguments = ComputeWorkRange{stream.rowGrid, 0, ComputeIndirectArguments::ByteSize};
-        b.dispatches.push_back(std::move(contactRows));
     } else {
         std::vector<Use> reset{{0, settings, R}, {5, counters, W, true}};
         if (islandCg)
@@ -1162,7 +1250,15 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const auto indirectSlot = localCg ? NoModelIndex : b.Slot(7 * 4, BufferUsageFlags::Indirect);
     const auto directionIndirect = localCg ? NoModelIndex : b.Slot(4, BufferUsageFlags::Indirect);
     const auto activeWorlds = localCg ? NoModelIndex : b.Zero("contactSolveWorlds", b.worlds);
-    const auto islandWork = islandCg ? b.Zero("contactIslandWork", across(8ull * islandBlocks + rows)) : NoModelIndex;
+    const auto islandTileWidth = tiledIslandPlan
+        ? b.Resolve("contact_cg", "scan_large_scene_island_tiles").second.workgroupSize[0] : 1;
+    const uint64_t islandTiles = (uint64_t{islandBlocks} + islandTileWidth - 1) / islandTileWidth;
+    // Per-root offsets, per-block roots, tile prefixes, world queue bases and transpose scratch.
+    const uint64_t islandPlanWords = tiledIslandPlan ? 6ull * islandBlocks + 5ull * (islandTiles + 1) : 0;
+    const uint64_t islandSortWords = tiledIslandPlan ? uint64_t{islandBlocks} + rows : 0;
+    const uint64_t globalIslandScratch = islandPlanWords + 4ull * largeIslandDofs + islandSortWords;
+    const auto islandWork =
+        islandCg ? b.Zero("contactIslandWork", across(8ull * islandBlocks + rows + globalIslandScratch)) : NoModelIndex;
     enum DispatchExtent : uint32_t
     {
         Worlds,
@@ -1176,7 +1272,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     };
     auto localMassTopology = localCg ? model.massAdjacency : std::vector<uint32_t>{};
     if (localCg) {
-        options[3] = {islandBlocks, static_cast<uint32_t>(localMassTopology.size()), massFactors.layout[0], 0};
+        options[3] = {islandBlocks, static_cast<uint32_t>(localMassTopology.size()), massFactors.layout[0],
+                      static_cast<uint32_t>(islandPlanWords)};
         for (auto block : massFactors.smallBlocks) {
             if (islandCg)
                 block[3] = model.dofs[block[0]].indices[0];
@@ -1204,33 +1301,44 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     }
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (islandCg) {
-        b.dispatches.push_back(b.BindSelected("contact_cg", "plan_scene_contact_islands", 1,
-              {{0, settings, R},
-               {1, opt, R},
-               {2, counters, R},
-               {3, rowStore, R},
-               {4, columnStore, R},
-               {8, acceleration, W},
-               {11, massTopology, R},
-               {33, islandWork, RW},
-               {34, remainingIslands, RW},
-               {35, dyn.bodyModel, R},
-               {36, wake.groups, R},
-               {38, dyn.warmstart, R},
-               {39, dyn.smoothAcceleration, R},
-               {41, islandDispatch, RW}}));
+        if (tiledIslandPlan) {
+            const auto plan = [&](std::string_view entry, uint32_t extent, std::initializer_list<Use> work) {
+                std::vector<Use> bindings{{0, settings, R}, {1, opt, R}, {2, counters, R}, {33, islandWork, RW}};
+                bindings.insert(bindings.end(), work.begin(), work.end());
+                b.dispatches.push_back(b.BindSelected("contact_cg", entry, extent, std::move(bindings)));
+            };
+            plan("reset_large_scene_island_counts", islandBlocks,
+                 {{11, massTopology, R}, {34, remainingIslands, W}, {35, dyn.bodyModel, R}, {36, wake.groups, R}});
+            plan("count_large_scene_island_members", islandBlocks,
+                 {{3, rowStore, R}, {4, columnStore, R}, {34, remainingIslands, RW}});
+            plan("scan_large_scene_island_tiles", islandBlocks, {{34, remainingIslands, RW}});
+            plan("allocate_large_scene_island_ranges", 1, {{34, remainingIslands, RW}, {41, islandDispatch, RW}});
+            plan("scatter_large_scene_islands", islandBlocks,
+                 {{3, rowStore, R}, {4, columnStore, R}, {8, acceleration, W}, {34, remainingIslands, RW},
+                  {38, dyn.warmstart, R}, {39, dyn.smoothAcceleration, R}});
+            plan("order_packed_scene_islands", islandBlocks, {});
+        } else {
+            b.dispatches.push_back(b.BindSelected("contact_cg", "plan_scene_contact_islands", 1,
+                  {{0, settings, R}, {1, opt, R}, {2, counters, R}, {3, rowStore, R}, {4, columnStore, R},
+                   {8, acceleration, W}, {11, massTopology, R}, {33, islandWork, RW}, {34, remainingIslands, RW},
+                   {35, dyn.bodyModel, R}, {36, wake.groups, R}, {38, dyn.warmstart, R}, {39, dyn.smoothAcceleration, R},
+                   {41, islandDispatch, RW}}));
+        }
         std::vector<Use> solve{{0, settings, R},          {1, opt, R},
                                {3, rowStore, R},          {4, columnStore, R},
                                {5, stream.records, R},    {6, constraintState, RW},
                                {8, acceleration, RW},     {9, dyn.smoothForce, R},
                                {10, dyn.mass, R},         {11, massTopology, R},
-                               {18, factors, R},          {33, islandWork, R},
-                               {34, remainingIslands, RW}};
+                               {18, factors, R},          {34, remainingIslands, RW},
+                               {33, islandWork, R}};
         auto packed = b.Bind("contact_cg", "cg_solve_packed_scene_islands", 1, solve);
         packed.indirectArguments = ComputeWorkRange{islandDispatch, 0, ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(packed));
+        // Large scenes acquire device scratch only for islands exceeding the workgroup capacity.
+        solve.back().access = largeIslandDofs ? RW : R;
         solve.insert(solve.end(), {{15, history, RW}, {17, products, RW}, {24, transposeEntries, RW}});
-        auto cooperative = b.Bind("contact_cg", "cg_solve_scene_islands", 1, solve);
+        const auto *cooperativeEntry = largeIslandDofs ? "cg_solve_large_scene_islands" : "cg_solve_scene_islands";
+        auto cooperative = b.Bind("contact_cg", cooperativeEntry, 1, solve);
         cooperative.indirectArguments =
             ComputeWorkRange{islandDispatch, sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(cooperative));
@@ -1841,6 +1949,12 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     }
     const bool hasGeometry = collision && model.dimensions.layout[0] != 0;
     const bool detectContacts = hasGeometry && collision->hasCandidatePairs;
+    // The scene topology already rules out collision pairs, joints and locked axes.
+    // Such a step has no constraint capacity to reject or roll back.
+    const bool needsConstraintResponse = !independentScene || detectContacts || sceneJointDescriptors != NoModelIndex ||
+                                         std::any_of(model.bodies.begin(), model.bodies.end(), [](const auto &body) {
+                                             return body.dofs[1] != 0 && body.subtree[3] != 0;
+                                         });
     uint32_t ccdImpactCapacity = 0;
     if (detectContacts && solver && controlSlots && !model.sceneContinuousCollision.empty()) {
         const auto &rows = model.sceneContinuousCollision;
@@ -2063,20 +2177,24 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto inverse = !factor.smallBlocks.empty() || factor.sparseBlockCount != 0
                                  ? b.Seed("inverseDiagonal", nv, nullptr, worlds)
                                  : 0;
+        constexpr uint32_t FusedSceneMassBindings = 13;
+        const bool fuseSceneMass = sceneDynamics && controlSlots && !factor.smallBlocks.empty() &&
+                                   factor.tiledBlocks.empty() && factor.sparseBlockCount == 0 &&
+                                   host.device.GetCapabilities().limits.maxStorageBuffersPerStage >=
+                                       FusedSceneMassBindings + compactPreparation;
         std::vector<MassSolve> massSolves;
         if (!factor.smallBlocks.empty()) {
             const auto small = b.Shared("smallMassBlocks", factor.smallBlocks);
             const auto count = static_cast<uint32_t>(factor.smallBlocks.size());
-            prepare("mass_solve", "factor_and_solve_small_mass", count,
-                  {{0, dimensions, R},
-                   {1, layout, R},
-                   {2, small, R},
-                   {9, dofs, R},
-                   {10, mass, R},
-                   {11, factors, W},
-                   {12, inverse, W},
-                   {13, force, R},
-                   {14, solved, W}});
+            if (fuseSceneMass)
+                prepare("mass_solve", "factor_solve_and_damp_scene_mass", count,
+                        {{0, dimensions, R}, {1, layout, R}, {2, small, R}, {9, dofs, R}, {10, mass, R},
+                         {11, factors, W}, {14, solved, W}, {23, bodies, R}, {24, pose, R}, {25, velocities, R},
+                         {26, stepSizes, R}, {27, sceneMotion, R}, {28, force, RW}});
+            else
+                prepare("mass_solve", "factor_and_solve_small_mass", count,
+                        {{0, dimensions, R}, {1, layout, R}, {2, small, R}, {9, dofs, R}, {10, mass, R},
+                         {11, factors, W}, {12, inverse, W}, {13, force, R}, {14, solved, W}});
             massSolves.push_back(
                 {"solve_small_mass",
                  count,
@@ -2119,7 +2237,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                  true});
             b.dispatches.push_back(BindMassSolve(b, massSolves.back(), force, solved, NoModelIndex, compactPreparation));
         }
-        if (sceneDynamics)
+        if (sceneDynamics && !fuseSceneMass)
             prepare("acceleration", "damp_scene_free_motion", nb,
                   {{0, dimensions, R},
                    {5, force, RW},
@@ -2147,7 +2265,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         const auto groups = controlSlots ? b.Zero("sceneWakeGroups", worldWords(4 * uint64_t{nb})) : NoModelIndex;
         const SceneWakeWork wake{controlSlots ? &*controlSlots : nullptr, groups, applied};
         SweptContactReports swept;
-        if (contactSlots && solver) {
+        if (contactSlots && solver && needsConstraintResponse) {
             if (ccdImpactCapacity != 0 && contactReports) {
                 const auto records = uint64_t{ccdImpactCapacity} + 1;
                 swept = {b.Zero("sweptContactReports", worldWords(24 * records)), ccdImpactCapacity};
@@ -2625,6 +2743,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.streams = {buffers[controlSlots->commands], buffers[controlSlots->spans], buffers[controlSlots->saved],
                             bodyCommandCapacity};
         controls.states = buffers[states];
+        if (independentScene)
+            controls.states->EnableOverwriteStorageReuse();
         controls.activity = buffers[controlSlots->activity];
         controls.pendingWrenches = buffers[controlSlots->pendingWrenches];
         controls.enabledWorlds = buffers[b.worldSelection];
@@ -2712,6 +2832,24 @@ InxPhyGpuStep::InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi
 {
 }
 
+bool InxPhyGpuStep::PrepareSceneFixedPipelines()
+{
+    if (!m_unpreparedFixedPipelines) {
+        auto dispatches = m_substeps.begin;
+        AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
+        AppendBodyPublication(dispatches, true);
+        auto &pipelines = m_unpreparedFixedPipelines.emplace();
+        for (const auto &dispatch : dispatches)
+            if (std::find(pipelines.begin(), pipelines.end(), dispatch.kernel) == pipelines.end())
+                pipelines.push_back(dispatch.kernel);
+    }
+    auto &pipelines = *m_unpreparedFixedPipelines;
+    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(), [](const auto &kernel) {
+                        return kernel->TryPreparePipeline();
+                    }), pipelines.end());
+    return pipelines.empty();
+}
+
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
                                                                   std::vector<rhi::ComputeBufferUpdate> updates) const
 {
@@ -2724,7 +2862,8 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
     }
     auto host = m_work->GetRecipe().GetHost();
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads), {},
-                                    {{FixedBlock(BlocksForWorldCount(0), false)}});
+                                    {{FixedBlock(BlocksForWorldCount(0), FixedPart::Initial)}},
+                                    rhi::ComputeBatchSignature::Omit);
 }
 
 InxPhyGpuStep::FixedBlocks &InxPhyGpuStep::BlocksForWorldCount(uint32_t worlds) const
@@ -2766,12 +2905,12 @@ void InxPhyGpuStep::LimitAdmittedDispatches(std::vector<rhi::ComputeDispatchDesc
     }
 }
 
-const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(FixedBlocks &cache, bool continuing) const
+const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(FixedBlocks &cache, FixedPart part) const
 {
-    auto &block = cache.fixed[continuing];
+    auto &block = cache.fixed[static_cast<size_t>(part)];
     if (!block) {
-        auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
-        AppendFixedWork(dispatches, 0, false, m_controls.streams, cache);
+        auto dispatches = part == FixedPart::Continuing ? m_substeps.continueWindow : m_substeps.begin;
+        AppendFixedWork(dispatches, 0, part == FixedPart::ContactReports, m_controls.streams, cache);
         LimitAdmittedDispatches(dispatches, 0, cache.worlds);
         auto host = m_work->GetRecipe().GetHost();
         block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
@@ -3178,8 +3317,43 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
         pack.proof->reads[2] = {2, rays.directions.byteOffset, vectorBytes};
         pack.proof->writes.front().byteSize = inputBytes;
     }
-    AppendGeometry(dispatches, source);
-    dispatches.insert(dispatches.end(), m_rayWork.begin(), m_rayWork.end());
+    // Give rays their own published geometry. Collision and volume queries
+    // continue using the solver's scratch; neither can overwrite a ray snapshot.
+    RayGeometry *geometry = nullptr;
+    if (m_geometry.kernel) {
+        geometry = &m_rayGeometry[source.firstRow];
+        const auto poseWrite = source.states->GetLastWriteSubmission();
+        if (geometry->poses.lock() != source.states || !(geometry->poseWrite == poseWrite) ||
+            !geometry->frames || geometry->frames->GetLastWriteSubmission() == geometry->framesBeforeProjection) {
+            // Prepared queries can still be awaiting submission. Give the new
+            // projection other storage while any of those packets retains it.
+            const auto reuse = [&host](auto &buffer, uint64_t bytes) {
+                if (!buffer || buffer.use_count() != 1)
+                    buffer = std::make_shared<rhi::ComputeBuffer>(
+                        host, rhi::ComputeBufferDesc{bytes / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1});
+            };
+            const auto &trace = m_rayWork.back();
+            reuse(geometry->frames, uint64_t{m_geometryCount} * 4 * sizeof(ModelVector));
+            const auto boundsBytes = trace.proof->reads.back().byteSize;
+            reuse(geometry->bounds, boundsBytes);
+            // Refit reads the subtree results within and between dispatches.
+            // Initialize the new buffer once so the RHI's read proof covers it.
+            if (!geometry->bounds->GetLastWriteSubmission().IsValid())
+                updates.push_back({geometry->bounds, 0, std::vector<uint8_t>(boundsBytes)});
+            geometry->poses = source.states;
+            geometry->poseWrite = poseWrite;
+            geometry->framesBeforeProjection = geometry->frames->GetLastWriteSubmission();
+
+            AppendGeometry(dispatches, source);
+            dispatches.back().buffers[1] = geometry->frames;
+            for (auto pass = m_rayWork.begin(); pass != m_rayWork.end() - 1; ++pass) {
+                auto &refit = dispatches.emplace_back(*pass);
+                refit.buffers[3] = geometry->bounds;
+                refit.buffers[4] = geometry->frames;
+            }
+        }
+    }
+    dispatches.push_back(allHitCapacity ? m_traceAll : m_rayWork.back());
     for (auto &dispatch : dispatches)
         dispatch.groupCountY = 1;
 
@@ -3190,9 +3364,11 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
             host, rhi::ComputeBufferDesc{bytes / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1,
                                          rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferSource});
     auto &trace = dispatches.back();
-    if (allHitCapacity)
-        trace = m_traceAll;
-    else
+    if (geometry) {
+        trace.buffers[2] = geometry->frames;
+        trace.buffers[8] = geometry->bounds;
+    }
+    if (!allHitCapacity)
         trace.groupCountX = (rayCount - 1) / 64 + 1;
     trace.buffers[1] = input;
     trace.buffers[6] = m_output;
@@ -3234,8 +3410,11 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
     std::vector<rhi::ComputeBufferRead> reads;
     if (publish)
         reads.push_back({m_output, 0, bytes});
-    return {rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads)), m_output,
-            rayCount};
+    InxPhyGpuPreparedRayBatch result{
+        rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads)), m_output, rayCount};
+    if (geometry)
+        result.geometry = {geometry->frames, geometry->bounds};
+    return result;
 }
 
 std::vector<InxPhyGpuStep::SubstepStages>
@@ -3334,7 +3513,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
                                  std::vector<InxPhyGpuFixedStageWork> projectStages,
                                  std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks,
                                  std::vector<rhi::ComputeBufferRead> outputReads,
-                                 const std::vector<uint32_t> &enabledWorlds, uint32_t activeWorlds) const
+                                 const std::vector<uint32_t> &enabledWorlds, uint32_t activeWorlds,
+                                 bool statusPackedWithOutput) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -3356,17 +3536,19 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     auto stageWork = PrepareFixedStages(std::move(projectStages), commands, updates);
     if (publication == InxPhyGpuBodyPublication::None && !outputDispatches.empty())
         throw std::invalid_argument("inxphygpu fixed outputs require the final body-state writer");
-    const bool resident = commands.empty() && stageWork.empty() && !captureContacts;
+    const bool replayFixed = commands.empty() && stageWork.empty();
+    const bool reportContacts = captureContacts && m_reports.records;
     if (fixedTicks == 0 || (fixedTicks > 1 && captureContacts))
         throw std::logic_error("inxphygpu contact observations require a single fixed tick");
     auto &cache = BlocksForWorldCount(activeWorlds);
-    if (resident && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None && dispatches.empty() &&
-        cache.worlds == m_controls.worlds)
+    if (replayFixed && !reportContacts && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None &&
+        dispatches.empty() && cache.worlds == m_controls.worlds)
         return Prepare(false, std::move(updates));
     std::vector<rhi::ComputeDispatchBlockUse> blocks;
-    if (resident) {
-        // Snapshot destinations are attached afterwards and can rotate independently.
-        blocks.push_back({FixedBlock(cache, false), 1, static_cast<uint32_t>(dispatches.size())});
+    if (replayFixed) {
+        // Contact capture uses resident storage. Snapshot destinations attach afterwards and can rotate independently.
+        const auto part = reportContacts ? FixedPart::ContactReports : FixedPart::Initial;
+        blocks.push_back({FixedBlock(cache, part), 1, static_cast<uint32_t>(dispatches.size())});
     } else {
         const auto firstFixed = dispatches.size();
         dispatches.insert(dispatches.end(), m_substeps.begin.begin(), m_substeps.begin.end());
@@ -3383,19 +3565,21 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         LimitAdmittedDispatches(dispatches, firstFixed, cache.worlds);
     }
     if (fixedTicks > 1)
-        blocks.push_back({FixedBlock(cache, true), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
+        blocks.push_back({FixedBlock(cache, FixedPart::Continuing), fixedTicks - 1,
+                          static_cast<uint32_t>(dispatches.size())});
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
                       std::make_move_iterator(outputDispatches.end()));
     if (publication == InxPhyGpuBodyPublication::Cpu)
         outputReads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
-    if (publication == InxPhyGpuBodyPublication::Status && CanRejectFixed())
+    if (publication == InxPhyGpuBodyPublication::Status && FixedStatus() && !statusPackedWithOutput)
         outputReads.push_back({m_controls.fixedStatus, 0, sizeof(uint32_t)});
-    if (captureContacts && m_reports.records)
+    if (reportContacts)
         outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();
-    return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks);
+    return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks,
+                                    rhi::ComputeBatchSignature::Omit);
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareFixedStatusDetails() const

@@ -5,8 +5,9 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 from infernux.renderstack.render_pipeline import RenderPipeline
-from infernux.renderstack.ray_tracer import RayTracer, RayTracingQuality as RayTracingQuality
+from infernux.renderstack.ray_tracer import RayTracer
 
 if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
@@ -17,7 +18,7 @@ class DeferredMSAA(IntEnum):
     OFF = 1
 
 
-class DefaultDeferredPipeline(RenderPipeline):
+class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
     """Standard deferred rendering pipeline.
 
     Uses GBuffer multi-target rendering to separate geometry and lighting,
@@ -44,19 +45,13 @@ class DefaultDeferredPipeline(RenderPipeline):
 
     Attributes:
         shadow_resolution: Shadow map resolution (default 4096).
+        temporal_aa: Temporal anti-aliasing before post-processing (default on).
         msaa_samples: Always OFF for deferred.
     """
 
     name: str
     shadow_resolution: int
-    global_illumination: bool
-    gi_intensity: float
-    gi_saturation: float
-    ssao_strength: float
-    ssao_contrast: float
-    ray_specular: bool
-    ray_transparency: bool
-    ray_quality: RayTracingQuality
+    temporal_aa: bool
     ray_tracer: RayTracer
 
     def __init__(self, ray_tracer: RayTracer | None = None) -> None: ...

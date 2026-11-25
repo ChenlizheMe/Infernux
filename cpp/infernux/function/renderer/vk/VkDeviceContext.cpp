@@ -817,7 +817,7 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
 
     // Create queue create infos
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    std::vector<std::array<float, 2>> queuePriorities(uniqueQueueFamilies.size(), {1.0f, 1.0f});
+    std::vector<std::array<float, 3>> queuePriorities(uniqueQueueFamilies.size(), {1.0f, 1.0f, 1.0f});
 
     for (size_t familyIndex = 0; familyIndex < uniqueQueueFamilies.size(); ++familyIndex) {
         const uint32_t queueFamily = uniqueQueueFamilies[familyIndex];
@@ -826,6 +826,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
         queueCreateInfo.queueFamilyIndex = queueFamily;
         queueCreateInfo.queueCount =
             queueFamily == m_queueIndices.computeFamily.value() ? m_queueIndices.computeQueueIndex + 1u : 1u;
+        if (queueFamily == m_queueIndices.presentFamily)
+            queueCreateInfo.queueCount = (std::max)(queueCreateInfo.queueCount, m_queueIndices.presentQueueIndex + 1u);
         queueCreateInfo.pQueuePriorities = queuePriorities[familyIndex].data();
         queueCreateInfos.push_back(queueCreateInfo);
     }
@@ -901,6 +903,22 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     deviceExtensions.push_back("VK_KHR_portability_subset");
 #endif
 
+    VkPhysicalDevicePresentWaitFeaturesKHR presentWait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR presentId{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    if (config.presentation && CheckDeviceExtensionSupport(
+                                   m_physicalDevice, {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME})) {
+        VkPhysicalDeviceFeatures2 presentationFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        presentationFeatures.pNext = &presentWait;
+        presentWait.pNext = &presentId;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &presentationFeatures);
+        if (presentId.presentId && presentWait.presentWait) {
+            appendExtension(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            appendExtension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+            presentId.pNext = enabledFeatures2.pNext;
+            enabledFeatures2.pNext = &presentWait;
+        }
+    }
+
     // Device create info — enabledFeatures lives inside pNext (features2),
     // so pEnabledFeatures must be NULL per the Vulkan spec.
     VkDeviceCreateInfo createInfo{};
@@ -929,7 +947,7 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
     vkGetDeviceQueue(m_device, m_queueIndices.graphicsFamily.value(), 0, &m_graphicsQueue);
     vkGetDeviceQueue(m_device, m_queueIndices.computeFamily.value(), m_queueIndices.computeQueueIndex, &m_computeQueue);
     if (m_queueIndices.presentFamily)
-        vkGetDeviceQueue(m_device, *m_queueIndices.presentFamily, 0, &m_presentQueue);
+        vkGetDeviceQueue(m_device, *m_queueIndices.presentFamily, m_queueIndices.presentQueueIndex, &m_presentQueue);
     m_hasIndependentComputeQueue = m_computeQueue != VK_NULL_HANDLE && m_computeQueue != m_graphicsQueue;
     if (m_hasIndependentComputeQueue) {
         INXLOG_INFO("Async compute queue enabled (family ", m_queueIndices.computeFamily.value(), ", queue ",
@@ -1161,6 +1179,12 @@ QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device) c
             indices.transferFamily = i;
             break;
         }
+    }
+
+    if (indices.presentFamily && indices.presentFamily == indices.graphicsFamily) {
+        const uint32_t firstAvailable = indices.computeFamily == indices.presentFamily ? indices.computeQueueIndex + 1 : 1;
+        if (queueFamilies[*indices.presentFamily].queueCount > firstAvailable)
+            indices.presentQueueIndex = firstAvailable;
     }
 
     return indices;

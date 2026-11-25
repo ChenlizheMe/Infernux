@@ -838,7 +838,7 @@ class AssetManager:
     @classmethod
     def _report_import_failure(cls, path, error, *, guid="", database=None, runtime=False) -> None:
         """Publish a failed import through the shared asset-error presenter."""
-        from infernux.engine.ui.asset_resource_preview import invalidate_resource_preview
+        from infernux.application import Application
 
         database = database if database is not None else cls._asset_database
         if not guid and database is not None:
@@ -847,6 +847,14 @@ class AssetManager:
             cls.invalidate(guid)
             if runtime and database is not None:
                 database.report_runtime_load_failure(guid, error)
+        if Application.is_player():
+            from infernux.debug import Debug
+
+            Debug.log_error(f"Asset load failed for {path}: {error}")
+            return
+
+        from infernux.engine.ui.asset_resource_preview import invalidate_resource_preview
+
         invalidate_resource_preview(path)
         cls._invalidate_font_ui_cache(path)
         from infernux.engine.ui.asset_load_errors import report_asset_load_error
@@ -926,7 +934,12 @@ class AssetManager:
                   else asset_database.reimport_asset(path, settings=import_settings))
         if not result:
             cls._meta_write_suppression.pop(cls._normalize_asset_path(path), None)
-            cls._report_import_failure(path, result.error, guid=guid, database=asset_database)
+            # A rejected settings Apply did not replace the source metadata or
+            # its cooked publication. Marking that committed asset unavailable
+            # would discard a valid model because an unpublished draft failed.
+            # The native Apply reports its error; the caller retains the draft.
+            if import_settings is None or result.database_committed:
+                cls._report_import_failure(path, result.error, guid=guid, database=asset_database)
             return result
         runtime_already_reloaded = bool(
             before_version is not None and registry is not None
@@ -1189,6 +1202,10 @@ class AssetManager:
     ) -> None:
         """Publish one committed database consequence to Interaction Core."""
         if not path:
+            return
+        from infernux.application import Application
+
+        if Application.is_player():
             return
         from infernux.engine.ui.asset_load_errors import clear_asset_load_error
 

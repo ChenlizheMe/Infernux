@@ -7,6 +7,7 @@
 #include <function/resources/InxMaterial/MaterialDocumentValidation.h>
 #include <function/resources/InxMesh/MeshArtifact.h>
 #include <function/resources/InxMesh/MeshImportSettings.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/resources/InxMesh/MeshLoader.h>
 #include <function/resources/InxSkinnedMesh/InxSkinnedMesh.h>
 #include <function/resources/InxSkinnedMesh/SkinnedMeshArtifact.h>
@@ -311,12 +312,21 @@ std::string ModelNodeTopologyKey(const InxMesh &mesh, size_t nodeIndex)
 
 } // namespace
 
+ImportArtifact SceneImporter::Import(const ImportRequest &request) const
+{
+    const auto document = ReadAssetDocument(request.sourcePath);
+    ImportArtifact artifact(request.metadata);
+    SceneMeshArtifacts::Cook(document, artifact);
+    return artifact;
+}
+
 ImportArtifact PrefabImporter::Import(const ImportRequest &request) const
 {
     const auto document = ReadAssetDocument(request.sourcePath);
     if (!document.is_object() || !document.contains("root_object") || !document["root_object"].is_object())
         throw std::runtime_error("Prefab source requires a root_object: " + request.sourcePath);
     ImportArtifact artifact(request.metadata);
+    SceneMeshArtifacts::Cook(document, artifact);
     artifact.dependenciesAuthoritative = true;
     const auto variant = document.find("variant");
     if (variant != document.end()) {

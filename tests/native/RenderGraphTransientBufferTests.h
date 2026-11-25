@@ -35,13 +35,14 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
     auto &device = resources.context.GetRhiDevice();
     const std::array<rhi::QueueRole, 3> roles = {rhi::QueueRole::Graphics, rhi::QueueRole::Compute,
                                                  rhi::QueueRole::Transfer};
-    for (const auto role : roles) {
-        const auto queue = owner.queues.GetSnapshot(role);
-        std::cout << "Transient buffer queue role=" << static_cast<int>(role) << " family=" << queue.family
-                  << " lane=" << queue.nativeLane << '\n';
-    }
     for (const uint64_t bytes : {16u, 256u, 65540u, 1048580u}) {
         for (uint32_t mixedQueues = 0; mixedQueues < 2; ++mixedQueues) {
+            std::array<uint32_t, 3> lanes{};
+            for (size_t branch = 0; branch < lanes.size(); ++branch)
+                lanes[branch] = owner.queues.GetSnapshot(mixedQueues ? roles[branch] : roles.front()).nativeLane;
+            auto distinct = lanes;
+            std::sort(distinct.begin(), distinct.end());
+            const auto expectedAllocations = std::unique(distinct.begin(), distinct.end()) - distinct.begin();
             owner.graph.Reset();
             for (uint32_t branch = 0; branch < 3; ++branch) {
                 device.Release(owner.readbacks[branch]);
@@ -100,16 +101,20 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
                              "Independent branch lifetimes are not disjoint in the compiled order"))
                     return false;
                 const auto allocations = owner.graph.GetTransientAllocationCount();
-                if (allocations != 3)
-                    std::cerr << "Transient branch allocation count=" << allocations << " expected=3\n";
-                if (!Require(allocations == 3 && owner.graph.GetTransientResidentBytes() >= 3 * bytes &&
+                if (!Require(allocations == expectedAllocations &&
+                                 owner.graph.GetTransientResidentBytes() >= expectedAllocations * bytes &&
                                  owner.graph.ResolveBuffer(unused) == VK_NULL_HANDLE,
-                             "Independent transient buffers share an allocation or allocate a culled resource"))
+                             "Transient buffers did not reuse only the storage ordered on one native queue"))
                     return false;
                 std::array<VkBuffer, 3> resident{};
-                for (uint32_t branch = 0; branch < 3; ++branch)
+                for (uint32_t branch = 0; branch < 3; ++branch) {
                     resident[branch] = owner.graph.ResolveBuffer(buffers[branch]);
-                if (!Require(owner.graph.Compile() && owner.graph.GetTransientAllocationCount() == 3,
+                    for (uint32_t previous = 0; previous < branch; ++previous)
+                        if (!Require((resident[branch] == resident[previous]) == (lanes[branch] == lanes[previous]),
+                                     "Transient buffer ownership disagrees with native queue order"))
+                            return false;
+                }
+                if (!Require(owner.graph.Compile() && owner.graph.GetTransientAllocationCount() == expectedAllocations,
                              "Compiling resident buffers again allocated duplicate storage"))
                     return false;
                 for (uint32_t branch = 0; branch < 3; ++branch)

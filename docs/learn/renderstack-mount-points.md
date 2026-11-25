@@ -43,11 +43,11 @@ Parameter edits normally update GPU parameter blocks. Each compiled effect binds
 
 ### Ray tracing in Default Deferred
 
-In the Default Deferred pipeline, turn on **Global Illumination (GI)** (`global_illumination`) for indirect diffuse light. This reveals **Ray-Traced Reflections** (`ray_specular`), transparency and quality. Turning GI off removes the entire ray pass chain. The quality setting controls the diffuse trace and history grid. Standard uses half the view width and height. Lightweight uses a quarter of both. High traces at the full view resolution. Reflections stay at full resolution in all three settings.
+In the Default Deferred pipeline, enable **Global Illumination (GI)** (`global_illumination`) for traced indirect diffuse light. The quality setting selects the trace and reconstruction grids. Lightweight traces at one-eighth of the view width and height and reconstructs at one-quarter. Standard uses one-quarter for both. High traces at one-quarter and reconstructs at one-half.
 
 Deferred lighting reconstructs diffuse light at the view resolution using depth, normals, and surface identity. At lower quality, thin surfaces can lack a matching diffuse sample and receive the regular environment term at those pixels. Raw ray buffers use the selected sampling grid, while the combined lighting output retains the view resolution.
 
-**Diffuse GI Intensity** scales the indirect diffuse contribution. **Contact Occlusion (SSAO)** controls short-range contact contrast and how strongly visibility differences separate samples during reconstruction. Zero skips the contact pass. Its world-space footprint follows camera projection and receiver depth. Custom deferred pipelines can provide the same `ambient_visibility` geometry buffer. Store visibility in R (one means open) and `log2(1 + positive eye depth)` in G at each sample center.
+**Diffuse GI Intensity** scales the indirect diffuse contribution. **Contact Occlusion (SSAO)** controls short-range contact contrast. With GI enabled, the diffuse filter uses visibility to separate samples across occlusion boundaries, including when contact strength is zero. The world-space footprint follows camera projection and receiver depth. A custom deferred pipeline can provide `ambient_visibility` as camera-sized visibility in the R channel, where one means open.
 
 ## Five terms, four sources of authority {#terms-authority}
 
@@ -252,11 +252,11 @@ Inspector 只显示管线声明的 Effect Stage。内部 Render Pass、Layer、C
 
 ### 默认延迟管线中的实时光追
 
-在默认延迟管线中，开启**全局光照（GI）**（`global_illumination`）即可启用间接漫反射，并显示**光追镜面反射**（`ray_specular`）、透明表面和质量选项。关闭 GI 会移除整条光追通道。`ray_quality` 调节漫反射追踪和历史缓冲的尺寸。Standard 在宽高各减半的网格上追踪，Lightweight 在宽高各缩到四分之一的网格上追踪，High 使用完整的视图分辨率。三个档位的镜面反射都使用完整分辨率。
+在默认延迟管线中，开启**全局光照（GI）**（`global_illumination`）即可启用光追间接漫反射。质量档位决定追踪和重建缓冲的尺寸。Lightweight 的追踪和重建宽高分别是视图的 1/8 和 1/4，Standard 均为 1/4，High 分别为 1/4 和 1/2。
 
 延迟光照根据深度、法线和表面标识，将各档的漫反射重建到视图分辨率。低档的细小表面有时找不到匹配的光追样本，这些像素会使用常规环境光。原始光追缓冲按各档的采样网格输出，最终光照仍保持视图分辨率。
 
-**漫反射 GI 强度**调节间接漫反射的亮度。**接触遮蔽强度（SSAO）**调节接缝处的明暗对比，以及降噪时按遮蔽差异区分相邻表面的程度。设为零会跳过接触遮蔽通道。引擎根据相机投影和表面深度自适应世界空间半径。自定义延迟管线可以提供同名的 `ambient_visibility` 几何缓冲，R 通道存可见度（1 表示无遮挡），G 通道存采样中心的 `log2(1 + 正眼空间深度)`。
+**漫反射 GI 强度**调节间接漫反射的亮度。**接触遮蔽强度（SSAO）**调节接缝处的明暗对比。开启 GI 后，漫射滤波会使用可见度区分遮蔽边界两侧的样本，接触强度为零时也适用。引擎根据相机投影和表面深度自适应世界空间半径。自定义延迟管线可以提供与相机同尺寸的 `ambient_visibility` 缓冲，在 R 通道存可见度，1 表示无遮挡。
 
 ## 五个术语，四层权威 {#terms-authority_1}
 

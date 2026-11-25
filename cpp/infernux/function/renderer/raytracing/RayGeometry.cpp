@@ -1,4 +1,5 @@
 #include "RayGeometry.h"
+#include "RayWideBvh.h"
 
 #include <function/renderer/InxRenderStruct.h>
 
@@ -68,13 +69,13 @@ RayInstance EncodeInstance(const RayMeshInstance &instance)
             throw std::invalid_argument("Ray geometry instance requires a finite inverse transform");
         return components;
     };
-    const auto orientation = glm::determinant(linear) < 0.0 ? -1.0f : 1.0f;
+    const uint32_t orientation = glm::determinant(linear) < 0.0 ? kBvhLeafBit : 0u;
     const auto forward = [&](unsigned i) {
         return std::array<float, 4>{instance.objectToWorld[0][i], instance.objectToWorld[1][i],
                                     instance.objectToWorld[2][i], instance.objectToWorld[3][i]};
     };
     return {row(0),      row(1),     row(2),     instance.mesh.root, instance.surfaceId, instance.layerMask,
-            orientation, forward(0), forward(1), forward(2)};
+            instance.mesh.wideRoot | orientation, forward(0), forward(1), forward(2)};
 }
 
 BvhNode RelocateNode(BvhNode node, uint32_t root, uint32_t leafOffset)
@@ -132,6 +133,7 @@ struct RayMeshBuild::State
         const auto vertexCapacity = std::min<size_t>(vertices.size(), indexCount);
         mesh.positions.reserve(vertexCapacity);
         mesh.attributes.reserve(vertexCapacity);
+        mesh.gpuRefit = captureSources;
     }
 
     void AppendVertex(const Vertex &vertex)
@@ -345,11 +347,13 @@ struct RayMeshPageBuild::State
     size_t nextSize = 0;
     bool allocated = false;
     size_t nodeCount = 0, vertexCount = 0, triangleCount = 0;
+    size_t wideNodeCapacity = 0, wideTriangleCount = 0;
     size_t meshIndex = 0;
     size_t cursor = 0;
     uint32_t root = 0;
     uint32_t positionBase = 0;
     uint32_t triangleBase = 0;
+    std::optional<RayWideBvhBuild> wideBuild;
 };
 
 RayMeshPageBuild::RayMeshPageBuild(const std::vector<RayMesh> &meshes) : m_state(std::make_unique<State>(meshes))
@@ -364,9 +368,14 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
     if (!s.allocated) {
         VisitWindow(s.nextSize, s.meshes.size(), budget, [&](size_t index) {
             const auto &mesh = s.meshes[index];
-            s.nodeCount += mesh.nodes.size();
+            s.nodeCount += mesh.gpuRefit ? mesh.nodes.size() : size_t{!mesh.nodes.empty()};
             s.vertexCount += mesh.positions.size();
             s.triangleCount += mesh.triangles.size();
+            if (!mesh.gpuRefit) {
+                // A wide node starts at a binary interior node, or a standalone leaf root.
+                s.wideNodeCapacity += (mesh.nodes.size() + 1u) / 2u;
+                s.wideTriangleCount += mesh.triangles.size();
+            }
         });
         if (s.nextSize != s.meshes.size())
             return false;
@@ -374,6 +383,8 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
         s.page.positions.reserve(s.vertexCount);
         s.page.attributes.reserve(s.vertexCount);
         s.page.triangles.reserve(s.triangleCount);
+        s.page.wideNodes.reserve(s.wideNodeCapacity);
+        s.page.wideTriangles.reserve(s.wideTriangleCount);
         s.allocated = true;
     }
     for (; s.meshIndex < s.meshes.size() && budget; ++s.meshIndex) {
@@ -383,23 +394,23 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
             --budget;
             continue;
         }
+        const size_t nodes = mesh.gpuRefit ? mesh.nodes.size() : 1;
         if (!s.cursor) {
-            s.root = PageOffset(s.page.nodes.size(), mesh.nodes.size());
+            s.root = PageOffset(s.page.nodes.size(), nodes);
             s.positionBase = PageOffset(s.page.positions.size(), mesh.positions.size());
             s.triangleBase = PageOffset(s.page.triangles.size(), mesh.triangles.size());
-            const auto &bounds = mesh.nodes.front();
-            s.page.placements.push_back({{
-                                             {bounds.minimum[0], bounds.minimum[1], bounds.minimum[2]},
-                                             {bounds.maximum[0], bounds.maximum[1], bounds.maximum[2]},
-                                         },
-                                         s.root});
         }
-        const size_t nodes = mesh.nodes.size();
         const size_t vertices = nodes + mesh.positions.size();
         const size_t end = vertices + mesh.triangles.size();
         if (s.cursor < nodes)
-            VisitWindow(s.cursor, nodes, budget,
-                        [&](size_t i) { s.page.nodes.push_back(RelocateNode(mesh.nodes[i], s.root, s.triangleBase)); });
+            VisitWindow(s.cursor, nodes, budget, [&](size_t i) {
+                auto node = mesh.nodes[i];
+                if (mesh.gpuRefit)
+                    node = RelocateNode(node, s.root, s.triangleBase);
+                else
+                    node.first = node.second = 0;
+                s.page.nodes.push_back(node);
+            });
         if (s.cursor < vertices)
             VisitWindow(s.cursor, vertices, budget, [&](size_t i) {
                 const auto vertex = i - nodes;
@@ -412,8 +423,24 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
                 s.page.triangles.push_back(
                     {tri.a + s.positionBase, tri.b + s.positionBase, tri.c + s.positionBase, tri.primitive});
             });
-        if (s.cursor != end)
+        if (s.cursor != end || !budget)
             return false;
+        uint32_t wideRoot = 0;
+        // GPU refit publishes a private binary BLAS before this mesh becomes traceable.
+        if (!mesh.gpuRefit) {
+            if (!s.wideBuild)
+                s.wideBuild.emplace(mesh, s.triangleBase, s.page);
+            if (!s.wideBuild->Advance(budget))
+                return false;
+            wideRoot = s.wideBuild->Root();
+            s.wideBuild.reset();
+        } else {
+            --budget;
+        }
+        const auto &bounds = mesh.nodes.front();
+        s.page.placements.push_back({{{bounds.minimum[0], bounds.minimum[1], bounds.minimum[2]},
+                                      {bounds.maximum[0], bounds.maximum[1], bounds.maximum[2]}},
+                                     s.root, wideRoot});
         s.cursor = 0;
     }
     return s.meshIndex == s.meshes.size();
@@ -580,12 +607,15 @@ uint32_t PageWordOffset(uint64_t bytes)
 } // namespace
 
 RayPageUpload::RayPageUpload(const RayMeshPage &page)
-    : m_sections{MeshSection(page.nodes), MeshSection(page.positions), MeshSection(page.triangles),
-                 MeshSection(page.attributes)}
+    : m_headerBytes(2 * sizeof(RayGeometryWord)),
+      m_sections{MeshSection(page.nodes),     MeshSection(page.positions),     MeshSection(page.triangles),
+                 MeshSection(page.attributes), MeshSection(page.wideNodes), MeshSection(page.wideTriangles)}
 {
+    // Word 0: BVH2 nodes, positions, triangles, attributes. Word 1: wide nodes,
+    // wide leaf triangles.
     bytes = m_headerBytes;
-    for (size_t index = 0; index < m_header[0].size(); ++index) {
-        m_header[0][index] = PageWordOffset(bytes);
+    for (size_t index = 0; index < m_sections.size(); ++index) {
+        m_header[index / 4][index % 4] = PageWordOffset(bytes);
         bytes += m_sections[index].bytes;
     }
     (void)PageWordOffset(bytes);

@@ -22,6 +22,8 @@ class GraphicsCommandEncoder
         void (*bindIndexBuffer)(void *, BufferHandle, IndexFormat, uint64_t, uint64_t) = nullptr;
         void (*drawIndexed)(void *, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) = nullptr;
         void (*drawIndexedIndirect)(void *, BufferHandle, uint64_t, uint32_t, uint32_t) = nullptr;
+        void (*bindGroupDynamic)(void *, GraphicsPipelineHandle, uint32_t, BindGroupHandle, uint32_t) = nullptr;
+        void (*setScissor)(void *, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
 
         [[nodiscard]] constexpr bool IsComplete() const noexcept
         {
@@ -59,6 +61,17 @@ class GraphicsCommandEncoder
     {
         if (IsValid() && m_dispatch->bindGroup)
             m_dispatch->bindGroup(m_context, pipeline, setIndex, group);
+    }
+
+    void BindGroup(GraphicsPipelineHandle pipeline, uint32_t setIndex, BindGroupHandle group,
+                   uint32_t dynamicOffset) const
+    {
+        m_dispatch->bindGroupDynamic(m_context, pipeline, setIndex, group, dynamicOffset);
+    }
+
+    void SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) const
+    {
+        m_dispatch->setScissor(m_context, x, y, width, height);
     }
 
     void PushConstants(GraphicsPipelineHandle pipeline, ShaderStage stages, uint32_t byteSize, const void *data) const

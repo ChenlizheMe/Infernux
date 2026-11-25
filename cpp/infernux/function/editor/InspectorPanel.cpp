@@ -1,5 +1,6 @@
 #include <core/log/InxLog.h>
 #include <function/editor/EditorObjectIcon.h>
+#include <function/editor/EditorThemeDrawing.h>
 #include <function/editor/EditorThemeRegistry.h>
 #include <function/editor/InspectorPanel.h>
 #include <function/renderer/ProfileConfig.h>
@@ -687,6 +688,8 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
 
     const float dpi = ctx->GetDpiScale();
     const ImVec4 cardColor = EditorThemeRegistry::Color("ROLE_BG_SURFACE");
+    const float cardLeft = ImGui::GetCursorScreenPos().x;
+    const float cardRight = cardLeft + ImGui::GetContentRegionAvail().x;
     ctx->BeginFramedGroup(12.0f, 10.0f, 0.0f, {cardColor.x, cardColor.y, cardColor.z, cardColor.w}, {0, 0, 0, 0});
     RenderObjectHeader(ctx, objId, info);
 
@@ -728,12 +731,11 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
 #endif
 
     ctx->EndFramedGroup();
-    const ImVec2 cardHi = ImGui::GetItemRectMax();
-    const float cut = 6.0f * dpi;
-    ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(cardHi.x - cut, ImGui::GetItemRectMin().y),
-                                                  ImVec2(cardHi.x, ImGui::GetItemRectMin().y),
-                                                  ImVec2(cardHi.x, ImGui::GetItemRectMin().y + cut),
-                                                  ImGui::GetColorU32(EditorThemeRegistry::Color("ROLE_BG_BASE")));
+    const float cardTop = ImGui::GetItemRectMin().y;
+    theme_drawing::CutTopRightCorner(ImGui::GetWindowDrawList(), ImVec2(cardLeft, cardTop),
+                                     ImVec2(cardRight, ImGui::GetItemRectMax().y),
+                                     EditorThemeRegistry::Float("CHAMFER_CARD") * dpi,
+                                     ImGui::GetColorU32(EditorThemeRegistry::Color("ROLE_BG_BASE")), 0);
     ctx->RecordSemanticItem("object_header", info.name, true, "inspector.object." + std::to_string(objId) + ".header");
     ImGui::Dummy(ImVec2(0, EditorTheme::INSPECTOR_SECTION_GAP * dpi));
 

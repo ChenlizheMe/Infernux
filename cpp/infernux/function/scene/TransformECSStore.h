@@ -430,6 +430,10 @@ class TransformECSStore
     // Publish sparse authored edits at the fixed-step boundary while cached
     // world poses remain authoritative. Physics readback is not an edit.
     void VisitAuthoredPoseWrites(void (*visitor)(Transform *, bool)) const;
+    [[nodiscard]] bool HasUncommittedPoseWrites() const noexcept
+    {
+        return m_frameCacheActive && !m_fcDirtyIndices.empty();
+    }
 
     // An explicit pose assignment is observable by physics even when its
     // numeric value is unchanged. Solver/presentation writes do not advance it.

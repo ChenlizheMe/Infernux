@@ -16,6 +16,9 @@ class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
     def collect_presentation_pose_objects(self):
         return self._submission.collect_presentation_pose_objects()
 
+    def _retire_ui_world(self, world):
+        self._submission.retire_world(world)
+
     def prepare_world_ui(self, context):
         from infernux.lib._Infernux import _PresentationPosePending
         try:
@@ -23,8 +26,8 @@ class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
                 self._submission.submit(
                     force=True, world_id=context._ui_world_id, target_size=(1, 1), camera_size=(1, 1),
                     prepared_pose_reads=bool(context._ui_author_revision),
-                    capture_key=(context._ui_world_id, context._ui_world_epoch,
-                                 context._ui_author_revision or -context._ui_completed_frame, 0),
+                    capture_key=(context._ui_world_id, context._ui_world_epoch, context._ui_completed_frame,
+                                 context._ui_author_revision, 0),
                     world_only=True,
                 )
             return self._submission.capture_completed(context)
@@ -40,7 +43,8 @@ class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
                     target_size=(view.output_width, view.output_height),
                     camera_size=(view.pixel_width, view.pixel_height),
                     prepared_pose_reads=True,
-                    capture_key=(view.world_id, view.simulation_epoch, view.presentation_revision, view.camera_id),
+                    capture_key=(view.world_id, view.simulation_epoch, context._ui_completed_frame,
+                                 view.presentation_revision, view.camera_id),
                     include_world=False,
                 )
             return self._submission.capture_completed(context)

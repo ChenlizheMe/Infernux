@@ -277,6 +277,8 @@ class Theme:
     HIERARCHY_ROW_HOVER    : RGBA = (0.165, 0.169, 0.180, 1.0)  # Neutral hover plate
     # Exact same low-brightness accent overlay used by Project/FileManager selected icons.
     HIERARCHY_ROW_SELECTED : RGBA = (0.847, 0.263, 0.310, 0.22)
+    DOMAIN_WORLD      : RGBA = (0.898, 0.325, 0.294, 1.0)  # World domain bar (Scene, Prefab)
+    ROW_SELECTED      : RGBA = (0.847, 0.263, 0.310, 0.16)  # Selected row (accent 16%)
 
     # ══════════════════════════════════════════════════════════════════════
     #  Splitter Colors
@@ -446,6 +448,9 @@ class Theme:
     MENU_ITEM_SPC     = (8.0, 2.0)
     MENU_FRAME_PAD    = (8.0, 3.0)
     MENU_ITEM_HEIGHT  : float = 22.0
+    CHAMFER_CARD      : float = 6.0   # 45° top-right cut: header cards
+    CHAMFER_POPUP     : float = 6.0   # popups, menus, modals
+    CHAMFER_BUTTON    : float = 5.0   # primary action buttons
     BLEED_PADDING     = (8.0, 8.0)  # Docked panel edge inset (= PANEL_PADDING)
     MODAL_WIN_PAD     = (16.0, 14.0)
     MODAL_ITEM_SPC    = (10.0, 8.0)
@@ -738,6 +743,19 @@ class Theme:
         if kind == "secondary":
             return 0, 0
         raise ValueError(f"unknown button kind: {kind!r}")
+
+    @staticmethod
+    def chamfer_last_item(ctx, cut: float, backdrop=None) -> None:
+        """NASA-punk 45° top-right cut on the item just submitted.
+
+        Primary buttons and header cards carry it; *cut* is in unscaled px
+        (``Theme.CHAMFER_BUTTON`` / ``Theme.CHAMFER_CARD``)."""
+        from .dpi import editor_dpi_scale
+
+        size = cut * editor_dpi_scale(ctx)
+        x1, y0 = ctx.get_item_rect_max_x(), ctx.get_item_rect_min_y()
+        ctx.draw_triangle_filled((x1 - size, y0), (x1 + 1.0, y0 - 1.0), (x1 + 1.0, y0 + size),
+                                 backdrop or Theme.WINDOW_BG)
 
     @staticmethod
     def pop_button_kind_style(ctx, pushed: tuple[int, int]) -> None:

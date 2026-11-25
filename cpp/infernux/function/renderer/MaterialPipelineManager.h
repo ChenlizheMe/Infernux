@@ -133,9 +133,11 @@ class MaterialPipelineManager
      */
     [[nodiscard]] bool ReconfigureSampleCount(VkSampleCountFlagBits sampleCount);
 
-    /// Build the material's descriptors and pipeline from the same immutable Forward program.
+    /// Publish a material's Forward program and bindings. Completed-World materials create
+    /// their default Forward pipeline only when the default Forward draw actually uses it.
     MaterialRenderData *GetOrCreateRenderData(std::shared_ptr<InxMaterial> material,
                                               std::shared_ptr<const ShaderProgramArtifact> shaderArtifact);
+    VkPipeline ResolveDefaultForwardPipeline(MaterialRenderData &data);
 
     /**
      * @brief Get existing render data for a material (doesn't create new)
@@ -348,6 +350,7 @@ class MaterialPipelineManager
      * @brief Create pipeline using shader program (new method)
      */
     VkPipeline CreatePipelineWithProgram(const ShaderProgram *program, const RenderState &renderState);
+    VkPipeline AcquireDefaultForwardPipeline(const MaterialRenderData &data);
     VkPipeline CreatePipelineWithProgram(const ShaderProgram *program, const RenderState &renderState,
                                          const MaterialPassPipelineDescriptor &pipeline);
     [[nodiscard]] MaterialPassPipelineDescriptor GetDefaultPassPipelineDescriptorFor(VkSampleCountFlagBits sampleCount,

@@ -5,7 +5,7 @@ bool VerifyParticleSpawnInputSnapshots(TestResources &resources,
     constexpr uint32_t wordCount = 48;
     constexpr uint64_t bytes = wordCount * sizeof(uint32_t);
     auto &device = resources.context.GetRhiDevice();
-    const auto code = CompileTestCompute(R"slang(
+    const auto code = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint> result;
 [[vk::binding(2, 3)]] RWStructuredBuffer<uint4> parameters;
@@ -36,7 +36,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                                "Tests/SpawnMetadataPoison.comp.slang");
-    if (!Require(!code.empty() && !poisonCode.empty(), "Spawn input shader failed"))
+    if (!Require(!code.entries.empty() && !poisonCode.empty(), "Spawn input shader failed"))
         return false;
     struct Owner
     {
@@ -89,9 +89,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     particle::GpuEmitterDesc desc;
     desc.capacity = 1;
     desc.stateStride = 128;
-    for (auto &kernel : desc.kernels)
-        kernel = {code.data(), code.size()};
-    desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    particle::ParticleSimulationTargets targets;
+    targets.fill(code);
+    desc.shaderTargets = &targets;
     const std::vector<uint32_t> initial{10, 10, 10, 10, 20, 20, 20, 20, 30, 30, 30, 30};
     if (!Require(owner.readback.IsValid() && owner.runtime.Create(device, desc) &&
                      owner.spawn.Create(device, 99601, 3, spawnProgram, initial) &&

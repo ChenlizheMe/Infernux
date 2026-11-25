@@ -11,6 +11,7 @@
 #include <function/resources/InxMesh/InxMesh.h>
 #include <function/resources/InxMesh/MeshArtifact.h>
 #include <function/resources/InxMesh/MeshImportSettings.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/resources/InxSkinnedMesh/SkinnedMeshArtifact.h>
 #include <function/resources/InxTexture/TextureArtifact.h>
 #include <function/resources/InxTexture/TextureDecoder.h>
@@ -915,6 +916,20 @@ bool HasReusableRuntimeArtifact(const AssetIndexEntry &entry, ResourceType type,
 {
     if (entry.contentHash.empty())
         return false;
+    const auto extension = asset_formats::SourceExtension(entry.normalizedPath);
+    if (extension == ".scene" || extension == ".prefab") {
+        if (!entry.metadata.HasKey("inline_mesh_artifacts"))
+            return false;
+        const auto meshes = nlohmann::json::parse(entry.metadata.GetDataAs<std::string>("inline_mesh_artifacts"));
+        std::unordered_set<std::string> checked;
+        for (const auto &key : meshes) {
+            const auto identity = key.get<std::string>();
+            if (checked.insert(identity).second &&
+                !HasCurrentRuntimeArtifactHeader(projectRoot / ToFsPath(SceneMeshArtifacts::RelativePath(identity)),
+                                                 ResourceType::Mesh, ImportArtifact::RuntimeArtifactKind::Primary))
+                return false;
+        }
+    }
     const std::string expected = RuntimeArtifactRelativePath(entry.guid, type);
     if (expected.empty())
         return entry.artifactPath.empty();
@@ -979,13 +994,16 @@ TakeRuntimeArtifactWrites(std::vector<ImportArtifact::RuntimeCpuArtifact> &artif
     writes.reserve(artifacts.size());
     for (auto &artifact : artifacts) {
         if (!artifact.guid.empty()) {
-            if (requestedType != ResourceType::Mesh || artifact.resourceType != ResourceType::Texture ||
+            const bool embeddedTexture = requestedType == ResourceType::Mesh && artifact.resourceType == ResourceType::Texture;
+            const bool sceneMesh = requestedType == ResourceType::DefaultText && artifact.resourceType == ResourceType::Mesh;
+            if ((!embeddedTexture && !sceneMesh) ||
                 artifact.kind != ImportArtifact::RuntimeArtifactKind::Primary || artifact.bytes.empty() ||
                 !IsCanonicalAssetGuid(artifact.guid) || artifact.guid == guid ||
                 !ownedTextures.insert(artifact.guid).second)
-                throw std::logic_error("Importer produced an invalid owned Texture artifact");
-            writes.push_back({FromFsPath(ToFsPath(projectRoot) / std::filesystem::u8path(RuntimeArtifactRelativePath(
-                                                                     artifact.guid, ResourceType::Texture))),
+                throw std::logic_error("Importer produced an invalid owned runtime artifact");
+            const auto relativePath = sceneMesh ? SceneMeshArtifacts::RelativePath(artifact.guid)
+                                                : RuntimeArtifactRelativePath(artifact.guid, artifact.resourceType);
+            writes.push_back({FromFsPath(ToFsPath(projectRoot) / std::filesystem::u8path(relativePath)),
                               std::move(artifact.bytes)});
             continue;
         }
@@ -1343,6 +1361,12 @@ std::string AssetDatabase::GetRuntimeArtifactPath(const std::string &guid, Resou
     if (relative.empty() || m_projectRoot.empty())
         return {};
     return FromFsPath(ToFsPath(RuntimeArtifactRoot(guid)) / std::filesystem::u8path(relative));
+}
+
+std::string AssetDatabase::GetSceneMeshArtifactPath(const std::string &key) const
+{
+    return FromFsPath(ToFsPath(RuntimeArtifactRoot("cached-mesh:" + key)) /
+                      ToFsPath(SceneMeshArtifacts::RelativePath(key)));
 }
 
 std::string AssetDatabase::GetSkinnedMeshArtifactPath(const std::string &guid) const
@@ -1904,6 +1928,7 @@ void AssetDatabase::Initialize(const std::string &projectRoot)
     m_importerRegistry.Register(std::make_unique<AudioImporter>());
     m_importerRegistry.Register(std::make_unique<ModelImporter>());
     m_importerRegistry.Register(std::make_unique<PrefabImporter>());
+    m_importerRegistry.Register(std::make_unique<SceneImporter>());
 #endif
 
     m_ownerThread = std::this_thread::get_id();
@@ -2007,6 +2032,10 @@ bool AssetDatabase::RestoreCachedCatalog()
         }
         if (!HasCurrentBuiltinTextureMetadata(entry.metadata, path, entry.readOnly) ||
             !HasCurrentPluginPageTextureMetadata(entry.metadata, path, m_projectRoot))
+            return false;
+        const auto extension = asset_formats::SourceExtension(path);
+        if (entry.importSucceeded && (extension == ".scene" || extension == ".prefab") &&
+            !HasReusableRuntimeArtifact(entry, entry.resourceType, ToFsPath(m_projectRoot)))
             return false;
 
         restored.guidToPath.emplace(entry.guid, path);
@@ -2312,7 +2341,14 @@ void AssetDatabase::BeginRuntimeAssetCatalog(const std::string &packageRoot, con
                 auto shaderGuids = previous->shaderGuids;
                 for (const auto &guid : newGuids) {
                     roots->emplace(guid, contentRoot);
-                    auto key = ShaderPathIndexKey(*preparation->workingSet.metas.at(guid));
+                    const auto &metadata = *preparation->workingSet.metas.at(guid);
+                    if (metadata.HasKey("inline_mesh_artifacts")) {
+                        const auto meshes = nlohmann::json::parse(
+                            metadata.GetDataAs<std::string>("inline_mesh_artifacts"));
+                        for (const auto &[key, value] : meshes.items())
+                            roots->emplace("cached-mesh:" + key, contentRoot);
+                    }
+                    auto key = ShaderPathIndexKey(metadata);
                     if (!key.empty() && !shaderGuids.try_emplace(key, guid).second)
                         throw std::runtime_error("runtime content conflicts with a published shader: " + key);
                 }
@@ -4149,6 +4185,13 @@ void AssetDatabase::ServiceMetadataOutputs(PendingRefreshCommit &state, bool dra
 
 void AssetDatabase::BeginRefreshMetadataTransaction(const std::shared_ptr<PendingRefreshCommit> &state)
 {
+    // Several source scenes/Prefabs can cook the same immutable stream in one
+    // refresh. The transaction owns one write per content-addressed product.
+    std::unordered_set<std::string> inlineMeshes;
+    state->metadataWrites.erase(std::remove_if(state->metadataWrites.begin(), state->metadataWrites.end(), [&](const auto &write) {
+        return write.path.find("/Library/Artifacts/Mesh/Inline/") != std::string::npos &&
+               !inlineMeshes.insert(write.path).second;
+    }), state->metadataWrites.end());
     const bool validateSources = !state->metadataWrites.empty() || !state->pendingImports.empty();
     state->phase =
         validateSources ? PendingRefreshCommit::Phase::MetadataWrite : PendingRefreshCommit::Phase::FileStateMerge;
@@ -4684,7 +4727,7 @@ AssetMutationResult AssetDatabase::ReimportAsset(const std::string &path, const 
                                    &candidate.expectedMetadata.value(), authorization, textureSource)) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         result.error = std::move(*failure);
-        if (settings.is_null() || result.resourceType == ResourceType::Mesh)
+        if (settings.is_null())
             ReportAssetLoadFailure(result.guid, result.error);
         result.queryGeneration = GetQueryGeneration();
         return result;
@@ -6140,11 +6183,15 @@ std::vector<AssetCatalogEntry> AssetDatabase::GetImportFailures() const
 void AssetDatabase::ReportAssetLoadFailure(const std::string &guid, const std::string &error)
 {
     AssertMutationThread("ReportAssetLoadFailure");
+    if (RecordAssetLoadFailure(guid, error))
+        PublishUnavailableAssetBindings(*this, BoundRegistry(), guid);
+}
+
+bool AssetDatabase::RecordAssetLoadFailure(const std::string &guid, const std::string &error)
+{
     const auto path = m_guidToPath.find(guid);
-    if (path == m_guidToPath.end() || error.empty())
-        return;
-    if (GetImportError(guid) == error)
-        return;
+    if (path == m_guidToPath.end() || error.empty() || GetImportError(guid) == error)
+        return false;
     if (const auto runtime = m_runtimeLoadFailures.find(guid);
         runtime != m_runtimeLoadFailures.end() && runtime->second != error)
         m_runtimeLoadFailures.erase(runtime);
@@ -6157,15 +6204,20 @@ void AssetDatabase::ReportAssetLoadFailure(const std::string &guid, const std::s
         m_assetIndexDirty = true;
     }
     PublishQuerySnapshot();
-    // Author identities and dependency edges stay intact, including Model-owned resources.
-    PublishUnavailableAssetBindings(*this, BoundRegistry(), guid);
+    return true;
 }
 
 void AssetDatabase::ReportRuntimeLoadFailure(const std::string &guid, const std::string &error)
 {
-    AssertMutationThread("ReportRuntimeLoadFailure");
+    ReportRuntimeAssetFailure(guid, error, false);
+}
+
+void AssetDatabase::ReportRuntimeAssetFailure(const std::string &guid, const std::string &error, bool keepPublished)
+{
+    AssertMutationThread("ReportRuntimeAssetFailure");
     m_runtimeLoadFailures[guid] = error;
-    ReportAssetLoadFailure(guid, error);
+    if (RecordAssetLoadFailure(guid, error) && !keepPublished)
+        PublishUnavailableAssetBindings(*this, BoundRegistry(), guid);
     if (error.empty() || GetImportError(guid) != error)
         m_runtimeLoadFailures.erase(guid);
 }

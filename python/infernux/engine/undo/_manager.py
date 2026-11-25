@@ -383,18 +383,43 @@ class UndoManager:
             return ContextRestoreStatus.READY
 
         from infernux.engine.interaction.previews import close_editor_previews
+        from infernux.lib import SceneManager, _Infernux
 
         close_editor_previews()
 
-        expected = (
-            self._journal.peek_undo()
-            if pending.direction == "undo"
-            else self._journal.peek_redo()
-        )
-        if expected is not pending.entry:
-            Debug.log_error("Undo/Redo journal changed while context restore was pending")
+        while pending is not None:
+            peek = self._journal.peek_undo if pending.direction == "undo" else self._journal.peek_redo
+            if peek() is not pending.entry:
+                Debug.log_error("Undo/Redo journal changed while context restore was pending")
+                self._pending_replay = None
+                return ContextRestoreStatus.FAILED
+
+            world_id = pending.entry.runtime_world_id
+            native = SceneManager.instance()
+            if not world_id:
+                status = self._advance_pending_replay(pending)
+            elif world_id == native._authoring_runtime_world_id or world_id in native._runtime_world_ids:
+                # The owner-thread safe point starts in the authoring world.
+                # Restore context and data with the world that created the entry.
+                with _Infernux._RuntimeWorldScope(world_id):
+                    status = self._advance_pending_replay(pending)
+            else:
+                status = ContextRestoreStatus.DISCARD
+            if status is not ContextRestoreStatus.DISCARD:
+                return status
+
+            self._journal.discard_replay_entry(pending.direction, pending.entry)
             self._pending_replay = None
-            return ContextRestoreStatus.FAILED
+            self._fire_state_changed()
+            next_entry = peek()
+            if next_entry is None:
+                return ContextRestoreStatus.READY
+            pending = self._pending_replay = _PendingReplay(pending.direction, next_entry)
+
+        return ContextRestoreStatus.READY
+
+    def _advance_pending_replay(self, pending: _PendingReplay) -> ContextRestoreStatus:
+        from infernux.debug import Debug
 
         while self._pending_replay is pending:
             is_undo = pending.direction == "undo"
@@ -407,21 +432,8 @@ class UndoManager:
                     context,
                     "prepare_undo" if is_undo else "prepare_redo",
                 )
-                if status is ContextRestoreStatus.PENDING:
+                if status in (ContextRestoreStatus.PENDING, ContextRestoreStatus.DISCARD):
                     return status
-                if status is ContextRestoreStatus.DISCARD:
-                    self._journal.discard_replay_entry(pending.direction, pending.entry)
-                    self._pending_replay = None
-                    self._fire_state_changed()
-                    next_entry = (
-                        self._journal.peek_undo()
-                        if pending.direction == "undo"
-                        else self._journal.peek_redo()
-                    )
-                    if next_entry is None:
-                        return ContextRestoreStatus.READY
-                    self._pending_replay = _PendingReplay(pending.direction, next_entry)
-                    return self.process_pending_replay()
                 if status is ContextRestoreStatus.FAILED:
                     self._pending_replay = None
                     return status
@@ -509,6 +521,18 @@ class UndoManager:
         self._journal.clear()
         self._fire_state_changed()
 
+    def discard_retired_world_entries(self) -> None:
+        from infernux.lib import SceneManager
+
+        native = SceneManager.instance()
+        live = {native._authoring_runtime_world_id, *native._runtime_world_ids}
+        dropped = self._journal.discard_retired_world_entries(live)
+        pending = self._pending_replay
+        if pending is not None and any(entry is pending.entry for entry in dropped):
+            self._pending_replay = None
+        if dropped:
+            self._fire_state_changed()
+
     def shutdown(self) -> None:
         """Release journal callbacks and the process-wide manager identity."""
         self._enabled = False
@@ -574,6 +598,9 @@ class UndoManager:
         operation_id: str = "",
         command_id: str = "",
     ) -> bool:
+        from infernux.lib import SceneManager
+
+        runtime_world_id = SceneManager.instance()._current_runtime_world_id if cmd.uses_scene_world() else 0
         isolate_from_user_action = bool(getattr(cmd, "separates_history", False))
         if self.is_user_action_active and not isolate_from_user_action:
             operation_id = self._user_action_id
@@ -590,6 +617,7 @@ class UndoManager:
             transaction_id=transaction_id,
             operation_id=operation_id,
             command_id=command_id,
+            runtime_world_id=runtime_world_id,
         )
         if not result.recorded:
             return False
@@ -626,7 +654,7 @@ class UndoManager:
             if not entries[0].action.preserves_explicit_context:
                 entries[0].before_context = before_context
                 entries[0].after_context = after_context
-        elif len(entries) > 1:
+        elif len(entries) > 1 and len({entry.runtime_world_id for entry in entries}) == 1:
             command = CompoundCommand(
                 [entry.action for entry in entries],
                 description=description,
@@ -642,7 +670,8 @@ class UndoManager:
                 command_id=command_id,
             )
         elif (
-            origin is not ActionOrigin.EXTERNAL
+            not entries
+            and origin is not ActionOrigin.EXTERNAL
             and before_context is not None
             and after_context is not None
             and before_context != after_context

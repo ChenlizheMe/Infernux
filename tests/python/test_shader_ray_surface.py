@@ -43,8 +43,9 @@ def test_surface_replay_and_history_readers_track_the_same_depth_layout(tmp_path
     surface, read = sources(tmp_path)
     root = builtin_shader_root()
     depth_layout = (root / "lib/ray_surface_depth.shaderlib.py").resolve()
-    for path in (surface, root / "lit.frag.py", root / "ray_primary_surface.frag.py",
-                 root / "ray_path_temporal.frag.py", root / "ray_reconstruct.frag.py"):
+    for path in (surface, root / "lit.frag.py", root / "ray_primary_surface.frag.py", root / "ray_surface_reproject.frag.py",
+                 root / "ray_diffuse_reprojection.frag.py", root / "ray_diffuse_history.frag.py",
+                 root / "ray_diffuse_resolve.frag.py"):
         reads = set()
 
         def tracked_read(location):
@@ -54,6 +55,21 @@ def test_surface_replay_and_history_readers_track_the_same_depth_layout(tmp_path
         definition = parse_shader(read(path), str(path), "depth_layout_test", reader=tracked_read)
         assert depth_layout in reads, path.name
         assert depth_layout in {Path(source) for _, source, _ in definition.libraries}, path.name
+
+
+def test_diffuse_depth_gather_reflects_integer_texture_and_point_sampler():
+    from infernux._compiler.shader import parse_shader
+    from infernux._compiler.shader_library import builtin_shader_root
+
+    path = builtin_shader_root() / "ray_diffuse_candidates.frag.py"
+    definition = parse_shader(path.read_text(encoding="utf-8"), str(path), "diffuse_depth_gather_test")
+    for target in definition.compile()["targets"]:
+        active = [resource for resource in target["resources"] if resource["visibility"]]
+        # TextureSampleType::Uint and SamplerBindingType::NonFiltering.
+        screen_depth = {(resource["sample_type"], resource["sampler_type"])
+                        for resource in active if resource["name"] == "screen_depth"}
+        assert screen_depth == {(0, 1), (3, 0)}
+        assert sum(resource["name"] == "primary" for resource in active) == 1
 
 
 @pytest.mark.parametrize("target", ["spirv", "wgsl"])

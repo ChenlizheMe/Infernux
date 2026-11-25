@@ -772,6 +772,7 @@ def _register_builtin_features() -> None:
     if _BUILTINS_REGISTERED:
         return
     from infernux.renderstack.bloom_effect import BloomEffect
+    from infernux.renderstack.channel_mixer_effect import ChannelMixerEffect
     from infernux.renderstack.chromatic_aberration_effect import ChromaticAberrationEffect
     from infernux.renderstack.color_adjustments_effect import ColorAdjustmentsEffect
     from infernux.renderstack.film_grain_effect import FilmGrainEffect
@@ -797,6 +798,11 @@ def _register_builtin_features() -> None:
     register_render_effect_feature(
         "infernux.post.color_adjustments",
         ColorAdjustmentsEffect,
+        route_policy=RoutePolicy.MASK_AND_MODIFY,
+    )
+    register_render_effect_feature(
+        "infernux.post.channel_mixer",
+        ChannelMixerEffect,
         route_policy=RoutePolicy.MASK_AND_MODIFY,
     )
     register_render_effect_feature(

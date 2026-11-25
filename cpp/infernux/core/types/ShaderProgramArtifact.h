@@ -93,6 +93,7 @@ struct ShaderProgramVariantKey
     /// bounded descriptor ABI separate from one compiled with the bindless
     /// set layout and other enabled device contracts.
     uint64_t deviceContract = 0;
+    bool visibleInstances = false;
 
     [[nodiscard]] bool IsValid() const noexcept
     {
@@ -103,7 +104,8 @@ struct ShaderProgramVariantKey
 
     friend bool operator==(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept
     {
-        return lhs.program == rhs.program && lhs.target == rhs.target && lhs.deviceContract == rhs.deviceContract;
+        return lhs.program == rhs.program && lhs.target == rhs.target && lhs.deviceContract == rhs.deviceContract &&
+               lhs.visibleInstances == rhs.visibleInstances;
     }
 
     friend bool operator!=(const ShaderProgramVariantKey &lhs, const ShaderProgramVariantKey &rhs) noexcept

@@ -12,6 +12,7 @@
 
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <variant>
 
@@ -105,6 +106,8 @@ struct InxPhyGpuPreparedRayBatch
     std::shared_ptr<rhi::PreparedComputeBatch> packet;
     std::shared_ptr<rhi::ComputeBuffer> hits;
     uint32_t count = 0;
+    // Keep the geometry reserved while this query can still enter the queue.
+    std::array<std::shared_ptr<rhi::ComputeBuffer>, 2> geometry;
 };
 
 struct InxPhyGpuPreparedBodyBounds
@@ -204,6 +207,13 @@ class InxPhyGpuPublishedRayQuery
     mutable std::unordered_map<uint64_t, std::shared_ptr<rhi::ComputeBuffer>> m_shapeCastRequests;
     std::vector<rhi::ComputeDispatchDesc> m_rayWork;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_inputScratch, m_output;
+    struct RayGeometry
+    {
+        std::weak_ptr<rhi::ComputeBuffer> poses;
+        rhi::SubmissionTicket poseWrite, framesBeforeProjection;
+        std::shared_ptr<rhi::ComputeBuffer> frames, bounds;
+    };
+    mutable std::unordered_map<uint64_t, RayGeometry> m_rayGeometry;
     uint32_t m_geometryCount = 0, m_bodyCount = 0, m_capacity = 0;
     std::shared_ptr<const std::vector<uint32_t>> m_bodyBoundsRows;
 };
@@ -331,6 +341,8 @@ class InxPhyGpuStep
           uint32_t substeps = 1, const InxPhyGpuStateHandoff &handoff = {}, InxPhyGpuSleepSettings sleep = {},
           const std::vector<const InxPhyGpuWorldInitialState *> &initialWorlds = {});
 
+    [[nodiscard]] bool PrepareSceneFixedPipelines();
+
     /// The ordered snapshot holds qpos, qvel, clocks and, with contact response, a uint32 status per world.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     Prepare(bool publish, std::vector<rhi::ComputeBufferUpdate> updates = {}) const;
@@ -346,7 +358,8 @@ class InxPhyGpuStep
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
                       std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1,
                       std::vector<rhi::ComputeBufferRead> outputReads = {},
-                      const std::vector<uint32_t> &enabledWorlds = {}, uint32_t activeWorlds = 0) const;
+                      const std::vector<uint32_t> &enabledWorlds = {}, uint32_t activeWorlds = 0,
+                      bool statusPackedWithOutput = false) const;
 
     /// Absolute edits and impulses publish new poses at the current fixed time.
     /// Time-dependent force and movement commands are admitted by the fixed step.
@@ -424,9 +437,9 @@ class InxPhyGpuStep
         return m_contacts;
     }
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch> PrepareFixedStatusDetails() const;
-    [[nodiscard]] bool CanRejectFixed() const noexcept
+    [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &FixedStatus() const noexcept
     {
-        return static_cast<bool>(m_controls.fixedStatus);
+        return m_controls.fixedStatus;
     }
 
   private:
@@ -481,11 +494,12 @@ class InxPhyGpuStep
     };
 
     using SubstepStages = std::array<std::vector<rhi::ComputeDispatchDesc>, 4>;
+    enum class FixedPart { Initial, Continuing, ContactReports };
     enum class SolverPart { Whole, Collision, Dynamics };
     struct FixedBlocks
     {
         uint32_t worlds = 0;
-        std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 2> fixed{};
+        std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 3> fixed{};
         std::array<std::shared_ptr<rhi::ComputeDispatchBlock>, 3> solver{};
     };
     void AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &, uint32_t spans, bool captureContacts,
@@ -508,7 +522,7 @@ class InxPhyGpuStep
     void AppendBodyPublication(std::vector<rhi::ComputeDispatchDesc> &dispatches, bool includeStatus) const;
     [[nodiscard]] FixedBlocks &BlocksForWorldCount(uint32_t worlds) const;
     [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &FixedBlock(FixedBlocks &cache,
-                                                                              bool continuing) const;
+                                                                              FixedPart part) const;
     [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &SolverBlock(FixedBlocks &cache,
                                                                                SolverPart part) const;
 
@@ -536,6 +550,7 @@ class InxPhyGpuStep
     SceneJoints m_sceneJoints;
     InxPhyGpuPublishedRayQuery m_publishedRays;
     FixedInputs m_fixedInputs;
+    std::optional<std::vector<std::shared_ptr<rhi::ComputeKernel>>> m_unpreparedFixedPipelines;
 };
 
 } // namespace infernux::physics::inxphygpu

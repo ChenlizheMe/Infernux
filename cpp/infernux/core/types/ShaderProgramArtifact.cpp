@@ -57,7 +57,8 @@ size_t ShaderProgramKeyHash::operator()(const ShaderProgramKey &key) const noexc
 
 std::string ShaderProgramVariantKey::ToString() const
 {
-    return program.ToString() + ":" + ShaderCompileTargetName(target) + ":abi" + std::to_string(deviceContract);
+    return program.ToString() + ":" + ShaderCompileTargetName(target) + ":abi" + std::to_string(deviceContract) +
+           (visibleInstances ? ":visible" : "");
 }
 
 size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &key) const noexcept
@@ -66,6 +67,7 @@ size_t ShaderProgramVariantKeyHash::operator()(const ShaderProgramVariantKey &ke
     const auto target = static_cast<int32_t>(key.target);
     hash = AppendBytes(hash, &target, sizeof(target));
     hash = AppendBytes(hash, &key.deviceContract, sizeof(key.deviceContract));
+    hash = AppendBytes(hash, &key.visibleInstances, sizeof(key.visibleInstances));
     return static_cast<size_t>(hash);
 }
 

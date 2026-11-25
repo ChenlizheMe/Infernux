@@ -317,18 +317,24 @@ class DebugConsole:
         if previous is None:
             self._print_entry(entry)
 
-    def resolve_diagnostic(self, owner: str, key: str) -> bool:
-        """Retire exactly one confirmed problem without clearing unrelated history."""
+    def resolve_diagnostic(self, owner: str, key: str, *, keep_history: bool = False) -> bool:
+        """Retire one problem, optionally retaining its last report in the log."""
         with self._native_bridge_lock:
             entry = self._diagnostics.pop((owner, key), None)
+            native_console = self._native_console
+            native_removed = native_console is not None and native_console.resolve_diagnostic(owner, key)
+            if entry is not None and keep_history and (native_console is None or native_removed):
+                entry.diagnostic_owner = entry.diagnostic_key = ""
+                entry.message += Debug._report_suffix(entry.occurrences)
+                if native_removed:
+                    self._forward_native_entry(entry)
+                return True
             if entry is not None:
                 self._entries.remove(entry)
                 self._update_counters(entry.log_type, -1)
                 self._pending_native_entries = deque(
                     item for item in self._pending_native_entries if item is not entry
                 )
-            native_removed = (self._native_console.resolve_diagnostic(owner, key)
-                              if self._native_console is not None else False)
             return entry is not None or native_removed
 
     def resolve_source_diagnostics(self, source_file: str, owner: str = "") -> int:
@@ -685,11 +691,11 @@ class Debug:
         return str(site) if context is None else f"{site}@{id(context)}"
 
     @staticmethod
-    def resolve_script_error(site: str, context: Any = None) -> bool:
-        """Confirm that the same component callback now executes successfully."""
+    def resolve_script_error(site: str, context: Any = None, *, keep_history: bool = False) -> bool:
+        """Retire the current failure for a component callback."""
         console = DebugConsole.instance()
         key = Debug._script_diagnostic_key(site, context)
-        removed = console.resolve_diagnostic("script.runtime", key)
+        removed = console.resolve_diagnostic("script.runtime", key, keep_history=keep_history)
         with console._native_bridge_lock:
             console._report_counts = {identity: count for identity, count in console._report_counts.items()
                                       if identity[:2] != ("script", key)}

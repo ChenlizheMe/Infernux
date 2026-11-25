@@ -9,6 +9,7 @@
 #include <cstring>
 #include <function/renderer/RenderInstanceHistory.h>
 #include <function/renderer/RenderSurfaceRecords.h>
+#include <function/renderer/SunSky.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/resources/AssetDependencyGraph.h>
@@ -94,7 +95,7 @@ void CaptureOrReferenceInlineMesh(const MeshRenderer &renderer, const std::vecto
         // copies when a scene contains thousands of ordinary Cube objects.
         vertices = &renderer.GetInlineVertices();
         indices = &renderer.GetInlineIndices();
-        owner.reset();
+        owner = renderer.GetSharedInlineMeshOwner();
         return;
     }
 
@@ -423,7 +424,7 @@ bool SameLightingEnvironment(const SceneEnvironmentSettings &previous, const Sce
 {
     return previous.skyboxMaterialGuid == current.skyboxMaterialGuid && previous.skyTopColor == current.skyTopColor &&
            previous.skyHorizonColor == current.skyHorizonColor && previous.skyGroundColor == current.skyGroundColor &&
-           previous.skyExposure == current.skyExposure &&
+           previous.skyExposure == current.skyExposure && previous.skySeason == current.skySeason &&
            previous.ambientSource == current.ambientSource && previous.ambientIntensity == current.ambientIntensity &&
            previous.ambientColor == current.ambientColor && previous.ambientSkyColor == current.ambientSkyColor &&
            previous.ambientEquatorColor == current.ambientEquatorColor &&
@@ -468,11 +469,14 @@ void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
                    std::get<glm::vec4>(property->value) == glm::vec4(color, 1.0f);
         };
         const auto *exposure = previous ? previous->GetProperty("exposure") : nullptr;
+        const auto *season = previous ? previous->GetProperty("season") : nullptr;
         const bool unchanged = m_baseSkybox == capturedSky && matchesColor("sky_top_color", environment.skyTopColor) &&
                                matchesColor("sky_horizon_color", environment.skyHorizonColor) &&
                                matchesColor("ground_color", environment.skyGroundColor) && exposure &&
                                std::holds_alternative<float>(exposure->value) &&
-                               std::get<float>(exposure->value) == environment.skyExposure;
+                               std::get<float>(exposure->value) == environment.skyExposure && season &&
+                               std::holds_alternative<int>(season->value) &&
+                               std::get<int>(season->value) == environment.skySeason;
         if (unchanged) {
             capturedSky = previous;
         } else {
@@ -483,54 +487,78 @@ void SceneRenderExtractor::CaptureLighting(RenderWorldFrame &frame)
             authoredSky->SetColor("sky_horizon_color", glm::vec4(environment.skyHorizonColor, 1.0f));
             authoredSky->SetColor("ground_color", glm::vec4(environment.skyGroundColor, 1.0f));
             authoredSky->SetFloat("exposure", environment.skyExposure);
+            authoredSky->SetInt("season", environment.skySeason);
             capturedSky = authoredSky->CaptureRenderPublication();
         }
     }
     next.skyboxMaterial = capturedSky;
+
+    // Sky light: the Sun's hour and the sky material's season (a Tiny Glade glade or its own colors).
+    // Skies without these properties get the spring/summer glade over the default ground.
+    const auto property = [&](const char *name) { return capturedSky ? capturedSky->GetProperty(name) : nullptr; };
+    const auto skyColor = [&](const char *name, const glm::vec3 &fallback) {
+        const auto *value = property(name);
+        return inx::color::SrgbToLinear(value && std::holds_alternative<glm::vec4>(value->value)
+                                            ? glm::vec3(std::get<glm::vec4>(value->value))
+                                            : fallback);
+    };
+    const SceneEnvironmentSettings defaults;
+    const auto *season = property("season");
+    const auto *exposure = property("exposure");
+    const bool hasSun = !next.lights.empty() && next.lights.front().sun;
+    next.sky = EvaluateSkyLight(
+        season && std::holds_alternative<int>(season->value)
+            ? static_cast<SkySeason>(std::clamp(std::get<int>(season->value), 0, SkySeasonCount - 1))
+            : SkySeason::Flowery,
+        hasSun ? next.lights.front().timeOfDay : 12.0f, skyColor("sky_horizon_color", defaults.skyHorizonColor),
+        skyColor("sky_top_color", defaults.skyTopColor), skyColor("ground_color", defaults.skyGroundColor));
+    const float skyExposure =
+        exposure && std::holds_alternative<float>(exposure->value) ? std::get<float>(exposure->value) : 1.0f;
+    const float dayBrightness = SunSkyLuminance(glm::vec3(next.sky.tint));
+
     SceneLightCollector ambient;
     ambient.Clear();
     using AmbientSource = SceneEnvironmentSettings::AmbientSource;
-    if (static_cast<AmbientSource>(environment.ambientSource) == AmbientSource::Color) {
+    const auto ambientSource = static_cast<AmbientSource>(environment.ambientSource);
+    const bool panoramicSky = capturedSky && capturedSky->GetFragShaderName() == "infernux/skybox/panoramic";
+    if (ambientSource == AmbientSource::Color) {
         ambient.SetAmbientColor(environment.ambientColor, environment.ambientIntensity);
-    } else if (static_cast<AmbientSource>(environment.ambientSource) == AmbientSource::Gradient) {
+    } else if (ambientSource == AmbientSource::Gradient) {
         ambient.SetAmbientGradient(environment.ambientSkyColor, environment.ambientEquatorColor,
                                    environment.ambientGroundColor, environment.ambientIntensity);
-    } else {
-        if (capturedSky && capturedSky->GetFragShaderName() == "infernux/skybox/panoramic") {
-            const auto &guid = capturedSky->GetTextureGuid("albedo_map");
-            if (!guid.empty()) {
-                manager.ObservePresentationAsset(guid);
-                const auto tint = inx::color::SrgbToLinear(glm::vec3(capturedSky->GetColor("tint")));
-                const float exposure = capturedSky->GetFloat("exposure") * std::max(0.0f, environment.ambientIntensity);
-                const float turns = capturedSky->GetFloat("rotation") / 360.0f;
-                next.environmentPanorama =
-                    RenderEnvironmentPanorama{guid, AssetRegistry::Instance().GetAssetContentGeneration(guid),
-                                              glm::vec4(tint * exposure, turns - std::floor(turns))};
-            }
+    } else if (panoramicSky) {
+        const auto &guid = capturedSky->GetTextureGuid("albedo_map");
+        if (!guid.empty()) {
+            manager.ObservePresentationAsset(guid);
+            const auto tint = inx::color::SrgbToLinear(glm::vec3(capturedSky->GetColor("tint")));
+            const float scale = skyExposure * std::max(0.0f, environment.ambientIntensity) * dayBrightness;
+            const float turns = capturedSky->GetFloat("rotation") / 360.0f;
+            next.environmentPanorama =
+                RenderEnvironmentPanorama{guid, AssetRegistry::Instance().GetAssetContentGeneration(guid),
+                                          glm::vec4(tint * scale, turns - std::floor(turns))};
         }
-        const auto *top = capturedSky ? capturedSky->GetProperty("sky_top_color") : nullptr;
-        const auto *horizon = capturedSky ? capturedSky->GetProperty("sky_horizon_color") : nullptr;
-        const auto *ground = capturedSky ? capturedSky->GetProperty("ground_color") : nullptr;
-        const auto *exposure = capturedSky ? capturedSky->GetProperty("exposure") : nullptr;
-        if (top && ground && std::holds_alternative<glm::vec4>(top->value) &&
-            std::holds_alternative<glm::vec4>(ground->value)) {
-            const glm::vec3 topColor(std::get<glm::vec4>(top->value));
-            const glm::vec3 groundColor(std::get<glm::vec4>(ground->value));
-            const glm::vec3 horizonColor = horizon && std::holds_alternative<glm::vec4>(horizon->value)
-                                               ? glm::vec3(std::get<glm::vec4>(horizon->value))
-                                               : glm::mix(groundColor, topColor, 0.5f);
-            const float scale =
-                exposure && std::holds_alternative<float>(exposure->value) ? std::get<float>(exposure->value) : 1.0f;
-            ambient.SetAmbientGradient(topColor, horizonColor, groundColor, scale * environment.ambientIntensity);
-        } else {
-            ambient.SetAmbientGradient(glm::vec3(0.5f), glm::vec3(0.4f), glm::vec3(0.25f),
-                                       environment.ambientIntensity);
-        }
+        ambient.SetAmbientGradient(glm::vec3(0.5f), glm::vec3(0.4f), glm::vec3(0.25f),
+                                   environment.ambientIntensity * dayBrightness);
     }
     const auto &values = ambient.GetLightingUBO();
     next.ambientSky = values.ambientSkyColor;
     next.ambientEquator = values.ambientEquatorColor;
     next.ambientGround = values.ambientGroundColor;
+    if (ambientSource == AmbientSource::Skybox && !panoramicSky) {
+        // The sky dome's own light, without its night dimming.
+        const float scale = skyExposure * std::max(0.0f, environment.ambientIntensity);
+        next.ambientSky = glm::vec4(glm::vec3(next.sky.zenith) * scale, 1.0f);
+        next.ambientEquator = glm::vec4(glm::vec3(next.sky.horizon) * scale, 1.0f);
+        next.ambientGround = glm::vec4(glm::vec3(next.sky.ground) * scale, 1.0f);
+    } else if (ambientSource == AmbientSource::Gradient && hasSun) {
+        // Authored gradients follow the Sun's day as the sky does; the ground keeps its color.
+        const auto apply = [](glm::vec4 &color, const glm::vec4 &key) {
+            color = glm::vec4(ApplySunSky(glm::vec3(color), key), color.w);
+        };
+        apply(next.ambientSky, next.sky.zenithTint);
+        apply(next.ambientEquator, next.sky.tint);
+        next.ambientGround = glm::vec4(glm::vec3(next.ambientGround) * dayBrightness, next.ambientGround.w);
+    }
     if (!m_lighting || !next.SameValues(*m_lighting)) {
         next.sampling = m_lighting && next.lights == m_lighting->lights ? m_lighting->sampling
                                                                         : BuildLightSamplingDistribution(next.lights);

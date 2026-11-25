@@ -26,6 +26,7 @@
 #include "CompletedUISnapshot.h"
 #include "ScreenUITexturePublication.h"
 #include "UIRenderTypes.h"
+#include "UIRasterPipeline.h"
 #include "WorldUIOcclusionPlan.h"
 #include <core/types/ShaderProgramArtifact.h>
 #include <function/scene/TransformECSStore.h>
@@ -68,10 +69,8 @@ class TextGeometry;
 class InxScreenUIRenderer : public NativeLifetimeOwner
 {
     friend struct ScreenUIVulkanTestAccess;
-    friend class CompletedUISnapshot;
 
   public:
-    using CompletedSnapshot = CompletedUISnapshot;
     using Snapshot = CompletedUIFrame;
 
     InxScreenUIRenderer();
@@ -376,6 +375,14 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                                                                const Snapshot &snapshot = {}) const;
 
   private:
+    class CompletedSnapshot final : public CompletedUISnapshot
+    {
+      public:
+        explicit CompletedSnapshot(std::shared_ptr<const RenderWorldFrame> world);
+        ~CompletedSnapshot() override;
+        struct Data;
+        std::unique_ptr<Data> m_data;
+    };
     class SnapshotScope;
     void RetireCompletedSnapshot(CompletedSnapshot::Data &data);
     const CompletedSnapshot::Data *m_selectedSnapshot = nullptr;
@@ -441,23 +448,8 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     ImDrawList *GetDrawList(ScreenUIList list);
     const ImDrawList *GetDrawList(ScreenUIList list) const;
 
-    struct GPUVertex
-    {
-        ImVec2 pos;
-        ImVec2 uv;
-        float color[4];
-    };
-
-    struct WorldGPUVertex
-    {
-        float pos[3];
-        ImVec2 uv;
-        float color[4];
-        ImVec2 localPos;
-        float anchor[3];
-        glm::vec3 localOffset{0.0f};
-        float policy = 0.0f;
-    };
+    using GPUVertex = UIQuadVertex;
+    using WorldGPUVertex = UIWorldVertex;
 
     struct WorldElementSpan
     {
@@ -497,7 +489,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         float currentScaleY = 1.0f;
     };
     bool ResolveScreenPose(ScreenElementSpan &span);
-    static void ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source, ImVec2 &target);
+    static void ApplyScreenPose(const ScreenElementSpan &span, const ImVec2 &source, std::array<float, 2> &target);
 
     struct HDRColorRange
     {

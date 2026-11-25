@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <function/renderer/MaterialBufferBinding.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
@@ -926,21 +927,7 @@ void InxMaterial::SetBuffer(const std::string &name, std::shared_ptr<rhi::Comput
         }
         return;
     }
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    const ShaderProgram *program = GetPassShaderProgram(ShaderCompileTarget::Forward);
-    if (program) {
-        const auto binding =
-            std::find_if(program->GetDescriptorBindings().begin(), program->GetDescriptorBindings().end(),
-                         [&](const MergedDescriptorBinding &candidate) {
-                             return candidate.set == 0 && candidate.name == name &&
-                                    candidate.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                         });
-        if (binding == program->GetDescriptorBindings().end())
-            throw std::invalid_argument("material shader has no storage buffer named '" + name + "'");
-    }
-#else
-    throw std::logic_error("material storage buffers require a renderer with material buffer support");
-#endif
+    ValidateMaterialBufferBinding(*this, name, *buffer);
     m_buffers[name] = std::move(buffer);
     m_propertiesDirty = true;
     AdvanceAuthorVersion();
@@ -963,6 +950,27 @@ void InxMaterial::PublishTextureAssets(std::unordered_map<std::string, std::shar
         ++m_derivedVersion;
     }
     m_textureAssetsPending = false;
+}
+
+std::unordered_set<std::string> InxMaterial::ResolveRenderTextureAssets(
+    const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load)
+{
+    auto *database = AssetRegistry::Instance().GetAssetDatabase();
+    std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures;
+    std::unordered_set<std::string> dependencies;
+    for (const auto &[name, property] : GetAllProperties()) {
+        if (property.type != MaterialPropertyType::Texture2D || HasRuntimeTextureOverride(name))
+            continue;
+        const auto &guid = std::get<std::string>(property.value);
+        if (guid.empty() || IsBuiltinTextureToken(guid))
+            continue;
+        dependencies.insert(guid);
+        const auto metadata = database ? database->GetMetaByGuid(guid) : nullptr;
+        if (metadata && metadata->GetResourceType() == ResourceType::RenderTexture)
+            textures.emplace(name, load(guid));
+    }
+    PublishTextureAssets(std::move(textures));
+    return dependencies;
 }
 
 void InxMaterial::InvalidateTextureAssets(const std::string &guid, bool deleted)

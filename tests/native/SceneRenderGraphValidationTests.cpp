@@ -1,4 +1,9 @@
 #include <function/renderer/FullscreenRenderer.h>
+#include <function/renderer/GameScreenOutput.h>
+#include <function/renderer/RenderGraphFullscreen.h>
+#include <function/renderer/RenderGraphTransfer.h>
+#include <function/renderer/RendererSelection.h>
+#include <function/renderer/SceneDrawRouting.h>
 #include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/gui/WorldUIDepthReplay.h>
 #include <function/renderer/rhi/RhiComputeKernel.h>
@@ -8,8 +13,10 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -41,6 +48,331 @@ GraphTextureDesc CameraAttachment(std::string name, rhi::PixelFormat format)
     result.samples = 0;
     result.role = GraphTextureRole::Camera;
     return result;
+}
+
+void CheckScreenColorContract()
+{
+    using Issue = GameScreenColorIssue;
+    const glm::vec4 full{0, 0, 1, 1}, half{0, 0, 0.5f, 1};
+    assert(PreservesCameraScreenColor(half, CameraClearFlags::SolidColor));
+    assert(PreservesCameraScreenColor(full, CameraClearFlags::DepthOnly));
+    assert(PreservesCameraScreenColor(full, CameraClearFlags::DontClear));
+    assert(!PreservesCameraScreenColor(full, CameraClearFlags::SolidColor));
+    assert(!PreservesCameraScreenColor(full, CameraClearFlags::Skybox));
+
+    GameScreenColorContract matching;
+    matching.Append(true, true);
+    matching.Append(true, true);
+    assert(matching.Check(true) == Issue::None);
+    assert(matching.Check(false) == Issue::PreservedFrame);
+
+    GameScreenColorContract mixed;
+    mixed.Append(true, false);
+    mixed.Append(false, true);
+    assert(mixed.Check() == Issue::MixedLayers);
+
+    GameScreenColorContract replacement;
+    replacement.Append(true, false);
+    replacement.Append(false, false);
+    assert(replacement.Check(true) == Issue::None && !replacement.displayEncoded);
+}
+
+void CheckMaterialGraphPublication()
+{
+    auto material = std::make_shared<InxMaterial>();
+    material->SetName("initial");
+    auto selection = std::make_shared<RendererSelection>(material);
+    const auto renderer = RenderProxyHandle::FromScene({1, 1, 1}, {2, 1, 1});
+    selection->Set(renderer);
+
+    RenderGraphDescription graph;
+    graph.sourceRevision = 1;
+    auto &draw = graph.passes.emplace_back().commands.emplace_back();
+    draw.type = GraphCommandType::DrawRenderers;
+    draw.rendererSelection = selection;
+    const auto publish = [&] {
+        return AcquireRenderGraphPublication(graph, [](const auto &) {}, {});
+    };
+    const auto captured = [](const auto &publication) {
+        return publication->passes.front().commands.front().rendererSelection;
+    };
+
+    const auto initial = publish();
+    assert(publish() == initial);
+
+    material->SetName("updated");
+    const auto updated = publish();
+    assert(updated != initial && publish() == updated);
+    assert(captured(initial)->Material()->GetName() == "initial");
+    assert(captured(updated)->Material()->GetName() == "updated");
+
+    selection->Remove(renderer);
+    const auto removed = publish();
+    assert(removed != updated && publish() == removed);
+    assert(captured(updated)->Size() == 1 && captured(removed)->Size() == 0);
+}
+
+void CheckDisplayTailForwarding()
+{
+    constexpr auto hdr = rhi::PixelFormat::RGBA16SFloat;
+    constexpr auto one = rhi::SampleCount::One;
+    const auto program = [](const std::string &) { return std::shared_ptr<const FullscreenProgram>{}; };
+    RenderGraphDescription graph;
+    graph.msaaSamples = 1;
+    graph.outputTexture = graph.linearOutputTexture = "color";
+    graph.outputDisplayEncoded = true;
+    graph.linearOutputPassCount = 2;
+    graph.textures = {CameraAttachment("color", hdr), {"resolved_taa", hdr}, {"encoded", hdr}};
+    graph.textures[1].role = GraphTextureRole::TemporalWrite;
+    const auto fullscreen = [&](const char *name, const char *shader, const char *source, const char *destination) {
+        auto &pass = graph.passes.emplace_back();
+        pass.name = name;
+        pass.readTextures = {source};
+        pass.writeColors = {{0, destination}};
+        auto &cmd = pass.commands.emplace_back();
+        cmd.type = GraphCommandType::FullscreenQuad;
+        cmd.shaderName = shader;
+        cmd.inputBindings = {{"source_tex", source}};
+    };
+    fullscreen("TAA_Resolve", "infernux/post/temporal_aa", "color", "resolved_taa");
+    fullscreen("TAA_Commit", "infernux/internal/fullscreen_copy", "resolved_taa", "color");
+    fullscreen("_DisplayEncode", "infernux/internal/display_encode", "color", "encoded");
+    fullscreen("_DisplayEncode_Commit", "infernux/internal/fullscreen_copy", "encoded", "color");
+    auto &overlay = graph.passes.emplace_back();
+    overlay.name = "custom overlay";
+    overlay.writeColors = {{0, "color"}};
+
+    const auto screen = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
+    assert(screen.passes.size() == 3 && screen.textures.size() == 2);
+    assert(screen.passes[1].name == "_DisplayEncode" && screen.passes[2].name == "custom overlay");
+    assert(screen.passes[1].ReadsTexture("resolved_taa") && !screen.passes[1].ReadsTexture("color"));
+    assert(screen.passes[1].WritesTexture("color") && screen.outputTexture == "color");
+    assert(screen.linearOutputTexture == "resolved_taa" && screen.linearOutputPassCount == 1);
+
+    const auto target = NormalizeRenderGraphForOutput(graph, true, one, hdr, program);
+    assert(target.passes.size() == 2 && target.passes.back().name == "TAA_Commit");
+    assert(target.outputTexture == "color" && !target.outputDisplayEncoded);
+
+    graph.passes.back().readTextures = {"encoded"};
+    const auto shared = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
+    assert(shared.passes.size() == graph.passes.size() && shared.textures.size() == graph.textures.size());
+}
+
+void CheckFullscreenSourceBindings()
+{
+    RenderGraphDescription graph;
+    graph.textures.push_back(CameraAttachment("CameraColor", rhi::PixelFormat::RGBA16SFloat));
+    graph.textures.push_back(CameraAttachment("CameraDepth", rhi::PixelFormat::D32SFloat));
+    graph.textures.push_back({"History", rhi::PixelFormat::RGBA16SFloat});
+    graph.textures.back().role = GraphTextureRole::TemporalRead;
+    GraphPassDesc pass;
+    pass.name = "History composite";
+    pass.readTextures = {"CameraColor", "CameraDepth", "History"};
+    GraphCommandDesc command;
+    command.type = GraphCommandType::FullscreenQuad;
+    command.shaderName = "test/history_composite";
+    const std::vector<std::string> inputs = {"history_tex", "view_tex"};
+    const std::vector<std::string> expected = {"History", "CameraColor"};
+    FullscreenParameters parameters;
+    parameters.histories = {{0, 0}};
+    assert(ResolveGraphFullscreenSources(graph, pass, command, inputs, parameters) == expected);
+
+    // Named bindings follow shader order. Only color reads consume positional
+    // slots. Invalid history sources fail before the backend creates bindings.
+    command.inputBindings = {{"view_tex", "CameraColor"}, {"history_tex", "History"}};
+    assert(ResolveGraphFullscreenSources(graph, pass, command, inputs, parameters) == expected);
+    command.inputBindings.back().second = "CameraColor";
+    const auto rejects = [&] {
+        try {
+            ResolveGraphFullscreenSources(graph, pass, command, inputs, parameters);
+            return false;
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+    };
+    assert(rejects());
+    command.inputBindings.back() = {"view_tex", "History"};
+    assert(rejects());
+    command.inputBindings.clear();
+    pass.readTextures = {"CameraColor", "CameraDepth"};
+    assert(rejects());
+    assert(ResolveGraphFullscreenSources(graph, pass, command, {}, {}).empty());
+}
+
+void CheckCameraColorCommit()
+{
+    constexpr auto hdr = rhi::PixelFormat::RGBA16SFloat;
+    constexpr auto one = rhi::SampleCount::One;
+    RenderGraphDescription graph;
+    graph.outputTexture = "effect";
+    graph.outputDisplayEncoded = true;
+    graph.textures = {CameraAttachment("color", hdr), {"effect", hdr}};
+    graph.passes.emplace_back().writeColors = {{0, "effect"}};
+    auto &overlay = graph.passes.emplace_back();
+    overlay.name = "Overlay";
+    overlay.writeColors = {{0, "color"}};
+    auto &draw = overlay.commands.emplace_back();
+    draw.type = GraphCommandType::DrawScreenUI;
+    draw.screenUIList = 1;
+
+    std::string linked;
+    const auto acquire = [&](const std::string &name) {
+        linked = name;
+        return std::shared_ptr<const FullscreenProgram>{};
+    };
+    const auto local = NormalizeRenderGraphForOutput(graph, false, one, hdr, acquire);
+    assert(local.outputTexture == "color" && local.outputDisplayEncoded);
+    assert(local.passes.size() == 3 && local.passes[2].name == "Overlay");
+    assert(local.passes[1].ReadsTexture("effect") && local.passes[1].WritesTexture("color"));
+    assert(linked == "infernux/internal/fullscreen_copy");
+
+    graph.textures[1].sizeDivisor = 2;
+    const auto offscreen = NormalizeRenderGraphForOutput(graph, true, one, hdr, acquire);
+    assert(offscreen.passes.size() == 2 && offscreen.outputTexture == "color");
+    assert(linked == "infernux/internal/fullscreen_blit");
+}
+
+void CheckFullscreenSampleAccess()
+{
+    constexpr auto depth = rhi::PixelFormat::D32SFloat;
+    constexpr auto ids = rhi::PixelFormat::RGBA32UInt;
+    const auto texture = CameraAttachment("samples", depth);
+    assert(!texture.NeedsSampleResolve(1, false, depth));
+    assert(texture.NeedsSampleResolve(4, false, depth));
+    assert(!texture.NeedsSampleResolve(4, true, depth));
+    assert(!texture.NeedsSampleResolve(4, true, ids));
+
+    const auto rejects = [&](uint32_t samples, bool raw, rhi::PixelFormat format) {
+        try {
+            (void)texture.NeedsSampleResolve(samples, raw, format);
+            return false;
+        } catch (const std::invalid_argument &error) {
+            return std::string_view(error.what()).find(texture.name) != std::string_view::npos;
+        }
+    };
+    assert(rejects(1, true, depth));
+    assert(rejects(4, false, ids));
+}
+
+void CheckFullscreenTextureInput()
+{
+    using Dimension = rhi::TextureViewDimension;
+    using SampleType = rhi::TextureSampleType;
+    using Format = rhi::PixelFormat;
+    GraphTextureDesc texture{"density"};
+    texture.role = GraphTextureRole::Asset;
+    texture.isVolume = true;
+    rhi::BindingLayoutEntry binding;
+    binding.viewDimension = Dimension::Texture3D;
+    const auto rejects = [&](Format format, std::string_view expected) {
+        try {
+            texture.ValidateSampledInput(binding, format, "density");
+            return false;
+        } catch (const std::invalid_argument &error) {
+            return std::string_view(error.what()).find(expected) != std::string_view::npos;
+        }
+    };
+    texture.ValidateSampledInput(binding, Format::RGBA16SFloat, "density");
+    binding.viewDimension = Dimension::Texture2D;
+    assert(rejects(Format::RGBA16SFloat, "different dimension"));
+    texture.isVolume = false;
+    assert(rejects(Format::RGBA32UInt, "unsigned integer shader input"));
+    binding.sampleType = SampleType::Uint;
+    assert(rejects(Format::RGBA16SFloat, "floating-point shader input"));
+    texture.ValidateSampledInput(binding, Format::RG32UInt, "density");
+    binding.sampleType = SampleType::UnfilterableFloat;
+    texture.ValidateSampledInput(binding, Format::R32SFloat, "density");
+    texture.ValidateSampledInput(binding, Format::D32SFloat, "density");
+    binding.depthRead = true;
+    assert(rejects(Format::R32SFloat, "depth format"));
+    texture.ValidateSampledInput(binding, Format::D32SFloat, "density");
+    binding.depthRead = false;
+    texture.role = GraphTextureRole::WorldRayDataPages;
+    binding.viewDimension = Dimension::Texture2DArray;
+    texture.ValidateSampledInput(binding, Format::RGBA8UNorm, "ray_data_pages");
+}
+
+void CheckFullscreenBufferInput()
+{
+    RenderGraphDescription graph;
+    GraphBufferDesc source;
+    source.name = "packed_values";
+    source.byteOffset = 264;
+    source.byteSize = 24;
+    source.exportLayout = rhi::ComputeBufferDesc{2, rhi::ComputeScalarType::Float32, 3};
+    ShaderResourceLayout input;
+    input.name = "values";
+    input.binding.type = rhi::BindingType::StorageBuffer;
+    input.binding.readOnlyStorage = true;
+    graph.buffers.push_back(source);
+    GraphPassDesc pass;
+    pass.name = "Read packed values";
+    GraphCommandDesc command;
+    command.shaderName = "tests/packed";
+    command.inputBindings = {{"values", source.name}};
+    auto code = std::make_shared<ShaderTargetCode>();
+    code->resources.push_back(input);
+    FullscreenProgram program;
+    program.code = std::move(code);
+    program.schema = R"({"inputs":[{"name":"values","kind":"Buffer"}]})";
+    FullscreenParameters parameters;
+    parameters.buffers.push_back({0, 0, 4, *source.exportLayout});
+    rhi::DeviceCaps capabilities;
+    capabilities.limits.minStorageBufferOffsetAlignment = 256;
+    capabilities.portable.maxStorageBufferBinding = 256;
+
+    const auto inputs = PrepareGraphFullscreenInputs(graph, pass, command, program, parameters);
+    assert(inputs.size() == 1 && inputs[0].buffer == &graph.buffers[0]);
+    const auto &layout = inputs[0].bufferLayout;
+    const auto range = layout.BindRange(source, source.byteSize, capabilities);
+    assert(range.offset == 256 && range.size == 32 && range.dataOffset == 8);
+    assert((range.size - range.dataOffset) / layout.stride == 2);
+
+    parameters.buffers[0].element.scalarType = rhi::ComputeScalarType::UInt32;
+    bool rejected = false;
+    try {
+        (void)PrepareGraphFullscreenInputs(graph, pass, command, program, parameters);
+    } catch (const std::invalid_argument &error) {
+        rejected = std::string_view(error.what()).find("does not match the element type") != std::string_view::npos;
+    }
+    assert(rejected);
+}
+
+void CheckGraphTransferPlan()
+{
+    RenderGraphDescription graph;
+    GraphBufferDesc source;
+    source.name = "source";
+    source.byteSize = 32;
+    GraphBufferDesc destination = source;
+    destination.name = "destination";
+    graph.buffers = {source, destination};
+    GraphCommandDesc copy;
+    copy.type = GraphCommandType::CopyBuffer;
+    copy.sourceResource = source.name;
+    copy.destinationResource = destination.name;
+    const auto view = FixtureView(1, 20, 10);
+    assert(PrepareGraphTransfer(graph, copy, view).overwritesDestination);
+    graph.buffers.back().workBinding = "largerSharedAllocation";
+    const auto subrange = PrepareGraphTransfer(graph, copy, view);
+    assert(!subrange.overwritesDestination);
+    assert(std::get<rhi::BufferCopyRegion>(subrange.region).byteSize == 32);
+
+    GraphTextureDesc texture;
+    texture.name = "sourceImage";
+    texture.format = rhi::PixelFormat::RGBA8UNorm;
+    texture.width = 4;
+    texture.height = 3;
+    graph.textures.push_back(texture);
+    copy.type = GraphCommandType::CopyTextureToBuffer;
+    copy.sourceResource = texture.name;
+    copy.copyWidth = 3;
+    copy.copyHeight = 2;
+    copy.copyBufferOffset = 4;
+    const auto download = PrepareGraphTransfer(graph, copy, view);
+    const auto region = std::get<rhi::TextureBufferCopyRegion>(download.region);
+    assert(download.ReadsTexture() && !download.WritesTexture() && !download.overwritesDestination);
+    assert(region.width == 3 && region.height == 2 && region.bufferOffset == 4 && region.bytesPerRow == 0);
 }
 
 void CheckWorldUIDepthReplay()
@@ -362,6 +694,41 @@ void CheckFullscreenOutputs()
     assert(variants.size() == 2);
 }
 
+void CheckSunShadowMaskInputs()
+{
+    auto code = std::make_shared<ShaderTargetCode>();
+    ShaderEntryPointCode fragment;
+    fragment.bindings.push_back({1, kSunShadowMaskViewBinding});
+    code->entries.push_back(fragment);
+    auto program = std::make_shared<FullscreenProgram>();
+    program->code = code;
+    GraphCommandDesc fullscreen;
+    fullscreen.type = GraphCommandType::FullscreenQuad;
+    fullscreen.fullscreenProgram = program;
+    GraphPassDesc implicit;
+    implicit.commands.push_back(fullscreen);
+
+    RenderGraphDescription graph;
+    graph.passes.push_back(implicit);
+    GraphPassDesc primary;
+    primary.writeColors = {{0, "first/sun_shadow_mask"}};
+    graph.passes.push_back(primary);
+    graph.passes.push_back(implicit);
+    auto rewrite = implicit;
+    rewrite.writeColors = primary.writeColors;
+    graph.passes.push_back(rewrite);
+    GraphPassDesc second;
+    second.resolveColor = "second/sun_shadow_mask";
+    graph.passes.push_back(second);
+    auto explicitRead = implicit;
+    explicitRead.readTextures = {"first/sun_shadow_mask"};
+    graph.passes.push_back(explicitRead);
+    graph.passes.push_back(implicit);
+    assert(ResolveGraphSunShadowMasks(graph) ==
+           (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
+                                     "second/sun_shadow_mask"}));
+}
+
 void CheckGraphBufferValidation()
 {
     RenderGraphDescription graph;
@@ -400,46 +767,6 @@ void CheckGraphBufferValidation()
     broken = graph;
     broken.passes.back().commands[0].copyBytes = 65;
     assert(!valid(broken));
-}
-
-void CheckRayCacheWithExport()
-{
-    RenderGraphDescription graph;
-    graph.textures.push_back({"lighting", rhi::PixelFormat::RGBA32SFloat, 1, 1});
-    graph.outputTexture = "lighting";
-    graph.buffers.push_back({"cache", 16, static_cast<uint32_t>(GraphBufferUsage::Storage)});
-    graph.buffers.push_back({"features", 16, static_cast<uint32_t>(GraphBufferUsage::TransferDestination)});
-    auto &output = graph.buffers.back();
-    output.exportLayout = rhi::ComputeBufferDesc{4};
-    output.exportShape = {1, 4};
-
-    auto &light = graph.passes.emplace_back();
-    light.name = "lighting";
-    light.writeColors = {{0, "lighting"}};
-    light.clearColor = true;
-    auto &update = graph.passes.emplace_back();
-    update.name = "cache update";
-    update.type = GraphPassType::Compute;
-    update.rayTailBatch = 1;
-    update.commands.emplace_back().type = GraphCommandType::RayTailMerge;
-    update.bufferAccesses = {{"cache", GraphBufferAccessType::StorageWrite}};
-    auto &capture = graph.passes.emplace_back();
-    capture.name = "model input";
-    capture.type = GraphPassType::Copy;
-    capture.readTextures = {"lighting"};
-    capture.bufferAccesses = {{"features", GraphBufferAccessType::TransferWrite}};
-    auto &copy = capture.commands.emplace_back();
-    copy.type = GraphCommandType::CopyTextureToBuffer;
-    copy.sourceResource = "lighting";
-    copy.destinationResource = "features";
-    copy.copyWidth = copy.copyHeight = 1;
-
-    for (auto role : {GraphFrameBuffer::WorldRayTailWrite, GraphFrameBuffer::WorldRayTailRequests}) {
-        graph.buffers.front().frameBuffer = role;
-        assert(ValidateRenderGraphDescription(graph, 1, 1, 1));
-    }
-    graph.passes[1].rayTailBatch = 0;
-    assert(!ValidateRenderGraphDescription(graph, 1, 1, 1));
 }
 
 void CheckViewLightListValidation()
@@ -857,16 +1184,24 @@ RenderGraphDescription MakeAttachmentGraph(int secondColorSlot, uint32_t readOnl
 
 int main(int argc, char **argv)
 {
+    CheckCameraColorCommit();
+    CheckScreenColorContract();
+    CheckMaterialGraphPublication();
+    CheckDisplayTailForwarding();
+    CheckFullscreenSourceBindings();
+    CheckFullscreenSampleAccess();
+    CheckFullscreenTextureInput();
+    CheckFullscreenBufferInput();
+    CheckGraphTransferPlan();
     if (argc == 2 && std::string_view(argv[1]) == "--graph-buffer-contract") {
         CheckGraphBufferValidation();
-        CheckRayCacheWithExport();
-        return 0;
+            return 0;
     }
     CheckCameraHistoryResetIsolation();
     CheckFullscreenState();
     CheckFullscreenOutputs();
+    CheckSunShadowMaskInputs();
     CheckGraphBufferValidation();
-    CheckRayCacheWithExport();
     CheckViewLightListValidation();
     CheckSampledAssetTextureValidation();
     CheckWorldUIPassAttachments();
@@ -952,6 +1287,21 @@ int main(int argc, char **argv)
     assert(SceneRenderGraph::ProjectionForPass(orthographic, offset, true) == orthographic);
     assert(std::abs(jitteredOrthographic[3][0] - 0.01f) < 1e-7f);
     assert(std::abs(jitteredOrthographic[3][1] + 0.02f) < 1e-7f);
+
+    std::array<DrawCall, 4> transparent;
+    transparent[0].objectId = 4;
+    transparent[1].objectId = 2;
+    transparent[1].identity.primitiveIndex = 1;
+    transparent[2].objectId = 2;
+    transparent[3].objectId = 8;
+    transparent[3].worldMatrix[3].z = 1.0f;
+    SortSceneDrawsBackToFront(
+        transparent, [](const DrawCall &draw) { return SceneDrawViewDepth(draw, glm::mat4(1.0f)); },
+        [](const DrawCall &draw) -> const DrawCall & { return draw; });
+    assert(transparent[0].objectId == 8);
+    assert(transparent[1].objectId == 2 && transparent[1].identity.primitiveIndex == 0);
+    assert(transparent[2].objectId == 2 && transparent[2].identity.primitiveIndex == 1);
+    assert(transparent[3].objectId == 4);
 
     DrawCall dynamicCaster;
     assert(SceneRenderGraph::ShadowCasterRequiresContinuousUpdate(dynamicCaster));

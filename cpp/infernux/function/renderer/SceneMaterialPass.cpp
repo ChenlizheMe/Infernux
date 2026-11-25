@@ -33,14 +33,15 @@ bool SameResources(const rhi::BindGroupDesc &a, const rhi::BindGroupDesc &b)
 } // namespace
 
 SceneMaterialPass::SceneMaterialPass(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> artifact,
-                                     const RenderState &state, const MaterialPassPipelineDescriptor &pass)
+                                     const RenderState &state, const MaterialPassPipelineDescriptor &pass,
+                                     bool visibleInstances)
     : m_device(device), m_artifact(std::move(artifact))
 {
     if (!m_artifact)
         throw ShaderProgramSelectionError("Scene material must be prepared before device publication");
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl ? ShaderCodeTarget::Wgsl
                                                                                             : ShaderCodeTarget::SpirV;
-    const auto entries = SelectMaterialShaderEntries(*m_artifact, pass.target, target);
+    const auto entries = SelectMaterialShaderEntries(*m_artifact, pass.target, target, visibleInstances);
     m_program = std::make_unique<DeviceShaderProgram>(device, entries);
     auto pipeline = MaterialPipelineDescription(state, pass);
     m_program->Apply(pipeline);

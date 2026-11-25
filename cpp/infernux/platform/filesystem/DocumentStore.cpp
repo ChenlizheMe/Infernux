@@ -193,6 +193,9 @@ FrameWorkSource DocumentStore::BeginFrameWork(FrameWorkOwner &owner)
         store.m_publishPrediction = 0;
     }
     FrameWorkSource source;
+    // These writes have already been accepted by a document transaction.
+    // Do not leave Save/import/capture pending until gameplay becomes idle.
+    source.interactive = true;
     source.observe = [&store, &owner] {
         std::lock_guard lock(store.m_mutex);
         store.ObserveFrameWriteLocked(owner);

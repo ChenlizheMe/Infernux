@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import IntEnum
 from functools import cached_property
+from typing import TYPE_CHECKING
 
-from infernux.rendergraph.graph import Format, RenderGraph, TextureHandle
-from infernux.renderstack.pass_result import PassResult
+if TYPE_CHECKING:
+    from infernux.rendergraph.graph import Format, RenderGraph, TextureHandle
+    from infernux.renderstack.pass_result import PassResult
 
 
 class RayTracingQuality(IntEnum):
@@ -80,15 +82,6 @@ class RayTracingResult:
     raw: PassResult
     denoised: PassResult
     scene_color: TextureHandle | None = None
-    # The default tracer can fuse reconstruction into material lighting. A
-    # replacement that publishes HDR or linear layers acquires no default passes.
-    _packets: dict[str, TextureHandle] = field(default_factory=dict, repr=False)
-    _primary: TextureHandle | None = field(default=None, repr=False)
-    _after_sky: Callable | None = field(default=None, repr=False)
-
-    def after_sky(self, surface: PassResult | None = None) -> bool:
-        """Finish world-cache updates and return whether transparency was drawn."""
-        return self._after_sky(surface) if self._after_sky is not None else False
 
 
 @dataclass
@@ -103,9 +96,6 @@ class RayTracingContext:
     graph: RenderGraph
     surface: PassResult | None = None
     geometry: PassResult | None = None
-    diffuse: bool = True
-    specular: bool = True
-    transparency: bool = False
     quality: RayTracingQuality = RayTracingQuality.STANDARD
     reconstruct: bool = True
     name: str = "ray"
@@ -125,8 +115,6 @@ class RayTracingContext:
     @cached_property
     def ambient_visibility(self) -> TextureHandle | None:
         """Screen-space visibility shared by diffuse reconstruction and lighting."""
-        if not self.diffuse:
-            return None
         source = self.surface
         if self.geometry is not None and (source is None or not source.has("ambient_visibility")):
             source = self.geometry
@@ -151,7 +139,9 @@ class RayTracingContext:
         Built-in estimates resolve directly in this pass. A custom tracer may
         supply linear lighting or replace the entire scene, including the sky.
         """
-        from infernux.renderstack._pipeline_common import bind_deferred_surface, deferred_surface_inputs, draw_deferred_lighting
+        from infernux.renderstack._pipeline_common import (
+            SUN_SHADOW_MASK_TEXTURE, bind_deferred_surface, deferred_surface_inputs,
+        )
 
         if result.scene_color is not None:
             if target is not result.scene_color:
@@ -162,34 +152,22 @@ class RayTracingContext:
             return
 
         surface = deferred_surface_inputs(self.surface)
-        enabled = [key for key, active in (("diffuse_irradiance", self.diffuse), ("specular_radiance", self.specular)) if active]
-        packed = {key: result._packets[key] for key in enabled if key in result._packets}
-        linear = {key: result.denoised.sample(key) for key in enabled if key not in packed}
         visibility = self.ambient_visibility
+        sun_shadow = self.graph.get_texture(SUN_SHADOW_MASK_TEXTURE)
         with self.graph.add_pass(name) as p:
+            # The lighting shader reads the mask through its view bindings.
+            if sun_shadow is not None:
+                p.read(sun_shadow)
             p.write_color(target)
             p.set_clear(color=(0.0, 0.0, 0.0, 1.0))
-            if not enabled:
-                draw_deferred_lighting(p, surface)
-                return
             bind_deferred_surface(p, surface)
             p.set_texture("ambient_visibility", visibility or surface["surface_frame"])
             p.set_param("diffuse_intensity", self.gi_intensity)
             p.set_param("diffuse_saturation", self.gi_saturation)
             p.set_param("ssao_strength", self.ssao_strength if visibility is not None else 0.0)
             p.set_param("ssao_contrast", max(0.25, self.ssao_contrast))
-            if not self.specular and not packed:
-                p.set_texture("diffuse_irradiance", linear["diffuse_irradiance"])
-                p.fullscreen_quad("infernux/internal/deferred_linear_lighting")
-                return
-
-            primary = result._primary or surface["surface"]
-            p.set_texture("primary_tex", primary)
-            for key, port in (("diffuse_irradiance", "diffuse"), ("specular_radiance", "specular")):
-                p.set_texture(f"ray_{port}", packed.get(key, primary))
-                p.set_texture(key, linear.get(key, surface["surface_frame"]))
-                p.set_param(f"{port}_mode", 2 if key in packed else int(key in linear))
-            p.fullscreen_quad("infernux/internal/deferred_ray_lighting")
+            p.set_texture("diffuse_irradiance", result.denoised.sample("diffuse_irradiance"))
+            p.fullscreen_quad("infernux/internal/deferred_linear_lighting")
 
     def publish(
         self, *, raw: Mapping[str, TextureHandle | RayTracingSignal | Callable[[], TextureHandle]] | None = None,
@@ -199,15 +177,15 @@ class RayTracingContext:
         """Return linear lighting layers, or an entire linear HDR scene image.
 
         diffuse_irradiance is incident irradiance before albedo and 1/pi.
-        specular_radiance is outgoing reflected radiance including the material
-        response. Denoised layers and scene_color use the full camera pixel grid.
+        Denoised layers and scene_color use the full camera pixel grid.
         Raw guides can be supplied as zero-argument texture providers. A consumer
         materializes a guide once by sampling its name on the raw pass result.
         """
+        from infernux.rendergraph.graph import TextureHandle
+
         if scene_color is None:
-            for requested, name in ((self.diffuse, "diffuse_irradiance"), (self.specular, "specular_radiance")):
-                if requested and name not in (denoised or {}):
-                    raise ValueError(f"{self.name} did not publish requested lighting layer {name!r}")
+            if "diffuse_irradiance" not in (denoised or {}):
+                raise ValueError(f"{self.name} did not publish diffuse irradiance")
         else:
             if not self.graph._owns_texture(scene_color):
                 raise ValueError(f"{self.name}: scene_color belongs to another render graph")
@@ -219,6 +197,8 @@ class RayTracingContext:
 
 
 def _require_camera_signal(name, texture):
+    from infernux.rendergraph.graph import Format
+
     if (texture.format not in (Format.RGBA16_SFLOAT, Format.RGBA32_SFLOAT) or texture.samples != 1
             or texture.size is not None or texture.size_divisor != 0):
         raise ValueError(f"{name} requires a single-sample, camera-sized linear RGBA floating-point texture")

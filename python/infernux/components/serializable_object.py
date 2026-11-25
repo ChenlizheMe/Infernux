@@ -82,20 +82,20 @@ def _promote_shared_library_types(root):
     declarations by identity; never rewrite values or reexecute their module.
     """
     from types import ModuleType
-    from infernux.engine.path_utils import is_path_within
+    from infernux.engine.path_utils import is_lexical_path_within, resolved_path
 
+    root = resolved_path(root)
     modules = {}
     for name, module in tuple(sys.modules.items()):
         if not isinstance(module, ModuleType) or name.startswith('_infernux_runtime_'):
-            continue
-        path = vars(module).get('__file__')
-        if not path or not is_path_within(path, root, allow_root=False):
             continue
         catalog = vars(module).get('__infernux_serializable_catalog__')
         if (catalog is not None and catalog is not _SHARED_SERIALIZABLE_REGISTRY
                 and catalog is not _AUTHOR_SERIALIZABLE_REGISTRY):
             continue  # A real private loader retains its publication authority.
-        modules[name] = module
+        path = vars(module).get('__file__')
+        if path and is_lexical_path_within(resolved_path(path), root, allow_root=False):
+            modules[name] = module
     promoted = {identity: cls for identity, cls in _AUTHOR_SERIALIZABLE_REGISTRY.items()
                 if cls.__module__ in modules}
     for identity, cls in promoted.items():

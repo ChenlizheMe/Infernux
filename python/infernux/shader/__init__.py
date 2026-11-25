@@ -258,20 +258,6 @@ class SurfaceData:
     shading_param1: float
 
 
-class ThinSheetData:
-    """Parallel smooth optical interfaces on a transparent Surface.
-
-    A Surface opts in by defining thin_sheet(self, ctx) with this return type.
-    Thickness uses world units. Absorption is the nonnegative RGB coefficient
-    per world unit. The Surface's alpha and emission define coverage and light.
-    The initial capture uses the geometric normal for perfect reflection.
-    """
-
-    ior: float
-    thickness: float
-    absorption: vec3
-
-
 class RaySurfaceHit:
     """The closest accepted world ray hit and its supported authored surface.
 
@@ -328,6 +314,10 @@ class Depth2D:
 
 class UInt2D:
     """An unsigned integer attachment loaded as uvec4 at pixel coordinates."""
+
+
+class _UInt2DGather(UInt2D):
+    """An integer attachment with a point sampler for the native screen trace."""
 
 
 _Element = TypeVar("_Element")
@@ -503,8 +493,15 @@ class _Parameters:
         return _Parameter("color", default, label=label, hdr=hdr)
 
 
+class _MaterialParameters(_Parameters):
+    @staticmethod
+    def buffer(element):
+        """A read-only, tightly packed GPU buffer field in a mesh material."""
+        return _Parameter("buffer", element)
+
+
 parameter = _Parameters()
-material = _Parameters()
+material = _MaterialParameters()
 
 
 def _gpu_intrinsic(name):
@@ -530,9 +527,18 @@ class _Lighting:
 
     ``shade(surface, context, model_id)`` evaluates a built-in GBuffer model
     using the same source as its Surface. Fullscreen programs use tiled lights.
+
+    Sun and sky light, readable from any program: ``sun()`` is the direction toward
+    the Sun with its angular radius in w (w < 0 without a Sun), ``sun_radiance()``
+    its linear color times intensity and ``time_of_day()`` its hour (0-24).
+    ``sky_horizon()``, ``sky_zenith()`` and ``sky_ground()`` are the sky light for
+    the sky material's season at that hour, before the material's exposure.
+    ``sky(direction)`` is the complete Tiny Glade sky (``sky_gradient`` plus
+    ``sun_disc``), and ``sky_tint(color)`` turns an authored day color to the hour.
     """
 
     shade = staticmethod(_gpu_intrinsic("lighting.shade"))
+    _indirect_delta = staticmethod(_gpu_intrinsic("lighting._indirect_delta"))
     pbr = staticmethod(_gpu_intrinsic("lighting.pbr"))
     pbr_indirect = staticmethod(_gpu_intrinsic("lighting.pbr_indirect"))
     main_light = staticmethod(_gpu_intrinsic("lighting.main_light"))
@@ -541,6 +547,17 @@ class _Lighting:
     ambient = staticmethod(_gpu_intrinsic("lighting.ambient"))
     particle_pbr = staticmethod(_gpu_intrinsic("lighting.particle_pbr"))
     six_way_smoke = staticmethod(_gpu_intrinsic("lighting.six_way_smoke"))
+    sun = staticmethod(_gpu_intrinsic("lighting.sun"))
+    sun_radiance = staticmethod(_gpu_intrinsic("lighting.sun_radiance"))
+    time_of_day = staticmethod(_gpu_intrinsic("lighting.time_of_day"))
+    sky_horizon = staticmethod(_gpu_intrinsic("lighting.sky_horizon"))
+    sky_zenith = staticmethod(_gpu_intrinsic("lighting.sky_zenith"))
+    sky_ground = staticmethod(_gpu_intrinsic("lighting.sky_ground"))
+    sky_tint = staticmethod(_gpu_intrinsic("lighting.sky_tint"))
+    sun_disc = staticmethod(_gpu_intrinsic("lighting.sun_disc"))
+    sky_gradient = staticmethod(_gpu_intrinsic("lighting.sky_gradient"))
+    sky = staticmethod(_gpu_intrinsic("lighting.sky"))
+    _sun_shadow = staticmethod(_gpu_intrinsic("lighting._sun_shadow"))
 
 
 lighting = _Lighting()
@@ -577,4 +594,4 @@ class _RayQueries:
 
 ray = _RayQueries()
 
-__all__ = ["fullscreen", "frag", "surface", "particle", "ParticleContext", "shadingmodel", "vert", "VertexData", "VertexContext", "ProjectionContext", "CameraContext", "ViewContext", "FragmentOutput", "ref", "lighting", "ShadingContext", "LightData", "fragment_input", "multisample_input", "mesh_input", "SurfaceContext", "SurfaceData", "ThinSheetData", "ray", "RaySurfaceHit", "parameter", "material", "Color2D", "History2D", "Depth2D", "UInt2D", "Color3D", "Color2DMS", "Depth2DMS", "UInt2DMS", "Buffer", "input", "sample", "sample_level", "sample_bias", "sample_grad", "load", "dimensions", "sample_count", "clip", "frame_time", "frame_delta_time", "view", "camera", *TYPES, *INTRINSICS]
+__all__ = ["fullscreen", "frag", "surface", "particle", "ParticleContext", "shadingmodel", "vert", "VertexData", "VertexContext", "ProjectionContext", "CameraContext", "ViewContext", "FragmentOutput", "ref", "lighting", "ShadingContext", "LightData", "fragment_input", "multisample_input", "mesh_input", "SurfaceContext", "SurfaceData", "ray", "RaySurfaceHit", "parameter", "material", "Color2D", "History2D", "Depth2D", "UInt2D", "Color3D", "Color2DMS", "Depth2DMS", "UInt2DMS", "Buffer", "input", "sample", "sample_level", "sample_bias", "sample_grad", "load", "dimensions", "sample_count", "clip", "frame_time", "frame_delta_time", "view", "camera", *TYPES, *INTRINSICS]

@@ -528,7 +528,7 @@ class BootstrapPanelsMixin:
             def _on_play_clear(event):
                 from infernux.engine.play_mode import PlayModeState
                 if event.new_state == PlayModeState.ENTERING and _native_console.clear_on_play:
-                    _native_console.clear()
+                    DebugConsole.instance().clear()
             engine._play_mode_manager.add_state_change_listener(_on_play_clear)
 
             def _on_console_error_pause():
@@ -574,24 +574,23 @@ class BootstrapPanelsMixin:
         self.game_view.prepare_render_target()
 
         bootstrap_ref = weakref.ref(self)
-        play_handoff = [False]
+        scene_handoff = False
+        game_handoff = False
 
         def play_presentation(event):
             from infernux.engine.play_mode import PlayModeState
 
+            nonlocal scene_handoff, game_handoff
             bootstrap = bootstrap_ref()
             if bootstrap is None:
                 return
             native = bootstrap.engine.get_native_engine()
             if event.new_state in (PlayModeState.ENTERING, PlayModeState.RESTORING):
-                if play_handoff[0]:
-                    return
-                play_handoff[0] = True
+                scene_handoff = game_handoff = True
                 scene = bootstrap.scene_view
                 scene._interrupt_gizmo_drag(commit=True)
                 scene._cancel_custom_handle_capture()
-                scene._end_camera_capture(restore_cursor=False)
-                scene._force_camera_input_release()
+                scene._end_camera_capture()
                 scene._was_left_down = False
                 scene._particle_preview_resize_drag = False
                 native._begin_editor_play_presentation()
@@ -602,9 +601,28 @@ class BootstrapPanelsMixin:
                 bootstrap.game_view._end_play_preparation()
 
         self.engine.get_play_mode_manager().add_state_change_listener(play_presentation)
+
+        def play_selection_handoff(event):
+            from infernux.engine.interaction import SelectionDomain, SelectionService
+            from infernux.engine.play_mode import PlayModeState
+
+            bootstrap = bootstrap_ref()
+            if bootstrap is None:
+                return
+            if event.new_state is not PlayModeState.PLAYING or event.old_state is not PlayModeState.ENTERING:
+                return
+            selection = SelectionService.instance()
+            if selection.snapshot.domain not in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT):
+                return
+            # The runtime clone now owns every object id; translate the authored
+            # selection onto it so the same object stays selected in Play.
+            bootstrap._present_play_mode_selection(selection.snapshot)
+
+        self.engine.get_play_mode_manager().add_state_change_listener(play_selection_handoff)
         viewed_world = [None]
 
         def editor_view_world(prepare):
+            nonlocal scene_handoff, game_handoff
             bootstrap = bootstrap_ref()
             if bootstrap is None:
                 return 0
@@ -623,9 +641,13 @@ class BootstrapPanelsMixin:
 
                 selection = SelectionService.instance()
                 if selection.snapshot.domain in (SelectionDomain.SCENE_OBJECT, SelectionDomain.COMPONENT):
-                    selection.clear(reason="editor_view_world_changed", record_history=False)
+                    # A Play transition swaps the authored Scene for its runtime
+                    # clone (and back). The selection is carried across by the
+                    # Play identity translation, not dropped with the World.
+                    if not (scene_handoff or game_handoff):
+                        selection.clear(reason="editor_view_world_changed", record_history=False)
                 viewed_world[0] = world_id
-            if not prepare and play_handoff[0]:
+            if not prepare and (scene_handoff or game_handoff):
                 from infernux.engine.play_mode import PlayModeState
 
                 if manager.state in (PlayModeState.PLAYING, PlayModeState.PAUSED, PlayModeState.EDIT):
@@ -639,12 +661,15 @@ class BootstrapPanelsMixin:
                                      and (view.layout != 0 or world == world_id))
                     game_ready = (not game.is_content_visible() or not game._game_viewport_presented
                                   or game._play_ready_worlds == expected)
-                    if scene_ready and game_ready:
-                        # Both visible views switch on the next GUI build. Cached
-                        # draw data still owns the old image leases until then.
+                    # Each viewport publishes its own completed image. A hidden
+                    # or slow Game output cannot keep Scene showing a retired World.
+                    if scene_handoff and scene_ready:
                         native._end_editor_play_presentation()
+                        scene_handoff = False
+                    if game_handoff and game_ready:
                         game._finish_play_presentation()
-                        play_handoff[0] = False
+                        game_handoff = False
+                        native.request_full_speed_frame()
             return world_id
 
         engine.get_native_engine()._set_editor_view_world_provider(editor_view_world)

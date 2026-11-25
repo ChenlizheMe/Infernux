@@ -9,7 +9,6 @@
 #include "RenderGraph.h"
 #include "RhiVulkanTypes.h"
 #include "VkDeviceContext.h"
-#include <SDL3/SDL.h>
 #include <core/error/InxError.h>
 
 #include <algorithm>
@@ -77,7 +76,7 @@ VkImageLayout ToVkImageLayout(rhi::TextureLayout layout)
 } // namespace
 
 void RenderGraph::IssuePipelineBarriers(VkCommandBuffer commandBuffer, VkPipelineStageFlags sourceStages,
-                                        VkPipelineStageFlags destinationStages)
+                                        VkPipelineStageFlags destinationStages, VkPipelineStageFlags localWriteStages)
 {
     if (m_barrierScratch.empty() && m_bufferBarrierScratch.empty())
         return;
@@ -123,6 +122,13 @@ void RenderGraph::IssuePipelineBarriers(VkCommandBuffer commandBuffer, VkPipelin
 
     VkDependencyInfo dependency{};
     dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    VkMemoryBarrier2 localWrites{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    if (localWriteStages) {
+        localWrites.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        localWrites.dstStageMask = localWriteStages;
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &localWrites;
+    }
     dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(m_bufferBarrier2Scratch.size());
     dependency.pBufferMemoryBarriers = m_bufferBarrier2Scratch.data();
     dependency.imageMemoryBarrierCount = static_cast<uint32_t>(m_barrier2Scratch.size());
@@ -141,6 +147,7 @@ bool RenderGraph::CompileSchedule()
         const auto &pass = m_passes[id];
         auto &input = inputs[id];
         input.sideEffect = pass.hasSideEffect;
+        input.queue = static_cast<uint8_t>(pass.queue);
         for (const auto &write : pass.writes) {
             input.writes.push_back(write.handle);
             const auto &resource = m_resources[write.handle.id];
@@ -150,15 +157,15 @@ bool RenderGraph::CompileSchedule()
             bool retain = true;
             if ((read.usage & ResourceUsage::VersionDependency) != ResourceUsage::None) {
                 const auto &texture = m_resources[read.handle.id].textureDesc;
-                if (pass.renderArea.width == texture.width && pass.renderArea.height == texture.height) {
-                    const auto follows = [&](ResourceHandle output) {
-                        return output.IsValid() && output.id == read.handle.id &&
-                               output.version == read.handle.version + 1;
-                    };
-                    retain = !((pass.clearDepthEnabled && follows(pass.depthOutput)) ||
-                               (pass.clearColorEnabled &&
-                                std::any_of(pass.colorOutputs.begin(), pass.colorOutputs.end(), follows)));
-                }
+                const auto follows = [&](ResourceHandle output) {
+                    return output.IsValid() && output.id == read.handle.id &&
+                           output.version == read.handle.version + 1;
+                };
+                const bool replaces = follows(pass.resolveOutput) || (pass.clearDepthEnabled && follows(pass.depthOutput)) ||
+                                      (pass.clearColorEnabled &&
+                                       std::any_of(pass.colorOutputs.begin(), pass.colorOutputs.end(), follows));
+                retain = !GraphOverwritesAttachment(replaces, {pass.renderArea.width, pass.renderArea.height},
+                                                     {texture.width, texture.height});
             }
             input.reads.push_back({read.handle, retain});
         }
@@ -173,30 +180,32 @@ bool RenderGraph::CompileSchedule()
         pass.refCount = schedule.references[id];
         pass.dependsOn = std::move(schedule.dependencies[id]);
     }
-    if (schedule.unresolved.empty())
+    if (schedule.unresolved.empty()) {
+        ComputeResourceLifetimes(inputs);
         return true;
+    }
     INXLOG_ERROR("Render graph contains a dependency cycle; no passes will execute");
     for (const auto id : schedule.unresolved)
         INXLOG_ERROR("  unresolved pass [", id, "] '", m_passes[id].name, "'");
     return false;
 }
 
-void RenderGraph::ComputeResourceLifetimes()
+void RenderGraph::ComputeResourceLifetimes(const std::vector<GraphSchedulePass> &inputs)
 {
     using TextureUsage = rhi::TextureUsageFlags;
-    for (auto &resource : m_resources) {
-        resource.firstPass = UINT32_MAX;
-        resource.lastPass = 0;
+    const auto lifetimes = FindRenderGraphLifetimes(inputs, m_executionOrder, m_resources.size());
+    for (size_t id = 0; id < m_resources.size(); ++id) {
+        auto &resource = m_resources[id];
+        resource.firstPass = lifetimes[id].first;
+        resource.lastPass = lifetimes[id].last;
         resource.refCount = 0;
         resource.textureAccessUsage = TextureUsage::None;
     }
 
-    for (uint32_t executionIndex = 0; executionIndex < m_executionOrder.size(); ++executionIndex) {
-        const auto &pass = m_passes[m_executionOrder[executionIndex]];
+    for (const auto index : m_executionOrder) {
+        const auto &pass = m_passes[index];
         const auto record = [&](const ResourceAccess &access, bool writing) {
             auto &resource = m_resources[access.handle.id];
-            resource.firstPass = std::min(resource.firstPass, executionIndex);
-            resource.lastPass = std::max(resource.lastPass, executionIndex);
             ++resource.refCount;
             auto &usage = resource.textureAccessUsage;
             if ((access.usage & ResourceUsage::Storage) != ResourceUsage::None)
@@ -299,7 +308,8 @@ bool RenderGraph::ValidateComputeRegionOwnership() const
 {
     for (const auto &region : m_computeRegions)
         for (const auto &transfer : m_queueOwnershipTransfers)
-            if (std::find(region.workItems.begin(), region.workItems.end(), transfer.info.sourcePass) !=
+            if (transfer.info.sourceFamily != transfer.info.targetFamily &&
+                std::find(region.workItems.begin(), region.workItems.end(), transfer.info.sourcePass) !=
                 region.workItems.end()) {
                 INXLOG_ERROR("Compute region '", region.diagnosticName,
                              "' cannot release a queue family inside repeatable work: ",
@@ -432,14 +442,15 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
         if ((access.usage & ResourceUsage::VersionDependency) != ResourceUsage::None ||
             access.handle.id >= m_resources.size())
             return true;
-        const auto &resource = m_resources[access.handle.id];
+        const uint32_t id = ResourceStateIndex(access.handle.id);
+        const auto &resource = m_resources[id];
         if (resource.type == ResourceType::RendererList)
             return true;
 
         const bool present = (access.usage & ResourceUsage::Present) != ResourceUsage::None;
-        if (firstPasses[access.handle.id] == UINT32_MAX && !present) {
-            firstPasses[access.handle.id] = pass.id;
-            firstAccesses[access.handle.id] = access;
+        if (firstPasses[id] == UINT32_MAX && !present) {
+            firstPasses[id] = pass.id;
+            firstAccesses[id] = access;
         }
         const rhi::QueueRole targetQueue = present ? rhi::QueueRole::Present : pass.queue;
         const NativeQueueBinding targetBinding = bindingFor(targetQueue);
@@ -448,7 +459,7 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
                          "' targets an unavailable native queue");
             return false;
         }
-        ResourceState &state = states[access.handle.id];
+        ResourceState &state = states[id];
         const bool hasPreviousOwner =
             state.queueFamily != VK_QUEUE_FAMILY_IGNORED && state.nativeQueueLane != UINT32_MAX;
         const bool laneChange = hasPreviousOwner && state.nativeQueueLane != targetBinding.lane;
@@ -490,7 +501,7 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
             }
 
             QueueOwnershipTransfer transfer;
-            transfer.info.resourceId = access.handle.id;
+            transfer.info.resourceId = id;
             transfer.info.sourcePass = state.writerPassId;
             transfer.info.targetPass = pass.id;
             transfer.info.sourceBatch = sourceBatch;
@@ -517,8 +528,13 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
         }
 
         state.layout = access.layout;
-        state.accessMask = access.access;
-        state.stages = access.stages;
+        if (isWrite || laneChange) {
+            state.accessMask = access.access;
+            state.stages = access.stages;
+        } else {
+            state.accessMask = state.accessMask | access.access;
+            state.stages = state.stages | access.stages;
+        }
         state.writerPassId = pass.id;
         state.queue = targetQueue;
         state.queueFamily = targetBinding.family;
@@ -540,15 +556,14 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
                 return false;
         }
         if (pass.depthInput.IsValid() && !pass.depthOutput.IsValid() && pass.depthInput.id < states.size()) {
-            ResourceState &state = states[pass.depthInput.id];
+            ResourceState &state = states[ResourceStateIndex(pass.depthInput.id)];
             state.layout = rhi::TextureLayout::DepthStencilReadOnly;
             state.accessMask = rhi::Access::DepthRead;
             state.stages = rhi::PipelineStage::EarlyDepth | rhi::PipelineStage::LateDepth;
         }
     }
-    // A graph-owned allocation survives replay. Its last queue must release it
-    // before the next execution's first queue acquires it. Reuse the frame's
-    // existing pre-setup release work; the first execution has no prior owner.
+    // Replay hands the allocation back to its first queue. Different families
+    // need release and acquire commands. Lanes in one family need only a wait.
     for (uint32_t id = 0; id < m_resources.size(); ++id) {
         const auto &resource = m_resources[id];
         const uint32_t firstPass = firstPasses[id];
@@ -556,7 +571,7 @@ bool RenderGraph::CompileQueueOwnershipTransfers()
             continue;
         const auto &last = states[id];
         const auto firstBinding = bindingFor(m_passes[firstPass].queue);
-        if (last.queueFamily == VK_QUEUE_FAMILY_IGNORED || last.queueFamily == firstBinding.family)
+        if (last.nativeQueueLane == UINT32_MAX || last.nativeQueueLane == firstBinding.lane)
             continue;
         QueueOwnershipTransfer transfer;
         transfer.info.resourceId = id;
@@ -730,221 +745,11 @@ void RenderGraph::StoreStructuralCompilation(std::vector<uint64_t> signature)
 // Helper Functions
 // ============================================================================
 
-rhi::TextureLayout RenderGraph::UsageToLayout(ResourceUsage usage, ResourceType type)
-{
-    if (static_cast<int>(usage & ResourceUsage::ColorOutput) != 0)
-        return rhi::TextureLayout::ColorAttachment;
-    if (static_cast<int>(usage & ResourceUsage::DepthOutput) != 0)
-        return rhi::TextureLayout::DepthStencilAttachment;
-    if (static_cast<int>(usage & ResourceUsage::DepthRead) != 0)
-        return rhi::TextureLayout::DepthStencilAttachment;
-    if (static_cast<int>(usage & ResourceUsage::ShaderRead) != 0)
-        return rhi::TextureLayout::ShaderReadOnly;
-    if (static_cast<int>(usage & ResourceUsage::Transfer) != 0)
-        return rhi::TextureLayout::TransferSource;
-    if (static_cast<int>(usage & ResourceUsage::Storage) != 0)
-        return rhi::TextureLayout::General;
-    if (static_cast<int>(usage & ResourceUsage::ReadWrite) != 0)
-        return rhi::TextureLayout::General;
-    return rhi::TextureLayout::Undefined;
-}
-
-rhi::Access RenderGraph::UsageToAccessMask(ResourceUsage usage)
-{
-    rhi::Access flags = rhi::Access::None;
-    if (static_cast<int>(usage & ResourceUsage::ColorOutput) != 0)
-        flags = flags | rhi::Access::ColorWrite;
-    if (static_cast<int>(usage & ResourceUsage::DepthOutput) != 0)
-        flags = flags | rhi::Access::DepthWrite;
-    if (static_cast<int>(usage & ResourceUsage::DepthRead) != 0)
-        flags = flags | rhi::Access::DepthRead;
-    if (static_cast<int>(usage & ResourceUsage::ShaderRead) != 0)
-        flags = flags | rhi::Access::ShaderRead;
-    if (static_cast<int>(usage & ResourceUsage::Transfer) != 0)
-        flags = flags | rhi::Access::TransferRead;
-    if (static_cast<int>(usage & ResourceUsage::IndirectArgument) != 0)
-        flags = flags | rhi::Access::IndirectRead;
-    if (static_cast<int>(usage & ResourceUsage::Storage) != 0)
-        flags = flags | rhi::Access::ShaderRead | rhi::Access::ShaderWrite;
-    if (static_cast<int>(usage & (ResourceUsage::ReadWrite)) != 0)
-        flags = flags | rhi::Access::ShaderRead | rhi::Access::ShaderWrite;
-    if (static_cast<int>(usage & ResourceUsage::Read) != 0 && static_cast<int>(usage & ResourceUsage::Write) == 0 &&
-        flags == rhi::Access::None)
-        flags = rhi::Access::ShaderRead;
-    return flags;
-}
-
-rhi::PipelineStage RenderGraph::UsageToStageFlags(ResourceUsage usage)
-{
-    rhi::PipelineStage flags = rhi::PipelineStage::None;
-    if (static_cast<int>(usage & ResourceUsage::ColorOutput) != 0)
-        flags = flags | rhi::PipelineStage::ColorOutput;
-    if (static_cast<int>(usage & ResourceUsage::DepthOutput) != 0)
-        flags = flags | rhi::PipelineStage::EarlyDepth | rhi::PipelineStage::LateDepth;
-    if (static_cast<int>(usage & ResourceUsage::DepthRead) != 0)
-        flags = flags | rhi::PipelineStage::EarlyDepth | rhi::PipelineStage::LateDepth;
-    if (static_cast<int>(usage & ResourceUsage::ShaderRead) != 0)
-        flags = flags | rhi::PipelineStage::FragmentShader;
-    if (static_cast<int>(usage & ResourceUsage::Transfer) != 0)
-        flags = flags | rhi::PipelineStage::Transfer;
-    if (static_cast<int>(usage & ResourceUsage::IndirectArgument) != 0)
-        flags = flags | rhi::PipelineStage::DrawIndirect;
-    if (static_cast<int>(usage & ResourceUsage::Storage) != 0)
-        flags = flags | rhi::PipelineStage::ComputeShader;
-    if (flags == rhi::PipelineStage::None)
-        flags = rhi::PipelineStage::AllGraphics;
-    return flags;
-}
-
 ResourceHandle RenderGraph::GetEffectiveDepth(const RenderPassData &pass)
 {
     if (pass.depthOutput.IsValid())
         return pass.depthOutput;
     return pass.depthInput;
-}
-
-bool RenderGraph::IsResourceUsedAfter(uint32_t resourceId, uint32_t passIndex) const
-{
-    if (resourceId >= m_resources.size())
-        return false;
-    // Check execution order: is resource referenced by any pass after passIndex?
-    bool foundCurrent = false;
-    for (uint32_t idx : m_executionOrder) {
-        if (idx == passIndex) {
-            foundCurrent = true;
-            continue;
-        }
-        if (!foundCurrent)
-            continue;
-
-        const auto &pass = m_passes[idx];
-        for (const auto &read : pass.reads) {
-            if (read.handle.id == resourceId)
-                return true;
-        }
-        for (const auto &write : pass.writes) {
-            if (write.handle.id == resourceId)
-                return true;
-        }
-        if (pass.depthInput.IsValid() && pass.depthInput.id == resourceId)
-            return true;
-    }
-    return false;
-}
-
-// ============================================================================
-// Independently Backed Resource Allocation
-// ============================================================================
-
-bool RenderGraph::AllocateResources()
-{
-    if (!m_context) {
-        return false;
-    }
-
-    using TextureUsage = rhi::TextureUsageFlags;
-    for (uint32_t ri = 0; ri < static_cast<uint32_t>(m_resources.size()); ++ri) {
-        auto &resource = m_resources[ri];
-
-        // Skip external, unreferenced, or already-allocated resources
-        if (resource.isExternal || resource.refCount == 0)
-            continue;
-        if (resource.transientTexture.texture.IsValid() || resource.rhiBuffer.IsValid())
-            continue;
-
-        if (resource.type == ResourceType::Texture2D || resource.type == ResourceType::DepthStencil) {
-            VkImageCreateInfo imageInfo{};
-            imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            imageInfo.imageType = VK_IMAGE_TYPE_2D;
-            imageInfo.format = resource.textureDesc.format;
-            imageInfo.extent.width = resource.textureDesc.width;
-            imageInfo.extent.height = resource.textureDesc.height;
-            imageInfo.extent.depth = 1;
-            imageInfo.mipLevels = resource.textureDesc.mipLevels;
-            imageInfo.arrayLayers = resource.textureDesc.arrayLayers;
-            imageInfo.samples = resource.textureDesc.samples;
-            imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-
-            const bool depthAttachment = resource.type == ResourceType::DepthStencil;
-            const bool depthFormat = rhi::ToVkImageAspectMask(imageInfo.format) != VK_IMAGE_ASPECT_COLOR_BIT;
-            const auto attachmentUsage =
-                (depthAttachment || depthFormat) ? TextureUsage::DepthStencilAttachment : TextureUsage::ColorAttachment;
-            auto usage = resource.textureAccessUsage | attachmentUsage;
-            if (!depthAttachment)
-                usage = usage | TextureUsage::Sampled;
-            imageInfo.usage = rhi::ToVkTextureUsage(usage);
-
-            imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-            // Each live image has independent storage. Reuse transfers the
-            // same image across graph generations, ordered on the graphics lane.
-            if (!ClaimReusableImage(ri, imageInfo)) {
-                resource.transientTexture = m_rhiDevice->CreateTransientTexture2D(imageInfo);
-                if (!resource.transientTexture.texture.IsValid()) {
-                    INXLOG_ERROR("Failed to allocate graph texture '", resource.name, "' (format=", imageInfo.format,
-                                 ", samples=", imageInfo.samples, ", extent=", imageInfo.extent.width, "x",
-                                 imageInfo.extent.height, ")");
-                    return false;
-                }
-            }
-            resource.allocatedUsage = imageInfo.usage;
-            resource.rhiTexture = m_rhiDevice->RegisterTexture(resource.transientTexture.texture);
-            resource.rhiView = m_rhiDevice->RegisterTextureView(m_rhiDevice->Resolve(resource.transientTexture.view),
-                                                                resource.rhiTexture);
-
-        } else if (resource.type == ResourceType::Buffer) {
-            // Independent graph branches can overlap on the device.
-            resource.rhiBuffer = m_rhiDevice->CreateBuffer(resource.bufferDesc);
-            if (!resource.rhiBuffer.IsValid()) {
-                INXLOG_ERROR("Failed to allocate buffer resource '", resource.name, "'");
-                return false;
-            }
-            resource.nativeBuffer = m_rhiDevice->Resolve(resource.rhiBuffer);
-        }
-    }
-
-    RetireReusableImages();
-    return true;
-}
-
-bool RenderGraph::ClaimReusableImage(uint32_t resourceIndex, const VkImageCreateInfo &info)
-{
-    if (m_reusableImages.empty())
-        return false;
-    // The previous owner's work is ordered only on the graphics queue. Every
-    // pass that touches the image in this generation must record there too.
-    const auto touches = [resourceIndex](const ResourceAccess &access) { return access.handle.id == resourceIndex; };
-    for (const auto &pass : m_passes) {
-        if (!pass.culled && pass.queue != rhi::QueueRole::Graphics &&
-            (std::any_of(pass.reads.begin(), pass.reads.end(), touches) ||
-             std::any_of(pass.writes.begin(), pass.writes.end(), touches)))
-            return false;
-    }
-    const NativeQueueBinding graphics = m_queueTopology[static_cast<size_t>(rhi::QueueRole::Graphics)];
-    const auto match = std::find_if(m_reusableImages.begin(), m_reusableImages.end(), [&](const ReusableImage &image) {
-        return image.graphicsLane == graphics.lane && image.format == info.format && image.width == info.extent.width &&
-               image.height == info.extent.height && image.mipLevels == info.mipLevels &&
-               image.arrayLayers == info.arrayLayers && image.samples == info.samples && image.usage == info.usage;
-    });
-    if (match == m_reusableImages.end())
-        return false;
-    m_resources[resourceIndex].transientTexture = match->storage;
-    *match = m_reusableImages.back();
-    m_reusableImages.pop_back();
-
-    // Contents are discarded (Undefined), but the first transition waits for
-    // every earlier graphics-queue access, including frames still in flight.
-    ResourceState state{};
-    state.layout = rhi::TextureLayout::Undefined;
-    state.accessMask = rhi::Access::MemoryWrite;
-    state.stages = rhi::PipelineStage::AllCommands;
-    state.queue = rhi::QueueRole::Graphics;
-    state.queueFamily = graphics.family;
-    state.nativeQueueLane = graphics.lane;
-    m_initialResourceStates[resourceIndex] = state;
-    m_resourceStates[resourceIndex] = state;
-    return true;
 }
 
 // ============================================================================
@@ -1066,9 +871,8 @@ void RenderGraph::PrecomputeExecuteData()
 {
     for (auto &resource : m_resources)
         resource.attachmentBindings.clear();
-    for (auto &pass : m_passes) {
-        if (pass.culled)
-            continue;
+    for (uint32_t position = 0; position < m_executionOrder.size(); ++position) {
+        auto &pass = m_passes[m_executionOrder[position]];
 
         // Multiple shader bindings of the same image layout share one transition.
         // Keep the original reads for version dependencies and state tracking.
@@ -1110,6 +914,18 @@ void RenderGraph::PrecomputeExecuteData()
         rhi::RasterPassDescription description;
         description.width = pass.renderArea.width;
         description.height = pass.renderArea.height;
+        const auto store = [&](ResourceHandle output, bool cleared) {
+            const auto &resource = m_resources[output.id];
+            // A cleared, pass-local attachment cannot be read by another pass or frame.
+            // A multisampled color attachment can still resolve at the end of the pass.
+            const bool exported = resource.isExternal || output.id == m_output.id || output.id == m_backbuffer.id;
+            const auto &texture = resource.textureDesc;
+            const bool fullyOverwritten = GraphOverwritesAttachment(cleared, {description.width, description.height},
+                                                                    {texture.width, texture.height});
+            const bool discard = GraphCanDiscardAttachmentStore(
+                resource.firstPass, resource.lastPass, position, fullyOverwritten, texture.isTransient && !exported);
+            return discard ? rhi::AttachmentStore::Discard : rhi::AttachmentStore::Store;
+        };
         for (const ResourceHandle output : pass.colorOutputs) {
             if (!output.IsValid())
                 continue;
@@ -1119,6 +935,7 @@ void RenderGraph::PrecomputeExecuteData()
             attachment.view = resource.rhiView;
             attachment.format = rhi::FromVkFormat(resource.textureDesc.format);
             attachment.load = pass.clearColorEnabled ? rhi::AttachmentLoad::Clear : rhi::AttachmentLoad::Load;
+            attachment.store = store(output, pass.clearColorEnabled);
             std::copy_n(pass.clearColor.float32, 4, attachment.clear.begin());
             if (resource.isExternal)
                 resource.attachmentBindings.push_back({pass.id, slot, ResourceData::AttachmentBinding::Kind::Color});
@@ -1137,6 +954,7 @@ void RenderGraph::PrecomputeExecuteData()
             description.depth.format = rhi::FromVkFormat(resource.textureDesc.format);
             description.depth.readOnly = !pass.depthOutput.IsValid();
             description.depth.load = pass.clearDepthEnabled ? rhi::AttachmentLoad::Clear : rhi::AttachmentLoad::Load;
+            description.depth.store = store(depth, pass.clearDepthEnabled && !description.depth.readOnly);
             description.depth.clear = pass.clearDepth.depth;
             description.depth.clearStencil = pass.clearDepth.stencil;
             if (resource.isExternal)
@@ -1158,6 +976,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
     m_bufferBarrierScratch.clear();
     VkPipelineStageFlags srcStageMask = 0;
     VkPipelineStageFlags dstStageMask = 0;
+    VkPipelineStageFlags localWriteStages = 0;
 
     const auto bindingFor = [&](rhi::QueueRole role) -> NativeQueueBinding {
         if (role == rhi::QueueRole::Count)
@@ -1174,7 +993,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
         if (resource.type == ResourceType::RendererList)
             return;
 
-        const auto &prevState = m_resourceStates[access.handle.id];
+        const auto &prevState = m_resourceStates[ResourceStateIndex(access.handle.id)];
         const bool currentWrite = (access.usage & ResourceUsage::Write) != ResourceUsage::None;
         const bool present = (access.usage & ResourceUsage::Present) != ResourceUsage::None;
         const rhi::QueueRole targetQueue = present ? rhi::QueueRole::Present : recordingQueue;
@@ -1218,6 +1037,11 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
                                                       rhi::Access::MemoryWrite | rhi::Access::HostWrite);
             if ((!previousWrite && !currentWrite && !laneChange) || readAlreadyVisible)
                 return;
+            // Acquiring ownership orders the remote lane. A full overwrite of
+            // a recycled buffer also has to wait for earlier readers on this
+            // lane, for example on the preceding execution of an alias.
+            if (laneChange && !resource.isExternal && (access.usage & ResourceUsage::Discard) != ResourceUsage::None)
+                localWriteStages |= dstStages;
 
             VkBufferMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1276,7 +1100,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
         const bool present = (access.usage & ResourceUsage::Present) != ResourceUsage::None;
         const rhi::QueueRole targetQueue = present ? rhi::QueueRole::Present : recordingQueue;
         const NativeQueueBinding targetBinding = bindingFor(targetQueue);
-        auto &state = m_resourceStates[access.handle.id];
+        auto &state = m_resourceStates[ResourceStateIndex(access.handle.id)];
         state.layout = layout;
         const bool write = (access.usage & ResourceUsage::Write) != ResourceUsage::None;
         if (write || state.nativeQueueLane != targetBinding.lane) {
@@ -1331,7 +1155,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
         if (dstStageMask == 0)
             dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
-        IssuePipelineBarriers(cmdBuffer, srcStageMask, dstStageMask);
+        IssuePipelineBarriers(cmdBuffer, srcStageMask, dstStageMask, localWriteStages);
     }
 
     // Update resource states after this pass executes.
@@ -1346,7 +1170,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
 
     // Read-only depth remains in its declared sampled attachment layout.
     if (pass.depthInput.IsValid() && !pass.depthOutput.IsValid() && pass.depthInput.id < m_resourceStates.size()) {
-        auto &state = m_resourceStates[pass.depthInput.id];
+        auto &state = m_resourceStates[ResourceStateIndex(pass.depthInput.id)];
         state.layout = rhi::TextureLayout::DepthStencilReadOnly;
         state.accessMask = state.accessMask | rhi::Access::DepthRead;
         state.stages = state.stages | rhi::PipelineStage::EarlyDepth | rhi::PipelineStage::LateDepth;
@@ -1380,7 +1204,7 @@ void RenderGraph::InsertQueueOwnershipReleases(VkCommandBuffer cmdBuffer, uint32
         if (transfer.info.resourceId >= m_resources.size())
             continue;
         const auto &resource = m_resources[transfer.info.resourceId];
-        if (resource.concurrentQueueSharing)
+        if (resource.concurrentQueueSharing || transfer.info.sourceFamily == transfer.info.targetFamily)
             continue;
 
         VkPipelineStageFlags sourceStages = ToVkPipelineStages(transfer.sourceState.stages);
@@ -1430,124 +1254,6 @@ void RenderGraph::InsertQueueOwnershipReleases(VkCommandBuffer cmdBuffer, uint32
             srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         IssuePipelineBarriers(cmdBuffer, srcStageMask, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
-}
-
-// ============================================================================
-// Resource Cleanup
-// ============================================================================
-
-void RenderGraph::FreeResources()
-{
-    if (!m_context)
-        return;
-
-    bool ownsBuffers = false;
-    bool ownsTextures = false;
-    for (auto &resource : m_resources) {
-        m_rhiDevice->Release({std::exchange(resource.rhiTexture, {}), std::exchange(resource.rhiView, {})}, nullptr);
-        if (resource.isExternal)
-            continue;
-        ownsBuffers |= resource.rhiBuffer.IsValid();
-        ownsTextures |= resource.transientTexture.texture.IsValid();
-    }
-    auto *completionDomain = PrepareResourceRetirement(ownsTextures, ownsBuffers);
-    for (auto &resource : m_resources) {
-        if (resource.transientTexture.texture.IsValid())
-            m_rhiDevice->Release(std::exchange(resource.transientTexture, {}), completionDomain,
-                                 completionDomain == nullptr);
-        m_rhiDevice->Release(std::exchange(resource.rhiBuffer, {}), completionDomain);
-        resource.nativeBuffer = VK_NULL_HANDLE;
-    }
-}
-
-GpuRetirementQueue *RenderGraph::PrepareResourceRetirement(bool ownsTextures, bool ownsBuffers) const
-{
-    if (m_context->IsShuttingDown())
-        return nullptr;
-    // Standalone graphs can record Vulkan work outside the device serial source.
-    if (!m_deletionQueue && (ownsTextures || (ownsBuffers && !m_rhiDevice->UsesSubmissionSerials()))) {
-        m_context->WaitIdleForShutdown();
-        SDL_PumpEvents();
-    }
-    return m_deletionQueue;
-}
-
-void RenderGraph::TakeReusableImagesFrom(RenderGraph &previous)
-{
-    if (this == &previous || !m_context || m_context != previous.m_context || m_deviceId != previous.m_deviceId ||
-        m_compiled || !m_passes.empty() || !m_resources.empty() || !m_reusableImages.empty())
-        throw std::logic_error("RenderGraph image handoff requires an empty successor on the same device");
-    if (m_deletionQueue != previous.m_deletionQueue)
-        throw std::logic_error("RenderGraph image handoff requires the same retirement domain");
-
-    const auto &graphics = m_queueTopology[static_cast<size_t>(rhi::QueueRole::Graphics)];
-    const auto &previousGraphics = previous.m_queueTopology[static_cast<size_t>(rhi::QueueRole::Graphics)];
-    if (graphics.lane == UINT32_MAX || graphics.lane != previousGraphics.lane ||
-        graphics.family != previousGraphics.family)
-        throw std::logic_error("RenderGraph image handoff requires the same graphics queue");
-
-    // Reset retains eligible images, releases this generation's RHI aliases
-    // and pass closures, and advances its handle epoch. Swap transfers sole
-    // ownership; destroying the previous graph cannot retire these images.
-    previous.Reset();
-    m_reusableImages.swap(previous.m_reusableImages);
-}
-
-void RenderGraph::RetainReusableImages()
-{
-    if (!m_context)
-        return;
-    const uint32_t graphicsLane = m_queueTopology[static_cast<size_t>(rhi::QueueRole::Graphics)].lane;
-    for (size_t index = 0; index < m_resources.size(); ++index) {
-        auto &resource = m_resources[index];
-        if (!resource.transientTexture.texture.IsValid())
-            continue;
-        // UINT32_MAX: never recorded, so no GPU work references the image.
-        const uint32_t lane = index < m_resourceStates.size() ? m_resourceStates[index].nativeQueueLane : UINT32_MAX;
-        if (lane != UINT32_MAX && lane != graphicsLane)
-            continue;
-        const auto &desc = resource.textureDesc;
-        // FreeResources() still releases the RHI registrations of this generation.
-        m_reusableImages.push_back({desc.format, desc.width, desc.height, desc.mipLevels, desc.arrayLayers,
-                                    desc.samples, resource.allocatedUsage, graphicsLane, resource.transientTexture});
-        resource.transientTexture = {};
-    }
-}
-
-void RenderGraph::RetireReusableImages()
-{
-    if (m_reusableImages.empty() || !m_context)
-        return;
-    auto *completionDomain = PrepareResourceRetirement(true, false);
-    for (const auto &image : m_reusableImages)
-        m_rhiDevice->Release(image.storage, completionDomain, completionDomain == nullptr);
-    m_reusableImages.clear();
-}
-
-uint64_t RenderGraph::GetTransientResidentBytes() const
-{
-    if (!m_rhiDevice)
-        return 0;
-    uint64_t bytes = 0;
-    for (const auto &resource : m_resources) {
-        if (resource.isExternal)
-            continue;
-        bytes += m_rhiDevice->GetBufferResidentBytes(resource.rhiBuffer);
-        bytes += m_rhiDevice->GetTextureResidentBytes(resource.transientTexture.texture);
-    }
-    // An inactive view can own handoff inventory long before its next Compile.
-    for (const auto &image : m_reusableImages)
-        bytes += m_rhiDevice->GetTextureResidentBytes(image.storage.texture);
-    return bytes;
-}
-
-size_t RenderGraph::GetTransientAllocationCount() const
-{
-    return m_reusableImages.size() +
-           std::count_if(m_resources.begin(), m_resources.end(), [](const ResourceData &resource) {
-               return !resource.isExternal &&
-                      (resource.rhiBuffer.IsValid() || resource.transientTexture.texture.IsValid());
-           });
 }
 
 } // namespace vk

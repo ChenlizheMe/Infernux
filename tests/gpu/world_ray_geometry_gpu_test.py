@@ -28,7 +28,9 @@ class WorldRayPage(shader.fullscreen):
         # Each instance has three inverse rows, metadata and three forward rows.
         if geometry.w != 1 or geometry.x != 0 or self.page[1].x != geometry.z + 14:
             return shader.vec4(0.0, 0.0, 1.0, 1.0)
-        if len(self.meshes) != mesh.w + 4 * points or self.meshes[len(self.meshes) - 1].w != 1065353216:
+        # Attributes end where the eight-wide traversal sections begin.
+        wide = self.meshes[1].x
+        if wide != mesh.w + 4 * points or self.meshes[wide - 1].w != 1065353216:
             return shader.vec4(1.0, 0.0, 0.0, 1.0)
         first = self.page[geometry.z + 3]
         second = self.page[geometry.z + 10]

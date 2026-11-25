@@ -135,16 +135,9 @@ class SceneViewPanel(
         # Mouse button state tracking for detecting press/release
         self._was_left_down = False
         self._scene_viewport_presented = False
-        self._was_right_down = False
-        self._was_middle_down = False
-        
-        # Mouse position tracking for non-captured viewport interactions.
-        self._last_mouse_x = 0.0
-        self._last_mouse_y = 0.0
 
         # Unity-style camera capture: lock the cursor during scene-camera drag
         # and restore it to the press position on release.
-        self._is_camera_dragging = False
         self._camera_capture_active = False
         self._camera_capture_restore_pos: tuple[float, float] | None = None
 
@@ -235,8 +228,7 @@ class SceneViewPanel(
     def set_engine(self, engine):
         """Set the engine reference for camera control."""
         if engine is None:
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+            self._end_camera_capture()
         self._engine = engine
 
     def set_play_mode_manager(self, manager):
@@ -316,8 +308,7 @@ class SceneViewPanel(
                 self._on_particle_preview_play_mode_changed
             )
         self._release_particle_preview_selection()
-        self._end_camera_capture(restore_cursor=False)
-        self._force_camera_input_release()
+        self._end_camera_capture()
         if self._engine:
             self._engine.set_scene_view_visible(False)
             if self._last_scene_width != 1 or self._last_scene_height != 1:
@@ -330,10 +321,7 @@ class SceneViewPanel(
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
         self._particle_preview_resize_drag = False
-        if (self._camera_capture_active or self._is_camera_dragging
-                or self._was_right_down or self._was_middle_down):
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+        self._end_camera_capture()
         if self._engine:
             self._engine.set_scene_view_visible(False)
 
@@ -375,10 +363,7 @@ class SceneViewPanel(
         if not focused:
             self._interrupt_gizmo_drag(commit=True)
             self._cancel_custom_handle_capture()
-        if not focused and self._camera_capture_active:
-            self._is_camera_dragging = False
-            self._end_camera_capture(restore_cursor=False)
-            self._force_camera_input_release()
+            self._end_camera_capture()
         if focused and not self._was_focused:
             if self._on_focus_gained:
                 self._on_focus_gained()
@@ -428,12 +413,14 @@ class SceneViewPanel(
             if not scene_interactive:
                 # This image still belongs to the author World. The requested
                 # runtime World must not receive picks or gizmo gestures from it.
+                # The editor camera itself can still move.
                 ctx.set_cursor_pos_x(cursor_start_x)
                 ctx.set_cursor_pos_y(cursor_start_y)
                 ctx.set_next_item_allow_overlap()
                 ctx.invisible_button("##ScenePreparation", float(scene_width), float(scene_height))
                 vp = capture_viewport_info(ctx)
-                self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+                overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+                self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
                 ctx.dummy(0.0, 0.0)  # Finish layout after the overlay restores the cursor.
                 return
 
@@ -466,7 +453,7 @@ class SceneViewPanel(
             )
 
             gizmo_consumed = self._process_gizmo_and_camera(
-                ctx, vp, delta_time, is_scene_hovered, overlay_hovered)
+                ctx, vp, is_scene_hovered, overlay_hovered)
 
             self._handle_picking_and_selection(
                 ctx, vp, gizmo_consumed, overlay_hovered, is_scene_hovered, _play_border_clr)
@@ -479,7 +466,8 @@ class SceneViewPanel(
             ctx.set_cursor_pos_x(cursor_start_x + 8)
             ctx.set_cursor_pos_y(cursor_start_y + 8)
             ctx.label(t("scene_view.loading" if self.viewed_world_id else "game_view.no_worlds"))
-            self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+            overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
+            self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
             ctx.dummy(0.0, 0.0)
 
     # ------------------------------------------------------------------

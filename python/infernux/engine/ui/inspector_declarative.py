@@ -208,7 +208,7 @@ def render_inspector_model(ctx: InxGUIContext, component, model: InspectorModel)
     return structure_changed
 
 
-def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTarget) -> None:
+def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTarget, *, present_field=None) -> None:
     from infernux.components.fields import get_serialized_fields
 
     target = control.target()
@@ -242,19 +242,20 @@ def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTa
             continue
         current = getattr(target, field_name, metadata.default)
         display_name = serialized_field_label(field_name, metadata)
+        value, enabled = (current, True) if present_field is None else present_field(target, field_name, current)
 
         def commit(updated, *, _name=field_name, _current=current):
             control.on_change(target, _name, _current, updated)
 
         from .field_draw import draw_field
-        draw_field(ctx, metadata, current, label_width=label_width,
+        draw_field(ctx, metadata, value, label_width=label_width, enabled=enabled,
                    widget_id=f"##{control.key}_{field_name}", on_change=commit,
                    show_header=metadata.header != current_header)
         if metadata.header:
             current_header = metadata.header
         record_inspector_component_item(
             ctx, control.owner, f"{control.key}.{field_name}",
-            "inspector_field", display_name, enabled=not metadata.readonly,
+            "inspector_field", display_name, enabled=enabled and not metadata.readonly,
         )
 
 

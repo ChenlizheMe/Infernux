@@ -61,6 +61,7 @@ struct QueueFamilyIndices
     std::optional<uint32_t> transferFamily; ///< Transfer queue family index
     uint32_t graphicsQueueIndex = 0;
     uint32_t computeQueueIndex = 0;
+    uint32_t presentQueueIndex = 0;
 
     /**
      * @brief Check if all required queue families are available

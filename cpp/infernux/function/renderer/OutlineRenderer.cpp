@@ -191,6 +191,7 @@ void OutlineRenderer::Cleanup(bool waitForIdle)
         return;
 
     if (waitForIdle && !m_core->IsShuttingDown()) {
+        m_core->WaitForPresentation();
         m_core->GetDeviceContext().WaitIdle();
     }
 

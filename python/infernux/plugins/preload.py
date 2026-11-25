@@ -181,7 +181,8 @@ class PreloadManager:
             coordinator.ensure_ready(paths)
         except Exception as exc:
             Debug.log_error(f"Plugin source activation failed: {exc}")
-        return tuple(state for state in self.states.values() if path_key(state.source_path) in {path_key(p) for p in paths})
+        keys = {path_key(path) for path in paths}
+        return tuple(state for state in self.states.values() if path_key(state.source_path) in keys)
 
     def reload_all(self) -> tuple[PreloadState, ...]:
         self.unload_all()

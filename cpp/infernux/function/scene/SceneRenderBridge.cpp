@@ -23,6 +23,32 @@ bool RenderWorldPublication::HasScreenViews() const
     });
 }
 
+bool RenderWorldPublication::PrepareWorldUI(RenderPipelineCallback &pipeline, const RenderWorldPublication *previous)
+{
+    if (!worldUI && previous)
+        worldUI = previous->worldUI;
+    ScriptableRenderContext context(world);
+    if (worldUI)
+        context.SetScreenUISnapshot(worldUI);
+    const bool ready = pipeline.PrepareWorldUI(context);
+    if (const auto &ui = context.CapturePlan()->ui)
+        worldUI = ui;
+    return ready && (!world->IsPausedAuthorPresentation() ||
+                     SceneManager::Instance().CurrentWorld().pausedAuthor.requested == world->PausedAuthor().revision);
+}
+
+bool RenderWorldPublication::PrepareViewUI(RenderPipelineCallback &pipeline, ScriptableRenderContext &context)
+{
+    const auto &view = context.GetView();
+    const auto retained = preparedUI.find(view.cameraId);
+    if (retained != preparedUI.end())
+        context.SetScreenUISnapshot(retained->second);
+    const bool ready = pipeline.PrepareViewUI(context, view);
+    if (const auto &ui = context.CapturePlan()->ui)
+        preparedUI.insert_or_assign(view.cameraId, ui);
+    return ready && SceneManager::Instance().CurrentWorld().pausedAuthor.requested == world->PausedAuthor().revision;
+}
+
 SceneRenderBridge &SceneRenderBridge::Instance()
 {
     // The engine singletons intentionally outlive Python and renderer teardown.
@@ -40,30 +66,6 @@ RuntimeWorld *SceneRenderBridge::GetEditorViewedWorld() const noexcept
                    (world->handle->state == "ready" || world->handle->state == "preparing")
                ? world
                : nullptr;
-}
-
-void SceneRenderBridge::UpdateCameraData(float *outPos, float *outLookAt, float *outUp)
-{
-    static const RenderViewData defaultView;
-    const auto world = m_preparedEditor ? m_preparedEditor : m_preparedRuntime;
-    const auto &view = world ? world->PrimaryView() : defaultView;
-    const glm::vec3 lookAt = view.position + view.forward;
-
-    if (outPos) {
-        outPos[0] = view.position.x;
-        outPos[1] = view.position.y;
-        outPos[2] = view.position.z;
-    }
-    if (outLookAt) {
-        outLookAt[0] = lookAt.x;
-        outLookAt[1] = lookAt.y;
-        outLookAt[2] = lookAt.z;
-    }
-    if (outUp) {
-        outUp[0] = view.up.x;
-        outUp[1] = view.up.y;
-        outUp[2] = view.up.z;
-    }
 }
 
 void SceneRenderBridge::OnWindowResize(uint32_t width, uint32_t height)
@@ -87,6 +89,8 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
     // View delegates may Stop this World and erase its publication index.
     const auto state = slot;
     state->assetGraph = AssetDependencyGraph::Current();
+    const bool automaticFrame = world.inputTimeline && world.inputTimeline->automaticFrame &&
+                                !world.simulation.stepFrameOpen;
     try {
         if (!state->pending) {
             (void)state->extractor.ExtractRuntimeFrame(state->staging, world);
@@ -109,24 +113,29 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
                     raster.generation = screenConfig->generation;
             }
         }
-        if (!capture(*state->pending, retained.get()))
-            return false;
+        if (!capture(*state->pending, retained.get())) {
+            if (automaticFrame)
+                state->pending.reset();
+            return automaticFrame;
+        }
         const std::shared_ptr<const RenderWorldPublication> completed = std::move(state->pending);
         std::atomic_store_explicit(&state->completed, completed, std::memory_order_release);
         std::atomic_store_explicit(&state->display, completed, std::memory_order_release);
+        m_runtimePublicationsDirty = true;
         state->pausedPending.reset();
     } catch (const ShaderProgramSelectionError &) {
         state->pending.reset();
-        // The author service owns the source diagnostic. Publish no part of
-        // this replacement; a corrected author retries this same logical F.
-        return false;
+        // Keep the last complete view. Manual commands can retry the exact
+        // World frame; ordinary Play can publish a later renderable snapshot.
+        return automaticFrame;
     }
     return true;
 }
 
 bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, const CaptureViews &capture,
                                                         uint64_t renderPolicyRevision,
-                                                        const std::optional<GameScreenSourceConfig> &screenConfig)
+                                                        const std::optional<GameScreenSourceConfig> &screenConfig,
+                                                        RenderPipelineCallback &pipeline)
 {
     const WorldExecutionScope scope(&world);
     auto &slot = m_runtimePublications[world.id];
@@ -144,6 +153,31 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
              pending->renderPolicyRevision != renderPolicyRevision))
             pending.reset();
         if (!pending) {
+            auto &manager = SceneManager::Instance();
+            std::vector<Transform *> transforms, localTransforms;
+            manager.CollectPresentationWorldTransforms(transforms);
+            manager.CollectPendingSkeletonTransforms(localTransforms);
+            const auto objects = pipeline.CollectPresentationPoseObjects();
+            const auto append = [&world](const auto &objects, auto &transforms) {
+                for (auto *object : objects) {
+                    if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world)
+                        throw std::logic_error("Presentation dependency has the wrong World owner");
+                    transforms.push_back(object->GetTransform());
+                }
+            };
+            append(objects.first, transforms);
+            if (world.scenes.active) {
+                const auto cameras = world.scenes.active->GetActiveGameCameras(GetEditorCamera());
+                if (std::any_of(cameras.begin(), cameras.end(),
+                                [](const Camera *camera) { return camera->GetPixelWidth() && camera->GetPixelHeight(); }))
+                    append(objects.second, localTransforms);
+            }
+            if (!PhysicsWorld::Instance().ServicePresentationPoseReads(transforms, localTransforms))
+                return false;
+            {
+                const PhysicsPresentationPoseReadScope preparedReads;
+                manager.PublishSkeletonPoses();
+            }
             const auto base = std::atomic_load_explicit(&state->completed, std::memory_order_acquire);
             PausedAuthorProvenance provenance;
             provenance.revision = serial;
@@ -163,6 +197,7 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
         }
         std::atomic_store_explicit(&state->display, std::shared_ptr<const RenderWorldPublication>(std::move(pending)),
                                    std::memory_order_release);
+        m_runtimePublicationsDirty = true;
         return true;
     } catch (const ShaderProgramSelectionError &) {
         state->pausedPending.reset();
@@ -205,6 +240,7 @@ bool SceneRenderBridge::RefreshRuntimeViewPlans(const std::shared_ptr<const Rend
     if (!std::atomic_compare_exchange_strong_explicit(&found->second->display, &expected, replacement,
                                                       std::memory_order_acq_rel, std::memory_order_acquire))
         return false;
+    m_runtimePublicationsDirty = true;
     if (!source->world->IsPausedAuthorPresentation()) {
         expected = source;
         (void)std::atomic_compare_exchange_strong_explicit(&found->second->completed, &expected, replacement,
@@ -223,6 +259,7 @@ std::shared_ptr<const RenderWorldPublication> SceneRenderBridge::AcquireLatestRu
 
 void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
 {
+    m_runtimePublicationsDirty = true;
     const auto retiring = m_runtimePublications.find(worldId);
     if (retiring != m_runtimePublications.end() && retiring->second->assetGraph) {
         const auto owner = std::string("world-presentation:") + std::to_string(worldId);
@@ -241,6 +278,7 @@ void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
         m_preparedRuntimePublications.end());
     if ((m_preparedEditor && m_preparedEditor->WorldId() == worldId) || m_editorPublication.WorldId() == worldId) {
         m_preparedEditor.reset();
+        m_preparedEditorPublication.reset();
         m_editorPublication.Reset();
         m_extractor = SceneRenderExtractor{};
         m_editorCameraId = 0;
@@ -263,33 +301,45 @@ void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
     if (m_sceneRenderer.WritableRenderWorld().WorldId() == worldId)
         m_sceneRenderer.WritableRenderWorld().Reset();
 }
-void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling)
+void SceneRenderBridge::PrepareRuntimePublications(SceneManager &manager)
 {
-    SceneManager &manager = SceneManager::Instance();
-    m_runtimePrepared = manager.IsRuntimeWorldManagementActive();
+    auto order = manager.GetRuntimeWorldIds();
+    if (!m_runtimePublicationsDirty && order == m_preparedRuntimeOrder)
+        return;
     m_preparedRuntime.reset();
     m_preparedRuntimePublication.reset();
     m_preparedRuntimePublications.clear();
     m_preparedRuntimeByWorld.clear();
-    if (m_runtimePrepared) {
-        const auto *primary = manager.GetPrimaryRuntimeWorld();
-        for (const auto worldId : manager.GetRuntimeWorldIds()) {
-            const auto found = m_runtimePublications.find(worldId);
-            if (found == m_runtimePublications.end())
-                continue;
-            auto completed = std::atomic_load_explicit(&found->second->display, std::memory_order_acquire);
-            if (!completed)
-                continue;
-            if (!completed->world || completed->world->WorldId() != worldId)
-                throw std::logic_error("Runtime publication has the wrong World owner: " + std::to_string(worldId));
-            m_preparedRuntimePublications.push_back(completed);
-            m_preparedRuntimeByWorld.emplace(worldId, completed);
-            if (primary && primary->id == worldId) {
-                m_preparedRuntimePublication = completed;
-                m_preparedRuntime = completed->world;
-            }
+    const auto *primary = manager.GetPrimaryRuntimeWorld();
+    for (const auto worldId : order) {
+        const auto found = m_runtimePublications.find(worldId);
+        if (found == m_runtimePublications.end())
+            continue;
+        auto completed = std::atomic_load_explicit(&found->second->display, std::memory_order_acquire);
+        if (!completed)
+            continue;
+        if (!completed->world || completed->world->WorldId() != worldId)
+            throw std::logic_error("Runtime publication has the wrong World owner: " + std::to_string(worldId));
+        m_preparedRuntimePublications.push_back(completed);
+        m_preparedRuntimeByWorld.emplace(worldId, completed);
+        if (primary && primary->id == worldId) {
+            m_preparedRuntimePublication = completed;
+            m_preparedRuntime = completed->world;
         }
+    }
+    m_preparedRuntimeOrder = std::move(order);
+    m_runtimePublicationsDirty = false;
+}
+
+void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEditorPublication)
+{
+    SceneManager &manager = SceneManager::Instance();
+    m_runtimePrepared = manager.IsRuntimeWorldManagementActive();
+    if (m_runtimePrepared) {
+        PrepareRuntimePublications(manager);
     } else {
+        m_preparedRuntimeOrder.clear();
+        m_preparedEditorPublication.reset();
         // Stop releases producer state. Acquired graphs may still retain the
         // final publication until their in-flight work retires normally.
         while (!m_runtimePublications.empty())
@@ -298,7 +348,9 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling)
     m_preparedEditor.reset();
     if (m_runtimePrepared) {
         const auto *viewed = GetEditorViewedWorld();
-        const auto source = viewed ? AcquirePreparedRuntimePublication(viewed->id) : nullptr;
+        if (!reuseEditorPublication)
+            m_preparedEditorPublication = viewed ? AcquirePreparedRuntimePublication(viewed->id) : nullptr;
+        const auto &source = m_preparedEditorPublication;
         const Camera *camera = GetEditorCamera();
         if (source && camera) {
             const auto &world = source->world;

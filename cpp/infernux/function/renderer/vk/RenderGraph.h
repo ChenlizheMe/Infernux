@@ -119,6 +119,7 @@ enum class ResourceUsage
     Present = 1 << 9,           ///< Final presentation/export read
     RendererListRead = 1 << 10, ///< Host-side renderer list consumed by a raster callback
     Storage = 1 << 11,          ///< Storage image/buffer access in GENERAL layout
+    Discard = 1 << 12,          ///< The transfer replaces the entire resource
 };
 
 inline ResourceUsage operator|(ResourceUsage a, ResourceUsage b)
@@ -147,7 +148,7 @@ struct TextureDesc
     uint32_t arrayLayers = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    bool isTransient = true; // Graph-owned transient usage; storage remains independent.
+    bool isTransient = true;
 };
 
 // ============================================================================
@@ -479,6 +480,7 @@ class PassBuilder
 
     /// Consume a buffer as graphics indirect draw arguments.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadIndirectBuffer(ResourceHandle handle);
+    INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadVertexBuffer(ResourceHandle handle);
 
     /// Consume a host-side renderer list without creating a GPU barrier.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadRendererList(ResourceHandle handle);
@@ -655,9 +657,10 @@ struct ResourceData
     // Reset releases the borrow through the owning RHI retirement path.
     std::shared_ptr<const rhi::RenderTextureGeneration> externalOwner;
 
-    // The generation aliases above are separate from reusable storage.
+    // Only the physical owner holds the native allocation.
     VulkanRhiDevice::TextureAllocation transientTexture;
     VkImageUsageFlags allocatedUsage = 0;
+    uint32_t transientOwner = UINT32_MAX;
 
     // Lifetime tracking
     uint32_t firstPass = UINT32_MAX;
@@ -1219,7 +1222,7 @@ class RenderGraph
     bool CompileSchedule();
 
     /// @brief Compute resource lifetimes
-    void ComputeResourceLifetimes();
+    void ComputeResourceLifetimes(const std::vector<GraphSchedulePass> &inputs);
 
     /// Reuse or retain the backend-neutral dependency analysis for a graph
     /// structure. Per-frame values, callbacks, and native handles are excluded.
@@ -1229,6 +1232,8 @@ class RenderGraph
 
     /// @brief Allocate transient resources
     bool AllocateResources();
+    void PlanTransientAliases();
+    [[nodiscard]] uint32_t ResourceStateIndex(uint32_t resource) const;
 
     /// Compile graphics attachment signatures and validate their contracts.
     bool CompileGraphicsAttachments();
@@ -1258,7 +1263,7 @@ class RenderGraph
 
     /// Emit the accumulated resource barriers through Synchronization2.
     void IssuePipelineBarriers(VkCommandBuffer commandBuffer, VkPipelineStageFlags sourceStages,
-                               VkPipelineStageFlags destinationStages);
+                               VkPipelineStageFlags destinationStages, VkPipelineStageFlags localWriteStages = 0);
 
     /// Record an ordered set of pass ids while preserving the graph's current
     /// resource-state cursor. Used by both Execute() and batch execution.
@@ -1293,20 +1298,8 @@ class RenderGraph
     // Layout / barrier helpers
     // ========================================================================
 
-    /// @brief Convert ResourceUsage to an RHI texture layout intent
-    static rhi::TextureLayout UsageToLayout(ResourceUsage usage, ResourceType type);
-
-    /// @brief Convert ResourceUsage to an RHI access intent
-    static rhi::Access UsageToAccessMask(ResourceUsage usage);
-
-    /// @brief Convert ResourceUsage to an RHI pipeline stage intent
-    static rhi::PipelineStage UsageToStageFlags(ResourceUsage usage);
-
     /// @brief Get the effective depth handle for a pass (write takes priority over read)
     static ResourceHandle GetEffectiveDepth(const RenderPassData &pass);
-
-    /// @brief Determine if a resource is used after a given pass index
-    bool IsResourceUsedAfter(uint32_t resourceId, uint32_t passIndex) const;
 
   private:
     RenderGraphIdentitySource m_identity;

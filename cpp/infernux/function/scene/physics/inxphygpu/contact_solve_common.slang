@@ -8,6 +8,7 @@
 #include "solver_worlds.slang"
 
 static const uint CgWidth = 64;
+static const uint LargeCgWidth = 128;
 static const float CgMinValue = 1.0e-15;
 static const float AlphaNoise = 9.5367431640625e-7;
 static const uint Running = 0;
@@ -42,7 +43,7 @@ struct CgWorld
 [[vk::binding(16, 0)]] RWStructuredBuffer<CgWorld> worlds;
 [[vk::binding(17, 0)]] RWStructuredBuffer<float2> massProducts; // M * acceleration, M * direction
 
-groupshared float4 cgReduction[CgWidth];
+groupshared float4 cgReduction[LargeCgWidth];
 groupshared uint uniformStatus;
 
 float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)

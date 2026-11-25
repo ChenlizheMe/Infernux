@@ -13,15 +13,12 @@ import threading
 import time
 from collections.abc import Sequence
 from enum import Enum
-from typing import Optional
+from functools import cache
+from typing import TYPE_CHECKING, Optional
 from weakref import WeakValueDictionary
 
-try:
+if TYPE_CHECKING:
     import numpy as np
-except ModuleNotFoundError as exc:
-    if exc.name != "numpy":
-        raise
-    np = None
 
 from infernux.application import Application
 from infernux.core.asset_ref import ParticleGraphRef
@@ -60,6 +57,18 @@ from ._particle_publication import _GpuParticlePublication, _GpuParticlePublicat
 
 _RUNTIME_BATCH_IDS = itertools.count(1)
 _RUNTIME_BATCH_ID_LOCK = threading.Lock()
+
+
+@cache
+def _particle_numpy():
+    """Load NumPy when a particle transform needs it. Web may omit it."""
+    try:
+        import numpy
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        return None
+    return numpy
 
 
 def _is_skinned_mesh_source_document(value) -> bool:
@@ -2288,7 +2297,7 @@ class ParticleSystem(InxComponent):
             self._gpu_transform_buffers = {}
 
         frame_items = []
-        if np is None:
+        if _particle_numpy() is None:
             emitter_position = tuple(float(emitter_to_world[index]) for index in (12, 13, 14))
         else:
             emitter_position = tuple(float(value) for value in emitter_to_world[0:3, 3])
@@ -2416,7 +2425,7 @@ class ParticleSystem(InxComponent):
             schedule = working_controller.tick(
                 delta_time + self._unsubmitted_emitter_seconds.get(emitter_id, 0.0),
                 emitter_position,
-                enabled=enabled and graph_running,
+                enabled=enabled,
                 runtime_managed_playing=executing_any and seek_seconds is None,
                 simulation_time_ticks=next_graph_ticks,
             )
@@ -2552,6 +2561,7 @@ class ParticleSystem(InxComponent):
         if not all(math.isfinite(value) for value in center_values + half_size_values):
             raise ValueError("particle manual bounds must contain finite values")
 
+        np = _particle_numpy()
         if np is None:
             matrix = tuple(float(value) for value in emitter_to_world)
             world_corners = []
@@ -2719,6 +2729,7 @@ class ParticleSystem(InxComponent):
         )
         if interface is None:
             return self._emitter_shape_gizmo_matrix(shape.space.value)
+        np = _particle_numpy()
         field_to_space = np.asarray(
             interface.field_to_space, dtype=np.float32
         ).reshape(4, 4)
@@ -2967,12 +2978,14 @@ class ParticleSystem(InxComponent):
 
     @staticmethod
     def _matrix_equal(left, right) -> bool:
+        np = _particle_numpy()
         if np is None:
             return tuple(left) == tuple(right)
         return bool(np.array_equal(left, right))
 
     def _emitter_matrix(self):
         flat = self.transform.local_to_world_matrix()
+        np = _particle_numpy()
         if np is None:
             return tuple(float(value) for value in flat)
         return np.asarray(flat, dtype=np.float32).reshape((4, 4), order="F")
@@ -2984,6 +2997,7 @@ class ParticleSystem(InxComponent):
         emitter_to_world = self._emitter_to_world_cache
         if emitter_to_world is None:
             emitter_to_world = self._emitter_matrix()
+        np = _particle_numpy()
         if np is None:
             emitter_values = tuple(float(value) for value in emitter_to_world)
             world_to_emitter = tuple(
@@ -3001,10 +3015,9 @@ class ParticleSystem(InxComponent):
             self._gpu_transform_buffers[local_simulation] = result
             return result
 
-        try:
-            world_to_emitter = np.linalg.inv(emitter_to_world).astype(np.float32)
-        except np.linalg.LinAlgError:
-            world_to_emitter = np.linalg.pinv(emitter_to_world).astype(np.float32)
+        world_to_emitter = np.asarray(
+            self.transform.world_to_local_matrix(), dtype=np.float32
+        ).reshape((4, 4), order="F")
         identity = np.identity(4, dtype=np.float32)
         simulation_to_world = emitter_to_world if local_simulation else identity
         world_to_simulation = world_to_emitter if local_simulation else identity
@@ -3288,6 +3301,7 @@ class ParticleSystem(InxComponent):
                 raise RuntimeError(
                     f"ParticleGraph GPU volume interface {stable_id!r} requires a {expected_semantic} Texture3D"
                 )
+            np = _particle_numpy()
             field_to_space = np.asarray(interface.field_to_space, dtype=np.float32).reshape(4, 4)
             bake_basis = np.asarray(native.bake_basis, dtype=np.float32).reshape(4, 4)
             decoded = dict(encoded)

@@ -39,7 +39,11 @@ INFERNUX_RENDER_CORE_API void ValidateDeviceShaderBindings(const std::vector<Sha
 /// Select a material pass from its retained multi-target publication. No
 /// compiler work or built-in shader-name dispatch belongs to device creation.
 [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<ShaderStageSelection>
-SelectMaterialShaderEntries(const ShaderProgramArtifact &program, ShaderCompileTarget pass, ShaderCodeTarget target);
+SelectMaterialShaderEntries(const ShaderProgramArtifact &program, ShaderCompileTarget pass, ShaderCodeTarget target,
+                            bool visibleInstances = false);
+
+[[nodiscard]] INFERNUX_RENDER_CORE_API const ShaderEntryPointCode *
+SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass, bool visibleInstances);
 
 /// A concrete selection of entry points, with only their used bindings.
 /// Device publication owns modules and layouts; it never invokes a compiler

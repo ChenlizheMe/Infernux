@@ -89,12 +89,10 @@ def test_scale_preserves_mirroring_and_undo_redo(viewport, space, handle):
     assert tuple(owner.transform.local_scale) == pytest.approx(changed)
 
 
-@pytest.mark.parametrize("transition", ["hidden", "disable"])
+@pytest.mark.parametrize("transition", ["hidden", "disable", "visible_focus_loss"])
 def test_camera_capture_ends_when_scene_view_retires(viewport, transition):
     panel, core, _, _ = viewport
     context = SimpleNamespace(get_global_mouse_pos_x=lambda: 150.0, get_global_mouse_pos_y=lambda: 250.0)
-    panel._is_camera_dragging = True
-    panel._was_right_down = panel._was_middle_down = True
     panel._begin_camera_capture(context)
     assert InputManager.instance().is_editor_mouse_capture_active
     assert core.focus.snapshot.capture_owner_id == "scene_view.camera"
@@ -109,8 +107,7 @@ def test_camera_capture_ends_when_scene_view_retires(viewport, transition):
     assert not panel._camera_capture_active
     assert not InputManager.instance().is_editor_mouse_capture_active
     assert not core.focus.snapshot.capture_owner_id
-    assert not panel._is_camera_dragging
-    assert not panel._was_right_down and not panel._was_middle_down
+    assert panel._camera_capture_restore_pos is None
 
 
 @pytest.mark.parametrize("owner_state", ["additive", "inactive"])

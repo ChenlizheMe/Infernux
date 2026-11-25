@@ -93,6 +93,22 @@ def _rgba_to_vec3(v):
     return v
 
 
+def _is_sun(comp):
+    return int(comp.light_type) == _DIRECTIONAL_LIGHT and bool(comp.sun)
+
+
+def _get_sun_color_gradient(cpp):
+    from infernux.graph.ramp import Gradient
+
+    return Gradient.from_dict(cpp.sun_color_gradient)
+
+
+def _set_sun_color_gradient(cpp, value) -> None:
+    from infernux.graph.ramp import Gradient
+
+    cpp.sun_color_gradient = (value if isinstance(value, Gradient) else Gradient.from_dict(value)).to_dict()
+
+
 def _vec2_to_list(v):
     return [float(v[0]), float(v[1])]
 
@@ -123,7 +139,8 @@ class Light(BuiltinComponent):
     light_type = CppProperty.from_native("Light", "light_type")
 
     # ---- Color & intensity ----
-    color_mode = CppProperty.from_native("Light", "color_mode")
+    # While a light is the Sun, its color comes from the color gradient at its time of day.
+    color_mode = CppProperty.from_native("Light", "color_mode", visible_when=lambda comp: not _is_sun(comp))
     color = CppProperty(
         "color",
         FieldType.COLOR,
@@ -131,12 +148,21 @@ class Light(BuiltinComponent):
         tooltip="light.tooltip.color",
         get_converter=_rgb_to_rgba,
         set_converter=_rgba_to_vec3,
+        visible_when=lambda comp: not _is_sun(comp),
     )
     use_color_temperature = CppProperty.from_native("Light", "use_color_temperature")
     color_temperature = CppProperty.from_native(
-        "Light", "color_temperature", visible_when=lambda comp: comp.use_color_temperature
+        "Light", "color_temperature", visible_when=lambda comp: comp.use_color_temperature and not _is_sun(comp)
     )
     intensity = CppProperty.from_native("Light", "intensity")
+    sun = CppProperty.from_native(
+        "Light", "sun", visible_when=lambda comp: int(comp.light_type) == _DIRECTIONAL_LIGHT
+    )
+    sun_color_gradient = CppProperty.from_native(
+        "Light", "sun_color_gradient", visible_when=_is_sun,
+        native_getter=_get_sun_color_gradient, native_setter=_set_sun_color_gradient,
+    )
+    time_of_day = CppProperty.from_native("Light", "time_of_day", visible_when=_is_sun)
 
     @property
     def effective_color(self):

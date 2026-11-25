@@ -146,7 +146,8 @@ ShaderStageLayout LinkShaderStages(const std::vector<ShaderStageSelection> &entr
 }
 
 std::vector<ShaderStageSelection> SelectMaterialShaderEntries(const ShaderProgramArtifact &program,
-                                                              ShaderCompileTarget pass, ShaderCodeTarget target)
+                                                              ShaderCompileTarget pass, ShaderCodeTarget target,
+                                                              bool visibleInstances)
 {
     const auto *code = program.FindPassCode(pass, target);
     if (!code)
@@ -156,10 +157,25 @@ std::vector<ShaderStageSelection> SelectMaterialShaderEntries(const ShaderProgra
     const auto indexOf = [&](const ShaderEntryPointCode *entry) {
         return static_cast<uint32_t>(entry - code->module->entries.data());
     };
-    if (code->vertex)
-        result.push_back({*code->module, indexOf(code->vertex)});
+    if (const auto *vertex = SelectMaterialVertexEntry(*code, visibleInstances))
+        result.push_back({*code->module, indexOf(vertex)});
     result.push_back({*code->module, indexOf(code->fragment)});
     return result;
+}
+
+const ShaderEntryPointCode *SelectMaterialVertexEntry(const ShaderProgramArtifact::PassCode &pass,
+                                                      bool visibleInstances)
+{
+    if (!visibleInstances || !pass.vertex)
+        return pass.vertex;
+    const auto name = pass.vertex->name + "_visible";
+    const auto &entries = pass.module->entries;
+    const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+        return entry.stage == rhi::ShaderStage::Vertex && entry.name == name;
+    });
+    if (found == entries.end())
+        throw ShaderProgramSelectionError("Missing scene instance input entry: " + name);
+    return &*found;
 }
 
 DeviceShaderProgram::DeviceShaderProgram(rhi::Device &device, const ShaderTargetCode &code,

@@ -17,6 +17,10 @@ class RuntimeWorld;
 class PhysicsGpuRenderPoses;
 struct PhysicsGpuRenderPoseBatch;
 struct PhysicsGpuRenderPoseOutput;
+namespace physics::inxphygpu
+{
+struct InxPhyGpuSceneLayout;
+}
 namespace rhi
 {
 class ComputeHost;
@@ -46,6 +50,7 @@ struct PhysicsGpuMotionExport
 /// shape identity belong to the same accepted author record as the motion.
 struct PhysicsGpuMotionRead
 {
+    using Word = std::array<float, 4>;
     std::shared_ptr<rhi::PreparedComputeBatch> packet;
 
     [[nodiscard]] static PhysicsGpuMotionRead Prepare(rhi::ComputeHost &host, const PhysicsGpuPoseSource &source,
@@ -55,15 +60,18 @@ struct PhysicsGpuMotionRead
     [[nodiscard]] static PhysicsGpuMotionRead Append(
         const PhysicsGpuPoseSource &source, std::vector<PhysicsGpuMotionBinding> selected, PhysicsStateFields fields,
         bool includeActivity, const PhysicsGpuRenderPoses *packer, std::vector<rhi::ComputeBufferUpdate> &updates,
-        std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads);
+        std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads,
+        const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus = {});
     [[nodiscard]] bool Empty() const noexcept
     {
         return m_selected.empty();
     }
     /// Activity is available whenever preparation selected the center-of-mass lane.
     [[nodiscard]] std::vector<PhysicsBodyMotionState> Read(std::vector<bool> *sleeping = nullptr) const;
-    [[nodiscard]] std::vector<PhysicsBodyMotionState> ReadFrom(const rhi::PreparedComputeBatch *source,
-                                                              std::vector<bool> *sleeping = nullptr) const;
+    [[nodiscard]] bool PacksFixedStatus() const noexcept { return m_packsFixedStatus; }
+    void ReadWords(const rhi::PreparedComputeBatch *source, std::vector<Word> &raw) const;
+    [[nodiscard]] std::vector<PhysicsBodyMotionState> Decode(const std::vector<Word> &raw,
+                                                            std::vector<bool> *sleeping = nullptr) const;
 
   private:
     PhysicsStateFields m_fields = PhysicsStateFields::None;
@@ -73,6 +81,13 @@ struct PhysicsGpuMotionRead
     std::vector<size_t> m_transferWords;
     uint8_t m_rowWords = 0;
     size_t m_uniqueRows = 0;
+    bool m_packsFixedStatus = false;
+};
+
+struct PhysicsGpuRenderPoseInputs
+{
+    std::vector<physics::gpu_render::PoseNode> nodes;
+    std::vector<physics::gpu_render::PoseBinding> bindings;
 };
 
 class PhysicsGpuRenderBindings final
@@ -83,11 +98,9 @@ class PhysicsGpuRenderBindings final
     using ResolveBody = std::function<std::optional<PhysicsGpuBodyPoseBinding>(PhysicsActorHandle, uint32_t bodyId)>;
     struct Prepared
     {
-        std::vector<physics::gpu_render::PoseNode> nodes;
-        std::vector<physics::gpu_render::PoseBinding> bindings;
-
       private:
         friend class PhysicsGpuRenderBindings;
+        PhysicsGpuRenderPoseInputs poses;
         struct Target
         {
             size_t renderer = 0;
@@ -103,7 +116,7 @@ class PhysicsGpuRenderBindings final
     {
       private:
         friend class PhysicsGpuRenderBindings;
-        Prepared bindings;
+        std::shared_ptr<const Prepared> bindings;
         uint32_t firstOutput = 0;
         std::shared_ptr<rhi::ComputeBuffer> models, bounds;
     };
@@ -116,11 +129,14 @@ class PhysicsGpuRenderBindings final
     /// Capture at the logical job's author boundary. Ordinary local channels
     /// come directly from CPU storage; physics frame-cache world channels are
     /// resolved through cached local getters without acquiring GPU samples.
-    [[nodiscard]] SnapshotPtr Capture(RuntimeWorld &world) const;
+    [[nodiscard]] SnapshotPtr Capture(RuntimeWorld &world, uint64_t bodyIdentityRevision,
+                                      bool reuseAccepted) const;
     [[nodiscard]] bool NeedsExport(const Snapshot &snapshot, uint64_t numericalGeneration) const;
     /// Resolves accepted actor identities and COMs against the captured author
     /// hierarchy. Never reads newer Transform values while preparing GPU work.
-    [[nodiscard]] Export PrepareExport(SnapshotPtr snapshot, const ResolveBody &resolve) const;
+    [[nodiscard]] Export PrepareExport(SnapshotPtr snapshot,
+                                       const std::shared_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> &layout,
+                                       const ResolveBody &resolve) const;
     /// Body rows in all exports address the same immutable publication.
     [[nodiscard]] static PhysicsGpuRenderPoseBatch PrepareDeviceExports(const PhysicsGpuPoseSource &source,
                                                                         const std::vector<Export *> &exports,
@@ -129,10 +145,11 @@ class PhysicsGpuRenderBindings final
     static void SealDeviceExports(const std::vector<Export *> &exports, const PhysicsGpuRenderPoseOutput &completed);
 
     /// Called only for the completed export packet, including an empty mapping.
-    /// Each renderer keeps a count-one endpoint selecting the packed buffers.
+    /// Each renderer selects a row in its world's shared published pose range.
+    /// A previously accepted mapping can be reused while its author revisions match.
     /// False retains the previous automatic generation when live author
     /// metadata no longer matches. Manual and retired targets leave this set.
-    [[nodiscard]] bool Publish(const Export &output, uint64_t numericalGeneration);
+    [[nodiscard]] bool Publish(const Export &output, uint64_t numericalGeneration, bool authorUnchanged);
     /// World calls this for teleport/reset, independently of ordinary ticks.
     void MarkDiscontinuity(uint32_t bodyId);
     void RetireBody(uint32_t bodyId) noexcept;

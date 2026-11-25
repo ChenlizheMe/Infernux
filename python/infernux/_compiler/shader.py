@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from .shader_library import LibraryGraph, Module, ShaderEmitter, declarations, engine_imports, uses_surface_lighting
-from .shader_types import RESOURCE_BINDINGS, RESOURCE_MODULE, RESOURCE_TYPES
+from .shader_types import RESOURCE_BINDINGS, RESOURCE_MODULE
 from .shading_model import default_shading_model, read_shading_model
 from .shader_info import INFO_DEFAULTS, info_field, read_shader_info
 from .shader_parameters import ParameterAuthor, ShaderInput, ShaderParameter, resource_symbol
@@ -24,17 +24,6 @@ _WORLD_RAY_INPUTS = tuple(ShaderInput(name, name, kind) for name, kind in (
     ("ray_color_pages", "Color2DArray"),
     ("ray_data_pages", "Color2DArray"),
 ))
-_TRANSPARENT_PARTITIONS = (("transparent_behind", "false"), ("transparent_front", "true"))
-_TRANSPARENT_LAYER = """
-[[vk::binding(8, 1)]] Texture2D<uint4> inx_transparent_layer;
-void inx_partition_transparent<let front : bool>(float4 position, float depth)
-{
-    const uint4 layer = inx_transparent_layer.Load(int3(int2(position.xy), 0));
-    const bool in_front = layer.x != 0u && depth >= asfloat(layer.w);
-    if (in_front != front)
-        discard;
-}
-"""
 
 
 @dataclass(frozen=True)
@@ -53,7 +42,6 @@ class ShaderDefinition:
     deferred_model: str | None = None
     info: dict | None = None
     vertex_source: str | None = None
-    thin_sheet: bool = False
     color_outputs: tuple[str, ...] = ()
     ray_surfaces: tuple = ()
     ray_surface_catalog: tuple | None = None
@@ -111,6 +99,8 @@ class _Author(ParameterAuthor):
         if self.ray_entry and isinstance(node.value, ast.Name) and node.value.id == "self":
             field = self.fields.get(node.attr)
             if isinstance(field, ShaderParameter):
+                if field.kind == "buffer":
+                    self.error(node, "Ray surface entries cannot address a mesh material buffer", code="author.resource")
                 if field.kind == "texture_2d":
                     return f"inx_ray_material.{field.name}"
                 value = f"inx_ray_material.values.{field.name}"
@@ -202,11 +192,6 @@ class _Author(ParameterAuthor):
             if self.domain == "mesh":
                 evaluator += ['[shader("fragment")]', f"{result} fragment_main({signature}){semantic}",
                               "{", f"    return {entry}({argument});", "}"]
-                depth = "value.depth" if result == "InxFragmentOutput" else "input.position.z"
-                value = entry + "(input)" if argument else entry + "()"
-                for name, front in _TRANSPARENT_PARTITIONS:
-                    evaluator.append(_partitioned_entry(
-                        name, result, "InxMeshInput input", semantic, value, front, depth))
             return evaluator
         if self.domain in {"screen_ui", "world_ui"}:
             return [self.source_directive(main), result + " inx_author_ui(" + signature + ")", "{", *self.lines, "}"]
@@ -226,19 +211,6 @@ class _Author(ParameterAuthor):
         return outputs + ([self.source_directive(main)] if self.is_surface else ['[shader("fragment")]', self.source_directive(main)]) + [
             declaration, "{", *self.lines, "}"]
 
-
-
-def _partitioned_entry(name, result, signature, semantic, value, front, depth, coverage=""):
-    return f"""
-[shader("fragment")]
-{result} fragment_{name}({signature}){semantic}
-{{
-    {result} value = {value};
-    {coverage}
-    inx_partition_transparent<{front}>(input.position, {depth});
-    return value;
-}}
-"""
 
 
 def _particle_passes(result):
@@ -274,18 +246,6 @@ def _particle_passes(result):
     return value;
 }}
 """)
-    signature = "InxParticleInput input"
-    semantic = "" if depth else " : SV_Target0"
-    layer_depth = "value.depth" if depth else "input.position.z"
-    for name, front in _TRANSPARENT_PARTITIONS:
-        for suffix, sample in (("", ""), ("_soft_depth", "true"), ("_soft_color", "false")):
-            coverage = (
-                f"{color} = inx_particle_apply_soft_coverage({color}, inx_particle_soft_coverage<{sample}>(input));"
-                if sample else ""
-            )
-            color_passes.append(_partitioned_entry(
-                name + suffix, result, signature, semantic, "inx_evaluate_particle<true>(input)",
-                front, layer_depth, coverage))
     return outputs + "".join(color_passes) + f"""
 [shader("fragment")]
 {picking_result} fragment_picking(InxParticleInput input){"" if depth else " : SV_Target0"} {{
@@ -385,6 +345,21 @@ float4 inx_project_vertex(InxMeshInput vertex)
 """
 
 
+def _mesh_instance_entries(entry, implementation):
+    return f"""
+[shader("vertex")]
+InxMeshInput {entry}(InxVertexInput input, uint instance : SV_VulkanInstanceID)
+{{
+    return {implementation}(input, instance);
+}}
+[shader("vertex")]
+InxMeshInput {entry}_visible(InxVertexInput input, [[vk::location(8)]] uint instance : TEXCOORD8)
+{{
+    return {implementation}(input, instance);
+}}
+"""
+
+
 def _mesh_vertex(*, deform=False, project=False):
     deformation = ("input = inx_apply_vertex(input, instance, inx_globals.time.x, inx_current_model(instance));"
                    if deform else "")
@@ -397,21 +372,19 @@ InxMeshInput inx_mesh_vertex(InxVertexInput input, uint instance)
     return inx_transform_vertex(input, inx_current_model(instance), inx_view.view, inx_view.projection, inx_instances[instance]);
 }}
 {_VERTEX_PROJECT if project else ""}
-[shader("vertex")]
-InxMeshInput vertex_main(InxVertexInput input, uint instance : SV_VulkanInstanceID)
+InxMeshInput inx_finish_mesh_vertex(InxVertexInput input, uint instance)
 {{
     InxMeshInput result = inx_mesh_vertex(input, instance);
     {projection}
     inx_clip_device_bounds(result, instance);
     return result;
 }}
-'''
+''' + _mesh_instance_entries("vertex_main", "inx_finish_mesh_vertex")
 
 
 _SURFACE_PASSES = """
 [[vk::binding(7, 1)]] ConstantBuffer<InxShadowParameters> inx_shadow_parameters;
-[shader("vertex")]
-InxMeshInput vertex_shadow(InxVertexInput input, uint instance : SV_VulkanInstanceID)
+InxMeshInput inx_finish_shadow_vertex(InxVertexInput input, uint instance)
 {
     InxMeshInput result = inx_mesh_vertex(input, instance);
     if (input.bone_indices.w == 0x4C494E45u && input.bone_weights.z > 0.0)
@@ -431,8 +404,7 @@ InxMeshInput vertex_shadow(InxVertexInput input, uint instance : SV_VulkanInstan
     result.motion_current_clip = float4(float2(p.x, -p.y) * viewport.xy + p.w * viewport.zw, p.zw);
     return result;
 }
-[shader("vertex")]
-InxMeshInput vertex_motion(InxVertexInput input, uint instance : SV_VulkanInstanceID)
+InxMeshInput inx_finish_motion_vertex(InxVertexInput input, uint instance)
 {
     InxMeshInput result = inx_mesh_vertex(input, instance);
     InxInstanceData history = inx_instances[instance];
@@ -665,38 +637,6 @@ uint4 fragment_ray_surface(InxMeshInput input, bool front_facing : SV_IsFrontFac
 }
 """
 
-_SURFACE_THIN = """
-struct InxThinSurfaceOutput
-{
-    uint4 layer : SV_Target0;
-    uint4 optics : SV_Target1;
-};
-[shader("fragment")]
-InxThinSurfaceOutput fragment_thin_surface(InxMeshInput input, bool front_facing : SV_IsFrontFace)
-{
-    // Evaluate the plane over the whole quad before authored coverage discards.
-    float3 plane = cross(ddx(input.position_ws), ddy(input.position_ws));
-    float plane_squared = dot(plane, plane);
-    InxSurfaceData surface = inx_evaluate_surface(input, front_facing);
-    if (!(surface.alpha > 0.0 && plane_squared > 0.0))
-        discard;
-    float3 toward_eye = inx_camera_toward_eye(input.position_ws);
-    float3 normal = plane * ((dot(plane, toward_eye) < 0.0 ? -1.0 : 1.0) * rsqrt(plane_squared));
-    InxThinSheetData sheet = thin_sheet(input);
-    float ior = clamp(sheet.ior, 0.0001, 65504.0);
-    float3 optical_depth = min(max(sheet.absorption, float3(0.0)) * max(sheet.thickness, 0.0), float3(65504.0));
-    float3 emission = clamp(surface.emission, float3(0.0), float3(65504.0));
-    InxThinSurfaceOutput result;
-    result.layer = uint4(input.surface_id, packHalf2x16(inx_encode_surface_normal(normal)),
-                         packHalf2x16(inx_mesh_motion(input)), asuint(input.position.z));
-    result.optics = uint4(packHalf2x16(float2(ior, optical_depth.r)),
-                          packHalf2x16(optical_depth.gb), packHalf2x16(emission.rg),
-                          packHalf2x16(float2(emission.b, saturate(surface.alpha))));
-    return result;
-}
-"""
-
-
 @dataclass
 class _FragmentSource:
     author: _Author
@@ -706,7 +646,6 @@ class _FragmentSource:
     helpers: list
     shading_model: tuple | None
     dependencies: tuple
-    thin: ast.FunctionDef | None
     info: dict
 
 
@@ -753,13 +692,6 @@ def _read_fragment(source, source_path, reader=None, graph=None, *, author_type=
             author.error(statement, "Expected a shader parameter or typed method")
     if main is None:
         author.error(declaration, "Shader class needs a " + entry_name + " entry")
-    thin = next((method for method in helpers if method.name == "thin_sheet"), None)
-    if thin is not None:
-        signature = author.functions["self.thin_sheet"]
-        if not author.is_surface or info["surface_type"] != "transparent":
-            author.error(thin, "thin_sheet belongs to a transparent shader.surface", code="author.stage")
-        if signature.result != "InxThinSheetData" or signature.arguments != ("InxMeshInput",):
-            author.error(thin, "thin_sheet accepts a SurfaceContext and returns ThinSheetData", code="author.type")
     if uses_surface_lighting(body, author.alias, author.functions):
         for helper in helpers:
             name = "self." + helper.name
@@ -770,7 +702,7 @@ def _read_fragment(source, source_path, reader=None, graph=None, *, author_type=
         author.field_sources["_alpha_clip_threshold"] = (author, declaration)
     if author.is_surface and shading_model is None:
         shading_model = (default_shading_model(), declaration)
-    return _FragmentSource(author, graph, declaration, main, helpers, shading_model, dependencies, thin, info)
+    return _FragmentSource(author, graph, declaration, main, helpers, shading_model, dependencies, info)
 
 
 def parse_shader(source: str, source_path: str, module_name: str, *, reader=None, vertex_path=None, ray_surfaces=()) -> ShaderDefinition:
@@ -820,8 +752,6 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
     elif author.domain == "particle":
         code.append("import inx_particle;")
     code = list(dict.fromkeys(code))
-    if author.domain in {"mesh", "particle"}:
-        code.append(_TRANSPARENT_LAYER)
     if author.is_surface:
         code.insert(0, "import inx_surface_model;")
     for field in inputs:
@@ -869,20 +799,14 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
             passes = passes.replace("float3 previous_local = inx_skin_vertex(input, skin, inx_bones).position;",
                                     "InxVertexInput previous = inx_apply_vertex(input, instance, inx_globals.frame_params.w, inx_previous_model(history));\n"
                                     "        float3 previous_local = inx_skin_vertex(previous, skin, inx_bones).position;")
-        code.append(passes)
-        for name, front in _TRANSPARENT_PARTITIONS:
-            code.append(_partitioned_entry(
-                name, "float4", "InxMeshInput input, bool front_facing : SV_IsFrontFace", " : SV_Target0",
-                "inx_shade_surface<true>(input, front_facing)", front,
-                "input.position.z"))
+        code.extend((passes, _mesh_instance_entries("vertex_shadow", "inx_finish_shadow_vertex"),
+                     _mesh_instance_entries("vertex_motion", "inx_finish_motion_vertex")))
         if model.deferred_model:
             depth_layout = graph.load_reference("infernux.shader.lib.ray_surface_depth", 0, author, declaration)
             code.insert(0, "import " + depth_layout.name + ";")
             pbr = "true" if model.deferred_model == "PBR" else "false"
             code.append(f"static const bool INX_GBUFFER_PBR = {pbr};")
             code.append(_SURFACE_GBUFFER.replace("$depth", depth_layout.name))
-        if fragment.thin is not None:
-            code.append(_SURFACE_THIN)
     libraries = graph.sources()
     if model:
         libraries = (*libraries, ("inx_surface_model", model.path, model.source))
@@ -892,7 +816,7 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
                             tuple(dict.fromkeys((*graph.ranges(), *(model.source_ranges if model else ()), *vertex_ranges,
                                                  *(vertex.author.source_ranges if vertex else ()), *author.source_ranges))),
                             author.domain, author.is_surface, model.name if model else None, model.deferred_model if model else None,
-                            fragment.info, vertex.path if vertex else None, fragment.thin is not None, author.color_outputs,
+                            fragment.info, vertex.path if vertex else None, author.color_outputs,
                             getattr(graph.ray_lit, "manifests", ()),
                             graph.ray_surfaces if graph.ray_lit else None)
 
@@ -928,7 +852,7 @@ def _prepare_ray_lit(reader=None, *, _graph=None):
     dependencies.append(response_name)
     lit = fragments["lit"].author
     parameters = tuple(lit.fields.values())
-    values = [field for field in parameters if field.kind != "texture_2d"]
+    values = [field for field in parameters if field.kind not in {"texture_2d", "buffer"}]
     textures = [field for field in parameters if field.kind == "texture_2d"]
     from .shader_ray_surface import optional_ray_surface, parameter_slot_declarations
     adapters, manifests = [], []
@@ -959,7 +883,7 @@ def _prepare_ray_lit(reader=None, *, _graph=None):
                         "(input, " + adapter.module_name + "_load(ray_lit_materials, header.y));")
     dispatch += ["    }", "    return (InxSurfaceData)0;", "}"]
     code = ["import " + RESOURCE_MODULE[0] + ";", "import inx_geometry;", "import inx_ray_traversal;",
-            "import inx_ray_bsdf;", "import inx_ray_tail_cache;", "import inx_ray_texture_pages;", "import inx_camera;", "import inx_lighting;", "import inx_frame;",
+            "import inx_ray_bsdf;", "import inx_ray_texture_pages;", "import inx_camera;", "import inx_lighting;", "import inx_frame;",
             *("import " + name + ";" for name in dict.fromkeys(dependencies)),
             *("import " + adapter.module_name + ";" for adapter in adapters),
             *parameter_slot_declarations(values, "InxRayBuiltin"),
@@ -1059,7 +983,6 @@ def _prepare_source(source, source_path, module_name, reader, *, metadata_only=F
             return source_reader(path) if source_reader is not None else Path(path).read_text(encoding="utf-8-sig")
     definition = parse_shader(source.removeprefix("\ufeff"), source_path, module_name, reader=reader, vertex_path=vertex_path, ray_surfaces=ray_surfaces)
     schema = {"name": definition.name, "domain": definition.domain, "surface": definition.surface,
-              "thin_sheet": definition.thin_sheet,
               "color_outputs": definition.color_outputs,
               "info": definition.info,
               "shading_model": definition.shading_model, "deferred_model": definition.deferred_model,

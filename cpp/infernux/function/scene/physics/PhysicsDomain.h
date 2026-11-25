@@ -49,6 +49,7 @@ struct PhysicsGpuRenderJob
 {
     PhysicsGpuRenderBindings::SnapshotPtr snapshot;
     std::array<uint64_t, 3> keys{};
+    uint64_t bodyIdentityRevision = 0;
     uint64_t numericalGeneration = 0;
     std::optional<PhysicsGpuRenderBindings::Export> output;
     std::shared_ptr<const void> receipt;
@@ -175,7 +176,13 @@ struct PhysicsDomain final
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;
     std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeRuntime;
-    std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeTopology;
+    struct InxPhyGpuTopology
+    {
+        std::shared_ptr<PhysicsGpuSceneBatch> batch;
+        bool enrolled = true;
+    };
+    std::optional<InxPhyGpuTopology> nativeTopology;
+    bool nativeTopologyQueued = false;
     std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup> nativeSetup;
     bool nativeNeedsLayout = false;
     uint64_t nativeLayoutEpoch = 0;
@@ -188,12 +195,17 @@ struct PhysicsDomain final
         bool numericalChange;
     };
     std::optional<InxPhyGpuEdit> nativeEdit;
+    [[nodiscard]] bool HasUnsealedGpuWork() const noexcept
+    {
+        return nativeTopologyQueued || (nativeEdit && !nativeEdit->batch) ||
+               (nativeFixedAdmission && !nativeFixedAdmission->batch);
+    }
     struct RenderState
     {
         using Keys = std::array<uint64_t, 3>;
         PhysicsGpuRenderBindings bindings;
         std::shared_ptr<PhysicsGpuRenderJob> ready;
-        std::optional<Keys> checkedKeys;
+        std::optional<Keys> acceptedKeys;
     };
     RenderState rendering;
     struct PresentationPoseReads
@@ -204,6 +216,8 @@ struct PhysicsDomain final
         std::shared_ptr<PhysicsGpuPublicationRequest> request;
     };
     std::shared_ptr<PresentationPoseReads> presentationPoseReads;
+    struct PointerHoverRead;
+    std::shared_ptr<PointerHoverRead> pointerHover;
     uint32_t presentationPoseReadDepth = 0;
     uint64_t presentationPoseReadGeneration = 0;
 };

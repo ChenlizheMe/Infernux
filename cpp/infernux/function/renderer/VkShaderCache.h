@@ -104,7 +104,7 @@ class VkShaderCache
     /// no active-stage lookup or recursive latest-Forward materialization occurs.
     [[nodiscard]] ShaderProgramPublication
     MaterializeProgramVariant(const std::shared_ptr<const ShaderProgramArtifact> &artifact, ShaderCompileTarget target,
-                              ShaderProgramPublication forwardLayoutOwner);
+                              ShaderProgramPublication forwardLayoutOwner, bool visibleInstances = false);
 
     // ── ShaderProgramCache Access ──────────────────────────────────────────
 

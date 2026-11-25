@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <function/renderer/SunSky.h>
 #include <function/renderer/lighting/ShadowFrame.h>
 #include <glm/glm.hpp>
 #include <memory>
@@ -194,6 +195,12 @@ struct alignas(16) ShaderLightingUBO
     glm::uvec4 shadowViewHeader; ///< x = view count, y = atlas size, zw = generation
     ShadowViewGpuData shadowViews[lighting::MaxShadowViews];
     glm::vec4 environmentPanorama{0.0f, 0.0f, 0.0f, -1.0f}; ///< RGB multiplier, turns or -1 when unbound
+    glm::vec4 sunDirectionSize{0.0f, 1.0f, 0.0f, -1.0f};    ///< xyz toward the sun, angular radius or -1 without a Sun
+    glm::vec4 sunRadiance{0.0f};                            ///< linear RGB * intensity, w = sky disc brightness
+    glm::vec4 skyHorizon{0.0f};                             ///< SkyLight::horizon (w = time of day)
+    glm::vec4 skyZenith{0.0f};                              ///< SkyLight::zenith (w = dome night factor)
+    glm::vec4 skyGround{0.0f};                              ///< SkyLight::ground (w = SkySeason)
+    glm::vec4 skyTint{1.0f};                                ///< SkyLight::tint
 };
 
 // Compile-time size verification
@@ -501,6 +508,9 @@ class SceneLightCollector
 
     // Light counts
     uint32_t m_directionalLightCount = 0;
+    glm::vec4 m_sunDirectionSize{0.0f, 1.0f, 0.0f, -1.0f};
+    glm::vec4 m_sunRadiance{0.0f};
+    SkyLight m_sky;
     uint32_t m_pointLightCount = 0;
     uint32_t m_spotLightCount = 0;
     uint32_t m_areaLightCount = 0;

@@ -122,6 +122,7 @@ struct ShaderCompileRequest
     std::optional<std::string> entryPoint;
     bool precise = false;
     bool rootConstants = false;
+    bool archiveTargets = false;
     std::string authorSchema;
 };
 
@@ -130,10 +131,12 @@ ShaderCompileRequest MakeCompileRequest(const std::string &source, const std::st
                                         const std::vector<std::string> &targetNames, bool precise,
                                         const std::vector<SourceRangeTuple> &sourceRanges,
                                         const ShaderInputKinds &inputKinds, bool rootConstants,
-                                        const std::optional<std::string> &entryPoint, const std::string &authorSchema)
+                                        const std::optional<std::string> &entryPoint, const std::string &authorSchema,
+                                        bool archiveTargets)
 {
     ShaderCompileRequest request;
     request.authorSchema = authorSchema;
+    request.archiveTargets = archiveTargets;
     request.module = {moduleName, sourcePath, source};
     request.libraries.reserve(libraries.size());
     for (const auto &[name, path, text] : libraries)
@@ -161,12 +164,14 @@ struct ShaderCompileResult
 {
     ShaderCompilation compilation;
     std::optional<bool> frontendReused;
+    bool archiveTargets = false;
 };
 
 ShaderCompileResult CompileProgram(const ShaderCompileRequest &request)
 {
     auto &compiler = SlangCompiler::Get();
     ShaderCompileResult result;
+    result.archiveTargets = request.archiveTargets;
     if (request.entryPoint) {
         bool frontendReused = false;
         result.compilation =
@@ -197,6 +202,11 @@ py::dict CompileResultToPython(const ShaderCompileResult &resultData)
     for (const auto &target : compiled.targets) {
         py::dict program;
         program["target"] = target.target == ShaderCodeTarget::SpirV ? "spirv" : "wgsl";
+        if (resultData.archiveTargets) {
+            program["archive"] = py::bytes(EncodeShaderTarget(target));
+            targetPrograms.append(std::move(program));
+            continue;
+        }
         program["reflection"] = target.reflection;
         py::list resources;
         for (const auto &resource : target.resources) {
@@ -531,16 +541,18 @@ void RegisterShaderCompilerBindings(py::module_ &m)
                       const std::vector<LibraryTuple> &libraries, const std::vector<std::string> &targetNames,
                       bool precise, const std::vector<SourceRangeTuple> &sourceRanges,
                       const ShaderInputKinds &inputKinds, bool rootConstants,
-                      const std::optional<std::string> &entryPoint, const std::string &authorSchema) {
+                      const std::optional<std::string> &entryPoint, const std::string &authorSchema,
+                      bool archiveTargets) {
                 return compile(MakeCompileRequest(source, sourcePath, moduleName, libraries, targetNames, precise,
-                                                  sourceRanges, inputKinds, rootConstants, entryPoint, authorSchema));
+                                                  sourceRanges, inputKinds, rootConstants, entryPoint, authorSchema,
+                                                  archiveTargets));
             },
             py::arg("source"), py::arg("source_path"), py::arg("module_name"),
             py::arg("libraries") = std::vector<LibraryTuple>{},
             py::arg("targets") = std::vector<std::string>{"spirv", "wgsl"}, py::arg("precise") = false,
             py::arg("source_ranges") = std::vector<SourceRangeTuple>{}, py::arg("input_kinds") = ShaderInputKinds{},
             py::arg("root_constants") = false, py::arg("entry_point") = py::none(),
-            py::arg("author_schema") = std::string{});
+            py::arg("author_schema") = std::string{}, py::arg("archive_targets") = false);
     };
     bindCompile("_compile_shader_program", [](const ShaderCompileRequest &request) {
         ShaderCompileResult result;

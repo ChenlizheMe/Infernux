@@ -76,7 +76,7 @@ struct ShaderResourceLayout
     rhi::BindingLayoutEntry binding;
     /// Structured-buffer element spacing, including trailing alignment.
     uint64_t elementStride = 0;
-    /// Uniform contents, or a structured buffer's element layout. Raw byte
+    /// Uniform contents or the element layout of a typed buffer. Untyped raw
     /// buffers and images carry no value layout.
     ShaderValueLayout value;
 

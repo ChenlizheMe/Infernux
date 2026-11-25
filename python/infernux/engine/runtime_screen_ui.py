@@ -33,7 +33,7 @@ from infernux.ui.ui_render_dispatch import (
     canvas_elements,
     _runtime_command_epoch,
 )
-from infernux.ui.ui_command_packets import UICommandPackets
+from infernux.ui.ui_command_packets import UICommandPackets, UIFrameViewCache
 from infernux.ui.ui_render_revision import _get_shared_visual_revision
 from infernux.ui.ui_texture_cache import get_shared_cache as _get_tex_cache
 
@@ -279,7 +279,16 @@ def collect_runtime_ui_input_surfaces(*scenes):
     return _input_surfaces
 
 
-def _screen_ui_blocks_scene_query(surfaces, positions) -> bool:
+class _MappedPointerPositions(tuple):
+    """One mapped pointer and the UI hits already resolved during mapping."""
+
+    def __new__(cls, positions, ui_hits):
+        result = super().__new__(cls, positions)
+        result._ui_hits = ui_hits
+        return result
+
+
+def _screen_ui_blocks_scene_query(surfaces, positions, ui_hits) -> bool:
     """Return whether the front-most screen/camera Canvas owns this point.
 
     Physics queries are only useful behind Canvas-free world UI. A blocking
@@ -315,7 +324,9 @@ def _screen_ui_blocks_scene_query(surfaces, positions) -> bool:
         if not getattr(surface, "enabled", True):
             continue
         position = positions[index]
-        if _canvas_raycast(surface, position[0], position[1]) is not None:
+        hit = _canvas_raycast(surface, position[0], position[1])
+        ui_hits[index] = hit
+        if hit is not None:
             return True
     return False
 
@@ -341,13 +352,15 @@ def _map_runtime_ui_pointer_geometry(
         raster[0] <= screen_x < raster[0] + raster[2] and
         raster[1] <= screen_y < raster[1] + raster[3])
     positions = [None] * len(surfaces)
+    ui_hits = {}
     world_intersections = []
     ray_origin = ray_direction = None
     world_entries = []
     for index, surface in enumerate(surfaces):
         if isinstance(surface, WorldUIElementTarget):
             positions[index] = (float("nan"), float("nan"), float("inf"))
-            world_entries.append((index, surface))
+            if surface.element.raycast_target and surface.enabled:
+                world_entries.append((index, surface))
             continue
 
         surface_object = getattr(surface, "game_object", None)
@@ -385,10 +398,10 @@ def _map_runtime_ui_pointer_geometry(
     screen_blocks_scene = (not (0 <= screen_x < viewport_width and 0 <= screen_y < viewport_height)
                            or (camera is not None and not in_camera))
     screen_blocks_scene = screen_blocks_scene or (check_screen_block and _screen_ui_blocks_scene_query(
-        surfaces, positions
+        surfaces, positions, ui_hits
     ))
     if screen_blocks_scene or not world_entries or camera is None:
-        return positions, world_intersections, ray_origin, ray_direction, screen_blocks_scene
+        return positions, world_intersections, ray_origin, ray_direction, screen_blocks_scene, ui_hits
 
     ray_origin, ray_direction = camera.screen_point_to_ray(
         float(screen_x), float(screen_y),
@@ -403,9 +416,12 @@ def _map_runtime_ui_pointer_geometry(
         positions[index] = position
         x, y, distance = position
         width, height = surface.input_logical_size
-        if 0.0 <= x <= width and 0.0 <= y <= height and not surface.element.world_always_on_top:
-            world_intersections.append((index, distance))
-    return positions, world_intersections, ray_origin, ray_direction, False
+        if 0.0 <= x <= width and 0.0 <= y <= height:
+            hit = surface.raycast(x, y)
+            ui_hits[index] = hit
+            if hit is not None and not surface.element.world_always_on_top:
+                world_intersections.append((index, distance))
+    return positions, world_intersections, ray_origin, ray_direction, False, ui_hits
 
 
 def _pointer_batch_storage(count: int):
@@ -493,7 +509,7 @@ def map_runtime_ui_pointers(
         for point in points
     )
     candidates = []
-    for pointer_index, (positions, intersections, origin, direction, screen_blocks) in enumerate(geometries):
+    for pointer_index, (_, intersections, origin, direction, screen_blocks, _) in enumerate(geometries):
         if screen_blocks or not intersections:
             continue
         candidates.append((pointer_index, max(distance for _, distance in intersections), origin, direction))
@@ -519,10 +535,11 @@ def map_runtime_ui_pointers(
                 origin, direction, max_distance=furthest,
                 layer_mask=int(camera.culling_mask), query_triggers=False,
             )
-            positions, intersections, _origin, _direction, _screen_blocks = geometries[pointer_index]
+            positions, intersections, _, _, _, ui_hits = geometries[pointer_index]
             for surface_index, distance in intersections:
                 if _world_hit_occludes_surface(surfaces[surface_index], distance, hits):
                     positions[surface_index] = (float("nan"), float("nan"), distance)
+                    ui_hits[surface_index] = None
 
         occluder_distances = {}
         if len(ordinary_candidates) == 1:
@@ -552,14 +569,15 @@ def map_runtime_ui_pointers(
                 if output["hit"][row] and hit_distance <= furthest:
                     occluder_distances[pointer_index] = hit_distance
         for pointer_index, occluder_distance in occluder_distances.items():
-            positions, intersections, _origin, _direction, _screen_blocks = geometries[pointer_index]
+            positions, intersections, _, _, _, ui_hits = geometries[pointer_index]
             for surface_index, distance in intersections:
                 if (not surfaces[surface_index].element.world_always_on_top
                         and occluder_distance + 1e-4 < distance):
                     positions[surface_index] = (float("nan"), float("nan"), distance)
+                    ui_hits[surface_index] = None
     return tuple(
-        tuple(positions)
-        for positions, _intersections, _origin, _direction, _screen_blocks in geometries
+        _MappedPointerPositions(positions, ui_hits) if ui_hits else tuple(positions)
+        for positions, _, _, _, _, ui_hits in geometries
     )
 
 
@@ -572,6 +590,7 @@ def map_runtime_ui_pointer(
     viewport_height: float,
     *,
     include_scene_hit: bool = False,
+    hover_picker=None,
 ):
     """Map one viewport point into every runtime UI input surface.
 
@@ -579,7 +598,7 @@ def map_runtime_ui_pointer(
     world-UI occlusion and ordinary GameObject mouse callbacks.  The default
     return remains the historical positions tuple for UI-only callers.
     """
-    positions, world_intersections, ray_origin, ray_direction, screen_blocks_scene = _map_runtime_ui_pointer_geometry(
+    positions, world_intersections, ray_origin, ray_direction, screen_blocks_scene, ui_hits = _map_runtime_ui_pointer_geometry(
         surfaces, camera, screen_x, screen_y, viewport_width, viewport_height,
         check_screen_block=include_scene_hit or any(
             isinstance(surface, WorldUIElementTarget) for surface in surfaces
@@ -629,8 +648,10 @@ def map_runtime_ui_pointer(
         for index, distance in world_intersections:
             if _world_hit_occludes_surface(surfaces[index], distance, hits):
                 positions[index] = (float("nan"), float("nan"), distance)
+                ui_hits[index] = None
 
-    elif include_scene_hit and camera is not None and not screen_blocks_scene:
+    elif (include_scene_hit and camera is not None and not screen_blocks_scene
+          and 0 <= screen_x < viewport_width and 0 <= screen_y < viewport_height):
         # Ordinary Collider input does not depend on there being world UI,
         # or on the pointer intersecting one of its planes.
         from infernux.physics import Physics
@@ -640,12 +661,15 @@ def map_runtime_ui_pointer(
                 float(screen_x), float(screen_y),
                 float(viewport_width), float(viewport_height),
             )
-        scene_hit = Physics.raycast(
-            ray_origin, ray_direction, max_distance=1000.0,
-            layer_mask=int(camera.culling_mask) & ~(1 << 2), query_triggers=True,
+        layers = int(camera.culling_mask) & ~(1 << 2)
+        scene_hit = (
+            hover_picker(ray_origin, ray_direction, layers)
+            if hover_picker is not None else
+            Physics.raycast(ray_origin, ray_direction, max_distance=1000.0,
+                            layer_mask=layers, query_triggers=True)
         )
 
-    result = tuple(positions)
+    result = _MappedPointerPositions(positions, ui_hits) if ui_hits else tuple(positions)
     return (result, scene_hit) if include_scene_hit else result
 
 
@@ -725,7 +749,7 @@ class RuntimeScreenUISubmission:
         self._canvas_snapshot = ()
         self._last_submission_frame = -1
         self._command_packets = UICommandPackets(_get_tex_cache())
-        self._completed_view_packets = {}
+        self._completed_view_packets = UIFrameViewCache(lambda: UICommandPackets(_get_tex_cache()))
         self._presentation_packets = {}
         self._submitted_packets = None
 
@@ -743,30 +767,15 @@ class RuntimeScreenUISubmission:
 
     def retire_world(self, world):
         world = int(world)
-        self._completed_view_packets.pop(world, None)
+        self._completed_view_packets.retire_world(world)
         self._presentation_packets = {key: value for key, value in self._presentation_packets.items()
                                       if key[0] != world}
 
     def _packets_for_completed_view(self, world, view):
-        source = view.simulation_epoch, view.world_frame
-        cached = self._completed_view_packets.get(world)
-        if cached is None or cached[0] != source:
-            # Keep only views used by the preceding publication. A retired
-            # camera drops out without retaining its packets for the World lifetime.
-            previous = cached[2] if cached is not None and cached[0][0] == source[0] else {}
-            cached = source, previous, {}
-            self._completed_view_packets[world] = cached
-        _, previous, current = cached
-        camera = view.camera_id
-        packets = current.get(camera)
-        if packets is None:
-            packets = previous.pop(camera, None)
-            if packets is None:
-                packets = UICommandPackets(_get_tex_cache())
-            current[camera] = packets
-        return packets
+        return self._completed_view_packets.get(world, view.simulation_epoch, view.world_frame, view.camera_id)
 
-    def collect_presentation_pose_objects(self):
+    @staticmethod
+    def collect_presentation_pose_objects():
         """Collect this World's actual UI consumers before any layout or draw reads."""
         from infernux.lib import SceneManager
         scenes = runtime_ui_scenes(SceneManager.instance())
@@ -823,7 +832,7 @@ class RuntimeScreenUISubmission:
             # Each capture still seals it against its actual completed World.
             self._submitted_packets = None
             if completed_view is not None:
-                self._completed_view_packets.pop(source_world, None)
+                self._completed_view_packets.retire_world(source_world)
             if capture_key is not None:
                 self._presentation_packets.pop((capture_key[0], capture_key[-1]), None)
             if force:

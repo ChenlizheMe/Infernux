@@ -40,6 +40,16 @@ struct RenderViewAccess
     uint64_t viewId = 0;
     std::vector<RenderViewResultDependency> pendingResults;
     uint64_t screenOutputId = 0;
+
+    void AddTextureRead(const void *texture, bool requiresProducer)
+    {
+        const auto found = std::find_if(reads.begin(), reads.end(),
+                                        [texture](const auto &read) { return read.texture == texture; });
+        if (found == reads.end())
+            reads.emplace_back(texture, requiresProducer);
+        else
+            found->requiresProducer |= requiresProducer;
+    }
 };
 
 struct RenderViewSchedule

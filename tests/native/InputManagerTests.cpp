@@ -46,6 +46,19 @@ SDL_Event TouchEvent(SDL_EventType type, Uint64 touchId, Uint64 fingerId, float 
     return event;
 }
 
+SDL_Event MotionEvent(float x, float y, float dx, float dy, SDL_WindowID window = 7, SDL_MouseID mouse = 1)
+{
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.windowID = window;
+    event.motion.which = mouse;
+    event.motion.x = x;
+    event.motion.y = y;
+    event.motion.xrel = dx;
+    event.motion.yrel = dy;
+    return event;
+}
+
 bool CheckInputFrameContracts()
 {
     auto &input = InputManager::Instance();
@@ -157,6 +170,32 @@ bool CheckInputFrameContracts()
     leave.type = SDL_EVENT_WINDOW_MOUSE_LEAVE;
     input.ProcessSDLEvent(leave, false);
     check(!input.CaptureWorldFrame(8, 7)->pointerActive, "window_leave_exits_last_game_tile");
+    input.BeginFrame();
+    input.ProcessSDLEvent(leave, false);
+    for (auto motion : {MotionEvent(15, 10, 2, 0), MotionEvent(65, 10, 40, 0)})
+        input.ProcessSDLEvent(motion, false);
+    check(input.CaptureWorldFrame(7, 7)->mouseDX == 2 && input.CaptureWorldFrame(8, 7)->mouseDX == 40,
+          "reentry_motion_splits_between_tiles_in_event_order");
+    input.ProcessPointerButtonEvent(1, true, false);
+    input.SetEditorMouseCapture(true);
+    input.ProcessPointerButtonEvent(2, true, false);
+    input.ProcessPointerButtonEvent(1, false, false);
+    check(input.IsEditorMouseCaptureActive(), "editor_capture_keeps_the_remaining_camera_button");
+    input.ProcessPointerButtonEvent(2, false, false);
+    check(!input.IsEditorMouseCaptureActive(), "editor_capture_releases_with_the_last_camera_button");
+    input.SetEditorCursorCaptureAllowed(true);
+    input.ProcessPointerMotionEvent(63, 12, 0, 0);
+    input.ProcessPointerButtonEvent(1, true, true);
+    input.ProcessPointerButtonEvent(2, true, false);
+    input.SetEditorMouseCapture(true);
+    check(input.IsEditorMouseCaptureActive() && input.GetGameMouseButton(1) &&
+              !input.GetEditorMouseButton(1) && input.GetEditorMouseButton(2),
+          "scene_pan_distinguishes_game_owned_look_button");
+    input.ProcessPointerButtonEvent(2, false, false);
+    check(!input.IsEditorMouseCaptureActive() && input.GetGameMouseButton(1),
+          "game_owned_look_button_cannot_keep_scene_capture_alive");
+    input.ProcessPointerButtonEvent(1, false, false);
+    input.SetWindow(nullptr);
     input.SetWorldGameplayRouting(0, true, {}, {});
     check(input.CaptureWorldFrame(8, 7)->mouseDX == 0, "secondary_player_world_has_no_mouse");
     input.ResetAll();
@@ -250,6 +289,7 @@ int main()
     input.SetEditorCursorCaptureAllowed(true);
     assert(input.IsCursorLocked());
     input.SetEditorMouseCapture(true);
+    assert(!input.IsEditorMouseCaptureActive());
     SDL_Event activation{};
     activation.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
     input.ProcessSDLEvent(activation);

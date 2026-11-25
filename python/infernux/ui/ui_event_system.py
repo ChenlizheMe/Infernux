@@ -111,8 +111,10 @@ class UIPointerFrame:
 
 
 def _mouse_pointer_frames(positions, button_states, scroll=(0.0, 0.0)):
+    if not isinstance(positions, tuple):
+        positions = tuple(positions)
     return [
-        UIPointerFrame(-1-index, PointerType.Mouse, tuple(positions),
+        UIPointerFrame(-1-index, PointerType.Mouse, positions,
                        held=held, down=down, up=up, button=PointerButton(index),
                        scroll_delta=scroll if index == 0 else (0.0, 0.0))
         for index, (held, down, up) in enumerate(button_states)
@@ -270,10 +272,12 @@ class UIEventProcessor:
         # Python's stable sort preserves the original winner for equal depths.
         order = (range(len(canvases)) if len(canvases) < 2 else
                  sorted(range(len(canvases)), key=surface_priority, reverse=True))
+        resolved_hits = getattr(pointer.canvas_positions, "_ui_hits", ())
         for index in order:
             canvas = canvases[index]
             position = pointer.canvas_positions[index]
-            candidate = _canvas_raycast(canvas, position[0], position[1])
+            candidate = (resolved_hits[index] if index in resolved_hits else
+                         _canvas_raycast(canvas, position[0], position[1]))
             if candidate is not None:
                 # Broad-phase misses do not need another component/owner walk.
                 # Surface eligibility still gates every actual event target.

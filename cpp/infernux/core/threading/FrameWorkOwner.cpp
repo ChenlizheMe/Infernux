@@ -50,15 +50,15 @@ FrameWorkOwner::CallbackScope::~CallbackScope()
     m_owner.m_callbackSources.pop_back();
 }
 
-FrameWorkOwner::RequiredScope::RequiredScope(FrameWorkOwner &owner, SourceId id, bool synchronous)
-    : m_owner(owner), m_previousGpu(owner.m_gpuAvailability), m_restoreGpu(synchronous)
+FrameWorkOwner::RequiredScope::RequiredScope(FrameWorkOwner &owner, SourceId id, bool dependency)
+    : m_owner(owner), m_previousGpu(owner.m_gpuAvailability), m_restoreGpu(dependency)
 {
     if (std::find(owner.m_callbackSources.begin(), owner.m_callbackSources.end(), id) != owner.m_callbackSources.end())
         throw std::logic_error("Required frame work callback dependency cycle at source " + std::to_string(id));
     if (std::find(owner.m_requiredSources.begin(), owner.m_requiredSources.end(), id) != owner.m_requiredSources.end())
         throw std::logic_error("Required frame work dependency cycle at source " + std::to_string(id));
-    if (!owner.m_requiredSources.empty() && !synchronous)
-        throw std::logic_error("Nested required frame work must explicitly drain its dependency");
+    if (!owner.m_requiredSources.empty() && !dependency)
+        throw std::logic_error("Nested required frame work must explicitly advance its dependency");
     owner.m_requiredSources.push_back(id);
 }
 
@@ -224,8 +224,6 @@ void FrameWorkOwner::Configure(uint64_t ownerNanoseconds, uint64_t foregroundRes
         overrun(m_spentNanoseconds, allowance) - overrun(m_spentNanoseconds, m_allowanceNanoseconds);
     m_allowanceNanoseconds = allowance;
     m_ownerNanoseconds = ownerNanoseconds;
-    m_nextAllowanceNanoseconds = ownerNanoseconds;
-    m_ownerConfigured = true;
     m_foregroundReserveNanoseconds = foregroundReserveNanoseconds;
 }
 
@@ -237,7 +235,7 @@ uint64_t FrameWorkOwner::BeginOpportunity()
     m_active = true;
     m_late = m_serviced = m_earlyAdvanced = false;
     m_spentNanoseconds = 0;
-    m_allowanceNanoseconds = m_nextAllowanceNanoseconds;
+    m_allowanceNanoseconds = m_ownerNanoseconds;
     for (auto &resource : m_resources) {
         resource.allowance = resource.limit;
         resource.admitted = 0;
@@ -282,11 +280,12 @@ bool FrameWorkOwner::CanAdmitResource(FrameWorkResource resource, uint64_t predi
     const auto remaining = ResourceRemaining(resource);
     if (m_serviceKind == ServiceKind::SynchronousRequired)
         return IsAccepting() && remaining && (!prediction || prediction <= remaining || indivisible);
-    // Background work gets one unknown-duration calibration per host frame.
-    // Interactive admission is limited by actual storage and queue readiness.
+    // A required indivisible operation can use the remaining allowance even
+    // after a small independent grant. Account for the overrun so that it
+    // cannot leave room for another grant on this resource.
     return m_active && IsAccepting() && remaining &&
            (m_serviceKind == ServiceKind::Interactive ||
-            (prediction ? prediction <= remaining || (indivisible && state.admitted == 0)
+            (prediction ? prediction <= remaining || (indivisible && (state.admitted == 0 || IsRequiredService()))
                         : state.frameCalibrations == 0));
 }
 
@@ -365,7 +364,10 @@ int64_t FrameWorkOwner::Remaining(bool background) const
 {
     if (m_serviceKind == ServiceKind::Interactive)
         return (std::numeric_limits<int64_t>::max)();
-    return static_cast<int64_t>(m_allowanceNanoseconds) - static_cast<int64_t>(m_spentNanoseconds) -
+    const auto allowance = m_serviceKind == ServiceKind::Required
+                               ? (std::max)(m_allowanceNanoseconds, m_requiredHostAllowanceNanoseconds)
+                               : m_allowanceNanoseconds;
+    return static_cast<int64_t>(allowance) - static_cast<int64_t>(m_spentNanoseconds) -
            static_cast<int64_t>(RunningNanoseconds()) -
            (background ? static_cast<int64_t>(m_foregroundReserveNanoseconds) : 0);
 }
@@ -650,17 +652,8 @@ bool FrameWorkOwner::AdvanceDependency(SourceId id, const std::function<FrameGpu
     if (!m_active)
         throw std::logic_error("An asynchronous dependency needs an active frame opportunity");
     if (!m_late)
-        return DriveRequired(id, ServiceKind::Required, gpuAvailability, {});
+        return DriveRequired(id, ServiceKind::Required, gpuAvailability, {}, true);
     const auto outerGpu = m_gpuAvailability;
-    struct RestoreGpu
-    {
-        FrameGpuAvailability &current;
-        FrameGpuAvailability previous;
-        ~RestoreGpu()
-        {
-            current = previous;
-        }
-    } restore{m_gpuAvailability, outerGpu};
     const auto available = [outerGpu, &gpuAvailability] {
         const auto foregroundBlocked = [](FrameGpuAvailability value) {
             return value == FrameGpuAvailability::ForegroundDeferred ||
@@ -676,7 +669,7 @@ bool FrameWorkOwner::AdvanceDependency(SourceId id, const std::function<FrameGpu
         // ready successor. Existing queue slots/resource credits still admit it.
         return FrameGpuAvailability::Ready;
     };
-    return DriveRequired(id, ServiceKind::Background, available, {});
+    return DriveRequired(id, ServiceKind::Background, available, {}, true);
 }
 
 void FrameWorkOwner::DrainRequired(SourceId id, const std::function<FrameGpuAvailability()> &gpuAvailability,
@@ -687,10 +680,11 @@ void FrameWorkOwner::DrainRequired(SourceId id, const std::function<FrameGpuAvai
 
 bool FrameWorkOwner::DriveRequired(SourceId id, ServiceKind kind,
                                    const std::function<FrameGpuAvailability()> &gpuAvailability,
-                                   const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress)
+                                   const std::function<FrameWorkWaitResult(SourceId, uint64_t)> &waitForProgress,
+                                   bool dependency)
 {
     const bool synchronous = kind == ServiceKind::SynchronousRequired;
-    RequiredScope required(*this, id, synchronous);
+    RequiredScope required(*this, id, synchronous || dependency);
     if (!gpuAvailability)
         throw std::invalid_argument("Required frame work needs a GPU availability callback");
     const auto found =
@@ -791,18 +785,9 @@ bool FrameWorkOwner::AdvanceLate(const std::function<FrameGpuAvailability()> &gp
     return Drive(gpuAvailability);
 }
 
-void FrameWorkOwner::EndOpportunity(uint64_t hostIntervalNs, uint64_t blockedHostNs) noexcept
+void FrameWorkOwner::EndOpportunity() noexcept
 {
     m_active = false;
-    m_nextAllowanceNanoseconds = m_ownerNanoseconds;
-    if (m_ownerConfigured || !blockedHostNs || m_spentNanoseconds < m_ownerNanoseconds)
-        return;
-    // Grow the next default Host allowance only where a recent opportunity had
-    // both demand and measured blocking. Leave half the wait as timing margin.
-    // Limit growth per observation so a single stalled frame cannot buy a long run.
-    const auto used = (std::min)(m_spentNanoseconds, m_allowanceNanoseconds);
-    const auto headroom = (std::min)({blockedHostNs / 2, hostIntervalNs / 2, m_allowanceNanoseconds});
-    m_nextAllowanceNanoseconds = (std::max)(m_ownerNanoseconds, (std::min)(hostIntervalNs / 2, used + headroom));
 }
 
 void FrameWorkOwner::ClearSources()

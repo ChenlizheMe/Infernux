@@ -269,8 +269,10 @@ void SceneRenderTarget::RetireResourcesAfter(GpuRetirementQueue &retirementQueue
 void SceneRenderTarget::Cleanup()
 {
     if (m_vkCore && m_vkCore->GetDevice() != VK_NULL_HANDLE && HasOwnedResources()) {
-        if (m_imguiDescriptorSet && !m_vkCore->IsShuttingDown())
+        if (m_imguiDescriptorSet && !m_vkCore->IsShuttingDown()) {
+            m_vkCore->WaitForPresentation();
             m_vkCore->GetDeviceContext().WaitIdle();
+        }
         CleanupResources();
     }
 }

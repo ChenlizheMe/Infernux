@@ -69,9 +69,9 @@ bool VerifyParticleFrameSnapshots(TestResources &resources,
     skin->SetActiveTakeName("Move");
     scenes.SetActiveScene(activeScene);
 
-    const auto noop = CompileTestCompute("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
+    const auto noop = CompileTestComputeTarget("[shader(\"compute\")] [numthreads(256,1,1)] void main() {}",
                                          "Tests/FrameSnapshotNoop.comp.slang");
-    const auto bootstrap = CompileTestCompute(R"slang(
+    const auto bootstrap = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint4> states;
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> counters;
@@ -87,7 +87,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                               "Tests/FrameSnapshotBootstrap.comp.slang");
-    const auto rendering = CompileTestCompute(R"slang(
+    const auto rendering = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4> snapshots;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint4> indirectArgs;
@@ -123,7 +123,7 @@ InxParticleInput vertex_main(uint vertex : SV_VulkanVertexID, uint instance : SV
         {}, {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl}));
     auto graphicsPrograms = particle_test::GeometryPrograms();
     graphicsPrograms[0] = geometry;
-    if (!Require(!noop.empty() && !bootstrap.empty() && !rendering.empty(), "Particle frame snapshot shaders failed"))
+    if (!Require(!noop.entries.empty() && !bootstrap.entries.empty() && !rendering.entries.empty(), "Particle frame snapshot shaders failed"))
         return false;
     auto &device = resources.context.GetRhiDevice();
     struct Owner
@@ -223,11 +223,11 @@ InxParticleInput vertex_main(uint vertex : SV_VulkanVertexID, uint instance : SV
     program.outputs[0].material = material;
     program.outputs[0].semantics.sortMode = ParticleSortMode::None;
     program.parameterWords = {0, 0, 0, 0};
-    for (auto &kernel : program.kernels)
-        kernel = noop;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
-    program.kernels[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
-    program.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)].clear();
+    auto targets = std::make_shared<ParticleSimulationTargets>();
+    targets->fill(noop);
+    (*targets)[static_cast<size_t>(GpuKernelStage::Bootstrap)] = bootstrap;
+    (*targets)[static_cast<size_t>(GpuKernelStage::Rendering)] = rendering;
+    program.shaderTargets = std::move(targets);
     GpuParticleMeshInterfaceProgram meshInterface;
     meshInterface.stableId = "moving-source";
     meshInterface.mesh = mesh;
@@ -241,10 +241,6 @@ InxParticleInput vertex_main(uint vertex : SV_VulkanVertexID, uint instance : SV
         std::cerr << error << '\n';
         return Require(false, "Particle frame snapshot publication failed");
     }
-    const auto entries = owner.draws.SnapshotShared(0, 5000);
-    if (!Require(entries->size() == 1, "Particle frame snapshot draw not published"))
-        return false;
-    const auto &entry = entries->front();
     MaterialPassPipelineDescriptor pass;
     pass.colorFormats = {rhi::PixelFormat::RGBA32SFloat};
     const auto dynamicRendering = rhi::ResolveDynamicRenderingCommands(resources.context.GetDevice());
@@ -282,6 +278,10 @@ InxParticleInput vertex_main(uint vertex : SV_VulkanVertexID, uint instance : SV
                         (cycle == 0 || owner.manager.CanRecordPartitioned()),
                     "Snapshot frame preparation failed"))
                 return false;
+            const auto entries = owner.draws.SnapshotShared(0, 5000);
+            if (!Require(entries->size() == 1, "Particle frame snapshot draw not published"))
+                return false;
+            const auto &entry = entries->front();
             const glm::vec4 tint{pose * 0.5f, 0.25f, 0.5f, 1.0f};
             material->SetVector4("color", tint);
             const uint32_t renderedSequence = cycle == 2 ? sequence - 1 : sequence;

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Thread
 
 
 class BusyProgress:
@@ -39,6 +40,8 @@ class BusyProgress:
                 process.stdin.close()
         except OSError:
             pass
+        # EOF dismisses the helper. Reap it away from the editor's frame loop.
+        Thread(target=process.wait, name="Editor progress cleanup", daemon=True).start()
 
     def update(self, progress: float, message: str) -> None:
         process = self._process
@@ -53,16 +56,4 @@ class BusyProgress:
             self._disable()
 
     def close(self) -> None:
-        process = self._process
-        if process is None:
-            return
-        self._process = None
-        try:
-            if process.stdin is not None:
-                process.stdin.close()
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                process.kill()
-            except OSError:
-                pass
+        self._disable()

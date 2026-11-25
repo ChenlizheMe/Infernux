@@ -1,0 +1,617 @@
+#include "InxRenderer.h"
+#include "CameraRenderOutput.h"
+#include "GameScreenOutputs.h"
+#include "InxVkCoreModular.h"
+#include "SceneRenderGraph.h"
+#include "ScriptableRenderContext.h"
+#include "gui/InxGUI.h"
+#include "gui/InxScreenUIRenderer.h"
+#include "rhi/RhiRenderTexture.h"
+#include <algorithm>
+#include <function/resources/AssetRegistry/AssetRegistry.h>
+#include <function/scene/Camera.h>
+#include <function/scene/GameObject.h>
+#include <function/scene/Scene.h>
+#include <function/scene/SceneManager.h>
+#include <function/scene/SceneRenderBridge.h>
+#include <platform/window/InxView.h>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace infernux
+{
+// ============================================================================
+// Game Camera Render Target
+// ============================================================================
+
+Camera *InxRenderer::FindGameCamera()
+{
+    Scene *activeScene = SceneManager::Instance().GetActiveScene();
+    if (!activeScene)
+        return nullptr;
+
+    Camera *editorCam = SceneManager::Instance().GetEditorCameraController().GetCamera();
+    return activeScene->FindGameCamera(editorCam);
+}
+
+std::vector<Camera *> InxRenderer::FindGameCameras()
+{
+    Scene *activeScene = SceneManager::Instance().GetActiveScene();
+    if (!activeScene)
+        return {};
+    Camera *editorCam = SceneManager::Instance().GetEditorCameraController().GetCamera();
+    return activeScene->GetActiveGameCameras(editorCam);
+}
+
+void InxRenderer::PrepareWorldRenderInputs()
+{
+    for (Camera *camera : FindGameCameras()) {
+        const auto output = GetCameraOutputTexture(*camera);
+        const auto config = GameScreens().Config(SceneManager::Instance().CurrentWorld().id);
+        const auto target = output ? output->Acquire() : nullptr;
+        ConfigureCameraRenderExtent(*camera, target.get(), config.width, config.height);
+    }
+}
+
+bool InxRenderer::PublishRuntimeRenderFrame(RuntimeWorld &world, bool pausedAuthor)
+{
+    if (!m_renderPipeline)
+        return !pausedAuthor;
+    const WorldExecutionScope ownerScope(&world);
+    const auto output = GameScreens().Touch(world.id);
+    const GameScreenSourceConfig raster{output->id, output->generation, output->config, output->samples};
+    PrepareWorldRenderInputs();
+    if (pausedAuthor)
+        return SceneRenderBridge::Instance().PublishPausedAuthorPresentation(
+            world,
+            [this](auto &publication, const auto *previous) { return CaptureRuntimeViewPlans(publication, previous); },
+            m_renderPolicyRevision, raster, *m_renderPipeline);
+    return SceneRenderBridge::Instance().PublishRuntimeFrame(
+        world,
+        [this](auto &publication, const auto *previous) { return CaptureRuntimeViewPlans(publication, previous); },
+        m_renderPolicyRevision, raster);
+}
+
+bool InxRenderer::CaptureRuntimeViewPlans(RenderWorldPublication &publication, const RenderWorldPublication *previous)
+{
+    const auto &frame = publication.world;
+    // Seal participation once, before any view-specific UI preparation. A
+    // pending texture may yield repeatedly without rerunning selection.
+    for (const auto &view : frame->Views()) {
+        if (view.editorView || publication.plans.count(view.cameraId) ||
+            publication.viewParticipation.count(view.cameraId))
+            continue;
+        std::optional<bool> participates;
+        if (previous) {
+            const auto retained = previous->plans.find(view.cameraId);
+            if (retained != previous->plans.end())
+                participates = retained->second->state != RenderViewPlanState::Skipped;
+            else {
+                const auto selected = previous->viewParticipation.find(view.cameraId);
+                if (selected != previous->viewParticipation.end())
+                    participates = selected->second;
+            }
+        }
+        if (!participates.has_value()) {
+            auto *source = SceneManager::Instance().FindRuntimeWorld(view.worldId);
+            if (!source)
+                throw std::logic_error("View participation requires its live source World");
+            const WorldExecutionScope owner(source);
+            participates = m_renderPipeline->ShouldRenderView(view);
+        }
+        publication.viewParticipation.emplace(view.cameraId, *participates);
+        if (!*participates) {
+            const auto existing = m_gameRenderGraphs.find(view.cameraId);
+            auto *graph = existing == m_gameRenderGraphs.end() ? nullptr : existing->second.get();
+            ScriptableRenderContext selection(m_vkCore.get(), graph, m_viewRequestSerial, {}, frame, view, true);
+            selection.SkipView();
+            publication.plans.emplace(view.cameraId, selection.CapturePlan());
+        }
+    }
+    if (!publication.PrepareWorldUI(*m_renderPipeline, previous))
+        return false;
+    // Finish every view's engine UI/layout/readiness before any authored view delegate.
+    if (frame->IsPausedAuthorPresentation()) {
+        for (const auto &view : frame->Views()) {
+            if (view.editorView || publication.plans.count(view.cameraId))
+                continue;
+            if (previous) {
+                const auto retained = previous->plans.find(view.cameraId);
+                if (retained != previous->plans.end()) {
+                    if (retained->second->ui)
+                        publication.preparedUI[view.cameraId] = retained->second->ui;
+                    continue;
+                }
+            }
+            const auto existing = m_gameRenderGraphs.find(view.cameraId);
+            auto *graph = existing == m_gameRenderGraphs.end() ? nullptr : existing->second.get();
+            ScriptableRenderContext prepare(m_vkCore.get(), graph, m_viewRequestSerial, {}, frame, view, true);
+            if (!publication.PrepareViewUI(*m_renderPipeline, prepare))
+                return false;
+        }
+    }
+    for (const auto &view : frame->Views()) {
+        if (view.editorView || publication.plans.find(view.cameraId) != publication.plans.end())
+            continue;
+        const auto existing = m_gameRenderGraphs.find(view.cameraId);
+        auto *graph = existing == m_gameRenderGraphs.end() ? nullptr : existing->second.get();
+        // The capture constructor selects the retained view's actual World
+        // and assigns both scene and gizmo scene before invoking its delegate.
+        ScriptableRenderContext context(m_vkCore.get(), graph, m_viewRequestSerial, {}, frame, view, true);
+        if (publication.worldUI)
+            context.SetWorldUISnapshot(publication.worldUI);
+        const auto ui = publication.preparedUI.find(view.cameraId);
+        if (ui != publication.preparedUI.end())
+            context.SetScreenUISnapshot(ui->second);
+        std::shared_ptr<const RenderViewPlan> retained;
+        if (previous) {
+            const auto found = previous->plans.find(view.cameraId);
+            if (found != previous->plans.end())
+                retained = found->second;
+        }
+        // Participation was sealed before preparation, including retained
+        // omissions. A retained participating view keeps its immutable UI.
+        if (retained && retained->ui)
+            context.SetScreenUISnapshot(retained->ui);
+        m_renderPipeline->Render(context, context.GetView());
+        const auto plan = context.CapturePlan();
+        if (plan->state == RenderViewPlanState::Pending || (plan->state == RenderViewPlanState::Submitted && !plan->ui))
+            return false;
+        publication.plans.emplace(view.cameraId, plan);
+    }
+    GameScreenColorContract screenColor;
+    for (const auto &view : frame->Views()) {
+        const auto plan = publication.plans.find(view.cameraId);
+        if (view.editorView || view.renderToTexture || plan == publication.plans.end() ||
+            plan->second->state != RenderViewPlanState::Submitted || !plan->second->graph)
+            continue;
+        screenColor.Append(plan->second->graph->outputDisplayEncoded,
+                           PreservesCameraScreenColor(view.rect, view.clearFlags));
+    }
+    // Invalid presentation must not stall a completed simulation frame. The
+    // sealed contract is diagnosed here and withheld at screen admission;
+    // later logical frames can capture a corrected author without replaying F.
+    (void)GameScreens().ValidateColorContract(frame->WorldId(), screenColor, false);
+    publication.screenColor = screenColor;
+    return true;
+}
+
+void InxRenderer::RefreshRuntimeViewPlans()
+{
+    auto &manager = SceneManager::Instance();
+    bool pending = false;
+    if (m_renderPipeline && manager.IsRuntimeWorldManagementActive()) {
+        auto &bridge = SceneRenderBridge::Instance();
+        for (const auto worldId : manager.GetRuntimeWorldIds()) {
+            const auto previous = bridge.AcquireLatestDisplayPublication(worldId);
+            if (!previous || !previous->screenConfig)
+                continue;
+            const auto output = GameScreens().Touch(worldId);
+            if (previous->renderPolicyRevision == m_renderPolicyRevision &&
+                previous->screenConfig->samples == output->samples)
+                continue;
+            auto raster = *previous->screenConfig;
+            raster.samples = output->samples;
+            // Projection, viewport and UI layout still belong to the sealed F.
+            // A simultaneous desired resize is adopted by a later real F.
+            if (raster.config == output->config)
+                raster.generation = output->generation;
+            if (!bridge.RefreshRuntimeViewPlans(previous, m_renderPolicyRevision, raster,
+                                                [this](auto &publication, const auto *retained) {
+                                                    return CaptureRuntimeViewPlans(publication, retained);
+                                                }))
+                pending = true;
+        }
+    }
+    m_runtimeViewPlansDirty = pending;
+}
+
+bool InxRenderer::IsStepScreenComplete(RuntimeWorld &world)
+{
+    if (!m_renderPipeline || !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(world.id)) {
+        m_stepScreenSamples.erase(world.id);
+        return true;
+    }
+    const auto publication = SceneRenderBridge::Instance().AcquireLatestRuntimePublication(world.id);
+    if (!publication || publication->world->WorldId() != world.id || publication->world->IsPausedAuthorPresentation() ||
+        publication->world->SimulationEpoch() != world.simulation.simulationEpoch ||
+        publication->world->CompletedWorldFrame() != world.simulation.frameTime.frameCount)
+        return false;
+    if (!publication->HasScreenViews())
+        return true; // This exact completed Step has no participating screen view.
+    auto &sample = m_stepScreenSamples[world.id];
+    const auto matches = [&world](const auto &value) {
+        return value && value->source && !value->source->IsPausedAuthorPresentation() && value->worldId == world.id &&
+               value->simulationEpoch == world.simulation.simulationEpoch &&
+               value->completedWorldFrame == world.simulation.frameTime.frameCount;
+    };
+    if (sample && !matches(sample))
+        sample.reset();
+    if (!sample) {
+        const auto status = m_gameScreenOutputs->Status(world.id);
+        // First actually accepted matching sample pins the Step's obligation.
+        if (matches(status.accepted))
+            sample = status.accepted;
+        else if (matches(status.completed))
+            sample = status.completed;
+        if (!sample && !status.error.empty()) {
+            m_stepScreenSamples.erase(world.id);
+            // The producer owns the diagnostic. This gate settles only the
+            // Step obligation; it never fabricates a completed pixel sample.
+            return true;
+        }
+    }
+    if (!sample || !sample->receipt->IsSettled())
+        return false;
+    m_stepScreenSamples.erase(world.id);
+    return true;
+}
+
+void InxRenderer::RetireUnrequestedScreenGraphs(uint64_t worldId)
+{
+    if (m_gameScreenOutputs && m_gameScreenOutputs->Requested(worldId))
+        return;
+    ResizeRelativeRenderTextures(worldId, m_defaultGameOutput.width, m_defaultGameOutput.height);
+    std::vector<uint64_t> cameras;
+    for (const auto &[camera, owner] : m_gameGraphWorlds)
+        if (owner == worldId && !m_gameRenderGraphs.at(camera)->HasOutputTexture())
+            cameras.push_back(camera);
+    for (const auto camera : cameras)
+        RetireGameCameraGraph(camera);
+}
+
+void InxRenderer::RetireGameCameraGraph(uint64_t cameraId)
+{
+    const auto found = m_gameRenderGraphs.find(cameraId);
+    if (found == m_gameRenderGraphs.end())
+        return;
+    auto *graph = found->second.get();
+    if (m_gameRenderGraph == graph)
+        m_gameRenderGraph = nullptr;
+    const auto remove = [graph](auto &views) {
+        views.erase(
+            std::remove_if(views.begin(), views.end(), [graph](const auto &view) { return view.graph == graph; }),
+            views.end());
+    };
+    remove(m_scheduledViews);
+    remove(m_nextScheduledViews);
+    // The next CollectRequestedViews/UpdateViewSchedule rebuilds the index DAG.
+    // No removed raw pointer may survive in an old scheduled vector meanwhile.
+    m_viewSchedule = {};
+    m_viewScheduleDirty = true;
+    if (m_vkCore->UsesDrawCalls(&graph->GetCachedDrawCalls()) ||
+        m_vkCore->UsesShadowDrawCalls(&graph->GetCachedShadowDrawCalls())) {
+        m_vkCore->SetDrawBufferBindings(nullptr);
+        m_vkCore->ReleaseActiveDrawLists();
+    }
+    std::shared_ptr<SceneRenderGraph> retired(found->second.release());
+    m_gameRenderGraphs.erase(found);
+    m_gameGraphWorlds.erase(cameraId);
+    m_cameraRenderRequests.erase(cameraId);
+    auto *compiled = retired->GetCompiledRenderGraph();
+    const bool owesOwnershipRelease =
+        compiled && (compiled->HasExternalQueueOwnershipReleases(rhi::QueueRole::Graphics) ||
+                     compiled->HasExternalQueueOwnershipReleases(rhi::QueueRole::Compute) ||
+                     compiled->HasExternalQueueOwnershipReleases(rhi::QueueRole::Transfer));
+    if (owesOwnershipRelease) {
+        m_retiringGameGraphs.push_back(std::move(retired));
+        RequestFullSpeedFrame();
+    } else {
+        const auto epoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+        m_vkCore->GetRetirementQueue().RetireAfter(epoch, [retired = std::move(retired)] {});
+    }
+}
+
+void InxRenderer::RetireRuntimeRenderFrame(uint64_t worldId)
+{
+    std::vector<uint64_t> cameras;
+    for (const auto &[camera, owner] : m_gameGraphWorlds)
+        if (owner == worldId)
+            cameras.push_back(camera);
+    for (const auto camera : cameras)
+        RetireGameCameraGraph(camera);
+    SceneRenderBridge::Instance().RetireRuntimeWorld(worldId);
+    m_stepScreenSamples.erase(worldId);
+    if (m_gameScreenOutputs)
+        m_gameScreenOutputs->Retire(worldId);
+    m_cachedGameCameras.erase(std::remove_if(m_cachedGameCameras.begin(), m_cachedGameCameras.end(),
+                                             [worldId](const auto *view) { return view->worldId == worldId; }),
+                              m_cachedGameCameras.end());
+    if (m_cachedGameCamera && m_cachedGameCamera->worldId == worldId)
+        m_cachedGameCamera = nullptr;
+    if (m_cachedGameFrame && m_cachedGameFrame->WorldId() == worldId)
+        m_cachedGameFrame.reset();
+    m_cachedGameFrames.erase(std::remove_if(m_cachedGameFrames.begin(), m_cachedGameFrames.end(),
+                                            [worldId](const auto &frame) { return frame->WorldId() == worldId; }),
+                             m_cachedGameFrames.end());
+    m_gameCameraCacheValid = false;
+    m_gameSources.erase(worldId);
+    m_gamePublications.erase(worldId);
+    if (m_cameraPreviewFrame && m_cameraPreviewFrame->WorldId() == worldId) {
+        m_cameraPreviewFrame.reset();
+        if (m_sceneCameraPreviewGraph &&
+            (m_vkCore->UsesDrawCalls(&m_sceneCameraPreviewGraph->GetCachedDrawCalls()) ||
+             m_vkCore->UsesShadowDrawCalls(&m_sceneCameraPreviewGraph->GetCachedShadowDrawCalls()))) {
+            m_vkCore->SetDrawBufferBindings(nullptr);
+            m_vkCore->ReleaseActiveDrawLists();
+        }
+        std::shared_ptr<SceneRenderGraph> graph(m_sceneCameraPreviewGraph.release());
+        auto target = std::move(m_sceneCameraPreviewTarget);
+        const auto epoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+        m_vkCore->GetRetirementQueue().RetireAfter(epoch, [graph = std::move(graph), target = std::move(target)] {});
+    }
+    RefreshPrimaryScreenAliases();
+}
+
+std::shared_ptr<rhi::RenderTexture> InxRenderer::GetCameraOutputTexture(Camera &camera)
+{
+    return PrepareCameraRenderOutput(camera, m_vkCore->GetDeviceContext().GetRhiDevice(),
+                                     [this](const std::string &guid) { return LoadRenderTexture(guid); });
+}
+
+void InxRenderer::RequestCameraRender(Camera &camera)
+{
+    if (camera.GetRenderToTexture() && camera.GetRenderOnDemand()) {
+        m_cameraRenderRequests[camera.GetComponentID()][m_cameraRequestSerial % 2] = m_cameraRequestSerial;
+        RequestFullSpeedFrame();
+    }
+}
+
+SceneRenderGraph *InxRenderer::EnsureGameRenderGraph(const RenderViewData *camera)
+{
+    if (!camera || !m_vkCore)
+        return nullptr;
+    auto *screen = GameScreens().Work(camera->worldId);
+    if (!camera->outputGeneration && (camera->renderToTexture || !screen))
+        return nullptr;
+    auto found = m_gameRenderGraphs.find(camera->cameraId);
+    if (found == m_gameRenderGraphs.end()) {
+        auto graph = std::make_unique<SceneRenderGraph>();
+        if (!graph->Initialize(m_vkCore.get(), screen, rhi::RenderViewKind::Game, camera->outputTexture,
+                               camera->outputGeneration))
+            return nullptr;
+        graph->SetParticleGpuDrawRegistry(m_particleGpuDrawRegistry.get());
+        graph->SetEffectiveMsaaSamples(GetMsaaSamples());
+        found = m_gameRenderGraphs.emplace(camera->cameraId, std::move(graph)).first;
+        m_gameGraphWorlds[camera->cameraId] = camera->worldId;
+    }
+    if (m_gameGraphWorlds.at(camera->cameraId) != camera->worldId)
+        throw std::logic_error("Game Camera graph changed its actual World owner");
+    auto *graph = found->second.get();
+    if (!camera->renderToTexture) {
+        const auto admission = GameScreens().Admitted(camera->worldId);
+        if (!admission || admission->source != m_gameSources.at(camera->worldId))
+            throw std::logic_error("Screen graph requires its original immutable admission");
+        graph->SetEffectiveMsaaSamples(static_cast<int>(rhi::ToVkSampleCount(admission->samples)));
+        graph->BindScreenOutput(screen, GameScreens().WorkOwner(camera->worldId), admission);
+    }
+    graph->SetOutputTextureGeneration(camera->outputTexture, camera->outputGeneration);
+    if (!graph->SetCameraViewport(*camera))
+        return nullptr;
+    if (m_cachedGameCamera && m_cachedGameCamera->cameraId == camera->cameraId)
+        m_gameRenderGraph = graph;
+    RefreshPrimaryScreenAliases();
+    return graph;
+}
+
+bool InxRenderer::ShouldRenderGameCamera(const RenderViewData *camera, bool allowScreen) const
+{
+    if (SceneManager::Instance().IsRuntimeWorldManagementActive() &&
+        !m_gamePublications.at(camera->worldId)->Participates(camera->cameraId))
+        return false;
+    if (camera->renderToTexture) {
+        const auto request = m_cameraRenderRequests.find(camera->cameraId);
+        return camera->outputGeneration && (!camera->renderOnDemand ||
+                                            (request != m_cameraRenderRequests.end() && m_viewRequestSerial != 0 &&
+                                             request->second[m_viewRequestSerial % 2] == m_viewRequestSerial) ||
+                                            HasPendingCapture(CaptureSource::Camera, camera->cameraId));
+    }
+    const bool captureNeedsOutput =
+        std::any_of(m_pendingCaptures.begin(), m_pendingCaptures.end(), [camera](const auto &capture) {
+            return capture.source == CaptureSource::Game && capture.gameWorldId == camera->worldId &&
+                   !capture.gameSample;
+        });
+    if ((!allowScreen && !captureNeedsOutput &&
+         !(m_gameScreenOutputs && m_gameScreenOutputs->Required(camera->worldId))) ||
+        !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(camera->worldId))
+        return false;
+    return m_gameScreenOutputs->Due(camera->worldId, m_gameSources.at(camera->worldId));
+}
+
+bool InxRenderer::HasActiveGameViews(bool allowScreen)
+{
+    const auto &cameras = FindGameCamerasCached();
+    return std::any_of(cameras.begin(), cameras.end(), [this, allowScreen](const RenderViewData *camera) {
+        return ShouldRenderGameCamera(camera, allowScreen);
+    });
+}
+
+std::vector<SceneRenderGraph *>
+InxRenderer::CollectRequestedViews(bool sceneActive, bool gameActive,
+                                   const std::vector<uint64_t> &skippedAuthorGameCameras)
+{
+    m_nextScheduledViews.clear();
+    const auto add = [&](SceneRenderGraph *graph, bool scene) {
+        if (!graph || !graph->IsViewRequested(m_viewRequestSerial))
+            return false;
+        m_nextScheduledViews.push_back({graph, graph->GetRenderViewContext().id, 0, scene});
+        return true;
+    };
+    std::vector<SceneRenderGraph *> retainedScreenViews;
+    if (sceneActive && !add(m_sceneRenderGraph.get(), true) && m_sceneRenderGraph && m_consumedSceneFrame.submitted)
+        retainedScreenViews.push_back(m_sceneRenderGraph.get());
+    if (sceneActive || gameActive) {
+        for (const auto *camera : m_cachedGameCameras) {
+            const auto view = m_gameRenderGraphs.find(camera->cameraId);
+            if (view == m_gameRenderGraphs.end())
+                continue;
+            auto *graph = view->second.get();
+            if (gameActive && add(graph, false))
+                continue;
+            if (camera->renderToTexture || !m_gameScreenOutputs || !m_gameScreenOutputs->Requested(camera->worldId) ||
+                (!graph->HasCachedDrawCalls() && !graph->HasCachedShadowDrawCalls()))
+                continue;
+            const auto publication = m_gamePublications.find(camera->worldId);
+            if ((publication != m_gamePublications.end() && !publication->second->Participates(camera->cameraId)) ||
+                std::find(skippedAuthorGameCameras.begin(), skippedAuthorGameCameras.end(), camera->cameraId) !=
+                    skippedAuthorGameCameras.end())
+                continue;
+            // A leased output or unchanged source can leave the live screen out of this submission.
+            retainedScreenViews.push_back(graph);
+        }
+    }
+    add(m_sceneCameraPreviewGraph.get(), false);
+    return retainedScreenViews;
+}
+
+void InxRenderer::UpdateViewSchedule()
+{
+    // The last admitted screen view composites the screen-space lists.
+    // Prepare from the end to assign that owner before building each view.
+    std::unordered_set<uint64_t> screenUIOwners;
+    std::unordered_set<uint64_t> rejectedWorlds;
+    for (auto entry = m_nextScheduledViews.rbegin(); entry != m_nextScheduledViews.rend(); ++entry) {
+        auto &view = *entry;
+        const bool game = view.graph->GetRenderViewContext().kind == rhi::RenderViewKind::Game;
+        const auto &camera = view.graph->GetCachedCameraView();
+        const uint64_t owner = camera.worldId;
+        const bool ownsScreenUI = game && !view.graph->HasOutputTexture() && !screenUIOwners.count(owner);
+        if (game)
+            view.graph->SetScreenUIRenderer(m_screenUIRenderer.get(), ownsScreenUI);
+        view.graph->EnsureGraphBuilt();
+        view.waitingForResult = view.graph->HasPendingBufferInputs();
+        // An authored input can depend on a future script frame. An unavailable GPU slot or a pending
+        // geometry upload, on the other hand, must keep precisely this World frame queued for drawing.
+        if (view.waitingForResult && view.graph->HasPendingResultInputs()) {
+            if (view.scene)
+                m_consumedSceneFrame = {owner, camera.simulationEpoch, camera.completedWorldFrame};
+            else if (game && !camera.renderToTexture) {
+                const auto output = m_gameScreenOutputs->Find(owner);
+                if (output && output->admission)
+                    output->omittedSource = output->admission->source;
+            }
+        }
+        view.admitted = !view.waitingForResult && view.graph->AdmitGraphEvents(m_graphEventInterests);
+        view.accessRevision = view.graph->GetResourceAccessRevision();
+        if (game && !camera.renderToTexture && view.graph->HasRejectedOutput())
+            rejectedWorlds.insert(owner);
+        if (view.admitted && ownsScreenUI)
+            screenUIOwners.insert(owner);
+    }
+    for (const auto world : rejectedWorlds)
+        GameScreens().RejectUnsubmittedSource(world);
+    std::unordered_map<uint64_t, GameScreenColorContract> screenColors;
+    bool waitingForResults = false;
+    for (auto &view : m_nextScheduledViews) {
+        const auto &camera = view.graph->GetCachedCameraView();
+        if (view.graph->GetRenderViewContext().kind == rhi::RenderViewKind::Game && !camera.renderToTexture) {
+            if (rejectedWorlds.count(camera.worldId)) {
+                view.admitted = false;
+                view.waitingForResult = false;
+            } else {
+                screenColors[camera.worldId].Append(view.graph->OutputDisplayEncoded(),
+                                                    PreservesCameraScreenColor(camera.rect, camera.clearFlags));
+            }
+        }
+        waitingForResults |= view.waitingForResult;
+    }
+    for (const auto &[world, color] : screenColors) {
+        if (!GameScreens().ValidateColorContract(world, color))
+            for (auto &view : m_nextScheduledViews)
+                if (view.graph->GetRenderViewContext().kind == rhi::RenderViewKind::Game &&
+                    view.graph->GetCachedCameraView().worldId == world && !view.graph->HasOutputTexture())
+                    view.admitted = false;
+    }
+    const bool changed = m_scheduledViews != m_nextScheduledViews;
+    if (!waitingForResults && !changed && !m_viewScheduleDirty)
+        return;
+    m_viewScheduleDirty = false;
+    m_scheduledViews.swap(m_nextScheduledViews);
+    ++m_viewScheduleBuildCount;
+    std::vector<RenderViewAccess> accesses;
+    accesses.reserve(m_scheduledViews.size());
+    try {
+        for (const auto &view : m_scheduledViews) {
+            accesses.push_back(view.graph->GetResourceAccess());
+            accesses.back().admitted = view.admitted;
+        }
+        m_viewSchedule = RenderViewSchedule::Build(accesses);
+        for (auto *input : m_viewSchedule.cyclicInputs)
+            input->MarkResultCycle();
+        if (changed) {
+            for (const auto index : m_viewSchedule.missingProducers)
+                INXLOG_WARN("Render view ", m_scheduledViews[index].viewId, " is waiting for a RenderTexture producer");
+            for (const auto index : m_viewSchedule.feedbackViews)
+                INXLOG_ERROR("Render view ", m_scheduledViews[index].viewId, " samples its own RenderTexture output");
+        }
+    } catch (const std::invalid_argument &error) {
+        m_viewSchedule = {};
+        if (changed)
+            INXLOG_ERROR("Render view publication failed: ", error.what());
+    }
+}
+
+const std::vector<const RenderViewData *> &InxRenderer::FindGameCamerasCached()
+{
+    auto &bridge = SceneRenderBridge::Instance();
+    std::vector<std::shared_ptr<const RenderWorldFrame>> frames;
+    m_gameSources.clear();
+    m_gamePublications.clear();
+    if (SceneManager::Instance().IsRuntimeWorldManagementActive()) {
+        for (const auto &latest : bridge.AcquirePreparedRuntimePublications()) {
+            const auto worldId = latest->world->WorldId();
+            const auto admitted = m_gameScreenOutputs ? m_gameScreenOutputs->Admitted(worldId) : nullptr;
+            const auto publication = admitted ? admitted->publication : latest;
+            if (!publication || (admitted && publication->world != admitted->source))
+                throw std::logic_error("Admitted screen work lost its exact complete World publication");
+            frames.push_back(publication->world);
+            m_gameSources.emplace(worldId, publication->world);
+            m_gamePublications.emplace(worldId, publication);
+        }
+    } else if (auto latest = bridge.AcquirePreparedGameFrame()) {
+        const auto admitted = m_gameScreenOutputs ? m_gameScreenOutputs->Admitted(latest->WorldId()) : nullptr;
+        const auto frame = admitted ? admitted->source : latest;
+        frames.push_back(frame);
+        m_gameSources.emplace(frame->WorldId(), frame);
+    }
+    const auto selected = m_gameSources.find(PrimaryScreenWorldId());
+    const auto primary = selected == m_gameSources.end() ? nullptr : selected->second;
+    if (m_gameCameraCacheValid && frames == m_cachedGameFrames && primary == m_cachedGameFrame)
+        return m_cachedGameCameras;
+    m_cachedGameFrames = std::move(frames);
+    m_cachedGameFrame = primary;
+    m_cachedGameCameras.clear();
+    m_cachedGameCamera = primary ? MainScreenCamera(*primary) : nullptr;
+    std::unordered_set<uint64_t> retained;
+    for (const auto &frame : m_cachedGameFrames) {
+        bool hasScreenCamera = false;
+        for (const auto &view : frame->Views()) {
+            if (view.editorView)
+                continue;
+            m_cachedGameCameras.push_back(&view);
+            retained.insert(view.cameraId);
+            hasScreenCamera |= !view.renderToTexture;
+        }
+        if (!hasScreenCamera && m_gameScreenOutputs)
+            (void)m_gameScreenOutputs->ValidateColorContract(frame->WorldId(), {}, false);
+    }
+    std::vector<uint64_t> removed;
+    for (const auto &[camera, graph] : m_gameRenderGraphs)
+        if (!retained.count(camera))
+            removed.push_back(camera);
+    for (const auto camera : removed)
+        RetireGameCameraGraph(camera);
+    m_gameCameraCacheValid = true;
+    const auto main =
+        m_cachedGameCamera ? m_gameRenderGraphs.find(m_cachedGameCamera->cameraId) : m_gameRenderGraphs.end();
+    m_gameRenderGraph = main == m_gameRenderGraphs.end() ? nullptr : main->second.get();
+    return m_cachedGameCameras;
+}
+
+const RenderViewData *InxRenderer::FindGameCameraCached()
+{
+    (void)FindGameCamerasCached();
+    return m_cachedGameCamera;
+}
+
+} // namespace infernux

@@ -135,7 +135,7 @@ def prepare_ray_surface(source: str, source_path: str, module_name: str, reader=
     if model.deferred_model != "PBR":
         author.error(location, "This secondary adapter requires the built-in PBR response",
                      code="author.ray_shading_model")
-    parameters = tuple(author.fields.values())
+    parameters = tuple(field for field in author.fields.values() if field.kind != "buffer")
     values = tuple(field for field in parameters if field.kind != "texture_2d")
     textures = tuple(field for field in parameters if field.kind == "texture_2d")
     declaration = ast.parse(source.removeprefix("\ufeff")).body

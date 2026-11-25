@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, List, Optional, Union
 
 from infernux.components.builtin_component import BuiltinComponent
+from infernux.graph.ramp import Gradient
 
 class Light(BuiltinComponent):
     """A Light component that illuminates the scene."""
@@ -103,6 +104,25 @@ class Light(BuiltinComponent):
     def shadow_softness(self) -> float: ...
     @shadow_softness.setter
     def shadow_softness(self, value: float) -> None: ...
+
+    @property
+    def sun(self) -> bool: ...
+    @sun.setter
+    def sun(self, value: bool) -> None: ...
+
+    @property
+    def sun_color_gradient(self) -> Gradient:
+        """The Sun's linear color over 24 hours; replaces ``color`` while this is the Sun."""
+        ...
+    @sun_color_gradient.setter
+    def sun_color_gradient(self, value: Gradient) -> None: ...
+
+    @property
+    def time_of_day(self) -> float:
+        """Hour (0-24) picking the Sun's and the sky's colors; the direction stays the transform's."""
+        ...
+    @time_of_day.setter
+    def time_of_day(self, value: float) -> None: ...
 
     @property
     def affect_geometry(self) -> bool: ...

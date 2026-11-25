@@ -1,12 +1,6 @@
 /**
  * @file VkCoreMaterial.cpp
- * @brief InxVkCoreModular — Material system, lighting, and buffer accessors
- *
- * Split from InxVkCoreModular.cpp for maintainability.
- * Contains: UpdateMaterialUBO, CreateBuffer,
- *           InitializeMaterialSystem, RefreshMaterialPipeline,
- *           SetAmbientColor, UpdateLightingUBO,
- *           GetObjectBuffer, GetUniformBuffer, GetShaderModule.
+ * @brief Material resources, material pipeline preparation, and shadow material bindings.
  */
 
 #include "InxError.h"
@@ -451,7 +445,7 @@ bool InxVkCoreModular::RefreshPreviewMaterialPipeline(std::shared_ptr<InxMateria
         if (reportDomainMismatch)
             m_rejectedGeometryMaterialPrograms.insert(material->GetMaterialKey() + "|" + stages.ToString() + "|Mesh");
         MaterialRenderData *previous = m_materialPipelineManager.GetRenderData(material->GetMaterialKey());
-        const bool hasLastKnownGood = previous && previous->isValid && previous->pipeline != VK_NULL_HANDLE &&
+        const bool hasLastKnownGood = previous && previous->isValid && previous->shaderProgram &&
                                       previous->pipelineLayout != VK_NULL_HANDLE &&
                                       previous->descriptorSet != VK_NULL_HANDLE &&
                                       m_materialPipelineManager.IsDescriptorSetLive(previous->descriptorSet);
@@ -503,9 +497,7 @@ bool InxVkCoreModular::RefreshPreviewMaterialPipeline(std::shared_ptr<InxMateria
             for (const auto target :
                  {ShaderCompileTarget::ForwardPlus, ShaderCompileTarget::GBuffer, ShaderCompileTarget::Shadow,
                   ShaderCompileTarget::Depth, ShaderCompileTarget::Picking, ShaderCompileTarget::Motion,
-                  ShaderCompileTarget::Normal, ShaderCompileTarget::BaseColor, ShaderCompileTarget::RaySurface,
-                  ShaderCompileTarget::TransparentBehind, ShaderCompileTarget::TransparentFront,
-                  ShaderCompileTarget::ThinSurface})
+                  ShaderCompileTarget::Normal, ShaderCompileTarget::BaseColor, ShaderCompileTarget::RaySurface})
                 material->SetPassShaderProgram(target, nullptr);
         }
 
@@ -540,94 +532,6 @@ MaterialPassRenderData *InxVkCoreModular::GetOrCreatePreviewMaterialPass(std::sh
 }
 
 // ============================================================================
-// Lighting System
-// ============================================================================
-
-void InxVkCoreModular::SetAmbientColor(const glm::vec3 &color, float intensity)
-{
-    m_lightCollector.SetAmbientColor(color, intensity);
-}
-
-void InxVkCoreModular::UpdateLightingState()
-{
-    // Environment lighting follows the active scene's settings (Unity-style
-    // Lighting > Environment): ambient is derived from the skybox material,
-    // an explicit gradient, or a flat color.
-    Scene *activeScene = SceneManager::Instance().GetActiveScene();
-    const SceneEnvironmentSettings env = activeScene ? activeScene->GetEnvironment() : SceneEnvironmentSettings{};
-    using AmbientSource = SceneEnvironmentSettings::AmbientSource;
-
-    // The builtin procedural sky has no backing asset — its parameters are
-    // scene data. Push them onto the shared builtin material so the skybox
-    // draw and the ambient sync below both see the scene's values (only
-    // writing on change to avoid dirtying the material UBO every frame).
-    if (env.skyboxMaterialGuid.empty()) {
-        if (auto builtinSky = AssetRegistry::Instance().GetBuiltinMaterial("SkyboxProcedural")) {
-            const auto syncColor = [&](const char *name, const glm::vec3 &value) {
-                const glm::vec4 desired(value, 1.0f);
-                const auto *prop = builtinSky->GetProperty(name);
-                if (!prop || !std::holds_alternative<glm::vec4>(prop->value) ||
-                    std::get<glm::vec4>(prop->value) != desired)
-                    builtinSky->SetColor(name, desired);
-            };
-            syncColor("sky_top_color", env.skyTopColor);
-            syncColor("sky_horizon_color", env.skyHorizonColor);
-            syncColor("ground_color", env.skyGroundColor);
-            const auto *exposureProp = builtinSky->GetProperty("exposure");
-            if (!exposureProp || !std::holds_alternative<float>(exposureProp->value) ||
-                std::get<float>(exposureProp->value) != env.skyExposure)
-                builtinSky->SetFloat("exposure", env.skyExposure);
-        }
-    }
-
-    switch (static_cast<AmbientSource>(env.ambientSource)) {
-    case AmbientSource::Gradient:
-        m_lightCollector.SetAmbientGradient(env.ambientSkyColor, env.ambientEquatorColor, env.ambientGroundColor,
-                                            env.ambientIntensity);
-        break;
-    case AmbientSource::Color:
-        m_lightCollector.SetAmbientColor(env.ambientColor, env.ambientIntensity);
-        break;
-    case AmbientSource::Skybox:
-    default: {
-        std::shared_ptr<InxMaterial> skyMat = activeScene
-                                                  ? activeScene->ResolveSkyboxMaterial()
-                                                  : AssetRegistry::Instance().GetBuiltinMaterial("SkyboxProcedural");
-        bool applied = false;
-        if (skyMat) {
-            const auto *skyTopProp = skyMat->GetProperty("sky_top_color");
-            const auto *horizonProp = skyMat->GetProperty("sky_horizon_color");
-            const auto *groundProp = skyMat->GetProperty("ground_color");
-            const auto *exposureProp = skyMat->GetProperty("exposure");
-            if (skyTopProp && groundProp) {
-                const glm::vec3 skyTop = glm::vec3(std::get<glm::vec4>(skyTopProp->value));
-                const glm::vec3 ground = glm::vec3(std::get<glm::vec4>(groundProp->value));
-                const glm::vec3 equator =
-                    horizonProp ? glm::vec3(std::get<glm::vec4>(horizonProp->value)) : glm::mix(ground, skyTop, 0.5f);
-                float exposure = 1.0f;
-                if (exposureProp && std::holds_alternative<float>(exposureProp->value))
-                    exposure = std::get<float>(exposureProp->value);
-                m_lightCollector.SetAmbientGradient(skyTop, equator, ground, exposure * env.ambientIntensity);
-                applied = true;
-            }
-        }
-        // Custom sky materials without the procedural color properties fall
-        // back to a neutral gradient scaled by the ambient intensity.
-        if (!applied)
-            m_lightCollector.SetAmbientGradient(glm::vec3(0.5f), glm::vec3(0.4f), glm::vec3(0.25f),
-                                                env.ambientIntensity);
-        break;
-    }
-    }
-
-    // Build the shader-compatible UBO from collected lights
-    m_lightCollector.BuildShaderLightingUBO();
-    const uint32_t frameIndex = m_currentFrame % m_maxFramesInFlight;
-    if (!m_canonicalLightGpuBuffer.Update(frameIndex, m_lightCollector.GetCanonicalLightSnapshot()))
-        INXLOG_ERROR("Failed to upload canonical light snapshot for frame slot ", frameIndex);
-}
-
-// ============================================================================
 // Buffer / Shader Accessors (for OutlineRenderer)
 // ============================================================================
 
@@ -658,22 +562,7 @@ void InxVkCoreModular::PrepareMaterialTextureAssets(const std::shared_ptr<InxMat
     material->BindDependencyGraph(graph);
     if (!material->NeedsTextureAssetResolution())
         return;
-    auto *database = AssetRegistry::Instance().GetAssetDatabase();
-    std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures;
-    std::unordered_set<std::string> dependencies;
-    for (const auto &[name, property] : material->GetAllProperties()) {
-        if (property.type != MaterialPropertyType::Texture2D || material->HasRuntimeTextureOverride(name))
-            continue;
-        const auto &guid = std::get<std::string>(property.value);
-        if (guid.empty() || guid == "white" || guid == "black" || guid == "normal")
-            continue;
-        dependencies.insert(guid); // Missing references still receive restore notifications.
-        const auto metadata = database ? database->GetMetaByGuid(guid) : nullptr;
-        if (metadata && metadata->GetResourceType() == ResourceType::RenderTexture)
-            textures[name] = m_renderTextureAssetLoader(guid);
-    }
-    // All target allocations succeed before changing this material's bindings.
-    material->PublishTextureAssets(std::move(textures));
+    const auto dependencies = material->ResolveRenderTextureAssets(m_renderTextureAssetLoader);
     const auto owner = material->GetTextureDependencyOwner();
     graph->ClearRuntimeDependenciesOf(owner);
     if (dependencies.empty()) {
@@ -708,18 +597,6 @@ void InxVkCoreModular::CollectUnusedMaterialTextureOwners()
         } else
             ++owner;
     }
-}
-
-VkBuffer InxVkCoreModular::GetFallbackMaterialUbo() const
-{
-    return m_materialUbo ? m_materialUbo->GetBuffer() : VK_NULL_HANDLE;
-}
-
-VkBuffer InxVkCoreModular::GetInstanceSSBO(size_t index) const
-{
-    if (index < m_instanceBuffers.size() && m_instanceBuffers[index].buffer)
-        return m_instanceBuffers[index].buffer->GetBuffer();
-    return VK_NULL_HANDLE;
 }
 
 VkShaderModule InxVkCoreModular::GetShaderModule(const std::string &name, const std::string &type)

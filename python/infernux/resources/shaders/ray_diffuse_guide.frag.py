@@ -8,6 +8,7 @@ class RayDiffuseGuide(shader.fullscreen):
     hidden = True
     depth = shader.input("depth", shader.Depth2D)
     frame = shader.input("surface_frame", shader.Color2D)
+    emission = shader.input("emission", shader.Color2D)
     temporal = shader.parameter.bool(default=True)
 
     def main(self, ctx: shader.fragment_input) -> shader.uvec4:
@@ -21,4 +22,8 @@ class RayDiffuseGuide(shader.fullscreen):
         view = (shader.camera().view_matrix @ shader.vec4(normal, 0.0)).xyz
         bits = shader.uvec3(shader.ivec3(shader.round(shader.clamp(view, -1.0, 1.0) * 127.0))) & shader.uvec3(255)
         word = bits.x | (bits.y << 8) | (bits.z << 16)
+        # Emitters are sampled explicitly; screen rays reaching one continue as world rays.
+        glow = shader.load(self.emission, pixel, 0).rgb
+        if shader.max(glow.r, shader.max(glow.g, glow.b)) > 0.0:
+            word |= shader.uint(1) << 24
         return shader.uvec4(z, word, 0, 0)

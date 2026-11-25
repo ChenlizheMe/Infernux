@@ -14,6 +14,7 @@
 #include <function/resources/CurveJson.h>
 #include <function/resources/InxMaterial/MaterialDocumentValidation.h>
 #include <function/resources/InxMesh/ModelMeshIdentity.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/scene/PrimitiveMeshes.h>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -58,35 +59,6 @@ std::vector<std::string> ResolveModelNodePathBySubresourceId(const InxMesh *mesh
     return ResolveModelMeshIdentityPath(manifest, subresourceId);
 }
 
-bool GetBuiltinPrimitiveMeshData(const std::string &name, const std::vector<Vertex> *&vertices,
-                                 const std::vector<uint32_t> *&indices)
-{
-    vertices = nullptr;
-    indices = nullptr;
-
-    if (name == "Cube") {
-        vertices = &PrimitiveMeshes::GetCubeVertices();
-        indices = &PrimitiveMeshes::GetCubeIndices();
-    } else if (name == "Sphere") {
-        vertices = &PrimitiveMeshes::GetSphereVertices();
-        indices = &PrimitiveMeshes::GetSphereIndices();
-    } else if (name == "Capsule") {
-        vertices = &PrimitiveMeshes::GetCapsuleVertices();
-        indices = &PrimitiveMeshes::GetCapsuleIndices();
-    } else if (name == "Cylinder") {
-        vertices = &PrimitiveMeshes::GetCylinderVertices();
-        indices = &PrimitiveMeshes::GetCylinderIndices();
-    } else if (name == "Plane") {
-        vertices = &PrimitiveMeshes::GetPlaneVertices();
-        indices = &PrimitiveMeshes::GetPlaneIndices();
-    } else if (name == "Quad") {
-        vertices = &PrimitiveMeshes::GetQuadVertices();
-        indices = &PrimitiveMeshes::GetQuadIndices();
-    }
-
-    return vertices != nullptr && indices != nullptr;
-}
-
 bool MatchesBuiltinPrimitiveMesh(const std::string &name, const std::vector<Vertex> &vertices,
                                  const std::vector<uint32_t> &indices)
 {
@@ -103,17 +75,6 @@ bool MatchesBuiltinPrimitiveMesh(const std::string &name, const std::vector<Vert
     const bool sameIndices = builtinIndices->empty() || std::memcmp(builtinIndices->data(), indices.data(),
                                                                     indices.size() * sizeof(uint32_t)) == 0;
     return sameVertices && sameIndices;
-}
-
-void RestoreBuiltinPrimitiveMesh(const std::string &name, std::vector<Vertex> &vertices, std::vector<uint32_t> &indices)
-{
-    const std::vector<Vertex> *builtinVertices = nullptr;
-    const std::vector<uint32_t> *builtinIndices = nullptr;
-    if (!GetBuiltinPrimitiveMeshData(name, builtinVertices, builtinIndices))
-        return;
-
-    vertices.assign(builtinVertices->begin(), builtinVertices->end());
-    indices.assign(builtinIndices->begin(), builtinIndices->end());
 }
 
 json SerializeRendererParameter(const MaterialProperty &property)
@@ -468,6 +429,8 @@ void MeshRenderer::SetMesh(std::vector<Vertex> vertices, std::vector<uint32_t> i
         AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
     m_inlineVertices = std::move(vertices);
@@ -490,6 +453,8 @@ void MeshRenderer::SetProceduralMesh(std::vector<Vertex> vertices, std::vector<u
         AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_meshAsset.GetGuid());
 
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
     m_inlineVertices = std::move(vertices);
@@ -517,6 +482,8 @@ void MeshRenderer::SetSharedPrimitiveMesh(const std::vector<Vertex> &vertices, c
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_vertexBuffer.reset();
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedVertices = &vertices;
     m_sharedIndices = &indices;
     m_useInlineMesh = true;
@@ -552,6 +519,8 @@ void MeshRenderer::RecalculateInlineNormals()
         m_inlineVertices = *m_sharedVertices;
         m_inlineIndices = *m_sharedIndices;
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
     }
     RecalculateMeshNormals(m_inlineVertices, m_inlineIndices);
@@ -569,6 +538,8 @@ void MeshRenderer::RecalculateInlineTangents()
         m_inlineVertices = *m_sharedVertices;
         m_inlineIndices = *m_sharedIndices;
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
     }
     RecalculateMeshTangents(m_inlineVertices, m_inlineIndices);
@@ -648,6 +619,8 @@ void MeshRenderer::SetMeshAsset(const std::string &guid, std::shared_ptr<InxMesh
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
 
@@ -680,6 +653,8 @@ void MeshRenderer::SetMeshAssetGuid(const std::string &guid)
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
 
@@ -704,6 +679,8 @@ void MeshRenderer::ClearMeshAsset()
     m_inlineVertices.clear();
     m_inlineIndices.clear();
     m_sharedVertices = nullptr;
+    m_cachedInlineMesh.reset();
+    m_inlineArtifactKey.clear();
     m_sharedIndices = nullptr;
     m_vertexBuffer.reset();
     m_localBoundsMin = glm::vec3(-0.5f);
@@ -724,6 +701,8 @@ void MeshRenderer::OnMeshAssetEvent(const std::string &meshGuid, AssetEvent even
         m_inlineVertices.clear();
         m_inlineIndices.clear();
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
         m_vertexBuffer.reset();
         m_localBoundsMin = glm::vec3(-0.5f);
@@ -1688,7 +1667,11 @@ nlohmann::json MeshRenderer::SerializeDocument() const
         j["inlineMeshName"] = m_inlineMeshName;
     }
     if (serializeInlineMesh) {
-        if (builtinPrimitive) {
+        if (SceneMeshArtifacts::IsSnapshot() && m_cachedInlineMesh) {
+            j["inlineMeshArtifact"] = m_inlineArtifactKey;
+            if (builtinPrimitive)
+                j["inlineMeshBuiltin"] = true;
+        } else if (builtinPrimitive) {
             j["inlineMeshBuiltin"] = true;
         } else {
             json verticesJson = json::array();
@@ -1727,7 +1710,7 @@ void MeshRenderer::ValidateSerializedDocumentForType(const nlohmann::json &j, st
     std::vector<std::string_view> optional = {"meshAssetGuid",   "submeshIndex",      "nodeGroup",
                                               "meshPivotOffset", "inlineMeshName",    "inlineMeshBuiltin",
                                               "inlineVertices",  "inlineIndices",     "parameterOverrides",
-                                              "modelNodePath",   "modelSubresourceId"};
+                                              "modelNodePath",   "modelSubresourceId", "inlineMeshArtifact"};
     if (expectedType == "SpriteRenderer") {
         required.insert(required.end(), {"frameId", "spriteColor", "flipX", "flipY"});
         optional.push_back("spriteGuid");
@@ -1817,14 +1800,17 @@ void MeshRenderer::ValidateSerializedDocumentForType(const nlohmann::json &j, st
 
     const bool useInlineMesh = j["useInlineMesh"].get<bool>();
     const bool inlineBuiltin = j.value("inlineMeshBuiltin", false);
+    const bool inlineArtifact = j.contains("inlineMeshArtifact");
+    if (inlineArtifact)
+        RequireString(j, "inlineMeshArtifact", expectedType);
     if (useInlineMesh && j.contains("meshAssetGuid"))
         throw std::invalid_argument(std::string(expectedType) + " cannot combine inline mesh and meshAssetGuid");
     if (!useInlineMesh &&
-        (j.contains("inlineMeshBuiltin") || j.contains("inlineVertices") || j.contains("inlineIndices")))
+        (j.contains("inlineMeshBuiltin") || j.contains("inlineVertices") || j.contains("inlineIndices") || inlineArtifact))
         throw std::invalid_argument(std::string(expectedType) + " has inline data while useInlineMesh is false");
     if (useInlineMesh && inlineBuiltin && (j.contains("inlineVertices") || j.contains("inlineIndices")))
         throw std::invalid_argument(std::string(expectedType) + " builtin inline mesh cannot contain raw data");
-    if (useInlineMesh && !inlineBuiltin && (!j.contains("inlineVertices") || !j.contains("inlineIndices")))
+    if (useInlineMesh && !inlineBuiltin && !inlineArtifact && (!j.contains("inlineVertices") || !j.contains("inlineIndices")))
         throw std::invalid_argument(std::string(expectedType) + " raw inline mesh requires vertices and indices");
 
     if (j.contains("inlineVertices")) {
@@ -2159,13 +2145,21 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
         m_inlineVertices.clear();
         m_inlineIndices.clear();
         m_sharedVertices = nullptr;
+        m_cachedInlineMesh.reset();
+        m_inlineArtifactKey.clear();
         m_sharedIndices = nullptr;
         m_vertexBuffer.reset();
 
         if (m_useInlineMesh) {
             const bool isBuiltinPrimitive = j.value("inlineMeshBuiltin", false);
-            if (isBuiltinPrimitive) {
-                RestoreBuiltinPrimitiveMesh(m_inlineMeshName, m_inlineVertices, m_inlineIndices);
+            if (j.contains("inlineMeshArtifact")) {
+                m_inlineArtifactKey = j.at("inlineMeshArtifact").get<std::string>();
+                m_cachedInlineMesh = SceneMeshArtifacts::Load(m_inlineArtifactKey);
+                m_sharedVertices = &m_cachedInlineMesh->GetVertices();
+                m_sharedIndices = &m_cachedInlineMesh->GetIndices();
+            } else if (isBuiltinPrimitive) {
+                // A saved primitive and its Play clone use the same immutable stream.
+                GetBuiltinPrimitiveMeshData(m_inlineMeshName, m_sharedVertices, m_sharedIndices);
             } else if (j.contains("inlineVertices") && j["inlineVertices"].is_array()) {
                 for (const auto &vj : j["inlineVertices"]) {
                     Vertex v;
@@ -2203,7 +2197,7 @@ bool MeshRenderer::DeserializeDocument(const nlohmann::json &j)
                 }
             }
 
-            if (!m_inlineVertices.empty()) {
+            if (m_sharedVertices || !m_inlineVertices.empty()) {
                 ComputeLocalBoundsFromInlineVertices();
             }
         }
@@ -2242,6 +2236,8 @@ std::unique_ptr<Component> MeshRenderer::Clone() const
     clone->m_geometryVersion = m_geometryVersion;
     clone->m_sharedVertices = m_sharedVertices;
     clone->m_sharedIndices = m_sharedIndices;
+    clone->m_cachedInlineMesh = m_cachedInlineMesh;
+    clone->m_inlineArtifactKey = m_inlineArtifactKey;
     if (!m_sharedVertices) {
         clone->m_inlineVertices = m_inlineVertices;
         clone->m_inlineIndices = m_inlineIndices;

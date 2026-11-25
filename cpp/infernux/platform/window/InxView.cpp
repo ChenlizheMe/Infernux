@@ -25,6 +25,21 @@ namespace infernux
 {
 namespace
 {
+constexpr std::array<uint8_t, 5> kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE,
+                                                  SDL_BUTTON_X1, SDL_BUTTON_X2};
+
+SDL_Event MouseButtonRelease(uint8_t button, uint32_t windowId, uint64_t timestamp, const InputManager &input)
+{
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.timestamp = timestamp;
+    event.button.windowID = windowId;
+    event.button.button = button;
+    event.button.x = input.GetMousePositionX();
+    event.button.y = input.GetMousePositionY();
+    return event;
+}
+
 SDL_Keymod SyntheticModifierForScancode(SDL_Scancode scancode)
 {
     switch (scancode) {
@@ -57,18 +72,6 @@ SDL_Keymod MergeKeyModifiers(SDL_Keymod first, SDL_Keymod second)
 SDL_Keymod RemoveKeyModifiers(SDL_Keymod value, SDL_Keymod removed)
 {
     return static_cast<SDL_Keymod>(static_cast<Uint16>(value) & ~static_cast<Uint16>(removed));
-}
-
-void MergeMouseMotion(SDL_Event &accumulated, const SDL_Event &latest)
-{
-    accumulated.motion.timestamp = latest.motion.timestamp;
-    accumulated.motion.windowID = latest.motion.windowID;
-    accumulated.motion.which = latest.motion.which;
-    accumulated.motion.state = latest.motion.state;
-    accumulated.motion.x = latest.motion.x;
-    accumulated.motion.y = latest.motion.y;
-    accumulated.motion.xrel += latest.motion.xrel;
-    accumulated.motion.yrel += latest.motion.yrel;
 }
 
 bool RequiredPlayerBooleanEnvironment(const char *name)
@@ -300,6 +303,34 @@ void InxView::RequestExternalWake() noexcept
     SDL_PushEvent(&event);
 }
 
+std::chrono::steady_clock::time_point InxView::GetPlayFrameDeadline() const noexcept
+{
+    using Clock = std::chrono::steady_clock;
+    const float cap = m_idling.playFpsCap;
+    if (!m_isPlayMode || cap <= 0.0f)
+        return {};
+    const auto period = std::chrono::duration<double>(1.0 / cap);
+    const auto remaining = Clock::time_point::max() - m_lastFrameStart;
+    return period < remaining ? m_lastFrameStart + std::chrono::duration_cast<Clock::duration>(period)
+                              : Clock::time_point::max();
+}
+
+void InxView::UpdateDisplayRefreshPeriod()
+{
+    const auto display = SDL_GetDisplayForWindow(m_window);
+    const auto *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    double hz = mode ? mode->refresh_rate : 0.0;
+    if (mode && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+        hz = double(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
+    const auto period = hz > 0.0 ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                       std::chrono::duration<double>(1.0 / hz))
+                                 : std::chrono::steady_clock::duration{};
+    if (period != m_displayRefreshPeriod) {
+        m_displayRefreshPeriod = period;
+        INXLOG_INFO("Window display refresh rate: ", hz, " Hz");
+    }
+}
+
 void InxView::ProcessEvent(bool pace, bool profileInput)
 {
     using Clock = std::chrono::steady_clock;
@@ -312,15 +343,6 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     // Begin a new input frame: clear transition edges and per-frame deltas.
     auto &input = InputManager::Instance();
     input.BeginFrame();
-#ifdef _WIN32
-    // Docked panels share one OS window. Moving between them changes the
-    // gameplay recipient, not the Windows input device registration.
-    const bool viewportMouse = m_isPlayMode && input.IsEditorInputManaged();
-    if (m_window && viewportMouse != m_viewportMouse) {
-        SDL_SetBooleanProperty(SDL_GetWindowProperties(m_window), "infernux.window.viewport_mouse", viewportMouse);
-        m_viewportMouse = viewportMouse;
-    }
-#endif
     const auto inputFrameReady = stamp();
     m_needsImmediateGuiRefresh = false;
     m_currentImGuiEventDispatchMs = 0.0;
@@ -334,11 +356,11 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     //
     // Three tiers:
     //   play mode      → optional explicit cap, otherwise full speed
-    //   editor active  → hard cap to editorFpsCap via SDL_Delay
+    //   editor active  → cap to editorFpsCap with the active timer
     //   editor idle    → sleep via SDL_WaitEventTimeout, wake on input
     //
     // We measure elapsed time since the last frame start and sleep only
-    // for the *remaining* budget.  Active mode uses SDL_Delay (hard cap);
+    // for the *remaining* budget. Active mode keeps sub-millisecond precision;
     // idle mode uses SDL_WaitEventTimeout with a real event struct so the
     // thread wakes immediately on user input and no events are lost.
     // ====================================================================
@@ -367,18 +389,17 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
         double elapsed = std::chrono::duration<double>(now - m_lastFrameStart).count();
         double budget = 1.0 / static_cast<double>(targetFps);
         double requestedSleepMs = (budget - elapsed) * 1000.0;
-        int sleepMs = static_cast<int>(requestedSleepMs);
 
         pacing.elapsedBeforeSleepMs = elapsed * 1000.0;
         pacing.frameBudgetMs = budget * 1000.0;
         pacing.requestedSleepMs = requestedSleepMs > 0.0 ? requestedSleepMs : 0.0;
 
-        if (sleepMs > 0) {
-            if (isIdle) {
+        if (requestedSleepMs > 0.0) {
+            if (isIdle && requestedSleepMs >= 1.0) {
                 // Idle: block until an event arrives OR the timeout expires.
                 // A real event struct is used so the event data is preserved.
                 auto sleepStart = std::chrono::steady_clock::now();
-                gotFirstEvent = SDL_WaitEventTimeout(&firstEvent, sleepMs);
+                gotFirstEvent = SDL_WaitEventTimeout(&firstEvent, static_cast<int>(requestedSleepMs));
 
                 auto sleepEnd = std::chrono::steady_clock::now();
                 double actualSleepMs = std::chrono::duration<double, std::milli>(sleepEnd - sleepStart).count();
@@ -387,12 +408,12 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
                 pacing.actualSleepMs = actualSleepMs;
 
                 m_idling.isIdling = (actualSleepMs > pacing.frameBudgetMs * 0.9);
-            } else {
+            } else if (!isIdle) {
                 // Active editor or capped play mode: hard sleep for the
                 // remaining frame budget without delaying event dispatch more
                 // than one frame.
                 auto sleepStart = std::chrono::steady_clock::now();
-                SDL_Delay(sleepMs);
+                SDL_DelayNS(static_cast<uint64_t>(requestedSleepMs * 1'000'000.0));
                 auto sleepEnd = std::chrono::steady_clock::now();
                 pacing.slept = true;
                 pacing.actualSleepMs = std::chrono::duration<double, std::milli>(sleepEnd - sleepStart).count();
@@ -407,20 +428,6 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     // ---- Poll & process all pending events ----
     bool hadInputEvent = false;
 
-    // A high polling-rate mouse can enqueue dozens of consecutive motion
-    // events between frames. ImGui only consumes the final absolute position,
-    // while InputManager needs the accumulated relative delta. Coalesce only
-    // adjacent motion from the same source. A cursor warp must be observed
-    // before its successor so its synthetic delta can be removed.
-    std::optional<SDL_Event> pendingMouseMotion;
-    uint64_t pendingMotionWorld = 0;
-    auto flushMouseMotion = [&]() {
-        if (!pendingMouseMotion)
-            return;
-        hadInputEvent = ProcessOneEvent(*pendingMouseMotion) || hadInputEvent;
-        ++pacing.dispatchedMouseMotionCount;
-        pendingMouseMotion.reset();
-    };
     auto processQueuedEvent = [&](SDL_Event &queuedEvent) {
         ++pacing.queuedEventCount;
         switch (queuedEvent.type) {
@@ -430,29 +437,17 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
         case SDL_EVENT_MOUSE_WHEEL:
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            InputManager::Instance().ReleaseSyntheticMousePosition();
+            input.ReleaseSyntheticMousePosition();
             break;
         default:
             break;
         }
+        // Motion is dispatched one by one: its gameplay World depends on the
+        // outside-window, focus and capture state left by the previous event.
         if (queuedEvent.type == SDL_EVENT_MOUSE_MOTION) {
             ++pacing.mouseMotionEventCount;
-            const auto world = InputManager::Instance().PointerWorldAt(queuedEvent.motion.x, queuedEvent.motion.y);
-            if (InputManager::Instance().HasPendingCursorWarp()) {
-                flushMouseMotion();
-                hadInputEvent = ProcessOneEvent(queuedEvent) || hadInputEvent;
-                ++pacing.dispatchedMouseMotionCount;
-            } else if (pendingMouseMotion && pendingMouseMotion->motion.windowID == queuedEvent.motion.windowID &&
-                       pendingMouseMotion->motion.which == queuedEvent.motion.which && pendingMotionWorld == world) {
-                MergeMouseMotion(*pendingMouseMotion, queuedEvent);
-            } else {
-                flushMouseMotion();
-                pendingMouseMotion = queuedEvent;
-                pendingMotionWorld = world;
-            }
-            return;
+            ++pacing.dispatchedMouseMotionCount;
         }
-        flushMouseMotion();
         hadInputEvent = ProcessOneEvent(queuedEvent) || hadInputEvent;
     };
 
@@ -489,28 +484,18 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
         processQueuedEvent(firstEvent);
     }
 
-    // SDL's wait has already pumped the OS queue if it returned an event.
-    // Read one bounded snapshot. A high-rate device takes one queue lock per
-    // batch and events posted by callbacks belong to the next iteration.
-    SDL_Event batch[32];
-    constexpr int batchSize = static_cast<int>(std::size(batch));
-    auto readStart = stamp();
-    if (!gotFirstEvent)
-        SDL_PumpEvents();
-    int count = SDL_PeepEvents(batch, batchSize, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
-    int remaining = count == batchSize ? SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) : 0;
-    for (;;) {
-        if (profileInput)
-            pacing.inputSdlPollMs += milliseconds(readStart, Clock::now());
-        for (int i = 0; i < count; ++i)
-            processQueuedEvent(batch[i]);
-        if (remaining <= 0 || count <= 0)
-            break;
-        readStart = stamp();
-        count = SDL_PeepEvents(batch, std::min(remaining, batchSize), SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
-        remaining -= count;
-    }
-    flushMouseMotion();
+    // Dispatch native events in order, including SDL's capture transitions.
+    const auto nextEvent = [&](SDL_Event &event) {
+        if (!profileInput)
+            return SDL_PollEvent(&event);
+        const auto before = Clock::now();
+        const bool available = SDL_PollEvent(&event);
+        pacing.inputSdlPollMs += milliseconds(before, Clock::now());
+        return available;
+    };
+    SDL_Event event{};
+    while (nextEvent(event))
+        processQueuedEvent(event);
     const auto queuedEnd = stamp();
 
     // Automation events remain distinct from SDL's OS queue, but they are
@@ -581,15 +566,26 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
          event.type == SDL_EVENT_MOUSE_WHEEL))
         forwardToImGui = false;
-    if (InputManager::Instance().IsEditorMouseCaptureActive() && event.type == SDL_EVENT_MOUSE_MOTION) {
+    if (input.IsEditorMouseCaptureActive() && event.type == SDL_EVENT_MOUSE_MOTION) {
         forwardToImGui = false;
     }
 
     if (forwardToImGui) {
+        // Focus loss clears ImGui's IO state but leaves the SDL backend's
+        // held-button mask intact. Clear those physical presses before it
+        // can ask SDL to capture the mouse again on the next GUI frame.
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            const auto held = input.GetPhysicalMouseButtons();
+            for (uint8_t button : kSDLMouseButtons) {
+                if (held & SDL_BUTTON_MASK(button)) {
+                    const auto release = MouseButtonRelease(button, event.window.windowID, event.window.timestamp, input);
+                    ImGui_ImplSDL3_ProcessEvent(&release);
+                }
+            }
+        }
         // A click after releasing capture may have no preceding motion event.
         // The synthetic adapter already publishes its screen position separately.
-        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-            !InputManager::Instance().IsSyntheticInputFrame()) {
+        if (mouseButton && !input.IsSyntheticInputFrame()) {
             SDL_Event position{};
             position.type = SDL_EVENT_MOUSE_MOTION;
             position.motion.windowID = event.button.windowID;
@@ -611,8 +607,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             dropPointerEvent.motion.y = event.drop.y;
             ImGui_ImplSDL3_ProcessEvent(&dropPointerEvent);
         }
-        SDL_Event imguiEvent = event;
-        if (syntheticScreenCoordinates && imguiEvent.type == SDL_EVENT_MOUSE_MOTION &&
+        const auto imguiStart =
+            m_profileInput ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (syntheticScreenCoordinates && event.type == SDL_EVENT_MOUSE_MOTION &&
             (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0 && m_window) {
             // Semantic item rectangles use Dear ImGui screen coordinates when
             // multi-viewport support is enabled. SDL mouse events are local to
@@ -622,12 +619,13 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             int windowX = 0;
             int windowY = 0;
             SDL_GetWindowPosition(m_window, &windowX, &windowY);
+            SDL_Event imguiEvent = event;
             imguiEvent.motion.x -= static_cast<float>(windowX);
             imguiEvent.motion.y -= static_cast<float>(windowY);
+            ImGui_ImplSDL3_ProcessEvent(&imguiEvent);
+        } else {
+            ImGui_ImplSDL3_ProcessEvent(&event);
         }
-        const auto imguiStart =
-            m_profileInput ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        ImGui_ImplSDL3_ProcessEvent(&imguiEvent);
         if (m_profileInput)
             m_currentImGuiEventDispatchMs +=
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - imguiStart).count();
@@ -645,10 +643,9 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
         hadInputEvent = true;
         // Pointer motion is sampled by InputManager every engine frame, while
         // editor hover visuals already have a dedicated 60 Hz GUI cadence.
-        // Forcing an ImGui/Python rebuild for every high-polling or remote
-        // desktop motion packet made editor rendering scale with mouse event
-        // rate. Buttons, wheels, keys and drops still request an immediate
-        // GUI frame below because those transitions must never wait.
+        // Forcing an ImGui/Python rebuild for every motion packet makes editor
+        // rendering scale with the engine frame rate. Buttons, wheels, keys
+        // and drops still request an immediate GUI frame below.
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -686,6 +683,8 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             hadInputEvent = true;
         }
     }
+    if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
+        UpdateDisplayRefreshPeriod();
     if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
         event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
         m_needsImmediateGuiRefresh = true;
@@ -938,15 +937,13 @@ void InxView::Quit()
     }
     if (m_window) {
         auto &input = InputManager::Instance();
+        input.SetEditorMouseCapture(false);
         input.SetCursorLocked(false);
         input.SetCursorConfined(false);
         input.SetCursorVisible(true);
         input.SetWindow(nullptr);
         SDL_DestroyWindow(m_window);
         m_window = nullptr;
-#ifdef _WIN32
-        m_viewportMouse = false;
-#endif
     }
     // Note: We intentionally don't call SDL_Quit() here to avoid
     // affecting other parts of the application (like a launcher).
@@ -1214,6 +1211,7 @@ void InxView::SDLInit()
         throw std::runtime_error("SDL window creation failed: " + error);
     }
     VerifyRequiredWindowsDpiPolicy(m_window);
+    UpdateDisplayRefreshPeriod();
     INXLOG_DEBUG("Window created successfully.");
 
     // X11 must commit the initial map before maximizing a hidden editor or

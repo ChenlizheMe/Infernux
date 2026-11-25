@@ -77,7 +77,7 @@ def test_gpu_particle_cook_uses_shared_slang_and_reuses_prepared_code(monkeypatc
     monkeypatch.setattr(native, "_compile_shader_program", compile_program_spy)
     assert not hasattr(native, "_compile_graphics_glsl_batch")
     assert not hasattr(native, "_compile_compute_glsl_batch")
-    gpu_backend._SPIRV_DESCRIPTOR_CACHE.clear()
+    gpu_backend._SLANG_TARGET_CACHE.clear()
     source = _gpu_source()
     first = compile_gpu_particle_spirv(source)
     assert validate_gpu_particle_spirv(first, source) is first

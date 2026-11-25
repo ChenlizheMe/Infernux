@@ -29,6 +29,7 @@ enum Port : uint8_t
     MotionValues,
     BoxValues,
     MotionReadback,
+    MotionFixedStatus,
     PortCount
 };
 
@@ -66,6 +67,7 @@ constexpr PortLayout Ports[] = {
     {"motion_values", sizeof(float), {}, 0, false},
     {"box_values", sizeof(uint32_t), {}, 0, false},
     {"motion_readback", sizeof(Float4), {}, 0, true},
+    {"motion_fixed_status", sizeof(uint32_t), {}, 0, false},
 };
 
 bool Writer(uint8_t port)
@@ -89,7 +91,7 @@ void ValidateLayout(uint8_t port, const ShaderResourceLayout &resource)
         (uniform ? resource.value.byteSize : resource.elementStride) != expected.stride ||
         (!uniform && resource.binding.readOnlyStorage == Writer(port)))
         throw std::invalid_argument("GPU render-pose target differs from its shared port layout");
-    if (port == MotionRows || port == MotionValues || port == BoxValues) {
+    if (port == MotionRows || port == MotionValues || port == BoxValues || port == MotionFixedStatus) {
         const auto scalar = port == MotionValues ? ShaderScalarKind::Float32 : ShaderScalarKind::UInt32;
         if (resource.value.kind != ShaderValueKind::Scalar || resource.value.scalar != scalar)
             throw std::invalid_argument("GPU body motion export differs from its scalar buffer layout");
@@ -158,31 +160,42 @@ PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const Shade
                      (1u << MotionParameters) | (1u << States) | (1u << MotionRows) | (1u << MotionValues));
     m_box =
         build("export_body_boxes", (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << BoxValues));
-    m_motionReadback = build("pack_body_motion_readback",
-                             (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << MotionReadback));
+    constexpr uint32_t motionPack =
+        (1u << MotionParameters) | (1u << MotionRows) | (1u << States) | (1u << MotionReadback);
+    m_motionReadback = build("pack_body_motion_readback", motionPack);
+    m_fixedMotionReadback = build("pack_fixed_motion_readback", motionPack | (1u << MotionFixedStatus));
 }
 
-PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &source,
-                                                         const std::vector<PoseNode> &nodes,
-                                                         const std::vector<PoseBinding> &bindings) const
+void PhysicsGpuRenderPoses::InputCache::Set(const void *data, size_t byteSize)
 {
-    const auto &states = source.states;
-    if (bindings.empty())
-        return {};
-    if (nodes.empty() || nodes.size() > std::numeric_limits<uint32_t>::max() / 8 ||
-        bindings.size() > std::numeric_limits<uint32_t>::max() / 4)
-        throw std::invalid_argument("GPU render-pose inputs exceed their node or mesh device index range");
-    if (!states || !m_host.SharesServicesWith(states->GetHost()) || states->GetByteSize() % sizeof(Float4))
-        throw std::invalid_argument("GPU render poses require body states on their compute device");
-    const auto bodyCount = source.bodyCount;
-    constexpr auto bodyStride = PhysicsGpuPoseSource::RowBytes;
-    const auto rows = states->GetByteSize() / bodyStride;
-    if (source.firstRow > rows || bodyCount > rows - source.firstRow ||
-        source.firstRow + bodyCount > UINT32_MAX / (bodyStride / sizeof(Float4)))
-        throw std::invalid_argument("GPU render poses address outside the completed body state extent");
-    const uint64_t stateOffset = source.firstRow * bodyStride;
-    const uint64_t stateBytes = uint64_t{bodyCount} * bodyStride;
-    const UInt4 stateRows{static_cast<uint32_t>(source.firstRow), 0, 0, 0};
+    if (bytes.size() == byteSize && std::memcmp(bytes.data(), data, byteSize) == 0)
+        return;
+    bytes.resize(byteSize);
+    std::memcpy(bytes.data(), data, byteSize);
+    buffer.reset();
+}
+
+void PhysicsGpuRenderPoses::PrepareLayout(
+    const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs, uint32_t bodyCount) const
+{
+    if (m_layout.bodyCount == bodyCount && m_layout.inputs.size() == inputs.size() &&
+        std::equal(inputs.begin(), inputs.end(), m_layout.inputs.begin(),
+                   [](const auto &input, const auto &cached) { return input == cached.lock(); }))
+        return;
+
+    Layout layout;
+    layout.bodyCount = bodyCount;
+    layout.inputs.reserve(inputs.size());
+    for (const auto &input : inputs) {
+        if (input->nodes.size() > UINT32_MAX / 8 - layout.nodeCount ||
+            input->bindings.size() > UINT32_MAX / 4 - layout.bindingCount)
+            throw std::length_error("GPU render-pose inputs exceed their node or mesh device index range");
+        layout.nodeCount += static_cast<uint32_t>(input->nodes.size());
+        layout.bindingCount += static_cast<uint32_t>(input->bindings.size());
+        layout.inputs.emplace_back(input);
+    }
+    if (!layout.nodeCount)
+        throw std::invalid_argument("GPU render-pose bindings require nodes");
     const auto &caps = m_host.device.GetCapabilities();
     const auto checkedBytes = [&](uint64_t count, uint64_t stride) {
         if (count > std::numeric_limits<size_t>::max() / stride ||
@@ -193,12 +206,37 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
             throw std::invalid_argument("GPU render-pose storage exceeds the device binding range");
         return static_cast<size_t>(bytes);
     };
-    const auto nodeInputBytes = checkedBytes(nodes.size(), sizeof(PoseNode));
-    const auto bindingInputBytes = checkedBytes(bindings.size(), sizeof(PoseBinding));
-    (void)checkedBytes(nodes.size(), 8 * sizeof(Float4));
-    (void)checkedBytes(bindings.size(), 4 * sizeof(Float4));
-    (void)checkedBytes(bindings.size(), 2 * sizeof(Float4));
-    (void)checkedBytes(states->GetByteSize() / sizeof(Float4), sizeof(Float4));
+    const auto nodeInputBytes = checkedBytes(layout.nodeCount, sizeof(PoseNode));
+    const auto bindingInputBytes = checkedBytes(layout.bindingCount, sizeof(PoseBinding));
+    (void)checkedBytes(layout.nodeCount, 8 * sizeof(Float4));
+    (void)checkedBytes(layout.bindingCount, 4 * sizeof(Float4));
+    (void)checkedBytes(layout.bindingCount, 2 * sizeof(Float4));
+
+    std::vector<PoseNode> batchNodes;
+    std::vector<PoseBinding> batchBindings;
+    if (inputs.size() != 1) {
+        batchNodes.reserve(layout.nodeCount);
+        batchBindings.reserve(layout.bindingCount);
+        for (const auto &input : inputs) {
+            const auto firstNode = static_cast<uint32_t>(batchNodes.size());
+            for (auto node : input->nodes) {
+                if (node.bodyParent.y != PoseNoParent) {
+                    if (node.bodyParent.y >= input->nodes.size())
+                        throw std::invalid_argument("GPU render-pose node addresses an absent parent");
+                    node.bodyParent.y += firstNode;
+                }
+                batchNodes.push_back(node);
+            }
+            for (auto binding : input->bindings) {
+                if (binding.nodeIndex.x >= input->nodes.size())
+                    throw std::invalid_argument("GPU render-pose binding addresses an absent node");
+                binding.nodeIndex.x += firstNode;
+                batchBindings.push_back(binding);
+            }
+        }
+    }
+    const auto &nodes = inputs.size() == 1 ? inputs.front()->nodes : batchNodes;
+    const auto &bindings = inputs.size() == 1 ? inputs.front()->bindings : batchBindings;
 
     // Every node has at most one physical parent. Stable breadth-first Kahn
     // ordering visits each edge once and makes each level a contiguous range.
@@ -217,12 +255,11 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
             children[parent] = static_cast<uint32_t>(index);
         }
     }
-    std::vector<std::array<uint32_t, 2>> levels;
     uint32_t maxLevelCount = 0;
     for (size_t first = 0; first < order.size();) {
         const auto end = order.size();
         const auto count = static_cast<uint32_t>(end - first);
-        levels.push_back({static_cast<uint32_t>(first), count});
+        layout.levels.push_back({static_cast<uint32_t>(first), count});
         maxLevelCount = std::max(maxLevelCount, count);
         for (size_t index = first; index < end; ++index)
             for (auto child = children[order[index]]; child != PoseNoParent; child = next[child])
@@ -253,28 +290,52 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
     auto orderedBindings = bindings;
     for (auto &binding : orderedBindings)
         binding.nodeIndex.x = remap[binding.nodeIndex.x];
+    // A failed allocation must leave the layout ineligible for reuse.
+    m_layout.inputs.clear();
+    m_nodeInputs.Set(orderedNodes.data(), nodeInputBytes);
+    m_bindingInputs.Set(orderedBindings.data(), bindingInputBytes);
+    m_layout = std::move(layout);
+}
+
+PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
+    const PhysicsGpuPoseSource &source, const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs) const
+{
+    if (inputs.empty())
+        return {};
+    const auto &states = source.states;
+    if (!states || !m_host.SharesServicesWith(states->GetHost()) || states->GetByteSize() % sizeof(Float4))
+        throw std::invalid_argument("GPU render poses require body states on their compute device");
+    constexpr auto bodyStride = PhysicsGpuPoseSource::RowBytes;
+    const auto rows = states->GetByteSize() / bodyStride;
+    if (source.firstRow > rows || source.bodyCount > rows - source.firstRow ||
+        source.firstRow + source.bodyCount > UINT32_MAX / (bodyStride / sizeof(Float4)))
+        throw std::invalid_argument("GPU render poses address outside the completed body state extent");
+    const auto bindingLimit = m_host.device.GetCapabilities().portable.maxStorageBufferBinding;
+    if (states->GetByteSize() > std::numeric_limits<size_t>::max() ||
+        (bindingLimit && states->GetByteSize() > bindingLimit))
+        throw std::invalid_argument("GPU render-pose storage exceeds the device binding range");
+    PrepareLayout(inputs, source.bodyCount);
+    const auto nodeCount = m_layout.nodeCount;
+    const auto count = m_layout.bindingCount;
+    const auto &levels = m_layout.levels;
+    const uint64_t stateOffset = source.firstRow * bodyStride;
+    const uint64_t stateBytes = uint64_t{source.bodyCount} * bodyStride;
+    const UInt4 stateRows{static_cast<uint32_t>(source.firstRow), 0, 0, 0};
 
     rhi::ComputeHost host = m_host;
     std::array<std::shared_ptr<rhi::ComputeBuffer>, PortCount> buffers;
     std::vector<rhi::ComputeBufferUpdate> uploads;
-    const auto input = [&](Port port, InputCache &cache, const void *records, size_t byteSize) {
-        if (cache.buffer && cache.bytes.size() == byteSize && std::memcmp(cache.bytes.data(), records, byteSize) == 0 &&
-            cache.buffer->HasInitializedRange(0, byteSize)) {
-            buffers[port] = cache.buffer;
-            return;
+    const auto bindInput = [&](Port port, InputCache &cache) {
+        if (!cache.buffer || !cache.buffer->HasInitializedRange(0, cache.bytes.size())) {
+            cache.buffer = std::make_shared<rhi::ComputeBuffer>(
+                host, rhi::ComputeBufferDesc{cache.bytes.size() / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1});
+            uploads.push_back({cache.buffer, 0, cache.bytes});
         }
-        std::vector<uint8_t> bytes(byteSize);
-        std::memcpy(bytes.data(), records, byteSize);
-        buffers[port] = std::make_shared<rhi::ComputeBuffer>(
-            host, rhi::ComputeBufferDesc{bytes.size() / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1});
-        cache.bytes = bytes;
-        cache.buffer = buffers[port];
-        uploads.push_back({buffers[port], 0, std::move(bytes)});
+        buffers[port] = cache.buffer;
     };
-    const auto nodeCount = static_cast<uint32_t>(nodes.size());
-    const auto count = static_cast<uint32_t>(bindings.size());
-    input(Nodes, m_nodeInputs, orderedNodes.data(), nodeInputBytes);
-    input(Bindings, m_bindingInputs, orderedBindings.data(), bindingInputBytes);
+    const auto groups = [](uint32_t count) { return count / 64 + static_cast<uint32_t>(count % 64 != 0); };
+    bindInput(Nodes, m_nodeInputs);
+    bindInput(Bindings, m_bindingInputs);
     buffers[States] = states;
     // Reserve these mutable slots through the output receipt. Published
     // readers then retain the frozen generation through ordinary RHI COW.
@@ -323,11 +384,13 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSou
     for (size_t level = 0; level < levels.size(); ++level) {
         const auto [first, levelCount] = levels[level];
         const PoseParams parameters{{nodeCount, count, first, levelCount}, stateRows};
-        input(Parameters, m_levelParameters[level], &parameters, sizeof(parameters));
+        m_levelParameters[level].Set(&parameters, sizeof(parameters));
+        bindInput(Parameters, m_levelParameters[level]);
         dispatches.push_back(dispatch(m_nodes, levelCount, first, true));
     }
     const PoseParams parameters{{nodeCount, count, 0, 0}, {}};
-    input(Parameters, m_parameters, &parameters, sizeof(parameters));
+    m_parameters.Set(&parameters, sizeof(parameters));
+    bindInput(Parameters, m_parameters);
     dispatches.push_back(dispatch(m_meshes, count, 0, false));
     auto output = std::make_shared<PhysicsGpuRenderPoseOutput>(PhysicsGpuRenderPoseOutput{buffers[Models], buffers[Bounds]});
     m_pendingOutput = output;
@@ -405,14 +468,15 @@ PhysicsGpuRenderPoses::PrepareBoxes(const PhysicsGpuBoxExport &input,
 void PhysicsGpuRenderPoses::AppendMotionReadback(
     const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask, uint32_t lanes,
     std::vector<rhi::ComputeBufferUpdate> &updates, std::vector<rhi::ComputeDispatchDesc> &dispatches,
-    std::vector<rhi::ComputeBufferRead> &reads) const
+    std::vector<rhi::ComputeBufferRead> &reads, const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus) const
 {
     auto host = m_host;
     const uint64_t laneCount = uint64_t{lanes} * rows.size();
     const uint64_t workgroups = (rows.size() + 63) / 64;
     if (laneCount > UINT32_MAX || workgroups > host.device.GetCapabilities().limits.maxComputeWorkgroupCount[0])
         throw std::length_error("GPU body motion readback exceeds its dispatch layout");
-    const uint64_t bytes = laneCount * sizeof(Float4);
+    const uint64_t storageLanes = laneCount + bool(fixedStatus);
+    const uint64_t storageBytes = storageLanes * sizeof(Float4);
     const auto reserve = [&](rhi::ComputeBufferDesc desc) {
         auto buffer = rhi::ComputeBuffer::TryCreatePrivate(host, desc);
         if (!buffer)
@@ -436,22 +500,25 @@ void PhysicsGpuRenderPoses::AppendMotionReadback(
                                                0, static_cast<uint32_t>(rows.size()), 0, 0, lanes, 0, mask, 0};
     const auto uniform = reserve({parameters.size(), rhi::ComputeScalarType::UInt32, 1});
     upload(uniform, parameters.data(), sizeof(parameters));
-    if (!m_packedMotion || m_packedMotion->GetByteSize() < bytes)
-        m_packedMotion = reserve({laneCount, rhi::ComputeScalarType::Float32, 4, rhi::BufferUsageFlags::TransferSource});
+    if (!m_packedMotion || m_packedMotion->GetByteSize() < storageBytes)
+        m_packedMotion =
+            reserve({storageLanes, rhi::ComputeScalarType::Float32, 4, rhi::BufferUsageFlags::TransferSource});
 
+    const auto &entry = fixedStatus ? m_fixedMotionReadback : m_motionReadback;
     rhi::ComputeDispatchDesc dispatch;
-    dispatch.kernel = m_motionReadback.kernel;
+    dispatch.kernel = entry.kernel;
     dispatch.groupCountX = static_cast<uint32_t>(workgroups);
     auto &proof = dispatch.proof.emplace();
-    for (const auto port : m_motionReadback.ports) {
+    for (const auto port : entry.ports) {
         const auto slot = static_cast<uint32_t>(dispatch.buffers.size());
         const bool writing = port == MotionReadback;
         const auto &buffer = port == MotionParameters ? uniform : port == MotionRows ? rowCache.buffer
-                            : port == States ? source.states : m_packedMotion;
+                            : port == States ? source.states
+                            : port == MotionFixedStatus ? fixedStatus : m_packedMotion;
         dispatch.buffers.push_back(buffer);
         dispatch.bufferAccesses.push_back(writing ? rhi::ComputeBufferAccess::Write : rhi::ComputeBufferAccess::Read);
         if (writing)
-            proof.writes.push_back({slot, 0, bytes});
+            proof.writes.push_back({slot, 0, storageBytes});
         else if (port == States)
             proof.reads.push_back({slot, source.firstRow * PhysicsGpuPoseSource::RowBytes,
                                    uint64_t{source.bodyCount} * PhysicsGpuPoseSource::RowBytes});
@@ -459,7 +526,7 @@ void PhysicsGpuRenderPoses::AppendMotionReadback(
             proof.reads.push_back({slot, 0, buffer->GetByteSize()});
     }
     dispatches.push_back(std::move(dispatch));
-    reads.push_back({m_packedMotion, 0, bytes});
+    reads.push_back({m_packedMotion, 0, laneCount * sizeof(Float4) + (fixedStatus ? sizeof(uint32_t) : 0)});
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareFields(

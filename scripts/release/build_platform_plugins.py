@@ -136,6 +136,7 @@ def package(platform, payload, output):
         spec.loader.exec_module(builder)
         artifact = builder.build(output / (stem + ".inxpkg"), package_root=stage)
     document = {"$schema": "infernux.plugin_release", "reference": reference,
+        "generator": "Infernux platform plugin publisher",
         "version": PACKAGE_VERSION, "engine": "==" + PACKAGE_VERSION, "engine_release": RELEASE,
         "source_revision": revision, "plugin_source_revision": plugin_revision,
         "python_abi": PYTHON_ABI, "release_tag": "v" + PACKAGE_VERSION,

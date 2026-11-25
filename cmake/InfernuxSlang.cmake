@@ -5,97 +5,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/InfernuxDependencyLayout.cmake")
 infernux_require_slang_sources()
 set(INFERNUX_SLANG_VERSION "2026.21")
 
-# Keep each raw string below MSVC's literal limit while preserving the shader text.
-function(_infernux_embed_ray_source path output)
-    file(READ "${path}" _source)
-    string(REPLACE "\r\n" "\n" _source "${_source}")
-    string(PREPEND _source "\n")
-    string(LENGTH "${_source}" _length)
-    set(_statements "            source.reserve(${_length});\n")
-    set(_offset 0)
-    while(_offset LESS _length)
-        math(EXPR _end "${_offset} + 8192")
-        if(_end GREATER _length)
-            set(_end "${_length}")
-        endif()
-        # Move the cut back to a UTF-8 character boundary.
-        while(_end LESS _length)
-            string(SUBSTRING "${_source}" "${_end}" 1 _character)
-            string(HEX "${_character}" _byte)
-            if(NOT _byte MATCHES "^[89ab]")
-                break()
-            endif()
-            math(EXPR _end "${_end} - 1")
-        endwhile()
-        math(EXPR _size "${_end} - ${_offset}")
-        string(SUBSTRING "${_source}" "${_offset}" "${_size}" _chunk)
-        string(APPEND _statements "            source.append(R\"inxslang(${_chunk})inxslang\");\n")
-        set(_offset "${_end}")
-    endwhile()
-    set("${output}" "${_statements}" PARENT_SCOPE)
-endfunction()
-
-# All resident compilers use the same ray modules and rebuild on authored source changes.
-function(infernux_add_rt_slang_module compiler_target)
-    get_filename_component(_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
-    set(_shader_dir "${_root}/cpp/infernux/function/renderer/raytracing/shaders")
-    # Authored programs can outlive an engine update. Identify the code that
-    # lowers their sources once at build time, including the built-in modules.
-    file(GLOB _author_inputs CONFIGURE_DEPENDS
-        "${_root}/python/infernux/_compiler/shader*.py" "${_root}/python/infernux/_compiler/shading_model.py"
-        "${_root}/python/infernux/_compiler/vertex.py" "${_root}/python/infernux/_compiler/slang_ast.py"
-        "${_root}/python/infernux/_compiler/diagnostics.py"
-        "${_root}/cpp/infernux/function/resources/ShaderAsset/Slang*.h"
-        "${_root}/cpp/infernux/function/resources/ShaderAsset/Slang*.cpp"
-        "${_root}/cpp/infernux/function/resources/ShaderAsset/ShaderAuthor*.cpp"
-        "${_root}/cpp/infernux/function/resources/ShaderAsset/ShaderAuthor*.h"
-        "${_root}/cpp/infernux/function/renderer/shader/ShaderTargetArchive.h"
-        "${_shader_dir}/*.slang")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_author_inputs})
-    set(_author_identity "")
-    foreach(_file IN LISTS _author_inputs)
-        file(READ "${_file}" _source)
-        string(REPLACE "\r\n" "\n" _source "${_source}")
-        string(SHA1 _digest "${_source}")
-        string(APPEND _author_identity "${_digest}")
-    endforeach()
-    string(SHA1 _author_contract "${_author_identity}")
-    target_compile_definitions(${compiler_target} PRIVATE INFERNUX_SHADER_AUTHOR_CONTRACT="${_author_contract}")
-    set(_traversal "${_shader_dir}/ray_traversal.slang")
-    set(_bsdf "${_shader_dir}/ray_bsdf.slang")
-    set(_layout "${_shader_dir}/ray_layout.slang")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_traversal}" "${_bsdf}" "${_layout}")
-    _infernux_embed_ray_source("${_traversal}" _ray_traversal_source)
-    _infernux_embed_ray_source("${_shader_dir}/ray_transport.slang" _ray_transport_source)
-    _infernux_embed_ray_source("${_bsdf}" _ray_bsdf_source)
-    _infernux_embed_ray_source("${_layout}" _ray_layout_source)
-    set(_tail_shared "${_shader_dir}/ray_tail_shared.slang")
-    set(_tail_update "${_shader_dir}/ray_tail_update.slang")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_tail_shared}" "${_tail_update}")
-    _infernux_embed_ray_source("${_tail_shared}" _ray_tail_shared_source)
-    _infernux_embed_ray_source("${_tail_update}" _ray_tail_update_source)
-    set(_deformation "${_shader_dir}/ray_deformation.slang")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_deformation}")
-    _infernux_embed_ray_source("${_deformation}" _ray_deformation_source)
-    set(_output "${CMAKE_CURRENT_BINARY_DIR}/infernux-slang-modules")
-    set(_header "${_output}/SlangRayModules.h")
-    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SlangRayModules.h.in" "${_header}" @ONLY)
-    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RayDeformationSource.h.in"
-        "${_output}/RayDeformationSource.h" @ONLY)
-    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RayTailCacheSource.h.in"
-        "${_output}/RayTailCacheSource.h" @ONLY)
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldTailCache.cpp"
-        APPEND PROPERTY OBJECT_DEPENDS "${_output}/RayTailCacheSource.h")
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldTailCache.cpp"
-        APPEND PROPERTY INCLUDE_DIRECTORIES "${_output}")
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldGeometry.cpp"
-        APPEND PROPERTY OBJECT_DEPENDS "${_output}/RayDeformationSource.h")
-    set_property(SOURCE "${_root}/cpp/infernux/function/renderer/raytracing/RayWorldGeometry.cpp"
-        APPEND PROPERTY INCLUDE_DIRECTORIES "${_output}")
-    set_property(SOURCE "${_root}/cpp/infernux/function/resources/ShaderAsset/SlangCompiler.cpp"
-        APPEND PROPERTY OBJECT_DEPENDS "${_header}")
-    target_include_directories("${compiler_target}" PRIVATE "${_output}")
-endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/InfernuxSlangModules.cmake")
 
 # The engine pin owns this release identity. Shallow submodules and source
 # archives have no upstream tags; git describe must not rename the compiler
@@ -117,7 +27,9 @@ set(SLANG_EXCLUDE_DAWN ON CACHE BOOL "" FORCE)
 set(SLANG_EXCLUDE_TINT ON CACHE BOOL "" FORCE)
 set(SLANG_INSTALL_USER_SKILLS OFF CACHE STRING "" FORCE)
 set(SLANG_EMBED_CORE_MODULE ON CACHE BOOL "" FORCE)
-set(SLANG_EMBED_CORE_MODULE_SOURCE ON CACHE BOOL "" FORCE)
+# The runtime loads the archive generated by the same build. The bootstrap
+# compiler still embeds the source needed to generate it.
+set(SLANG_EMBED_CORE_MODULE_SOURCE OFF CACHE BOOL "" FORCE)
 set(SLANG_EMBED_STANDARD_MODULES ON CACHE BOOL "" FORCE)
 set(SLANG_ENABLE_BUILTIN_SPIRV_TOOLS ON CACHE BOOL "" FORCE)
 set(SLANG_STANDARD_MODULE_DEVELOP_BUILD OFF CACHE BOOL "" FORCE)
@@ -183,6 +95,11 @@ block(SCOPE_FOR VARIABLES)
     add_subdirectory("${INFERNUX_EXTERNAL_ROOT}/slang_for_infernux"
                      "${CMAKE_BINARY_DIR}/external/slang" EXCLUDE_FROM_ALL)
 endblock()
+if(ANDROID)
+    # The Player uses libslang-compiler. The CLI dispatcher needs posix_spawn,
+    # which is unavailable at our minimum Android API level.
+    set_property(TARGET slang-dispatcher PROPERTY EXCLUDE_FROM_ALL TRUE)
+endif()
 set_property(DIRECTORY PROPERTY COMPILE_OPTIONS ${_infernux_compile_options})
 if(TARGET infernux_slang_generators)
     foreach(_generator IN LISTS _infernux_slang_generators)

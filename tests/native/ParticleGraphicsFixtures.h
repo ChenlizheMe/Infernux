@@ -28,10 +28,12 @@ inline std::shared_ptr<const ShaderProgramArtifact> CreateSurface(bool textured 
 {
     const std::string texture = textured ? R"slang(
 struct ColorImage { Texture2D<float4> texture; SamplerState sampler; };
-[[vk::binding(1, 0)]] ColorImage inx_albedo_map;
+[[vk::binding(1, 0)]] ColorImage inx_author_resource_albedo_map;
 )slang"
                                          : "";
-    const std::string sample = textured ? " * inx_albedo_map.texture.Sample(inx_albedo_map.sampler, input.uv0)" : "";
+    const std::string sample =
+        textured ? " * inx_author_resource_albedo_map.texture.Sample(inx_author_resource_albedo_map.sampler, input.uv0)"
+                 : "";
     const std::string value =
         zeroCoverage ? "float4(0.0)" : "(float4(input.color, input.alpha) + inx_parameters.color)" + sample;
     const auto softValue = [zeroCoverage](const char *depthPlane) {

@@ -12,6 +12,71 @@ namespace infernux
 {
 namespace
 {
+const std::string &GraphReadResource(const GraphPassDesc &pass, const ShaderResourceLayout &resource)
+{
+    auto port = resource.name;
+    if (port == "ray_color_sampler")
+        port = "ray_color_pages";
+    else if (port == "ray_data_sampler")
+        port = "ray_data_pages";
+    const auto &inputs = pass.PrimaryCommand()->inputBindings;
+    const auto binding = std::find_if(inputs.begin(), inputs.end(), [&](const auto &item) { return item.first == port; });
+    if (binding == inputs.end())
+        throw std::invalid_argument("Graph compute input is not bound: " + pass.name + "." + port);
+    return binding->second;
+}
+
+std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass)
+{
+    const auto &work = *FindGraphWorkBinding(graph, pass.PrimaryCommand()->workBinding);
+    const auto &slots = work.recipe->GetSlots();
+    std::vector<std::string_view> names(slots.size());
+    for (const auto &buffer : graph.buffers)
+        if (buffer.workBinding == work.name && buffer.byteOffset == 0 &&
+            buffer.byteSize == slots[buffer.workSlot].allocation.GetByteSize())
+            names[buffer.workSlot] = buffer.name;
+
+    std::vector<GraphWorkDispatchUse> result;
+    result.reserve(work.recipe->GetDispatches().size());
+    for (const auto &dispatch : work.recipe->GetDispatches()) {
+        auto &uses = result.emplace_back();
+        const auto addBuffer = [&](std::string_view name, GraphWorkBufferAccess access) {
+            const auto found = std::find_if(uses.buffers.begin(), uses.buffers.end(),
+                                            [&](const auto &use) { return use.resource == name; });
+            if (found == uses.buffers.end())
+                uses.buffers.push_back({std::string(name), static_cast<uint8_t>(access)});
+            else
+                found->access |= static_cast<uint8_t>(access);
+        };
+        const auto &types = dispatch.kernel->GetBufferBindingTypes();
+        for (size_t index = 0; index < dispatch.bindings.size(); ++index) {
+            const auto &binding = dispatch.bindings[index];
+            const auto name = names[binding.range.slot];
+            const auto bits = static_cast<uint8_t>(binding.access);
+            if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Read))
+                addBuffer(name, types[index] == rhi::BindingType::UniformBuffer ? GraphWorkBufferAccess::UniformRead
+                                                                                : GraphWorkBufferAccess::StorageRead);
+            if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Write))
+                addBuffer(name, GraphWorkBufferAccess::StorageWrite);
+        }
+        if (dispatch.indirectArguments)
+            addBuffer(names[dispatch.indirectArguments->slot], GraphWorkBufferAccess::IndirectRead);
+        for (const auto &access : pass.bufferAccesses)
+            if (access.type == GraphBufferAccessType::StorageRead)
+                addBuffer(access.resource, GraphWorkBufferAccess::StorageRead);
+        uses.sampledTextures = pass.readTextures;
+        for (const auto &resource : dispatch.kernel->GetGraphReadBindings()) {
+            const auto &name = GraphReadResource(pass, resource);
+            if (resource.binding.type == rhi::BindingType::StorageBuffer)
+                addBuffer(name, GraphWorkBufferAccess::StorageRead);
+            else if (std::find(uses.sampledTextures.begin(), uses.sampledTextures.end(), name) ==
+                     uses.sampledTextures.end())
+                uses.sampledTextures.push_back(name);
+        }
+    }
+    return result;
+}
+
 std::shared_ptr<rhi::ComputeBuffer> ReuseGraphBuffer(const RenderGraphWorkStorage &storage, rhi::ComputeHost &host,
                                                      const std::string &name, const rhi::ComputeBufferDesc &layout)
 {
@@ -75,6 +140,10 @@ std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &h
                 next.buffers.emplace(buffer.name, instance->GetBuffers()[buffer.workSlot]);
         next.instances.emplace(binding.name, std::move(instance));
     }
+    for (const auto &pass : graph.passes)
+        if (const auto *command = pass.PrimaryCommand(); command && command->type == GraphCommandType::ComputeWork)
+            next.passUses.emplace(pass.name, std::make_shared<const std::vector<GraphWorkDispatchUse>>(
+                                                 DescribeGraphWorkPass(graph, pass)));
     return next;
 }
 
@@ -92,22 +161,14 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
             for (const auto &resource : operation.kernel->GetGraphReadBindings()) {
                 if (!reads)
                     reads = std::make_shared<rhi::ComputeGraphReads>();
-                auto port = resource.name;
-                if (port == "ray_color_sampler")
-                    port = "ray_color_pages";
-                else if (port == "ray_data_sampler")
-                    port = "ray_data_pages";
-                const auto binding = std::find_if(command->inputBindings.begin(), command->inputBindings.end(),
-                                                  [&](const auto &item) { return item.first == port; });
-                if (binding == command->inputBindings.end())
-                    throw std::invalid_argument("Graph compute input is not bound: " + pass.name + "." + port);
+                const auto &name = GraphReadResource(pass, resource);
                 if (resource.binding.type == rhi::BindingType::StorageBuffer) {
-                    const auto found = publications.buffers.find(binding->second);
+                    const auto found = publications.buffers.find(name);
                     if (found == publications.buffers.end())
                         return false;
                     reads->buffers.emplace(resource.name, found->second);
                 } else {
-                    const auto found = publications.textures.find(binding->second);
+                    const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
                         return false;
                     reads->textures.emplace(resource.name, found->second);
@@ -168,17 +229,6 @@ void RenderGraphWorkStorage::Publish() const
     for (const auto &[name, instance] : instances)
         for (const auto &owner : instance->GetBuffers())
             publish(owner);
-}
-
-std::vector<std::string> GraphWorkSlotNames(const RenderGraphDescription &graph, const GraphWorkBindingDesc &work)
-{
-    const auto &slots = work.recipe->GetSlots();
-    std::vector<std::string> names(slots.size());
-    for (const auto &buffer : graph.buffers)
-        if (buffer.workBinding == work.name && buffer.byteOffset == 0 &&
-            buffer.byteSize == slots[buffer.workSlot].allocation.GetByteSize())
-            names[buffer.workSlot] = buffer.name;
-    return names;
 }
 
 bool AppendPendingGraphBufferResults(RenderViewAccess &access, const std::vector<const GraphBufferDesc *> &inputs)

@@ -125,10 +125,13 @@ class ComputeBufferState final
     }
 
   private:
+    friend class ComputeBuffer;
     friend class PreparedComputeBatch;
     ComputeBufferDesc m_desc;
     std::shared_ptr<ComputeBufferAllocation> m_allocation;
     bool m_frozen;
+    bool m_reuseOverwrites = false;
+    std::shared_ptr<ComputeBufferAllocation> m_previousAllocation;
 };
 
 /// Engine-owned, device-local storage used by public compute buffers. Upload
@@ -166,6 +169,8 @@ class ComputeBuffer final : public std::enable_shared_from_this<ComputeBuffer>
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeBuffer> Freeze();
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeBuffer> FreezeScalars();
     INFERNUX_RENDER_CORE_API void PublishStorage();
+    /// Retain one prior generation for proven full overwrites after its last reader retires.
+    INFERNUX_RENDER_CORE_API void EnableOverwriteStorageReuse() noexcept;
     [[nodiscard]] bool IsFrozen() const noexcept
     {
         return m_state->IsFrozen();

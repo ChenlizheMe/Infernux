@@ -1411,6 +1411,12 @@ def audit_player_package(
         )
 
     source_replacement_gaps: list[str] = []
+    scene_mesh_dependencies = {
+        dependency
+        for artifact in catalog_by_id.values()
+        if artifact.get("logical_type") in {"scene_artifact", "prefab_artifact"}
+        for dependency in artifact.get("dependencies", ())
+    }
     compiled_asset_types = {
         "document_artifact",
         "physic_material_artifact",
@@ -1444,6 +1450,12 @@ def audit_player_package(
             continue
         source_asset = artifact.get("source_asset")
         if not isinstance(source_asset, dict):
+            # A content-addressed mesh can be shared by several scenes and
+            # prefabs. Their dependency edges own it without a separate GUID.
+            if (artifact.get("logical_type") == "mesh_artifact"
+                    and str(artifact.get("runtime_path", "")).startswith("Library/Artifacts/Mesh/Inline/")
+                    and artifact_id in scene_mesh_dependencies):
+                continue
             source_replacement_gaps.append(
                 f"compiled artifact has no source AssetIndex binding: {artifact_id}"
             )

@@ -18,9 +18,10 @@ namespace infernux::vk
     return description;
 }
 
-[[nodiscard]] inline std::array<VkVertexInputAttributeDescription, 8> GetVertexAttributeDescriptions() noexcept
+[[nodiscard]] inline std::array<VkVertexInputAttributeDescription, MeshVertexAttributes.size()>
+GetVertexAttributeDescriptions() noexcept
 {
-    std::array<VkVertexInputAttributeDescription, 8> descriptions{};
+    std::array<VkVertexInputAttributeDescription, MeshVertexAttributes.size()> descriptions{};
     for (size_t index = 0; index < MeshVertexAttributes.size(); ++index) {
         const auto &attribute = MeshVertexAttributes[index];
         VkFormat format;
@@ -36,6 +37,9 @@ namespace infernux::vk
             break;
         case rhi::VertexFormat::Uint32x4:
             format = VK_FORMAT_R32G32B32A32_UINT;
+            break;
+        case rhi::VertexFormat::Uint32:
+            format = VK_FORMAT_R32_UINT;
             break;
         default:
             format = VK_FORMAT_UNDEFINED;

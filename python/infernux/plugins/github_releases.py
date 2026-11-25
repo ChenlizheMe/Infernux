@@ -87,12 +87,12 @@ def _release_manifest(asset: Mapping[str, object]) -> dict[str, object]:
         document = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RuntimeError("GitHub plugin release manifest is invalid JSON") from exc
-    required = {"$schema", "reference", "version", "engine", "artifact", "generator"}
+    required = {"$schema", "reference", "version", "engine", "artifact"}
     if not isinstance(document, dict) or document.get("$schema") != RELEASE_MANIFEST_SCHEMA:
         raise RuntimeError("Unsupported GitHub plugin release manifest")
-    optional = {"release_tag", "engine_release", "source_revision", "plugin_source_revision", "python_abi"}
-    if not required <= document.keys() or document.keys() - required - optional:
-        raise RuntimeError("Unsupported GitHub plugin release manifest")
+    missing = required - document.keys()
+    if missing:
+        raise RuntimeError(f"GitHub plugin release manifest is missing: {', '.join(sorted(missing))}")
     return document
 
 

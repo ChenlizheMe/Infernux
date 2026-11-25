@@ -2,6 +2,7 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f
@@ -59,6 +60,9 @@ def main():
         shader=project/'Assets/monitor.frag.py';shader.write_text(MONITOR,encoding='ascii')
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=256
+        if args.pipeline == 'deferred':
+            # Exact comparisons across phases require an unjittered camera.
+            router.shared.temporal_aa = False
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two Cameras share one Python topology but retain independent native views, culling/matrices and differently sized saved targets. Consumer depth is first; independently move each side, reverse scheduling and resize one target.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
         try:
@@ -87,9 +91,12 @@ def main():
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
+            completed = GameFrames(native)
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
+                    if not completed.advance():
+                        return
                     frame+=1
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:

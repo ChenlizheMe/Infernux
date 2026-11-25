@@ -12,6 +12,9 @@ from .contracts import (
     BuildArtifact,
     BuildConfiguration,
     BuildDiagnostic,
+    BuildOption,
+    BuildOptionChoice,
+    BuildOptionKind,
     BuildPlan,
     BuildRequest,
     BuildResult,
@@ -50,6 +53,28 @@ def current_host_platform() -> str:
     if sys.platform.startswith("linux"):
         return "linux"
     return ""
+
+
+def desktop_window_options(target_id: str) -> tuple[BuildOption, ...]:
+    """Author desktop presentation while its host exporter is unavailable."""
+    if target_id not in ("windows-x64", "linux-x64"):
+        return ()
+    windowed = {"display_mode": "windowed"}
+    return (
+        BuildOption(
+            "display_mode", "build.display_mode", BuildOptionKind.ENUM, "fullscreen_borderless",
+            choices=(
+                BuildOptionChoice("fullscreen_borderless", "build.fullscreen_borderless"),
+                BuildOptionChoice("windowed", "build.windowed"),
+            ),
+        ),
+        BuildOption("window_width", "build.width", BuildOptionKind.INTEGER, 1280,
+                    minimum=320, maximum=7680, visible_when=windowed),
+        BuildOption("window_height", "build.height", BuildOptionKind.INTEGER, 720,
+                    minimum=240, maximum=4320, visible_when=windowed),
+        BuildOption("window_resizable", "build.window_resizable", BuildOptionKind.BOOLEAN, True,
+                    visible_when=windowed),
+    )
 
 
 def current_host_player_target(
@@ -188,6 +213,7 @@ def execute_host_player_build(
         window_height=int(settings["window_height"]),
         window_resizable=bool(settings["window_resizable"]),
         render_output=settings["render_output"],
+        frame_pacing=settings["frame_pacing"],
         player_initial_world_count=settings["player_initial_world_count"],
         splash_items=list(settings["splash_items"]),
         debug_mode=(

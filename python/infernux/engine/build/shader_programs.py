@@ -1,4 +1,4 @@
-"""Cook the material programs selected by the resolved Player scenes."""
+"""Cook the built-in render passes and material programs used by a Player."""
 
 import json
 from pathlib import Path
@@ -83,11 +83,13 @@ def stage_scene_shader_programs(data_root, catalog_path, source_entries, scenes,
         for child in obj.get("children", ()):
             visit_object(child)
 
-    # Presentation selects its fragment from the output colour space and extent.
-    # These passes have no material reference in the scene asset.
-    for shader_id in ("infernux/internal/fullscreen_copy", "infernux/internal/fullscreen_blit",
-                      "infernux/internal/display_encode"):
-        select_builtin(shader_id, "")
+    # RenderStack selects these engine-owned passes by ID, outside the scene's
+    # material dependency graph. Include modes a Player can enable after boot.
+    for (name, suffix), guid in shader_ids.items():
+        if (guid and suffix == ".frag.py" and paths[guid].is_relative_to(resource_root)
+                and name.startswith("infernux/internal/") and name != "infernux/internal/preview_display"):
+            selections.add((guid, ""))
+    select_builtin("infernux/post/temporal_aa", "")
 
     pending = list(scenes)
     seen = set()

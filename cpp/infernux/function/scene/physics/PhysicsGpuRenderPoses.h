@@ -9,6 +9,7 @@
 namespace infernux
 {
 struct PhysicsGpuMotionExport;
+struct PhysicsGpuRenderPoseInputs;
 
 struct PhysicsGpuRenderPoseOutput
 {
@@ -40,8 +41,8 @@ class PhysicsGpuRenderPoses final
     /// The input is either a frozen state or the body-state writer earlier in
     /// the same ordered compute batch. Empty bindings allocate no output.
     [[nodiscard]] PhysicsGpuRenderPoseBatch
-    Prepare(const PhysicsGpuPoseSource &output, const std::vector<physics::gpu_render::PoseNode> &nodes,
-            const std::vector<physics::gpu_render::PoseBinding> &bindings) const;
+    Prepare(const PhysicsGpuPoseSource &source,
+            const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs) const;
 
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareMotion(const PhysicsGpuMotionExport &source, const std::vector<PhysicsDeviceQueryOutput> &outputs,
@@ -52,7 +53,8 @@ class PhysicsGpuRenderPoses final
     void AppendMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
                               uint32_t mask, uint32_t lanes, std::vector<rhi::ComputeBufferUpdate> &updates,
                               std::vector<rhi::ComputeDispatchDesc> &dispatches,
-                              std::vector<rhi::ComputeBufferRead> &reads) const;
+                              std::vector<rhi::ComputeBufferRead> &reads,
+                              const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus) const;
 
   private:
     struct Entry
@@ -67,10 +69,21 @@ class PhysicsGpuRenderPoses final
     {
         std::vector<uint8_t> bytes;
         std::shared_ptr<rhi::ComputeBuffer> buffer;
+
+        void Set(const void *data, size_t byteSize);
     };
+    struct Layout
+    {
+        std::vector<std::weak_ptr<const PhysicsGpuRenderPoseInputs>> inputs;
+        std::vector<std::array<uint32_t, 2>> levels;
+        uint32_t bodyCount = 0, nodeCount = 0, bindingCount = 0;
+    };
+    void PrepareLayout(const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs,
+                       uint32_t bodyCount) const;
     rhi::ComputeHost m_host;
-    Entry m_nodes, m_meshes, m_motion, m_box, m_motionReadback;
+    Entry m_nodes, m_meshes, m_motion, m_box, m_motionReadback, m_fixedMotionReadback;
     mutable InputCache m_parameters, m_nodeInputs, m_bindingInputs;
+    mutable Layout m_layout;
     mutable InputCache m_motionReadbackRows;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedMotion;
     mutable std::vector<InputCache> m_levelParameters;

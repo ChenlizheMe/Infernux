@@ -84,7 +84,7 @@ class BootstrapWiringMixin:
         def _toggle_play(_context):
             if not pmm:
                 return False
-            if not pmm.is_edit_mode:
+            if pmm.is_entering or not pmm.is_edit_mode:
                 return bool(pmm.exit_play_mode())
             if not pmm.enter_play_mode():
                 return False
@@ -303,6 +303,11 @@ class BootstrapWiringMixin:
             if action == "unpack":
                 return service.unpack(object_id, origin=origin)
             return False
+
+        def _export_scene_fbx(context):
+            from infernux.engine.model_import.scene_fbx import export_hierarchy_selection
+
+            return export_hierarchy_selection(context, self.project_path)
 
         def _can_target_panel_command(
             context,
@@ -694,6 +699,15 @@ class BootstrapWiringMixin:
                 display_name="Save As Prefab",
                 category="Prefab",
                 can_execute=lambda context: _can_prefab_command(context, "save_as"),
+            ),
+            EditorCommand(
+                "scene.export_fbx",
+                _export_scene_fbx,
+                display_name="Export as FBX…",
+                category="Hierarchy",
+                can_execute=lambda context: context.selection.domain is SelectionDomain.SCENE_OBJECT,
+                creates_user_action=False,
+                palette_visible=False,
             ),
             EditorCommand(
                 "prefab.select_asset",

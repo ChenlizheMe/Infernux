@@ -558,8 +558,7 @@ class InxGUIContext
     void HandleDragCapture(); // call after every ImGui::DragXXX
     void CompensateWarp();    // call before every ImGui::DragXXX to fix delta
 
-    bool m_dragCaptured = false;
-    int m_ignoreMouseDeltaFrames = 0; // suppress N frames after SDL warp
+    int m_ignoreMouseDeltaUntilFrame = -1;
     uint32_t m_lastEditLifecycleFlags = 0;
     bool m_popupOwnedPointerAtFrameStart = false;
     int m_childBgTransparentCount = 0; // ChildBg transparency pushed inside popups

@@ -30,17 +30,6 @@ class ComputeWorkInstance;
 class RecordedComputeCommands;
 struct ComputeReplayCache;
 
-struct ComputeReplayRange
-{
-    size_t first;
-    size_t count;
-    std::shared_ptr<ComputeReplayCache> cache;
-    // Execute the same range in place with a compute dependency between repetitions.
-    uint32_t repetitions = 1;
-};
-
-[[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeReplayCache> MakeComputeReplayCache();
-
 struct ComputeBufferBinding
 {
     uint32_t slot = 0;
@@ -158,6 +147,13 @@ PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                     std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads = {},
                     std::vector<ComputeBufferCopy> copies = {},
                     const std::vector<ComputeDispatchBlockUse> &blocks = {});
+enum class ComputeBatchSignature { Capture, Omit };
+/// Native scheduling can use the dispatch count without building a work identity.
+INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
+PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
+                    std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads,
+                    std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks,
+                    ComputeBatchSignature signature);
 /// Record several kernel launches into one engine-owned command buffer.
 INFERNUX_RENDER_CORE_API SubmissionTicket SubmitComputeBatch(ComputeHost &host,
                                                              std::vector<ComputeDispatchDesc> dispatches);
@@ -206,6 +202,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t GetBufferBindingCount() const noexcept;
     [[nodiscard]] INFERNUX_RENDER_CORE_API const std::vector<uint32_t> &GetBufferBindings() const noexcept;
+    [[nodiscard]] const std::vector<BindingType> &GetBufferBindingTypes() const noexcept
+    {
+        return m_bufferBindingTypes;
+    }
     [[nodiscard]] const std::vector<ShaderResourceLayout> &GetGraphReadBindings() const noexcept
     {
         return m_graphReadBindings;
@@ -309,7 +309,9 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         struct ValueBlock
         {
             size_t first, count;
+            uint32_t repetitions;
             std::shared_ptr<const ComputeValueTransfer> transfer;
+            std::shared_ptr<ComputeReplayCache> replay;
         };
         struct Update
         {
@@ -337,7 +339,6 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<std::shared_ptr<ComputeKernel>> kernels;
         std::vector<std::shared_ptr<ComputeReadback::Storage>> readOwners;
         std::vector<std::shared_ptr<ComputeBufferState>> contentReadOwners;
-        std::vector<ComputeReplayRange> replayRanges;
         std::vector<ValueBlock> valueBlocks;
         std::vector<std::shared_ptr<RecordedComputeCommands>> replayOwners;
         bool hasIndirect = false;
@@ -400,7 +401,6 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<uint32_t> code;
         size_t byteSize;
         ShaderSourceLanguage language;
-        bool widenReadOnlyStorage;
         std::string entryPoint;
     };
     struct PendingPipeline
@@ -638,9 +638,6 @@ class PreparedComputeBatch final
 
     [[nodiscard]] INFERNUX_RENDER_CORE_API SubmissionTicket Submit();
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::optional<SubmissionTicket> TrySubmit();
-    /// Reuse the recording of disjoint, ordered dispatch ranges. Storage
-    /// transitions still resolve before the native recording is selected.
-    INFERNUX_RENDER_CORE_API void SetDispatchReplay(std::vector<ComputeReplayRange> ranges);
     /// A device-only packet with resolved endpoints can share a queue submission.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool CanShareSubmission() const;
     /// Record the packets in order, with one accepted ticket and completion for all.
@@ -662,6 +659,11 @@ class PreparedComputeBatch final
     /// Real upload/copy/readback traffic; acceptance fixes this count even if
     /// a readback consumer is cancelled afterwards.
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint64_t GetTransferBytes() const noexcept;
+    [[nodiscard]] uint64_t GetDispatchCount() const noexcept
+    {
+        return m_dispatchCount;
+    }
+    /// Work identity captured at preparation for callers that request it.
     [[nodiscard]] const std::vector<uint64_t> &GetExecutionSignature() const noexcept
     {
         return m_executionSignature;
@@ -697,7 +699,8 @@ class PreparedComputeBatch final
   private:
     PreparedComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                          std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads,
-                         std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks);
+                         std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks,
+                         ComputeBatchSignature signature);
     [[nodiscard]] std::optional<SubmissionTicket> SubmitInternal(bool block);
     [[nodiscard]] bool Record(ComputeRecordingContext &context);
     void Accepted(SubmissionTicket ticket);
@@ -711,7 +714,8 @@ class PreparedComputeBatch final
     friend INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
     PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                         std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads,
-                        std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks);
+                        std::vector<ComputeBufferCopy> copies, const std::vector<ComputeDispatchBlockUse> &blocks,
+                        ComputeBatchSignature signature);
 
     ComputeHost m_host;
     std::shared_ptr<ComputeKernel::PreparedBatch> m_batch;

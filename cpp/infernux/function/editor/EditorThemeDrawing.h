@@ -81,6 +81,21 @@ inline ImU32 Color(ImVec4 color)
     return ImGui::ColorConvertFloat4ToU32(color);
 }
 
+// NASA-punk 45° corner cut on an already drawn rectangle: the corner is
+// covered with what lies behind the rectangle, and the cut is redrawn with
+// the rectangle's own edge colour so outlined frames stay closed.
+inline void CutTopRightCorner(ImDrawList *draw, const ImVec2 &min, const ImVec2 &max, float cut, ImU32 backdrop,
+                              ImU32 edge)
+{
+    cut = std::floor(std::min(cut, std::min(max.x - min.x, max.y - min.y) * 0.5f));
+    if (cut < 1.0f)
+        return;
+    draw->AddTriangleFilled(ImVec2(max.x - cut, min.y), ImVec2(max.x + 1.0f, min.y - 1.0f),
+                            ImVec2(max.x + 1.0f, min.y + cut), backdrop);
+    if ((edge & IM_COL32_A_MASK) != 0)
+        draw->AddLine(ImVec2(max.x - cut, min.y), ImVec2(max.x, min.y + cut), edge);
+}
+
 inline void Fill(ImDrawList *draw, const ImRect &rect, const FrameStyle &style, float scale, float rounding = 0.0f)
 {
     if (!style.HasFill())

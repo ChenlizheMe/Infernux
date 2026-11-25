@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 COLOR_TEXTURE: str
 DEPTH_TEXTURE: str
 SHADOW_MAP_TEXTURE: str
+SUN_SHADOW_MASK_TEXTURE: str
 MOTION_TEXTURE: str
 MOTION_MSAA_TEXTURE: str
 NORMAL_TEXTURE: str
@@ -57,6 +58,7 @@ def add_forward_opaque_pass(
     clear_color: tuple[float, float, float, float] = ...,
     queue_range: tuple[int, int] | None = ...,
     material_pass: str = ...,
+    reads: tuple = ...,
 ) -> None: ...
 def add_skybox_pass(graph: RenderGraph, *, name: str = ...) -> None: ...
 def add_transparent_pass(
@@ -65,6 +67,7 @@ def add_transparent_pass(
     name: str = ...,
     queue_range: tuple[int, int] | None = ...,
     material_pass: str = ...,
+    reads: tuple = ...,
 ) -> None: ...
 def add_motion_vector_pass(
     graph: RenderGraph,
@@ -92,6 +95,6 @@ def add_base_color_buffer_pass(
     queue_range: tuple[int, int],
     msaa_samples: int = ...,
 ) -> object: ...
-def add_standard_post_process_section(graph: RenderGraph, result=...) -> None: ...
+def add_standard_post_process_section(graph: RenderGraph, result=..., *, temporal_aa: bool = ...) -> None: ...
 def ensure_standard_post_process_points(graph: RenderGraph) -> None: ...
 def ensure_standard_screen_ui_tail(graph: RenderGraph) -> None: ...

@@ -103,6 +103,9 @@ class DocumentRevisionCommand(UndoCommand):
     def scene_world_ids(self) -> tuple[int, ...]:
         return self._command.scene_world_ids()
 
+    def uses_scene_world(self) -> bool:
+        return self._command.uses_scene_world()
+
     def bind_operation_id(self, operation_id: str) -> None:
         super().bind_operation_id(operation_id)
         self._command.bind_operation_id(self.operation_id)

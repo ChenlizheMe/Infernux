@@ -19,6 +19,37 @@ namespace raytracing
 struct RayWorldMaterialPublication;
 }
 
+enum class GraphWorkBufferAccess : uint8_t
+{
+    UniformRead = 1,
+    StorageRead = 2,
+    IndirectRead = 4,
+    StorageWrite = 8,
+};
+
+struct GraphWorkBufferUse
+{
+    std::string resource;
+    uint8_t access = 0;
+
+    [[nodiscard]] bool Has(GraphWorkBufferAccess role) const noexcept
+    {
+        return (access & static_cast<uint8_t>(role)) != 0;
+    }
+
+    [[nodiscard]] bool Reads() const noexcept
+    {
+        return Has(GraphWorkBufferAccess::UniformRead) || Has(GraphWorkBufferAccess::StorageRead) ||
+               Has(GraphWorkBufferAccess::IndirectRead);
+    }
+};
+
+struct GraphWorkDispatchUse
+{
+    std::vector<GraphWorkBufferUse> buffers;
+    std::vector<std::string> sampledTextures;
+};
+
 /// Allocations and immutable dispatch bindings prepared for one graph.
 /// The submitter retains them through the last GPU use.
 struct RenderGraphWorkStorage
@@ -26,6 +57,7 @@ struct RenderGraphWorkStorage
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeWorkInstance>> instances;
     /// Pass-local read publications share the recipe's private allocations.
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeWorkInstance>> passInstances;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<GraphWorkDispatchUse>>> passUses;
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> buffers;
 
     void Publish() const;
@@ -44,10 +76,6 @@ struct RenderGraphWorkStorage
 WorldRayGraphReadPublications(const RenderGraphDescription &graph,
                               const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,
                               const std::shared_ptr<const raytracing::RayWorldMaterialPublication> &materials);
-
-/// Names for complete Work slots. Aliases retain their own authored ranges.
-[[nodiscard]] std::vector<std::string> GraphWorkSlotNames(const RenderGraphDescription &graph,
-                                                          const GraphWorkBindingDesc &work);
 
 /// Captured input requirements decide admission. Report a cycle to the
 /// authored input so the producing program can retire the request.

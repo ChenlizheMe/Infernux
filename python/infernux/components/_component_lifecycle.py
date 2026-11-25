@@ -25,6 +25,7 @@ _MISSING = object()
 _runtime_phase_presence_fn = None
 _structure_change_domains = None
 _runtime_change_types = None
+_runtime_phase_barriers = None
 _NATIVE_RESULT_PHASES = {
     'FIXED_SCRIPT': 'fixed_update',
     'PHYSICS_SIMULATION': 'physics_pre_step',
@@ -813,10 +814,12 @@ class RuntimeExecutionScheduler:
         from infernux.compute import _record_commands
 
         callbacks = () if editor_only else frame.update_callbacks.get(phase, ())
-        unscaled_delta = Time.unscaled_delta_time
-        if callbacks and phase == "fixed_update":
-            scale = Time.time_scale
-            unscaled_delta = delta_time / scale if scale > 0.0 else 0.0
+        if callbacks:
+            if phase == "fixed_update":
+                scale = Time.time_scale
+                unscaled_delta = delta_time / scale if scale > 0.0 else 0.0
+            else:
+                unscaled_delta = Time.unscaled_delta_time
         counters = self._counters
         execution_epoch = frame.epoch if execution_epoch is None else execution_epoch
         tick_coroutines = (
@@ -1183,17 +1186,23 @@ class RuntimeExecutionFrame:
             raise RuntimeError("runtime execution frame is already closed")
         if phase not in _RUNTIME_SCHEDULER_PHASES:
             raise ValueError(f"unknown runtime phase: {phase}")
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        global _runtime_phase_barriers
+        barriers = _runtime_phase_barriers
+        if barriers is None:
+            from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
 
-        barriers = {
-            "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
-            "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
-            "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
-            "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
-            "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
-            "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
-        }
+            barriers = _runtime_phase_barriers = {
+                "fixed_update": RuntimeFrameBarrier.FIXED_SCRIPT,
+                "physics_pre_step": RuntimeFrameBarrier.PHYSICS_PRE_SCRIPT,
+                "physics_post_step": RuntimeFrameBarrier.PHYSICS_POST_SCRIPT,
+                "update": RuntimeFrameBarrier.UPDATE_SCRIPT,
+                "animation_update": RuntimeFrameBarrier.ANIMATION_EVALUATION,
+                "late_update": RuntimeFrameBarrier.LATE_SCRIPT,
+            }
         self._scheduler.consume_runtime_changes(barriers[phase], frame=self)
+        dispatch = dispatch_frame or self
+        if not dispatch.dispatch_plan[phase] and not dispatch.update_callbacks.get(phase):
+            return
         # A phase can author thousands of field/CDS writes. Their setters call
         # notify_runtime_component_value_changed(), which accumulates here
         # without taking the journal lock per write. The next barrier publishes
@@ -1208,7 +1217,7 @@ class RuntimeExecutionFrame:
         try:
             with self._scheduler.change_journal.transaction():
                 self._scheduler._execute_frame_phase(
-                    dispatch_frame or self, phase, delta_time, cursor=cursor, execution_epoch=self.epoch,
+                    dispatch, phase, delta_time, cursor=cursor, execution_epoch=self.epoch,
                 )
         finally:
             if cursor is not None and position() != before:
@@ -1368,16 +1377,23 @@ class ComponentLifecycleMixin:
         self.__dict__.setdefault("_failed_lifecycle_callbacks", set()).add(method_name)
         Debug.report_script_error(exc, f"{type(self).__name__}.{method_name}", self)
 
-    def _resolve_lifecycle_exception(self, method_name: str) -> None:
+    def _resolve_lifecycle_exception(self, method_name: str, *, keep_history: bool = False) -> None:
         failures = self.__dict__.get("_failed_lifecycle_callbacks")
         if failures and method_name in failures:
             from infernux.debug import Debug
-            Debug.resolve_script_error(f"{type(self).__name__}.{method_name}", self)
+            Debug.resolve_script_error(f"{type(self).__name__}.{method_name}", self, keep_history=keep_history)
             failures.remove(method_name)
 
     def _retire_lifecycle_diagnostics(self) -> None:
-        for method_name in tuple(self.__dict__.get("_failed_lifecycle_callbacks", ())):
-            self._resolve_lifecycle_exception(method_name)
+        failures = self.__dict__.get("_failed_lifecycle_callbacks")
+        if not failures:
+            return
+        from infernux.engine.play_mode import PlayModeManager
+
+        play_mode = PlayModeManager.instance()
+        keep_history = play_mode is not None and play_mode.is_restoring
+        for method_name in tuple(failures):
+            self._resolve_lifecycle_exception(method_name, keep_history=keep_history)
 
     def _disable_after_initialization_exception(self, error):
         self.__dict__.setdefault("_reload_enabled", self.enabled)

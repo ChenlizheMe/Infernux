@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
+from infernux.compute import Buffer
 from infernux.lib import InxMaterial
 
 _VK_BLEND_SRC_ALPHA: int
@@ -268,6 +269,8 @@ class Material:
     def set_param(self, name: str | int, value: Any) -> None:
         """Set a non-texture material property using type/shape dispatch."""
         ...
+    def set_buffer(self, name: str, buffer: Buffer | None) -> None: ...
+
     def set_texture(self, name: str | int, value: Any) -> None:
         """Bind a texture asset or builtin. Imported RenderTextures save their GUID;
         anonymous RenderTextures only override the runtime binding. None clears it.

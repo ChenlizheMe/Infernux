@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from infernux.core.document_store import DocumentStore
-from infernux.engine.build_settings import BUILD_SETTINGS_DEFAULTS
+from infernux.engine.build_settings import BUILD_SETTINGS_DEFAULTS, normalize_build_settings
 from infernux.engine.interaction import (
     DocumentCapability,
     DocumentKind,
@@ -26,6 +26,12 @@ def _tags():
     for index, name in ((0, "Default"), (1, "TransparentFX"), (2, "IgnoreRaycast"), (4, "Water"), (5, "UI")):
         layers[index] = name
     return {"custom_tags": [], "layers": layers, "layer_collision_masks": [0xFFFFFFFF] * 32}
+
+
+def test_player_frame_pacing_defaults_to_vsync_and_preserves_explicit_settings():
+    assert normalize_build_settings({})["frame_pacing"] == {"vsync": True, "max_fps": 0}
+    pacing = {"vsync": False, "max_fps": 144}
+    assert normalize_build_settings({"frame_pacing": pacing})["frame_pacing"] == pacing
 
 
 @pytest.fixture

@@ -1,5 +1,5 @@
 import infernux.shader as shader
-from infernux.shader.lib.ray_sh_filter import sh_clip_history, sh_facing, sh_guide_cell, sh_guide_normal
+from infernux.shader.lib.ray_sh_filter import sh_clip_history, sh_facing, sh_guide_normal
 
 
 class RayDiffuseFill(shader.fullscreen):
@@ -10,7 +10,6 @@ class RayDiffuseFill(shader.fullscreen):
     blue_sh = shader.input("blue_sh", shader.Color2D)
     state = shader.input("state", shader.Color2D)
     old_state = shader.input("old_state", shader.History2D)
-    primary = shader.input("primary", shader.UInt2D)
     guide = shader.input("guide", shader.UInt2D)
 
     def main(self, ctx: shader.fragment_input) -> tuple[shader.vec4, shader.vec4, shader.vec4, shader.vec4]:
@@ -20,10 +19,10 @@ class RayDiffuseFill(shader.fullscreen):
             return (shader.load(self.red_sh, cell, 0), shader.load(self.green_sh, cell, 0),
                     shader.load(self.blue_sh, cell, 0), state)
         extent = shader.ivec2(shader.dimensions(self.state, 0))
-        full = shader.ivec2(shader.dimensions(self.primary, 0))
-        geometry = shader.load(self.guide, sh_guide_cell(cell, extent, full), 0)
+        geometry = shader.load(self.guide, cell, 0)
         depth = shader.as_float(geometry.x)
-        facing = sh_facing(sh_guide_normal(geometry.y))
+        normal = sh_guide_normal(geometry.y)
+        facing = sh_facing(normal)
 
         red = shader.vec4(0.0)
         green = shader.vec4(0.0)
@@ -35,15 +34,24 @@ class RayDiffuseFill(shader.fullscreen):
             if shader.any(at < shader.ivec2(0)) or shader.any(at >= extent):
                 continue
             neighbor_age = shader.load(self.state, at, 0).x
-            neighbor_depth = shader.as_float(shader.load(self.guide, sh_guide_cell(at, extent, full), 0).x)
+            if neighbor_age <= 0.0:
+                continue
+            neighbor = shader.load(self.guide, at, 0)
+            neighbor_depth = shader.as_float(neighbor.x)
             similarity = shader.exp2(-shader.min(30.0, 10.0 * facing * shader.abs(1.0 - neighbor_depth / depth)))
-            weight = similarity * shader.max(neighbor_age, 1.0)
+            # Coefficients of a surface facing elsewhere describe another hemisphere.
+            alignment = shader.max(shader.dot(normal, sh_guide_normal(neighbor.y)), 0.0)
+            alignment *= alignment
+            alignment *= alignment
+            similarity *= alignment * alignment
+            weight = similarity * neighbor_age
             red += shader.load(self.red_sh, at, 0) * weight
             green += shader.load(self.green_sh, at, 0) * weight
             blue += shader.load(self.blue_sh, at, 0) * weight
             weighted_samples += weight
             weights += similarity
-        age = shader.min(weighted_samples / shader.max(weights, 1.0e-20), 24.0)
+        # Borrowed coefficients stand for a few frames, so this surface's own rays take over quickly.
+        age = shader.min(weighted_samples / shader.max(weights, 1.0e-20), 8.0)
         norm = 1.0 / shader.max(weighted_samples, 1.0e-20)
         return (sh_clip_history(red * norm), sh_clip_history(green * norm), sh_clip_history(blue * norm),
-                shader.vec4(age, state.y, 0.0, 0.0))
+                shader.vec4(age, state.yzw))

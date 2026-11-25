@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack._platform_quality import (
     effective_msaa_samples,
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
 
 
-class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
+class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameters, RenderPipeline):
     """Standard Forward rendering pipeline.
 
     Defines 3 injection points:
@@ -83,9 +84,14 @@ class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
             ShadowCasterPass → OpaquePass → after_opaque → SkyboxPass → after_sky
             → TransparentPass → after_transparent
         """
-        # ---- MSAA configuration (from exposed parameter) ----
-        msaa_samples = effective_msaa_samples(int(self.msaa_samples))
+        # ---- Anti-aliasing configuration (from exposed parameters) ----
+        ray_gi = self.global_illumination and not preview
+        msaa_samples = effective_msaa_samples(1 if ray_gi else self._effective_msaa_samples)
         msaa_samples = graph.set_msaa_samples(msaa_samples)
+        if ray_gi and msaa_samples != 1:
+            raise ValueError("Ray-traced GI requires a single-sample Camera target for temporal anti-aliasing")
+        temporal_aa = (ray_gi or self._temporal_aa) and msaa_samples == 1 and not preview
+        graph._builtin_anti_aliasing = True
 
         # ---- Shadow map configuration (from exposed parameters) ----
         # The serialized range is enforced by the descriptor. Keep this
@@ -105,13 +111,27 @@ class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
         if shadows_enabled:
             add_shadow_caster_pass(graph)
 
+        # Material guides come first: the Sun's screen shadow mask is resolved from
+        # them and read by every lit forward pass.
+        captured = None
+        if not preview and self._ambient_visibility_enabled:
+            from infernux.renderstack._forward_indirect import capture_forward_surface
+
+            captured = capture_forward_surface(self, graph, sun_shadows=shadows_enabled)
+        lit_reads = (captured.sun_shadow_mask,) if captured and captured.sun_shadow_mask else ()
+
         # Pass 1: Opaque objects (front-to-back for early-z)
-        add_forward_opaque_pass(graph, material_pass=self.material_pass)
+        add_forward_opaque_pass(graph, material_pass=self.material_pass, reads=lit_reads)
         geometry_buffers = {
             "color": graph.get_texture("color"),
             "depth": graph.get_texture("depth"),
             "shadow_map": graph.get_texture(SHADOW_MAP_TEXTURE),
         }
+        if captured is not None:
+            from infernux.renderstack._forward_indirect import add_forward_indirect
+
+            buffers = add_forward_indirect(self, graph, msaa_samples, captured)
+            geometry_buffers.update(buffers)
         if LIGHT_LIST_BUFFER in self._required_geometry_buffers(graph):
             geometry_buffers[LIGHT_LIST_BUFFER] = graph.create_view_light_list()
         current = self.geometry_stage(
@@ -148,7 +168,7 @@ class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
             current = graph.current_pass_result
 
         # Pass 3: Transparent objects (back-to-front for blending)
-        add_transparent_pass(graph, material_pass=self.material_pass)
+        add_transparent_pass(graph, material_pass=self.material_pass, reads=lit_reads)
         current = graph.derive_pass_result(
             "transparent", current, {"color": graph.get_texture("color")}
         )
@@ -166,6 +186,6 @@ class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
         # one canonical tail in every built-in pipeline.
         if not preview:
             with graph.pass_result(current):
-                add_standard_post_process_section(graph, current)
+                add_standard_post_process_section(graph, current, temporal_aa=temporal_aa)
 
         graph.set_output(COLOR_TEXTURE)

@@ -11,6 +11,7 @@ enum class BuiltinSceneProgram : unsigned
 {
     DepthResolve,
     ForwardPlusGrid,
+    MeshVisibility,
     Count
 };
 

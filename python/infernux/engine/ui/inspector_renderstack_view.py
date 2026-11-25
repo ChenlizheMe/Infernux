@@ -17,6 +17,32 @@ from .theme import Theme
 
 _SLOT_DRAG = "INX_RENDERSTACK_SLOT"
 
+_GI_PARAMETERS = frozenset({"gi_intensity", "gi_saturation", "ray_quality"})
+
+
+def _present_pipeline_field(pipeline, name, value):
+    from infernux.renderstack._indirect_lighting import IndirectLightingParameters
+
+    if isinstance(pipeline, IndirectLightingParameters):
+        if name == "ssao":
+            return pipeline._ambient_visibility_enabled, not pipeline.global_illumination
+        if name in {"ssao_strength", "ssao_contrast", "ssao_radius"}:
+            return value, pipeline._ambient_visibility_enabled
+        if name in _GI_PARAMETERS:
+            return value, pipeline.global_illumination
+        if pipeline.global_illumination:
+            if name == "temporal_aa":
+                return True, False
+            if name == "anti_aliasing":
+                from infernux.renderstack.forward_parameters import AntiAliasing
+
+                return AntiAliasing.TAA, False
+            if name == "msaa_samples":
+                from infernux.renderstack.forward_parameters import MSAASamples
+
+                return MSAASamples.OFF, False
+    return value, True
+
 
 def render_renderstack_inspector(ctx, stack, model):
     """Consume the existing data model and its journal-backed edit callbacks."""
@@ -33,7 +59,7 @@ def render_renderstack_inspector(ctx, stack, model):
         ctx, t("renderstack.pipeline_settings"), default_open=False,
         header_id=f"{model.key}.pipeline_parameters", level="secondary",
     ):
-        _render_serialized_target(ctx, parameters)
+        _render_serialized_target(ctx, parameters, present_field=_present_pipeline_field)
     for control in pipeline_controls[2:]:
         _render_messages(ctx, control, model.key)
 

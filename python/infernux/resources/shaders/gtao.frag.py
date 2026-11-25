@@ -8,6 +8,7 @@ class GTAO(shader.fullscreen):
     shader_id = "infernux/internal/gtao"
     hidden = True
     guide = shader.input("guide", shader.UInt2D)
+    radius = shader.parameter.float(default=0.5)
 
     def main(self, ctx: shader.fragment_input) -> shader.vec4:
         pixel = shader.ivec2(ctx.position.xy)
@@ -28,7 +29,10 @@ class GTAO(shader.fullscreen):
         site = shader.min(2 * pixel + phase, full - 1)
         px_to_view = shader.vec2(2.0, -2.0) / (shader.vec2(full) * focal)
         projection_scale = 0.5 * shader.abs(focal.y) / scale
-        radius = (0.125 / projection_scale) / shader.abs(2.0 * scale * px_to_view.x * 0.9992)
+        # World radius, limited to a quarter of the half view so three steps still
+        # resolve contacts when the camera is close.
+        reach = shader.min(shader.max(self.radius, 1e-3), 0.25 / projection_scale)
+        span = reach / shader.abs(2.0 * scale * px_to_view.x * 0.9992)
         uv = (shader.vec2(site) + 0.5) / shader.vec2(full)
         center = (camera.view_matrix @ shader.vec4(world_position(uv, depth, camera), 1.0)).xyz
         forward = shader.sign(center.z)
@@ -58,7 +62,7 @@ class GTAO(shader.fullscreen):
             for step in range(3):
                 phase_offset = shader.float(step * 3 + slice_index) * 0.618034
                 t = (shader.float(step) + shader.frac(jitter.y + phase_offset)) / 3.0
-                offset = shader.ivec2(shader.round(screen_axis * (radius * t * t + 1.3)))
+                offset = shader.ivec2(shader.round(screen_axis * (span * t * t + 1.3)))
                 for side in range(2):
                     tap = pixel + (1 - 2 * side) * offset
                     if shader.any(tap < shader.ivec2(0)) or shader.any(tap >= size):
@@ -71,7 +75,7 @@ class GTAO(shader.fullscreen):
                         position = center.xy + plane if orthographic else (center.xy / eye_depth + plane) * z
                         delta = shader.vec3(position, forward * z) - origin
                         distance = shader.length(delta)
-                        support = shader.saturate(10.0 - 80.0 * projection_scale * distance)
+                        support = shader.saturate(10.0 - 10.0 * distance / reach)
                         tangent_cosine = shader.dot(delta, view) / shader.max(distance, 1e-6)
                         horizon = shader.mix(open_horizon[side], tangent_cosine, support)
                         horizons[side] = shader.max(horizons[side], horizon)

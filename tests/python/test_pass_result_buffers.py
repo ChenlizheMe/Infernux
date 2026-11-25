@@ -12,7 +12,8 @@ from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack import DefaultRayTracer, RayTracer, RayTracingContext
 from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
 from infernux.renderstack.default_forward_plus_pipeline import DefaultForwardPlusPipeline
-from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline, RayTracingQuality
+from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline
+from infernux.renderstack.ray_tracer import RayTracingQuality
 from infernux.renderstack.fullscreen_effect import FullScreenEffect
 from infernux.renderstack.pipeline_dsl import PipelineBuilder
 from infernux.renderstack.resource_bus import ResourceBus
@@ -234,24 +235,22 @@ def test_deferred_ray_surface_replays_raw_gbuffer_depth_and_surface_id_on_demand
     assert graph.get_texture(replay._write_colors[0]).format == Format.RGBA32_UINT
 
 
-@pytest.mark.parametrize("diffuse,specular,quality,trace_divisor,filter_divisor", [
-    (False, False, RayTracingQuality.STANDARD, 4, 4),
-    (True, False, RayTracingQuality.STANDARD, 4, 4),
-    (False, True, RayTracingQuality.LIGHTWEIGHT, 8, 4),
-    (True, True, RayTracingQuality.HIGH, 4, 2),
-    (True, True, RayTracingQuality.LIGHTWEIGHT, 8, 4),
+@pytest.mark.parametrize("diffuse,quality,trace_divisor,filter_divisor", [
+    (False, RayTracingQuality.STANDARD, 6, 2),
+    (True, RayTracingQuality.STANDARD, 6, 2),
+    (True, RayTracingQuality.HIGH, 4, 2),
+    (True, RayTracingQuality.LIGHTWEIGHT, 8, 2),
 ])
-def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trace_divisor, filter_divisor):
+def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, filter_divisor):
     graph = RenderGraph("Deferred ray lighting")
     pipeline = DefaultDeferredPipeline()
     pipeline.global_illumination = diffuse
-    pipeline.ray_specular = specular
-    pipeline.ray_transparency = not diffuse
     pipeline.ray_quality = quality
     fields = get_serialized_fields(type(pipeline))
-    for name in ("ray_specular", "ray_transparency", "ray_quality", "gi_intensity", "gi_saturation",
+    assert {"ray_specular", "ray_transparency"}.isdisjoint(fields)
+    for name in ("ssao", "ray_quality", "gi_intensity", "gi_saturation",
                  "ssao_strength", "ssao_contrast"):
-        assert fields[name].visible_when(pipeline) == diffuse
+        assert fields[name].visible_when is None
     pipeline.define_topology(graph)
     graph.build()
 
@@ -259,42 +258,75 @@ def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trac
     result = graph.get_pass_result("ray/raw")
     reconstructed = graph.get_pass_result("ray/denoised")
     lighting = passes["DeferredLightingPass"]
+    sun_shadow = passes["gbuffer/Sun Shadow Temporal"]._write_colors[0]
+    assert sun_shadow in lighting._reads
+    assert "TransparentPass" in passes
+    assert not any(name.startswith(("Ray Specular", "Ray Tail", "Thin Surface")) for name in passes)
     if not diffuse:
         assert result is None
         assert reconstructed is None
         assert lighting._shader_name == "infernux/internal/deferred_lighting"
         assert graph.get_buffer("world_ray_geometry") is None
-        assert "Thin Surface Capture" not in passes
         return
 
-    shader_name = "deferred_ray_lighting" if specular else "deferred_linear_lighting"
-    assert lighting._shader_name == f"infernux/internal/{shader_name}"
+    assert lighting._shader_name == "infernux/internal/deferred_linear_lighting"
     parameters = {"diffuse_intensity": 1.0, "diffuse_saturation": 1.0, "ssao_strength": 0.5, "ssao_contrast": 1.0}
-    if specular:
-        parameters.update(diffuse_mode=1, specular_mode=2)
     assert lighting._parameters == parameters
     visibility = graph.get_pass_result("gbuffer").sample("ambient_visibility")
     primary = graph.get_pass_result("gbuffer").sample("ray_primary_surface")
     assert visibility.size_divisor == primary.size_divisor == 0
     assert visibility.format == Format.R8_UNORM
     assert lighting._input_bindings["ambient_visibility"] == visibility.name
-    if specular:
-        assert lighting._input_bindings["primary_tex"] == primary.name
-    else:
-        assert {"primary_tex", "ray_diffuse", "ray_specular", "specular_radiance"}.isdisjoint(lighting._input_bindings)
+    assert {"primary_tex", "ray_diffuse", "ray_specular", "specular_radiance"}.isdisjoint(lighting._input_bindings)
 
     observation = passes["Ray Diffuse Irradiance"]
+    trace = passes["Ray Diffuse Candidates"]
     assert "tail_cache" not in observation._input_bindings
-    assert ("Ray Tail Estimate" in passes) == specular
-    assert observation._parameters == {"divisor": trace_divisor, "temporal": True}
+    assert observation._parameters["divisor"] == trace_divisor
+    assert observation._parameters["temporal"] is True and observation._parameters["guided"] is True
+    assert observation._parameters["sh_divisor"] == filter_divisor
+    probe_update = passes["Ray Probe Volume Update"]
+    probe_size = observation._parameters["probe_size"]
+    cell_size = observation._parameters["probe_cell_size"]
+    assert tuple(axis * cell_size for axis in probe_size[:3]) == (24.0, 12.0, 24.0)
+    assert cell_size == (2.0, 1.5, 1.0)[quality]
+    probe_trace = passes["Ray Probe Trace"]
+    probe_shade = passes["Ray Probe Shade"]
+    assert probe_trace._order < probe_shade._order < probe_update._order < passes["Ray Probe Tiles Update"]._order
+    assert probe_shade._input_bindings["witness"] == probe_trace._write_colors[0]
+    assert probe_shade._input_bindings["hit_distance"] == probe_trace._write_colors[1]
+    assert graph.get_texture(probe_trace._write_colors[0]).format == Format.RGBA32_UINT
+    assert graph.get_texture(probe_trace._write_colors[1]).format == Format.RG32_UINT
+    assert probe_update._input_bindings["probe_rays"] == probe_shade._write_colors[0]
+    assert passes["Ray Probe Tiles Update"]._order < observation._order
+    for slot in ("meta", "shift", "irradiance", "depth"):
+        probe = graph.get_texture(observation._input_bindings[f"probe_{slot}"])
+        assert probe.temporal_key and probe._responds_to_ray_lighting
+    assert "Ray Diffuse Temporal Resampling" not in passes
     assert observation._input_bindings["primary"] == primary.name
     assert observation._input_bindings["world_ray_meshes"] == graph.get_buffer("world_ray_meshes").name
-    surface_reprojection = passes["Ray Diffuse Surface Reprojection"]
-    assert surface_reprojection._input_bindings["primary"] == primary.name
-    assert observation._input_bindings["reprojection"] == surface_reprojection._write_colors[0]
-    assert graph.get_texture(surface_reprojection._write_colors[0]).format == Format.RG32_UINT
+    surface_reprojection = passes["gbuffer/Ray Surface Witness"]
+    assert "Ray Diffuse Surface Reprojection" not in passes
+    assert surface_reprojection._shader_name == "infernux/internal/ray_surface_reproject"
+    assert surface_reprojection._input_bindings["previous_primary"] == graph.get_pass_result("gbuffer").sample(
+        "ray_previous_primary_surface").name
+    assert surface_reprojection._write_colors[0] == primary.name
+    reprojection = surface_reprojection._write_colors[1]
+    assert trace._input_bindings["reprojection"] == reprojection
+    assert graph.get_texture(reprojection).format == Format.RG32_UINT
     screen = passes["Ray Diffuse Half Geometry"]
-    assert screen._write_colors == {0: observation._input_bindings["screen_depth"]}
+    assert screen._write_colors == {0: trace._input_bindings["screen_depth"]}
+    world_trace = passes["Ray Diffuse World Trace"]
+    assert trace._order < world_trace._order < observation._order
+    for producer, consumer, names in (
+        (trace, world_trace, ("prepared_ray", "prepared_payload")),
+        (world_trace, observation, ("candidate_ray", "candidate_hit")),
+    ):
+        assert len(producer._write_colors) == 2
+        for slot, name in enumerate(names):
+            state = graph.get_texture(producer._write_colors[slot])
+            assert state.format == Format.RGBA32_UINT and state.size_divisor == trace_divisor
+            assert consumer._input_bindings[name] == state.name
     assert graph.get_texture(screen._write_colors[0]).size_divisor == 2
     ao = passes["gbuffer/GTAO"]
     upsample = passes["gbuffer/GTAO Upsample"]
@@ -303,10 +335,10 @@ def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trac
     assert ao._input_bindings["guide"] == upsample._input_bindings["guide"] == screen._write_colors[0]
     assert ao._write_colors[0] == upsample._input_bindings["visibility"]
     assert upsample._write_colors[0] == temporal._input_bindings["visibility"]
-    assert temporal._input_bindings["reprojection"] == surface_reprojection._write_colors[0]
+    assert temporal._input_bindings["reprojection"] == reprojection
     assert temporal._write_colors[0] == visibility.name
     assert graph.get_texture(temporal._input_bindings["history"]).temporal_key == visibility.temporal_key
-    previous_color = graph.get_texture(observation._input_bindings["previous_radiance"])
+    previous_color = graph.get_texture(trace._input_bindings["previous_radiance"])
     capture = passes["Record Scene Radiance"]
     assert graph.get_texture(capture._write_colors[0]).temporal_key == previous_color.temporal_key
     assert capture._order < passes["_WorldUI"]._order
@@ -324,14 +356,24 @@ def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trac
     assert blur._input_bindings["visibility"] == visibility.name
     assert gather._input_bindings["guide"] == blur._input_bindings["guide"] == screen._write_colors[0]
     assert fill._input_bindings["guide"] == history._input_bindings["guide"] == screen._write_colors[0]
+    guide_divisor = graph.get_texture(screen._write_colors[0]).size_divisor
+    for stage in (gather, history, fill, blur):
+        assert all(graph.get_texture(name).size_divisor == guide_divisor for name in stage._write_colors.values())
     assert resolve._input_bindings["primary"] == primary.name
+    assert resolve._input_bindings["reprojection"] == reprojection
+    assert resolve._input_bindings["previous_primary"] == surface_reprojection._input_bindings["previous_primary"]
+    previous_resolve = graph.get_texture(resolve._input_bindings["previous_resolved"])
+    resolved = reconstructed.sample("diffuse_irradiance")
+    assert resolved.temporal_key == previous_resolve.temporal_key
+    assert resolved.name != previous_resolve.name
+    assert previous_resolve.size_divisor == 0 and previous_resolve._responds_to_ray_lighting
     assert "guide" not in resolve._input_bindings
     assert resolve._parameters["divisor"] == filter_divisor
     noise = graph.get_texture(gather._input_bindings["blue_noise"])
     assert noise.size == (256, 256) and noise.asset_guid
     assert "blue_noise" not in resolve._input_bindings
     assert len(gather._write_colors) == 3
-    assert history._input_bindings["reprojection"] == surface_reprojection._write_colors[0]
+    assert history._input_bindings["reprojection"] == reprojection
     for slot, channel in enumerate(("red", "green", "blue")):
         assert history._input_bindings[f"fresh_{channel}"] == gather._write_colors[slot]
         assert fill._input_bindings[f"{channel}_sh"] == history._write_colors[slot]
@@ -343,12 +385,13 @@ def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trac
         assert current.temporal_key == previous.temporal_key and current.size_divisor == filter_divisor
         assert current.format == previous.format == Format.RGBA16_SFLOAT
     assert fill._input_bindings["state"] == history._write_colors[3]
+    assert resolve._input_bindings["state"] == fill._write_colors[3]
     assert fill._input_bindings["old_state"] == history._input_bindings["old_state"]
     assert blur._input_bindings["state"] == fill._write_colors[3]
     old_state = graph.get_texture(history._input_bindings["old_state"])
     state = graph.get_texture(fill._write_colors[3])
     assert state.temporal_key == old_state.temporal_key and state._responds_to_ray_lighting
-    assert state.format == old_state.format == Format.RG16_SFLOAT
+    assert state.format == old_state.format == Format.RGBA16_SFLOAT
     assert "world_ray_meshes" not in resolve._input_bindings
     assert lighting._input_bindings["diffuse_irradiance"] == reconstructed.sample("diffuse_irradiance").name
     assert reconstructed.sample("diffuse_irradiance").size_divisor == 0
@@ -358,62 +401,37 @@ def test_deferred_gi_controls_reflection_passes(diffuse, specular, quality, trac
     assert distance is result.sample("diffuse_hit_distance") and distance.size_divisor == trace_divisor
     assert distance.format == Format.R32_SFLOAT
 
-    assert result.has("specular_hit_distance") == reconstructed.has("specular_radiance") == specular
-    if specular:
-        fresh = passes["Ray Specular Radiance Samples"]
-        reuse = passes["Ray Specular Radiance Path Candidates"]
-        trace = passes["Ray Specular Radiance"]
-        assert fresh._write_colors[0] == reuse._input_bindings["fresh"] == trace._write_colors[0]
-        assert trace._input_bindings["paths"] == reuse._write_colors[1]
-        assert trace._input_bindings["estimates"] == reuse._write_colors[0]
-        specular_history = passes["Ray Specular Reconstruction"]
-        assert specular_history._input_bindings["signal"] == trace._write_colors[0]
-        assert lighting._input_bindings["ray_specular"] == specular_history._write_colors[0]
-        assert result.sample("specular_radiance").format == Format.RGBA32_SFLOAT
-        assert result.sample("specular_hit_distance").size_divisor == 0
+    assert not result.has("specular_hit_distance")
+    assert not reconstructed.has("specular_radiance")
     graph.build()
 
 
-@pytest.mark.parametrize(("stage", "thin"), [
-    ("after_sky", False),
-    ("after_transparent", False),
-    ("after_transparent", True),
-    ("final", False),
-])
-def test_deferred_diffuse_history_excludes_transparency_and_camera_ui(stage, thin):
-    from infernux.core.asset_ref import RenderEffectRef
-    from infernux.renderstack.render_effect import RenderEffect
-    from infernux.renderstack.render_effect_asset import RenderEffectAsset
+@pytest.mark.parametrize("temporal_aa", [False, True])
+def test_deferred_diffuse_history_excludes_transparency_and_camera_ui(temporal_aa):
     from infernux.renderstack.render_stack import RenderStack
 
     stack = RenderStack()
     pipeline = DefaultDeferredPipeline()
     pipeline.global_illumination = True
-    pipeline.ray_transparency = thin
+    pipeline.temporal_aa = temporal_aa
     stack._pipeline = pipeline
     pipeline._render_stack = stack
-    taa = RenderEffect(RenderEffectAsset(feature_type="infernux.post.temporal_aa"))
-    stack.add_effect_slot(stage, RenderEffectRef(effect=taa))
     description = stack.build_graph()
 
     passes = {p.name: p for p in description.passes}
     textures = {t.name: t for t in description.textures}
-    render_pass, = (p for p in passes.values() if p.name.endswith("/TAA_Resolve"))
-    trace = passes["Ray Diffuse Irradiance"]
+    trace = passes["Ray Diffuse Candidates"]
     previous, = (t for t in trace.read_textures if t.endswith("_scene_radiance/read"))
     names = list(passes)
-    transparent = "Transparent Behind Thin Surface" if thin else "TransparentPass"
-    if stage == "after_sky":
-        assert names.index(render_pass.name) < names.index(transparent) < names.index("_WorldUI")
-        assert previous in render_pass.read_textures
-        assert textures[dict(render_pass.write_colors)[0]].temporal_key == textures[previous].temporal_key
-        assert "Record Scene Radiance" not in passes
-    else:
-        capture = passes["Record Scene Radiance"]
-        assert names.index(capture.name) < names.index(transparent) < names.index("_WorldUI")
-        assert names.index(transparent) < names.index(render_pass.name)
-        assert previous not in render_pass.read_textures
-        assert textures[dict(capture.write_colors)[0]].temporal_key == textures[previous].temporal_key
+    transparent = "TransparentPass"
+    capture = passes["Record Scene Radiance"]
+    assert names.index(capture.name) < names.index(transparent) < names.index("_WorldUI")
+    assert textures[dict(capture.write_colors)[0]].temporal_key == textures[previous].temporal_key
+    # GI requires TAA. It follows transparency and Camera UI and keeps its own history.
+    resolve = passes["TAA_Resolve"]
+    assert names.index("_WorldUI") < names.index(resolve.name)
+    assert previous not in resolve.read_textures
+    assert textures[dict(resolve.write_colors)[0]].temporal_key != textures[previous].temporal_key
 
 
 def test_screen_ui_records_scene_radiance_from_a_custom_pipeline_color_target():
@@ -447,6 +465,88 @@ def test_ssao_can_run_without_ray_tracing():
     assert passes["DeferredLightingPass"]._input_bindings["ambient_visibility"] == temporal._write_colors[0]
 
 
+@pytest.mark.parametrize("pipeline_type", [DefaultDeferredPipeline, DefaultForwardPipeline, DefaultForwardPlusPipeline])
+def test_pipeline_lighting_fields_keep_their_layout_and_restore_the_ssao_choice(pipeline_type):
+    from infernux.engine.ui.inspector_renderstack_view import _present_pipeline_field
+    from infernux.renderstack.forward_parameters import AntiAliasing
+
+    pipeline = pipeline_type()
+    aa_field, authored_aa, effective_aa = (
+        ("temporal_aa", False, True) if pipeline_type is DefaultDeferredPipeline
+        else ("anti_aliasing", AntiAliasing.MSAA, AntiAliasing.TAA)
+    )
+    setattr(pipeline, aa_field, authored_aa)
+    fields = get_serialized_fields(pipeline_type)
+    names = ("ssao", "ssao_strength", "ssao_contrast", "global_illumination", "gi_intensity",
+             "gi_saturation", "ray_quality")
+    assert tuple(name for name in fields if name in names) == names
+    assert all(fields[name].visible_when is None for name in names)
+    assert _present_pipeline_field(pipeline, "ssao", pipeline.ssao) == (False, True)
+    assert _present_pipeline_field(pipeline, "gi_intensity", 1.0) == (1.0, False)
+    pipeline.global_illumination = True
+    assert _present_pipeline_field(pipeline, "ssao", pipeline.ssao) == (True, False)
+    assert _present_pipeline_field(pipeline, "ssao_strength", 0.5) == (0.5, True)
+    assert _present_pipeline_field(pipeline, "gi_intensity", 1.0) == (1.0, True)
+    assert _present_pipeline_field(pipeline, aa_field, authored_aa) == (effective_aa, False)
+    assert pipeline.ssao is False
+    assert getattr(pipeline, aa_field) == authored_aa
+    pipeline.global_illumination = False
+    assert _present_pipeline_field(pipeline, "ssao", pipeline.ssao) == (False, True)
+    assert _present_pipeline_field(pipeline, aa_field, authored_aa) == (authored_aa, True)
+
+
+@pytest.mark.parametrize("pipeline_type,material_pass", [
+    (DefaultForwardPipeline, "forward"),
+    (DefaultForwardPlusPipeline, "forward_plus"),
+])
+@pytest.mark.parametrize("ssao,gi,samples", [(False, False, 4), (True, False, 1), (False, True, 4), (False, True, 1)])
+def test_forward_lighting_reuses_material_surfaces_and_keeps_the_forward_opaque_pass(
+    pipeline_type, material_pass, ssao, gi, samples,
+):
+    pipeline = pipeline_type()
+    pipeline.msaa_samples = samples
+    pipeline.ssao = ssao
+    pipeline.global_illumination = gi
+    graph = RenderGraph("forward indirect")
+    graph.set_geometry_buffer_requirements({"normal", "motion"})
+    pipeline.define_topology(graph)
+    graph.build()
+
+    passes = {item.name: item for item in graph._passes}
+    assert passes["OpaquePass"]._material_pass == material_pass
+    assert passes["OpaquePass"]._write_depth == "depth"
+    assert ("Ray Diffuse Irradiance" in passes) == gi
+    assert ("TAA_Resolve" in passes) == gi
+    assert graph._msaa_samples == (1 if gi else samples)
+    assert ("forward_surface/GTAO Temporal" in passes) == (ssao or gi)
+    assert ("Forward Material Surface" in passes) == (ssao or gi)
+    assert ("Forward Indirect Lighting" in passes) == (ssao or gi)
+    assert not any(name.startswith(("Ray Specular", "Ray Tail", "Thin Surface")) for name in passes)
+    assert passes["TransparentPass"]._material_pass == material_pass
+    if not (ssao or gi):
+        return
+
+    assert tuple(graph.get_texture(name).format for name in passes["Forward Material Surface"]._write_colors.values()) == (
+        Format.RGBA16_SFLOAT, Format.RGBA16_SFLOAT, Format.RGBA16_SFLOAT, Format.RG32_UINT,
+    )
+    opaque = graph.get_pass_result("opaque")
+    surface = graph.get_pass_result("forward_surface")
+    assert opaque.sample("depth") is graph.get_texture("depth")
+    assert surface.sample("depth").samples == 1
+    assert opaque.sample("ambient_visibility") is surface.sample("ambient_visibility")
+    assert not surface.has("normal")
+    lighting = passes["Forward Indirect Delta"]
+    assert lighting._input_bindings["ambient_visibility"] == surface.sample("ambient_visibility").name
+    if gi:
+        assert lighting._input_bindings["diffuse_irradiance"] == graph.get_pass_result("ray/denoised").sample(
+            "diffuse_irradiance").name
+    composite = passes["Forward Indirect Lighting"]
+    assert lighting._order < composite._order < passes["SkyboxPass"]._order
+    assert composite._input_bindings["opaque_depth"] == opaque.sample("depth").name
+    assert composite._input_bindings["surface_depth"] == surface.sample("depth").name
+    assert composite._shader_name.endswith("_msaa") == (graph._msaa_samples > 1)
+
+
 def test_zero_contact_strength_preserves_visibility_guided_diffuse():
     pipeline = DefaultDeferredPipeline()
     pipeline.global_illumination = True
@@ -465,26 +565,28 @@ def test_zero_contact_strength_preserves_visibility_guided_diffuse():
     assert passes["Ray Diffuse Recurrent Blur"]._parameters["use_visibility"]
 
 
-def test_tracer_replacement_controls_the_entire_graph_and_one_lobe_independently():
-    class CustomMirror(DefaultRayTracer):
-        def reconstruct_specular(self, ctx, raw, guides):
-            # Replace just the specular denoiser with the raw outgoing radiance.
-            return raw.radiance
+def test_tracer_replacement_controls_the_entire_graph_and_diffuse_reconstruction():
+    class CustomReconstruction(DefaultRayTracer):
+        def reconstruct_diffuse(self, ctx, raw, guides):
+            irradiance = ctx.graph.create_texture("project/irradiance", format=Format.RGBA16_SFLOAT)
+            with ctx.graph.add_pass("project diffuse reconstruction") as render_pass:
+                render_pass.write_color(irradiance)
+                render_pass.set_clear(color=(0.25, 0.5, 0.75, 1))
+            return irradiance
 
-    pipeline = DefaultDeferredPipeline(CustomMirror())
-    pipeline.global_illumination = pipeline.ray_specular = True
+    pipeline = DefaultDeferredPipeline(CustomReconstruction())
+    pipeline.global_illumination = True
     pipeline.ssao_contrast = 2.0
-    graph = RenderGraph("custom mirror")
+    graph = RenderGraph("custom diffuse")
     pipeline.define_topology(graph)
     graph.build()
     passes = {p.name: p for p in graph._passes}
-    assert "Ray Diffuse Reconstruction" in passes and "Ray Specular Reconstruction" not in passes
-    assert passes["DeferredLightingPass"]._shader_name == "infernux/internal/deferred_ray_lighting"
-    assert passes["DeferredLightingPass"]._parameters == {"diffuse_mode": 1, "specular_mode": 1,
-                                                          "diffuse_intensity": 1.0, "diffuse_saturation": 1.0,
-                                                          "ssao_strength": 0.5, "ssao_contrast": 2.0}
-    assert "Resolve diffuse_irradiance" not in passes
-    assert passes["DeferredLightingPass"]._input_bindings["specular_radiance"] == graph.get_pass_result("ray/raw").sample("specular_radiance").name
+    assert "Ray Diffuse Irradiance" in passes and "Ray Diffuse Reconstruction" not in passes
+    assert passes["DeferredLightingPass"]._shader_name == "infernux/internal/deferred_linear_lighting"
+    assert passes["DeferredLightingPass"]._parameters == {
+        "diffuse_intensity": 1.0, "diffuse_saturation": 1.0, "ssao_strength": 0.5, "ssao_contrast": 2.0,
+    }
+    assert passes["DeferredLightingPass"]._input_bindings["diffuse_irradiance"] == "project/irradiance"
 
     def scene_image(self, ctx):
         hdr = ctx.graph.create_texture("project/hdr", format=Format.RGBA16_SFLOAT)
@@ -493,38 +595,24 @@ def test_tracer_replacement_controls_the_entire_graph_and_one_lobe_independently
         p.set_clear(color=(0.25, 0.5, 0.75, 1))
         return ctx.publish(scene_color=hdr)
 
+    # Built-in temporal AA still owns its history with GI on.
+    pipeline.temporal_aa = False
     for base in (RayTracer, DefaultRayTracer):
         pipeline.ray_tracer = type("ProjectRenderer", (base,), {"build": scene_image})()
-        pipeline.ray_transparency = True
         graph = RenderGraph("whole scene")
         pipeline.define_topology(graph)
         graph.build()
         assert graph.get_buffer("world_ray_geometry") is None
-        assert not any(t.temporal_key for t in graph._textures)
+        assert {t.temporal_key for t in graph._textures if t.temporal_key} <= {
+            "_result/gbuffer/sun_shadow/history", "_taa_history", "_taa_surface_guide",
+        }
         names = {p.name for p in graph._passes}
         assert {"project renderer", "Ray Scene Color", "TransparentPass"} <= names
         assert not {"DeferredLightingPass", "SkyboxPass", "Thin Surface Capture", "Ray Tail Estimate"} & names
 
 
-def test_custom_specular_trace_reads_world_cache_without_requesting_an_update():
-    class Mirror(DefaultRayTracer):
-        def build(self, ctx):
-            guides = self.prepare_guides(ctx)
-            mirror = self.trace(ctx, guides, specular=True, divisor=0)
-            return ctx.publish(scene_color=mirror.radiance)
-
-    graph = RenderGraph("read-only mirror")
-    pipeline = DefaultDeferredPipeline(Mirror())
-    pipeline.global_illumination = True
-    pipeline.ray_specular = True
-    pipeline.define_topology(graph)
-    graph.build()
-    assert {b.name for b in graph._buffers if "ray_tail_" in b.name} == {"ray_tail_read"}
-    assert all(not p.name.startswith("Ray Tail") for p in graph._passes)
-
-
 @pytest.mark.parametrize("own_guides", [False, True])
-def test_custom_geometry_reuses_registered_surfaces_for_both_lobes(own_guides):
+def test_custom_geometry_reuses_registered_surfaces_for_diffuse(own_guides):
     graph = RenderGraph("Studio")
     ctx = RayTracingContext(graph, name="studio")
     hdr = graph.create_texture("project/camera", camera_target=True)
@@ -550,20 +638,25 @@ def test_custom_geometry_reuses_registered_surfaces_for_both_lobes(own_guides):
     ctx.shade_deferred(frame, hdr)
     passes = {p.name: p for p in graph._passes}
     primary = surface.sample("ray_primary_surface")
-    for name in ("Ray Diffuse Irradiance", "Ray Specular Radiance"):
-        assert passes[name]._input_bindings["primary"] == primary.name
-    assert passes["Ray Specular Radiance"]._input_bindings["normal_tex"] == normal.name
+    assert passes["Ray Diffuse Irradiance"]._input_bindings["primary"] == primary.name
     assert passes["Ray Diffuse Resolved Irradiance"]._input_bindings["frame"] == normal.name
     assert passes["DeferredLightingPass"]._input_bindings["surface_tex"] == inputs["surface"].name
     assert len([name for name in passes if "Ray Surface Replay" in name]) == int(not own_guides)
     assert len([name for name in passes if "Ray Surface Witness" in name]) == int(not own_guides)
-    assert not any("Record Ray Primary" in name or name.startswith("Resolve ") for name in passes)
+    assert not any(name.startswith("Resolve ") for name in passes)
     if own_guides:
         assert primary is current
-        assert passes["Ray Specular Reconstruction"]._input_bindings["previous_primary"] == previous.name
+        assert passes["Ray Diffuse Surface Reprojection"]._input_bindings["previous_primary"] == previous.name
     else:
+        assert "Ray Diffuse Surface Reprojection" not in passes
+        witness = passes["studio_meshes/Ray Surface Witness"]
+        assert witness._write_colors[1] == surface.sample("ray_surface_reprojection").name
         assert surface.sample("ray_surface_depth").name == passes["studio_meshes/Ray Surface Replay"]._write_depth
-        assert primary.temporal_key == surface.sample("ray_previous_primary_surface").temporal_key
+        copy = passes.get("studio_meshes/Record Ray Primary")
+        if copy is not None:
+            assert copy._source_resource == primary.name
+        history_target = graph.get_texture(copy._destination_resource) if copy is not None else primary
+        assert history_target.temporal_key == surface.sample("ray_previous_primary_surface").temporal_key
     assert sum(p.name == "studio_meshes/Ray Surface Replay" for p in graph._passes) == int(not own_guides)
 
 
@@ -643,45 +736,6 @@ def test_geometry_buffer_cycle_reports_source_and_dependency_chain():
             buffers={},
             queue_range=(0, 2500),
         )
-
-
-def test_deferred_thin_sheet_preserves_background_and_partitions_transparency():
-    graph = RenderGraph("Thin sheet composition")
-    pipeline = DefaultDeferredPipeline()
-    pipeline.global_illumination = True
-    pipeline.ray_transparency = True
-    pipeline.define_topology(graph)
-    passes = {render_pass._name: render_pass for render_pass in graph._passes}
-    layer = graph.get_texture("_ray_thin_layer")
-    optics = graph.get_texture("_ray_thin_optics")
-    assert layer.format == optics.format == Format.RGBA32_UINT
-    capture = passes["Thin Surface Capture"]
-    assert capture._material_pass == "thin_surface"
-    assert capture._material_filter == "thin_sheet"
-    assert capture._write_colors == {0: layer.name, 1: optics.name}
-    assert capture._clear_depth is None
-    assert capture._write_depth == "_ray_thin_depth"
-    for phase, label in (
-        ("transparent_behind", "Transparent Behind Thin Surface"),
-        ("transparent_front", "Transparent In Front Of Thin Surface"),
-    ):
-        render_pass = passes[label]
-        assert render_pass._material_pass == phase
-        assert render_pass._material_filter == "ordinary_transparent"
-        assert render_pass._input_bindings["transparent_layer"] == layer.name
-        assert render_pass._write_depth is None
-    background = passes["Thin Surface Background"]
-    assert background._input_bindings["source_tex"] == "color"
-    assert background._write_colors == {0: "_ray_thin_background"}
-    assert passes["Thin Surface Depth"]._destination_resource == capture._write_depth
-    compose = passes["Thin Surface Composite"]
-    assert compose._input_bindings["background"] == background._write_colors[0] != compose._write_colors[0]
-    names = list(passes)
-    assert names.index("Thin Surface Capture") < names.index("Transparent Behind Thin Surface")
-    assert names.index("Transparent Behind Thin Surface") < names.index("Thin Surface Background")
-    assert names.index("Thin Surface Background") < names.index("Thin Surface Composite")
-    assert names.index("Thin Surface Composite") < names.index("Transparent In Front Of Thin Surface")
-    assert "TransparentPass" not in passes
 
 
 def test_declarative_pipeline_propagates_effect_result_revision():

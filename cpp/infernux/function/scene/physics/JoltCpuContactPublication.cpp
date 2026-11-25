@@ -633,7 +633,10 @@ void JoltCpuContactPublication::PrepareObservation(JoltCpuScene &scene, uint32_t
 {
     m_ready.reset();
     m_observing = policy.Requested() || bool(afterSubstep);
-    scene.MarkActivePoseUpdates();
+    // Jolt's deactivation listener captures bodies that go to sleep during Update.
+    // A substep callback can detach one before that observation is consumed.
+    if (afterSubstep)
+        scene.MarkActivePoseUpdates();
     if (m_observing) {
         if (!m_capture)
             m_capture = std::make_unique<Capture>();

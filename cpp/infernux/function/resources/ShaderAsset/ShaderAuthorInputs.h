@@ -41,6 +41,16 @@ inline void ApplyShaderAuthorResources(ShaderCompilation &compilation,
                 continue; // Engine-owned resources retain their native names.
             const auto &[name, kind] = *field->second;
             resource.name = name;
+            if (kind.compare(0, 7, "buffer/") == 0 && resource.binding.type == rhi::BindingType::StorageBuffer) {
+                const auto element = ShaderBufferElementLayout(std::string_view(kind).substr(7));
+                resource.elementStride = element.GetElementStride();
+                resource.value.byteSize = resource.elementStride;
+                resource.value.kind = element.lanes == 1 ? ShaderValueKind::Scalar : ShaderValueKind::Vector;
+                resource.value.columns = element.lanes;
+                resource.value.scalar = element.scalarType == rhi::ComputeScalarType::UInt32 ? ShaderScalarKind::UInt32
+                                        : element.scalarType == rhi::ComputeScalarType::Int32 ? ShaderScalarKind::Int32
+                                                                                             : ShaderScalarKind::Float32;
+            }
             if (kind == "Color2D" || kind == "Color3D" || kind == "History2D" || kind == "texture_2d") {
                 if (resource.binding.type == rhi::BindingType::SampledTexture)
                     colorImages.push_back(&resource);

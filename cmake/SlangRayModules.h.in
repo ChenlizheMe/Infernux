@@ -30,20 +30,20 @@ inline const ShaderSourceModule &GetSlangRayTransportModule()
     return module;
 }
 
+inline const ShaderSourceModule &GetSlangRayScreenTraceModule()
+{
+    static const ShaderSourceModule module{"inx_ray_screen_trace", "<infernux/shader/ray_screen_trace.slang>", [] {
+            std::string source;
+@_ray_screen_trace_source@            return source;
+        }()};
+    return module;
+}
+
 inline const ShaderSourceModule &GetSlangRayBsdfModule()
 {
     static const ShaderSourceModule module{"inx_ray_bsdf", "<infernux/shader/ray_bsdf>", [] {
             std::string source;
 @_ray_bsdf_source@            return source;
-        }()};
-    return module;
-}
-
-inline const ShaderSourceModule &GetSlangRayTailCacheModule()
-{
-    static const ShaderSourceModule module{"inx_ray_tail_cache", "<infernux/shader/ray_tail_cache>", [] {
-            std::string source;
-@_ray_tail_shared_source@            return source;
         }()};
     return module;
 }

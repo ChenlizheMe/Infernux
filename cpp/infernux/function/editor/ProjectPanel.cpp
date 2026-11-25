@@ -3164,7 +3164,9 @@ void ProjectPanel::RenderFileGrid(InxGUIContext *ctx)
 
             // ── Label ──
             {
-                float cellStartX = ImGui::GetItemRectMin().x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
+                // Drag/drop sources and the model expand strip can change the
+                // last item. The filename always belongs to the original tile.
+                float cellStartX = cellTopLeft.x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
                 RenderItemLabel(ctx, item, iconSize, cellStartX);
             }
 
@@ -3420,11 +3422,13 @@ void ProjectPanel::RenderItemLabel(InxGUIContext *ctx, const FileItem &item, flo
             m_renameFocusRequested = false;
         }
 
-        const float textW = ImGui::CalcTextSize(m_renameBuf.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float renameW = std::min(std::max(iconSize, textW), ctx->GetContentRegionAvailWidth());
         ctx->SetCursorPosX(cellStartX);
-        ctx->SetNextItemWidth(renameW);
+        ctx->SetNextItemWidth(iconSize);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
         ctx->TextInput("##rename_" + item.path, m_renameBuf);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
         ctx->RecordSemanticItem("text_input", "Name", true, "project.rename.input");
 
         if (m_renameSkipDeactivateFrames > 0)

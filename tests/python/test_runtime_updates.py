@@ -106,6 +106,27 @@ def live_clock(clock_world):
     yield clock_world.start()
 
 
+def test_game_camera_motion_keeps_the_scene_camera_independent(engine, live_clock):
+    from infernux.components.builtin import Camera
+
+    class GameCameraMotion(InxComponent):
+        def update(self, _delta_time):
+            self.transform.position = Vector3(1.0, 2.0, 3.0)
+            self.transform.euler_angles = Vector3(10.0, 20.0, 0.0)
+
+    editor_camera = engine.editor_camera
+    editor_pose = tuple(editor_camera.position), tuple(editor_camera.rotation)
+    Physics.raycast(Vector3(0, 0, 0), Vector3(0, -1, 0), 1)
+    game_scene = live_clock.get_active_scene()
+    owner = game_scene.create_game_object("Game camera")
+    game_scene.main_camera = owner.add_component(Camera)
+    owner.add_component(GameCameraMotion)
+    engine.tick(0.02)
+
+    assert tuple(owner.transform.position) == (1.0, 2.0, 3.0)
+    assert (tuple(editor_camera.position), tuple(editor_camera.rotation)) == editor_pose
+
+
 @pytest.mark.parametrize("scale,fixed_steps", [(1.0, 2), (0.5, 1), (0.0, 0)])
 def test_native_phases_supply_scaled_and_independent_time(engine, scene, live_clock, updates, scale, fixed_steps):
     scene = live_clock.get_active_scene()

@@ -50,8 +50,34 @@ struct SubmissionTicket
 struct WorkCompletionReceipt
 {
     SubmissionTicket submission;
-    bool complete = false;
-    bool failed = false;
+
+    [[nodiscard]] bool Succeeded() const noexcept
+    {
+        return m_status == Status::Succeeded;
+    }
+    [[nodiscard]] bool Failed() const noexcept
+    {
+        return m_status == Status::Failed;
+    }
+    [[nodiscard]] bool IsSettled() const noexcept
+    {
+        return m_status != Status::Pending;
+    }
+
+    void Resolve(bool success) noexcept
+    {
+        if (!IsSettled())
+            m_status = success ? Status::Succeeded : Status::Failed;
+    }
+
+  private:
+    enum class Status : uint8_t
+    {
+        Pending,
+        Succeeded,
+        Failed,
+    };
+    Status m_status = Status::Pending;
 };
 
 struct SubmissionDependency

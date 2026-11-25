@@ -1,4 +1,5 @@
 #include "MaterialDescriptor.h"
+#include "MaterialBufferBinding.h"
 #include <algorithm>
 #include <core/log/InxLog.h>
 #include <cstring>
@@ -21,6 +22,17 @@ bool IsTextureDescriptor(VkDescriptorType type)
     return IsSampledImage(type) || type == VK_DESCRIPTOR_TYPE_SAMPLER;
 }
 
+bool MaterialBufferLayoutMatches(const InxMaterial &material, const std::string &name, const rhi::ComputeBuffer &buffer)
+{
+    try {
+        ValidateMaterialBufferBinding(material, name, buffer);
+        return true;
+    } catch (const std::invalid_argument &error) {
+        INXLOG_ERROR(error.what());
+        return false;
+    }
+}
+
 void SetTextureBindings(std::unordered_map<uint32_t, MaterialDescriptorSet::TextureBinding> &textures,
                         const std::vector<MergedDescriptorBinding> &layout, const std::string &name,
                         const MaterialDescriptorSet::TextureBinding &texture)
@@ -38,12 +50,7 @@ bool StorageBuffersMatch(const MaterialDescriptorSet &descriptor, const ShaderPr
     for (const auto &binding : program.GetDescriptorBindings()) {
         if (binding.set != 0 || binding.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             continue;
-        auto buffer = material.GetBuffer(binding.name);
-        if (parameters) {
-            const auto override = parameters->buffers.find(binding.name);
-            if (override != parameters->buffers.end())
-                buffer = override->second;
-        }
+        const auto buffer = ResolveMaterialBuffer(material, parameters, binding.name);
         const auto published = descriptor.storageBufferBindings.find(binding.binding);
         if ((published == descriptor.storageBufferBindings.end() ? nullptr : published->second) != capture(buffer))
             return false;
@@ -368,6 +375,8 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
             INXLOG_ERROR("Material storage input '", name, "' must be readonly in every shader stage");
             return nullptr;
         }
+        if (!MaterialBufferLayoutMatches(material, name, *buffer))
+            return nullptr;
     }
 
     // Check if already exists AND uses the same layout
@@ -760,6 +769,10 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateRendererDescriptorS
         }
         if (!declaredBinding->readOnly) {
             INXLOG_ERROR("Renderer storage input '", name, "' must be readonly in every shader stage");
+            RetireDescriptorSet(std::shared_ptr<MaterialDescriptorSet>(std::move(descriptor)));
+            return nullptr;
+        }
+        if (!MaterialBufferLayoutMatches(material, name, *buffer)) {
             RetireDescriptorSet(std::shared_ptr<MaterialDescriptorSet>(std::move(descriptor)));
             return nullptr;
         }

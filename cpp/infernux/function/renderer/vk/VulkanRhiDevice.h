@@ -2,6 +2,7 @@
 
 #include "VulkanBackendApi.h"
 
+#include <core/threading/JobSystem.h>
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/rhi/RhiCapabilities.h>
@@ -14,6 +15,8 @@
 #include "VulkanFeatureState.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -28,6 +31,7 @@
 namespace infernux::rhi
 {
 struct ComputePipelinePreparation;
+struct GraphicsPipelinePreparation;
 }
 
 namespace infernux::vk
@@ -394,9 +398,15 @@ class VulkanRhiDevice final : public rhi::Device
     CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
     INFERNUX_VULKAN_BACKEND_API VkResult CreateNativeGraphicsPipeline(const VkGraphicsPipelineCreateInfo &info,
                                                                       VkPipeline &pipeline) const noexcept;
+    // UI still owns native descriptor sets and their shared pipeline layout.
+    INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(
+        const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
+        VkPipelineLayout layout, VkPipeline &pipeline) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc);
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsPipelinePreparation
+    PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc);
     INFERNUX_VULKAN_BACKEND_API bool WriteBuffer(rhi::BufferHandle handle, uint64_t offset, const void *data,
                                                  uint64_t byteSize) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API void *MapBuffer(rhi::BufferHandle handle, uint64_t offset,
@@ -467,6 +477,7 @@ class VulkanRhiDevice final : public rhi::Device
 
     INFERNUX_VULKAN_BACKEND_API void PrepareRasterPass(const rhi::RasterPassDescription &description,
                                                        VulkanRasterPass &result) const;
+    INFERNUX_VULKAN_BACKEND_API void CheckpointPipelineCache();
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsCommandEncoder
     MakeGraphicsCommandEncoder(VulkanGraphicsCommandContext &context, VkCommandBuffer commandBuffer) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputeCommandEncoder
@@ -483,6 +494,7 @@ class VulkanRhiDevice final : public rhi::Device
                                                       const AllocationAdmission *admit);
     rhi::TextureViewHandle CreateTextureViewNative(rhi::TextureHandle texture, const VkImageViewCreateInfo &info);
     void CreatePipelineCache() noexcept;
+    bool PersistPipelineCache() const noexcept;
     void SaveAndDestroyPipelineCache() noexcept;
 
     struct BufferPayload
@@ -576,6 +588,9 @@ class VulkanRhiDevice final : public rhi::Device
     [[nodiscard]] bool SupportsPipelineLayout(uint32_t bindingLayoutCount, uint32_t pushConstantBytes,
                                               const char *pipelineKind) const;
     struct NativeComputePipeline;
+    struct NativeGraphicsPipeline;
+    [[nodiscard]] std::unique_ptr<NativeGraphicsPipeline>
+    DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc);
     [[nodiscard]] std::unique_ptr<NativeComputePipeline> DescribeComputePipeline(const rhi::ComputePipelineDesc &desc);
 
     static void BindPipeline(void *context, rhi::GraphicsPipelineHandle pipeline);
@@ -595,6 +610,7 @@ class VulkanRhiDevice final : public rhi::Device
                             int32_t baseVertex, uint32_t firstInstance);
     static void DrawIndexedIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset, uint32_t drawCount,
                                     uint32_t stride);
+    static void SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
     static bool CanRecordCompute(void *context, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group);
     static void BindComputePipeline(void *context, rhi::ComputePipelineHandle pipeline);
@@ -630,6 +646,11 @@ class VulkanRhiDevice final : public rhi::Device
     VkDevice m_device = VK_NULL_HANDLE;
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
     std::string m_pipelineCachePath;
+    JobHandle m_pipelineCacheCheckpoint;
+    mutable std::atomic_uint64_t m_pipelineCacheRevision{0};
+    std::atomic_uint64_t m_persistedPipelineCacheRevision{0};
+    uint64_t m_observedPipelineCacheRevision = 0;
+    std::chrono::steady_clock::time_point m_pipelineCacheCheckpointDue;
     VmaAllocator m_allocator = VK_NULL_HANDLE;
     std::function<VkDeviceSize()> m_managedDeviceLocalLimit;
     using HeapBytes = std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS>;

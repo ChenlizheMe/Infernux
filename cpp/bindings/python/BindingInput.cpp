@@ -207,6 +207,7 @@ void RegisterInputBindings(py::module_ &m)
              "Warp the visible cursor in logical window coordinates; false when unsupported")
         .def("set_editor_mouse_capture", &InputManager::SetEditorMouseCapture, py::arg("captured"),
              "Enable or disable editor-only Scene view mouse capture without marking gameplay cursor lock")
+        .def("get_editor_mouse_button", &InputManager::GetEditorMouseButton, py::arg("button"))
         .def("consume_editor_mouse_delta", &InputManager::ConsumeEditorMouseDelta,
              "Return and clear relative mouse movement accumulated since the last editor UI update")
         .def_property_readonly("is_editor_mouse_capture_active", &InputManager::IsEditorMouseCaptureActive,

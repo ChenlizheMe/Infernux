@@ -5,6 +5,7 @@
 #include <function/scene/ComponentRecord.h>
 #include <function/scene/GameObject.h>
 #include <function/scene/SceneAuthoringIdentity.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <functional>
 #include <stdexcept>
 #include <thread>
@@ -302,7 +303,8 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
 
     auto state = std::make_shared<SceneDocumentReadTicket::State>();
     state->callerThread = CurrentThreadId();
-    JobSystem::Get().Schedule([state, path] {
+    const auto meshes = SceneMeshArtifacts::Capture(path);
+    JobSystem::Get().Schedule([state, path, meshes] {
         state->workerThread = CurrentThreadId();
         try {
             if (state->cancelRequested.load(std::memory_order_acquire)) {
@@ -311,6 +313,10 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
             }
             const auto snapshot = ReadTextFileSnapshot(path);
             json document = json::parse(snapshot.content);
+            // Import produced these binary streams before the scene is made
+            // visible. Keep the runtime projection compact across the bridge.
+            SceneMeshArtifacts::Apply(document, meshes);
+            auto meshAssets = SceneMeshArtifacts::Preload(document);
             // These are two explicit file contracts, never a legacy numeric
             // fallback. Editor assets and cooked Player artifacts share the
             // runtime staging/preflight path after this boundary.
@@ -327,6 +333,7 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
                 return;
             }
             state->document = std::move(document);
+            state->meshAssets = std::move(meshAssets);
             state->fileState = snapshot.state;
             state->status.store(SceneDocumentReadTicket::Status::Ready, std::memory_order_release);
         } catch (const std::exception &error) {

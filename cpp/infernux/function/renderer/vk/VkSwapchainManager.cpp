@@ -69,8 +69,11 @@ bool VkSwapchainManager::Create(const VkDeviceContext &context, uint32_t width, 
 {
     // Resolve the process loader only after the device has initialized (Volk
     // does not publish its device functions during this owner's construction).
+    const auto waitForPresent = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+        vkGetDeviceProcAddr(context.GetDevice(), "vkWaitForPresentKHR"));
     const Dispatch dispatch{vkCreateSwapchainKHR,  vkGetSwapchainImagesKHR, vkCreateImageView,  vkCreateSemaphore,
-                            vkAcquireNextImageKHR, vkDestroySwapchainKHR,   vkDestroyImageView, vkDestroySemaphore};
+                            vkAcquireNextImageKHR, vkDestroySwapchainKHR,   vkDestroyImageView, vkDestroySemaphore,
+                            waitForPresent};
     return Create(context, width, height, dispatch);
 }
 
@@ -230,6 +233,7 @@ bool VkSwapchainManager::BuildGeneration(const VkDeviceContext &context, uint32_
         return false;
     }
     generation.imageUsage = createInfo.imageUsage;
+    generation.presentMode = presentMode;
 
     // Store format and extent
     generation.imageFormat = surfaceFormat.format;
@@ -299,14 +303,11 @@ SwapchainResult VkSwapchainManager::AcquireNextImage(uint32_t frameSlot, uint32_
                      m_imageAvailableSemaphores.size(), " acquire semaphores");
         return SwapchainResult::Error;
     }
-#if defined(__ANDROID__)
-    // BufferQueue wakes as soon as the compositor releases an image. A bounded
-    // wait also returns control to SDL if the surface disappears during pause.
-    constexpr uint64_t acquireTimeoutNs = 50'000'000;
-#else
-    constexpr uint64_t acquireTimeoutNs = 0;
-#endif
-    VkResult result = m_dispatch.acquireNextImage(m_device, m_generation.swapchain, acquireTimeoutNs,
+    const auto displaySlot = WaitForDisplaySlot(0);
+    if (displaySlot != SwapchainResult::Success)
+        return displaySlot;
+    // Skip this window output if the compositor has no image available.
+    VkResult result = m_dispatch.acquireNextImage(m_device, m_generation.swapchain, 0,
                                                   m_imageAvailableSemaphores[frameSlot], VK_NULL_HANDLE, &imageIndex);
 
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
@@ -336,7 +337,7 @@ SwapchainResult VkSwapchainManager::AcquireNextImage(uint32_t frameSlot, uint32_
     return SwapchainResult::Success;
 }
 
-SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t imageIndex)
+SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t imageIndex, bool paceDisplay)
 {
     if (imageIndex >= m_generation.renderFinishedSemaphores.size()) {
         INXLOG_ERROR("Present received invalid image index ", imageIndex, " for ",
@@ -357,6 +358,16 @@ SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t
     presentInfo.pImageIndices = &imageIndex;
     presentInfo.pResults = nullptr;
 
+    const uint64_t presentId = m_generation.presentId + 1;
+    const bool fifo = m_generation.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                      m_generation.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    const bool trackDisplay = paceDisplay && fifo && m_dispatch.waitForPresent;
+    VkPresentIdKHR idInfo{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+    if (trackDisplay) {
+        idInfo.swapchainCount = 1;
+        idInfo.pPresentIds = &presentId;
+        presentInfo.pNext = &idInfo;
+    }
     VkResult result = queues.Present(presentInfo);
 
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
@@ -365,15 +376,38 @@ SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         return SwapchainResult::NeedRecreate;
     }
-    if (result == VK_SUBOPTIMAL_KHR) {
-        return SwapchainResult::Success;
-    }
-    if (result != VK_SUCCESS) {
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         INXLOG_ERROR("Failed to present swapchain image: ", VkResultToString(result));
         return SwapchainResult::Error;
     }
+    if (trackDisplay) {
+        m_generation.presentId = presentId;
+        m_generation.awaitingDisplay = true;
+    }
 
     return SwapchainResult::Success;
+}
+
+SwapchainResult VkSwapchainManager::WaitForDisplaySlot(uint64_t timeoutNanoseconds)
+{
+    if (!m_generation.awaitingDisplay)
+        return SwapchainResult::Success;
+    const VkResult result = m_dispatch.waitForPresent(m_device, m_generation.swapchain, m_generation.presentId,
+                                                      timeoutNanoseconds);
+    if (result == VK_TIMEOUT)
+        return SwapchainResult::SkipFrame;
+    m_generation.awaitingDisplay = false;
+    switch (result) {
+    case VK_SUCCESS:
+        return SwapchainResult::Success;
+    case VK_ERROR_OUT_OF_DATE_KHR:
+        return SwapchainResult::NeedRecreate;
+    case VK_ERROR_SURFACE_LOST_KHR:
+        return SwapchainResult::SurfaceLost;
+    default:
+        INXLOG_ERROR("Failed to observe swapchain presentation: ", VkResultToString(result));
+        return SwapchainResult::Error;
+    }
 }
 
 // ============================================================================

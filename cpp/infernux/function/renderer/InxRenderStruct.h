@@ -58,6 +58,7 @@ enum class MeshGeometryView : uint8_t
 };
 
 inline constexpr char BuiltinMeshGuidPrefix[] = "builtin-mesh:";
+inline constexpr char CachedMeshGuidPrefix[] = "cached-mesh:";
 
 inline bool IsBuiltinMeshGuid(std::string_view guid)
 {

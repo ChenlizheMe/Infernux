@@ -1,4 +1,5 @@
 #include "BindingSceneInternal.h"
+#include "JsonPyBridge.h"
 #include "MatrixPyBridge.h"
 #include "core/math/ViewportRect.h"
 #include "function/renderer/rhi/RhiRenderTexture.h"
@@ -399,7 +400,15 @@ void BindLight(py::module_ &m)
         .def_property_readonly("shadow_bias", &Light::GetShadowBias, "Engine-managed shadow depth bias")
         .def_property_readonly("shadow_normal_bias", &Light::GetShadowNormalBias, "Engine-managed shadow normal bias")
         .def_property("shadow_softness", &Light::GetShadowSoftness, &Light::SetShadowSoftness,
-                      "Soft-shadow filter radius in shadow-map texels")
+                      "Apparent light size; 1 is the real sun's angular radius")
+        .def_property("sun", &Light::IsSun, &Light::SetSun,
+                      "The scene's single Sun; marking one clears every other Light's flag")
+        .def_property(
+            "sun_color_gradient", [](const Light &light) { return JsonToPython(light.GetSunColorGradientDocument()); },
+            [](Light &light, PythonDocument document) { light.SetSunColorGradientDocument(document.value); },
+            "The Sun's linear color over 24 hours as a Gradient document; replaces color while this is the Sun")
+        .def_property("time_of_day", &Light::GetTimeOfDay, &Light::SetTimeOfDay,
+                      "Hour (0-24) picking the Sun's color and the sky's; the direction stays the transform's")
 
         // Influence domains are orthogonal to the GameObject layer mask.
         .def_property("affect_geometry", &Light::GetAffectGeometry, &Light::SetAffectGeometry,

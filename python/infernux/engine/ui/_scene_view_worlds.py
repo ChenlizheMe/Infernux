@@ -24,8 +24,7 @@ class WorldViewState:
         self.layout = 0
         self.input_mode = 0
         self.scene_fps_text = 'Scene FPS: --'
-        self.game_fps_text = 'Game FPS: --'
-        self._sample_key = self._sample_counts = None
+        self._sample_key = self._sample_count = None
         self._sample_time = 0.0
         self._next_sample = 0.0
 
@@ -53,19 +52,13 @@ class WorldViewState:
         native = engine.get_native_engine()
         graph = native.get_scene_render_graph()
         scene = graph.execution_count if graph is not None else 0
-        screen = engine._game_screen_status(self.world_id) if self.world_id else {}
-        game = screen.get('completed_sequence', 0)
-        generation = screen.get('generation', 0)
         if key == self._sample_key:
-            old_scene, old_game, old_generation = self._sample_counts
             elapsed = now - self._sample_time
-            game_frames = game - old_game if generation == old_generation else -1
-            self.scene_fps_text = _format_view_rate('Scene', scene - old_scene, elapsed)
-            self.game_fps_text = _format_view_rate('Game', game_frames, elapsed)
+            self.scene_fps_text = _format_view_rate('Scene', scene - self._sample_count, elapsed)
         else:
-            self.scene_fps_text, self.game_fps_text = 'Scene FPS: --', 'Game FPS: --'
+            self.scene_fps_text = 'Scene FPS: --'
         self._sample_key = key
-        self._sample_counts = (scene, game, generation)
+        self._sample_count = scene
         self._sample_time, self._next_sample = now, now + 1.0
 
     def select(self, world_id):

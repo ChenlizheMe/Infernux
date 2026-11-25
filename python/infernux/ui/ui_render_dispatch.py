@@ -502,10 +502,9 @@ def _runtime_command_epoch(dependencies=None):
     return (dependencies.generation, _get_shared_visual_revision())
 
 
-def runtime_ui_revision(scene, canvases, width: int, height: int,
-                        texture_generation: int = 0, world_elements=(),
-                        persistent_scene=None, runtime_scenes=None, *, dependencies=None) -> int:
-    """Build the content revision for native command-list reuse.
+def _runtime_ui_signature(scene, canvases, width, height, texture_generation, world_elements,
+                          persistent_scene, runtime_scenes, dependencies):
+    """Track layout, poses and assets for command-list reuse.
 
     UI components increment a shared generation on visual mutation. Scene
     snapshots cover hierarchy and active-state changes. Transform, material
@@ -527,14 +526,22 @@ def runtime_ui_revision(scene, canvases, width: int, height: int,
     dependencies = tracker.revision(membership, canvases, world_elements)
     from .inx_ui_screen_component import _get_layout_revision
 
-    signature = hash((
+    return (
         int(width),
         int(height),
         int(texture_generation),
         visual_revision,
         _get_layout_revision(),
         dependencies,
-    )) & _REVISION_MASK
+    )
+
+
+def runtime_ui_revision(scene, canvases, width: int, height: int,
+                        texture_generation: int = 0, world_elements=(),
+                        persistent_scene=None, runtime_scenes=None, *, dependencies=None) -> int:
+    """Build the integer revision consumed by the native command-list cache."""
+    signature = hash(_runtime_ui_signature(scene, canvases, width, height, texture_generation, world_elements,
+                                           persistent_scene, runtime_scenes, dependencies)) & _REVISION_MASK
     return signature or 1
 
 

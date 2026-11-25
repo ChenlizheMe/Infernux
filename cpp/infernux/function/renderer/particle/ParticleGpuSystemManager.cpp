@@ -49,11 +49,6 @@ void SetError(std::string *error, std::string message)
         *error = std::move(message);
 }
 
-bool IsSpirv(const std::vector<uint32_t> &words)
-{
-    return words.size() >= 5 && words.front() == 0x07230203u;
-}
-
 struct StateGatherConstants
 {
     uint32_t strideWords;
@@ -352,6 +347,7 @@ struct ParticleGpuSystemManager::Impl
         uint32_t lastSpawnCount = 0;
         bool lastSimulate = false;
         bool lastRender = false;
+        bool hasRenderPublication = false;
         std::vector<GpuParticleFrameRequest> queuedFrameRequests;
         GpuParticleOffscreenPolicy lastOffscreenPolicy = GpuParticleOffscreenPolicy::AlwaysSimulate;
         GpuParticleBoundsMode lastBoundsMode = GpuParticleBoundsMode::Automatic;
@@ -1419,25 +1415,13 @@ struct ParticleGpuSystemManager::Impl
         runtimeDesc.eventTypeCount = program.eventTypeCount;
         runtimeDesc.collisionEnabled = program.collisionEnabled;
         runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering;
-        for (size_t index = 0; index < program.kernels.size(); ++index)
-            runtimeDesc.kernels[index] = {program.kernels[index].data(), program.kernels[index].size()};
+        runtimeDesc.shaderTargets = program.shaderTargets.get();
         runtimeDesc.continuation.capacity = program.continuationCapacity;
         if (program.continuationCapacity > 0) {
             runtimeDesc.continuation.recordStride = program.continuationRecordStride;
             runtimeDesc.continuation.laneCount = program.continuationLaneCount;
             runtimeDesc.continuation.joinCount = program.continuationJoinCount;
-            runtimeDesc.continuation.program.prepare = {
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Prepare)].data(),
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Prepare)].size(),
-            };
-            runtimeDesc.continuation.program.classify = {
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Classify)].data(),
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Classify)].size(),
-            };
-            runtimeDesc.continuation.program.dispatch = {
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Dispatch)].data(),
-                program.continuationKernels[static_cast<size_t>(GpuParticleContinuationKernelStage::Dispatch)].size(),
-            };
+            runtimeDesc.continuation.program = program.continuationProgram;
         }
         if (program.collisionEnabled) {
             if (!collisionScene || !collisionScene->IsValid()) {
@@ -1615,19 +1599,12 @@ struct ParticleGpuSystemManager::Impl
                      "must be valid");
             return false;
         }
-        const auto &fusedKernel = program.kernels[static_cast<size_t>(GpuKernelStage::UpdateRenderingFused)];
-        if (!std::all_of(program.kernels.begin(), program.kernels.end(),
-                         [&](const auto &kernel) {
-                             return (&kernel == &fusedKernel && !program.supportsFusedUpdateRendering) ||
-                                    IsSpirv(kernel);
-                         }) ||
-            (program.supportsFusedUpdateRendering && !IsSpirv(fusedKernel))) {
-            SetError(error, "GPU particle program contains invalid compute SPIR-V");
+        if (!HasParticleSimulationTargets(program.shaderTargets.get(), program.supportsFusedUpdateRendering)) {
+            SetError(error, "GPU particle program is missing a compiled Slang compute stage");
             return false;
         }
-        const bool hasContinuationKernels =
-            std::any_of(program.continuationKernels.begin(), program.continuationKernels.end(),
-                        [](const auto &kernel) { return !kernel.empty(); });
+        const auto &continuation = program.continuationProgram;
+        const bool hasContinuationKernels = continuation.prepare || continuation.classify || continuation.dispatch;
         if ((program.continuationCapacity == 0) != !hasContinuationKernels ||
             program.continuationCapacity > ParticleGpuContinuationRuntime::MaximumCapacity ||
             (program.continuationCapacity > 0 &&
@@ -1638,12 +1615,10 @@ struct ParticleGpuSystemManager::Impl
              (program.continuationLaneCount == 0 ||
               program.continuationLaneCount > ParticleGpuContinuationRuntime::MaximumLaneCount ||
               program.continuationJoinCount > ParticleGpuContinuationRuntime::MaximumJoinCount)) ||
-            (program.continuationCapacity > 0 &&
-             !std::all_of(program.continuationKernels.begin(), program.continuationKernels.end(),
-                          [](const auto &kernel) { return IsSpirv(kernel); }))) {
+            (program.continuationCapacity > 0 && !continuation.IsValid())) {
             SetError(error,
                      "GPU particle continuation capacity, record stride, static lane/join counts and "
-                     "Prepare/Classify/Dispatch SPIR-V must be supplied together and satisfy the bounded runtime "
+                     "Prepare/Classify/Dispatch Slang artifacts must be supplied together and satisfy the bounded runtime "
                      "contract");
             return false;
         }
@@ -1733,6 +1708,14 @@ struct ParticleGpuSystemManager::Impl
         emitter->artifactRevision = program.artifactRevision;
         emitter->stableId = program.stableId;
         emitter->statePreservedOnPublish = program.preserveState;
+        if (program.preserveState) {
+            emitter->hasFrameRequest = previous->hasFrameRequest;
+            emitter->lastRender = previous->lastRender;
+            emitter->hasRenderPublication = previous->hasRenderPublication;
+            emitter->lastFrameIndex = previous->lastFrameIndex;
+            emitter->lastSimulate = previous->lastSimulate;
+            emitter->lastSpawnCount = previous->lastSpawnCount;
+        }
         emitter->runtime = std::make_unique<ParticleGpuRuntime>();
 
         GpuEmitterDesc runtimeDesc;
@@ -2136,6 +2119,11 @@ struct ParticleGpuSystemManager::Impl
         entries.reserve(outputCount);
         for (const auto &[id, emitter] : candidateEmitters) {
             (void)id;
+            // Registration reserves resources; a frame request declares the
+            // published draw state. Paused particles retain their last output;
+            // never-started and explicitly cleared pools need no view passes.
+            if (!emitter->hasRenderPublication)
+                continue;
             for (const auto &output : emitter->outputs) {
                 GpuParticleDrawEntry entry;
                 entry.id = output.id;
@@ -2522,6 +2510,21 @@ GpuParticlePublicationStatus ParticleGpuSystemManager::ApplyGraphs(const std::ve
                 return GpuParticlePublicationStatus::Failed;
         }
     }
+
+    // Inactive emitters still reserve their draw identities. Validate the
+    // complete replacement set before uploads or the first render request.
+    std::unordered_set<uint64_t> outputIds;
+    for (const auto &[id, emitter] : candidates)
+        if (!batchIds.count(id))
+            for (const auto &output : emitter->outputs)
+                outputIds.insert(output.id);
+    for (const auto &program : programs)
+        for (const auto &emitter : program.emitters)
+            for (const auto &output : emitter.outputs)
+                if (!outputIds.insert(output.id).second) {
+                    SetError(error, "GPU particle draw output IDs must be unique across emitters");
+                    return GpuParticlePublicationStatus::Failed;
+                }
 
     // Admit all mesh dependencies before constructing any candidate runtimes.
     // The next host opportunity can advance both uploads while the live graph remains intact.
@@ -2966,9 +2969,13 @@ bool ParticleGpuSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
         }
     }
     spawnDomain->second->MarkFramePending();
-    bool ownerLayersChanged = false;
+    bool drawEntriesChanged = false;
     for (const auto &entry : prepared) {
         entry.emitter->queuedFrameRequests.assign(entry.sequence.begin() + 1, entry.sequence.end());
+        if (entry.item->request.render && !entry.emitter->hasRenderPublication) {
+            entry.emitter->hasRenderPublication = true;
+            drawEntriesChanged = true;
+        }
         entry.emitter->hasFrameRequest = true;
         entry.emitter->lastFrameIndex = entry.item->request.frameIndex;
         entry.emitter->lastSpawnCount = entry.item->request.spawnCount;
@@ -2979,12 +2986,12 @@ bool ParticleGpuSystemManager::BeginFrameBatch(uint64_t graphInstanceId,
         auto &ownerLayerMask = entry.emitter->sourceProgram.ownerLayerMask;
         if (ownerLayerMask != entry.item->ownerLayerMask) {
             ownerLayerMask = entry.item->ownerLayerMask;
-            ownerLayersChanged = true;
+            drawEntriesChanged = true;
         }
     }
     // Layer edits publish only draw metadata. The resident simulation, state
     // buffers, scheduler and emitter identities remain unchanged.
-    if (ownerLayersChanged && !m_impl->drawRegistry->Replace(m_impl->BuildDrawEntries(m_impl->emitters)))
+    if (drawEntriesChanged && !m_impl->drawRegistry->Replace(m_impl->BuildDrawEntries(m_impl->emitters)))
         throw std::logic_error("Resident particle layer update produced invalid draw entries");
     if (resetCollisionDiagnostics) {
         for (auto &request : m_impl->pendingDiagnostics) {
@@ -3027,9 +3034,14 @@ bool ParticleGpuSystemManager::Reset(uint64_t id)
         !domain->second->SetEmitterAcceptingBurstRequests(emitter->second->sourceProgram.graphEmitterIndex, false))
         return false;
     emitter->second->lastSimulate = false;
+    const bool wasRendering = emitter->second->hasRenderPublication;
+    emitter->second->lastRender = false;
+    emitter->second->hasRenderPublication = false;
     emitter->second->queuedFrameRequests.clear();
     scheduler->second->Reset();
     domain->second->MarkFramePending();
+    if (wasRendering && !m_impl->drawRegistry->Replace(m_impl->BuildDrawEntries(m_impl->emitters)))
+        throw std::logic_error("Particle reset produced invalid draw entries");
     m_impl->FailDiagnostics(emitter->second->graphInstanceId,
                             "GPU particle graph was reset before diagnostic recording completed");
     return true;

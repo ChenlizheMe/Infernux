@@ -27,7 +27,11 @@ class ClockStamp:
 
 @dataclass(frozen=True)
 class PresentationStamp(ClockStamp):
-    """Host opportunity and native monotonic time of window queue acceptance."""
+    """Window queue acceptance time and the host opportunity that observed it.
+
+    Presentation may run asynchronously. `host_frame` identifies delivery
+    of the receipt to the host, while `accepted_ns` comes from the present call.
+    """
 
     host_frame: int | None
     accepted_ns: int | None
@@ -39,6 +43,9 @@ class Clock:
     physics counts completed fixed integrations in the current Play world;
     render counts submitted foreground frames; presentation counts accepted
     window presentations; host counts main-loop service cycles.
+    Display pacing limits window output. Simulation and render submissions
+    advance on their own sequences. Pausing simulation leaves rendering and
+    presentation active.
     The presentation stamp has no host frame or time before the first acceptance.
     Explicit work may run while its reference clock is stationary.
     """

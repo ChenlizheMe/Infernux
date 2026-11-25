@@ -35,6 +35,30 @@ def test_log_stream_counts_filters_and_clear():
     assert (panel.get_info_count(), panel.get_warning_count(), panel.get_error_count()) == (0, 0, 0)
 
 
+def test_stop_retires_runtime_diagnostic_but_keeps_console_history(native_console, monkeypatch):
+    from types import SimpleNamespace
+
+    from infernux.components._component_lifecycle import ComponentLifecycleMixin
+    from infernux.engine.play_mode import PlayModeManager
+
+    monkeypatch.setattr(PlayModeManager, "_instance", SimpleNamespace(is_restoring=True))
+    component = ComponentLifecycleMixin()
+    for _ in range(2):
+        try:
+            raise ValueError("runtime failure")
+        except ValueError as exc:
+            component._report_lifecycle_exception(exc, "update")
+
+    component._retire_lifecycle_diagnostics()
+
+    console = DebugConsole.instance()
+    assert not console.get_diagnostics("script.runtime")
+    assert console.error_count == native_console.get_error_count() == 1
+    entry, = native_console._get_visible_log_snapshot(10)
+    assert "runtime failure (repeated 2 times)" in entry["message"]
+    assert "ValueError: runtime failure" in entry["stack_trace"]
+
+
 def test_diagnostic_removal_preserves_other_sources_owners_and_user_history(tmp_path):
     panel = ConsolePanel()
     source, other = str(tmp_path / "pipeline.py"), str(tmp_path / "other.py")

@@ -10,7 +10,7 @@ namespace infernux::rhi
 {
 
 constexpr uint32_t kGpuTimestampNameCapacity = 64;
-constexpr uint32_t kGpuTimestampMaxRegions = 64;
+constexpr uint32_t kGpuTimestampMaxRegions = 192;
 
 [[nodiscard]] constexpr uint64_t TimestampTickDelta(uint64_t begin, uint64_t end, uint32_t validBits) noexcept
 {

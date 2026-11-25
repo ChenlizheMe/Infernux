@@ -12,7 +12,9 @@ from infernux.debug import Debug
 from infernux.engine.i18n import t
 from infernux.host.commands import CommandOwner, command_owner_scope
 
-from .editor_modal import begin_editor_modal, end_editor_modal
+from .editor_modal import (
+    EditorModalAction, begin_editor_modal, end_editor_modal, render_editor_modal_actions,
+)
 
 
 @dataclass(slots=True)
@@ -52,10 +54,26 @@ class PluginInstallProgressService:
     def __init__(self) -> None:
         self._transaction: Optional[_PluginInstallTransaction] = None
         self._registered_service = None
+        self._blocked_message = ""
 
     @property
     def is_active(self) -> bool:
-        return self._transaction is not None
+        return self._transaction is not None or bool(self._blocked_message)
+
+    def reject_during_play(self, label: str) -> bool:
+        from infernux.engine.play_mode import PlayModeManager
+
+        play = PlayModeManager.instance()
+        if play is None or (play.is_edit_mode and not play.is_entering):
+            return False
+        message = t("plugins.stop_play_first").format(operation=label)
+        Debug.log_warning(message)
+        if not self.is_active:
+            modals = self._ensure_registered()
+            self._blocked_message = message
+            if not modals.activate(self.MODAL_ID, owner_id="plugins"):
+                self._blocked_message = ""
+        return True
 
     def _ensure_registered(self):
         from infernux.engine.interaction import EditorInteractionCore
@@ -81,6 +99,7 @@ class PluginInstallProgressService:
         label: str,
         work: Callable[[Callable[[str, float, str], None]], object],
         complete: Callable[[bool, object | None, str], None],
+        requires_edit_mode: bool = True,
     ) -> bool:
         from contextlib import nullcontext
 
@@ -96,7 +115,8 @@ class PluginInstallProgressService:
             with source.enter() if source is not None else nullcontext():
                 return work(report)
 
-        return self._begin(label=label, work=owned_work, complete=completion.invoke)
+        return self._begin(label=label, work=owned_work, complete=completion.invoke,
+                           requires_edit_mode=requires_edit_mode)
 
     def _begin(
         self,
@@ -104,8 +124,11 @@ class PluginInstallProgressService:
         label: str,
         work: Callable[[Callable[[str, float, str], None]], object],
         complete: Callable[[bool, object | None, str], None],
+        requires_edit_mode: bool = True,
     ) -> bool:
-        if self._transaction is not None:
+        if requires_edit_mode and self.reject_during_play(label):
+            return True
+        if self.is_active:
             return False
         modals = self._ensure_registered()
         from infernux.application import Application
@@ -185,6 +208,10 @@ class PluginInstallProgressService:
         Workers may already be publishing package files or a Python environment.
         Keep the modal/exit barrier until their owner-thread completion runs.
         """
+        if self._blocked_message:
+            self._blocked_message = ""
+            self._registered_service.deactivate(self.MODAL_ID)
+            return True
         transaction = self._transaction
         if transaction is not None and transaction.worker is not None:
             return False
@@ -210,6 +237,7 @@ class PluginInstallProgressService:
             if transaction.worker_error is not None:
                 Debug.log_error(f"Plugin installation failed during shutdown: {transaction.worker_error}")
         self._transaction = None
+        self._blocked_message = ""
         if self._registered_service is not None:
             self._registered_service.deactivate(self.MODAL_ID)
         self._registered_service = None
@@ -314,6 +342,8 @@ class PluginInstallProgressService:
         transaction.complete(success, transaction.result, str(message or ""))
 
     def render(self, ctx) -> bool:
+        if self._blocked_message:
+            return self._render_blocked(ctx)
         transaction = self._transaction
         if transaction is None:
             return False
@@ -345,6 +375,25 @@ class PluginInstallProgressService:
             ctx.text_wrapped(f"• {message}")
         end_editor_modal(ctx)
         transaction.presented_phase = transaction.phase
+        return True
+
+    def _render_blocked(self, ctx) -> bool:
+        title = t("plugins.stop_play_title")
+        if not begin_editor_modal(
+            ctx, popup_id=f"{title}##plugin_play_blocked", title=title,
+            semantic_id=self.MODAL_ID, request_open=True, width=560.0, height=200.0,
+        ):
+            return False
+        ctx.text_wrapped(self._blocked_message)
+
+        def dismiss():
+            ctx.close_current_popup()
+            self.cancel()
+
+        render_editor_modal_actions(ctx, (
+            EditorModalAction(t("editor.modal.cancel"), "dismiss", dismiss, kind="primary"),
+        ), semantic_prefix="plugins.play_blocked")
+        end_editor_modal(ctx)
         return True
 
 

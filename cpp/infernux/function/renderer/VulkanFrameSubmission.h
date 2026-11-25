@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rhi/RenderStatistics.h"
+
 #include "vk/VulkanSubmissionWaits.h"
 
 #include <function/renderer/rhi/RenderSubmissionPlan.h>
@@ -55,7 +57,8 @@ class VulkanFrameSubmission
 
     [[nodiscard]] rhi::ComposedSubmissionRange AppendRenderGraph(RenderGraph &graph,
                                                                  const std::vector<uint32_t> &externalDependencies = {},
-                                                                 BatchHook beforeBatch = {}, GraphHook afterGraph = {});
+                                                                 BatchHook beforeBatch = {}, GraphHook afterGraph = {},
+                                                                 std::shared_ptr<rhi::RenderStatistics> statistics = {});
 
     [[nodiscard]] bool Build(rhi::SubmissionPlan &output, std::string &error) const;
     [[nodiscard]] bool RecordBatch(const rhi::SubmissionPlan &plan, uint32_t batchIndex,

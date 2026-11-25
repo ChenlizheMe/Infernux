@@ -1,4 +1,5 @@
 #include "core/threading/JobSystem.h"
+#include "core/threading/FrameWorkOwner.h"
 #include "platform/filesystem/DocumentStore.h"
 
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -386,6 +388,41 @@ void TestCommitChainRejectsAnInterveningExternalEdit()
     Require(contents == "other", "same commit chain overwrote external content");
 }
 
+void TestAcceptedWriteCompletesWhileForegroundIsBusy()
+{
+    uint64_t now = 0;
+    infernux::FrameWorkOwner owner([&] { return now; });
+    owner.Configure(100, 20);
+    owner.ConfigureResources(1'000'000, 1'000'000, 1'000'000, 1'000'000);
+    const auto source = owner.AddSource(DocumentStore::BeginFrameWork(owner));
+    const auto path = std::filesystem::temp_directory_path() / "infernux-foreground-busy-save.txt";
+    try {
+        auto ticket = DocumentStore::Instance().Submit(path.u8string(), "accepted during gameplay");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ticket->IsComplete() && std::chrono::steady_clock::now() < deadline) {
+            owner.BeginOpportunity();
+            owner.BeginScope();
+            now += 200; // Foreground has exhausted every background allowance.
+            owner.EndScope();
+            owner.Wake(source);
+            owner.AdvanceLate([] { return infernux::FrameGpuAvailability::Ready; });
+            owner.EndOpportunity();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(ticket->IsComplete(), "accepted save starved behind foreground work");
+        ticket->Wait();
+        DocumentStore::EndFrameWork(owner);
+    } catch (...) {
+        DocumentStore::EndFrameWork(owner);
+        throw;
+    }
+    std::ifstream file(path);
+    const std::string contents((std::istreambuf_iterator<char>(file)), {});
+    Require(contents == "accepted during gameplay", "foreground save wrote different contents");
+    file.close();
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main()
@@ -404,6 +441,7 @@ int main()
         TestExplicitCommitChainAdvancesItsCasBaseline();
         TestDifferentCommitChainsDoNotShareCasBaseline();
         TestCommitChainRejectsAnInterveningExternalEdit();
+        TestAcceptedWriteCompletesWhileForegroundIsBusy();
         infernux::JobSystem::Shutdown();
         std::cout << "DocumentStore tests passed\n";
         return 0;

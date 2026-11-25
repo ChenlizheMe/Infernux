@@ -46,8 +46,7 @@ bool UsesConvexContact(uint32_t first, uint32_t second)
     if (a < Sphere || b > Hull)
         return false;
     return a == Ellipsoid || b == Ellipsoid || b == Hull ||
-           (a == Capsule && b == Cylinder) || (a == Cylinder && (b == Cylinder || b == Box)) ||
-           (a == Box && b == Box);
+           (a == Capsule && b == Cylinder) || (a == Cylinder && (b == Cylinder || b == Box));
 }
 
 ModelWords FloatWords(const ModelVector &value)
@@ -374,6 +373,10 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
                 margin = pair.material->parameters[0] + pair.material->parameters[1];
                 for (const auto id : {pair.firstGeometry, pair.secondGeometry})
                     result.bounds[id].radii[2] = std::max(result.bounds[id].radii[2], margin);
+            }
+            if (pair.sensor >= 0) {
+                result.bounds[pair.firstGeometry].radii[3] = 1.0f;
+                result.bounds[pair.secondGeometry].radii[3] = 1.0f;
             }
             uint32_t marginBits;
             std::memcpy(&marginBits, &margin, sizeof(marginBits));

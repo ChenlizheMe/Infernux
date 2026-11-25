@@ -48,6 +48,11 @@ class VulkanFullscreenRendererHost final : public FullscreenRendererHost
         return m_core.AcquireFullscreenProgram(name);
     }
 
+    [[nodiscard]] rhi::GraphicsPipelinePreparation PreparePipeline(const rhi::GraphicsPipelineDesc &desc) override
+    {
+        return m_device.PrepareGraphicsPipeline(desc);
+    }
+
     void ReportInfo(const std::string &message) override
     {
         INXLOG_INFO(message);

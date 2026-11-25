@@ -138,6 +138,23 @@ The interface is specialized by Slang at compilation; authors do not copy light 
 
 Models may call typed methods and static ShaderLib functions. Surface/model/library dependencies are prepared together and republished on accepted source updates. Built-in PBR, Unlit and Toon participate in Deferred's model dispatch. Custom model assets currently use Forward/Forward+ color evaluation, including the existing Forward route inside a Deferred pipeline; a custom GBuffer/deferred dispatcher is still being implemented.
 
+### Sun and sky light {#sun-sky}
+
+Any program, including a custom sky, can read the scene's Sun and the sky light. The Sun is the directional Light marked **Sun**; its time of day picks its color from its color gradient and the sky's colors from the sky material's **season**, while its transform alone sets its direction.
+
+```python
+toward_sun = shader.lighting.sun()            # xyz toward the Sun, w = angular radius (w < 0: no Sun)
+sun_color = shader.lighting.sun_radiance()    # linear color * intensity
+hour = shader.lighting.time_of_day()          # 0-24; 12 without a Sun
+horizon = shader.lighting.sky_horizon()       # sky light, before the sky material's exposure
+zenith = shader.lighting.sky_zenith()
+ground = shader.lighting.sky_ground()
+sky = shader.lighting.sky(direction)          # complete Tiny Glade sky: sky_gradient + sun_disc
+tinted = shader.lighting.sky_tint(day_color)  # an authored day color turned to this hour
+```
+
+The built-in procedural sky is `shader.lighting.sky(direction) * exposure`; the panoramic sky applies `sky_tint` to its image and adds `sun_disc`. Ambient light from the sky uses the same horizon, zenith and ground values.
+
 ## Shader libraries and raw fragments {#libraries}
 
 GPU files import `infernux.shader` and explicit static ShaderLib exports. They do not import NumPy, Torch, game components, or arbitrary host modules. For example, `palette.shaderlib.py` can export a typed function and a neighboring shader can use `from .palette import quantize`. Built-in surface helpers are available through `from infernux.shader.lib.surface import texture_uv, sample_normal`. These imports are compile-time dependencies, not Python import execution.
@@ -160,23 +177,6 @@ For example, a surface can import `from infernux.shader.lib.noise import fbm_2d`
 MCP clients can use `infernux.shader.list` to discover registered assets and `infernux.shader.library.search` to read current function signatures, documentation and requirements. `infernux.shader.create` creates vertex, fragment, shading-model or library templates through the same Project transaction and Undo path.
 
 `shader.frag` is a separate raw fragment entry: `main(self, ctx: shader.mesh_input) -> shader.vec4`. It currently supplies Forward/Forward+ color. The engine does not reinterpret that final shaded RGB as an albedo or claim that it automatically supplies surface auxiliary passes. Use `shader.surface` when those shared passes are required. Fullscreen programs use `shader.fullscreen`, graph `shader.input(...)` ports, and `shader.parameter`; they share the same compiler and target-layout service.
-
-## Transparent thin sheets {#thin-sheets}
-
-Enable `ray_transparency` on `DefaultDeferredPipeline` and select the built-in `infernux/thin_glass` fragment asset on a material. Its Inspector exposes refractive index, thickness, RGB absorption, coverage, and emission. Existing vertex selection and material instances still apply. The nearest visible sheet reflects the ray-traced world and transmits the scene behind it; ordinary transparent surfaces and particles keep their depth order around the sheet.
-
-Custom `shader.surface` assets opt in with `surface_type = "transparent"` and this method:
-
-```python
-def thin_sheet(self, ctx: shader.SurfaceContext) -> shader.ThinSheetData:
-    return shader.ThinSheetData(
-        ior=self.ior,
-        thickness=self.thickness,
-        absorption=self.absorption,
-    )
-```
-
-Declare these fields with `shader.material.float` and `shader.material.vec3`. `SurfaceData.alpha` supplies coverage, and `SurfaceData.emission` supplies emitted light. Absorption is the nonnegative RGB coefficient per world unit; thickness supplies the normal-incidence path length. Parallel smooth interfaces use the captured geometric normal, exact dielectric Fresnel reflection, and absorption along the refracted path. This first implementation selects one nearest thin layer per pixel. Its transmission uses the background image at that pixel; solid-volume refraction, rough transmission, and multiple transparent layers remain separate extensions.
 
 ## Checking changes {#diagnostics}
 
@@ -324,6 +324,23 @@ Slang 在编译时专门化这个接口；作者无需复制灯光循环，也�
 
 模型可调用 typed 方法和静态 ShaderLib。Surface／模型／库的依赖一起准备，并在源码成功更新后发布。内置 PBR／Unlit／Toon 参与 Deferred 的模型分发。自定义模型资产目前在 Forward／Forward+ 求颜色，包括 Deferred 管线已有的 Forward 绘制通道；自定义 GBuffer／延迟分发仍在实现。
 
+### 太阳与天空光 {#sun-sky_1}
+
+任何程序（包括自定义天空）都能读取场景的 Sun 与天空光。Sun 是勾选了 **Sun** 的方向光：它的时间从颜色渐变里取太阳颜色，并按天空材质的**季节**取天空颜色；方向只由它的 Transform 决定。
+
+```python
+toward_sun = shader.lighting.sun()            # xyz 指向太阳，w = 角半径（w < 0：没有 Sun）
+sun_color = shader.lighting.sun_radiance()    # 线性颜色 × 强度
+hour = shader.lighting.time_of_day()          # 0-24；没有 Sun 时为 12
+horizon = shader.lighting.sky_horizon()       # 天空光，未乘天空材质的曝光
+zenith = shader.lighting.sky_zenith()
+ground = shader.lighting.sky_ground()
+sky = shader.lighting.sky(direction)          # 完整的 Tiny Glade 天空：sky_gradient + sun_disc
+tinted = shader.lighting.sky_tint(day_color)  # 把白天的颜色转换到当前时间
+```
+
+内置程序化天空就是 `shader.lighting.sky(direction) * exposure`；全景天空对贴图应用 `sky_tint` 并叠加 `sun_disc`。来自天空的环境光使用同一组地平线、天顶和地面值。
+
 ## ShaderLib 与原始片元 {#libraries_1}
 
 GPU 文件导入 `infernux.shader` 与明确的静态 ShaderLib 导出，不导入 NumPy、Torch、游戏组件或任意宿主模块。例如 `palette.shaderlib.py` 导出 typed 函数，相邻 Shader 用 `from .palette import quantize` 引用。内置 Surface 工具通过 `from infernux.shader.lib.surface import texture_uv, sample_normal` 引入。这些是编译依赖，不是执行 Python import。
@@ -346,23 +363,6 @@ GPU 文件导入 `infernux.shader` 与明确的静态 ShaderLib 导出，不导�
 MCP 可通过 `infernux.shader.list` 发现已注册资产，通过 `infernux.shader.library.search` 读取当前函数签名、文档和阶段要求。`infernux.shader.create` 使用与 Project 相同的事务和 Undo，创建顶点、片元、光照模型或函数库模板。
 
 `shader.frag` 是独立的原始片元入口：`main(self, ctx: shader.mesh_input) -> shader.vec4`，目前提供 Forward／Forward+ 颜色。引擎不会把这个最终 RGB 猜成 albedo，也不会声称它自动提供 Surface 的辅助通道。需要这些通道时使用 `shader.surface`。全屏程序使用 `shader.fullscreen`、图的 `shader.input(...)` 端口和 `shader.parameter`，共用编译及目标布局服务。
-
-## 透明薄层 {#thin-sheets_1}
-
-在 `DefaultDeferredPipeline` 开启 `ray_transparency`，并给材质选择内置片段资产 `infernux/thin_glass`。Inspector 可以调整折射率、厚度、RGB 吸收、覆盖率和自发光。顶点资产选择和材质实例继续使用已有方式。最近的可见薄层反射光追世界并透过后方画面，普通透明物体与粒子按相对薄层的深度保持混合顺序。
-
-自定义 `shader.surface` 设置 `surface_type = "transparent"`，并加入以下方法：
-
-```python
-def thin_sheet(self, ctx: shader.SurfaceContext) -> shader.ThinSheetData:
-    return shader.ThinSheetData(
-        ior=self.ior,
-        thickness=self.thickness,
-        absorption=self.absorption,
-    )
-```
-
-使用 `shader.material.float`、`shader.material.vec3` 声明相应字段。覆盖率来自 `SurfaceData.alpha`，自发光来自 `SurfaceData.emission`。吸收系数是每世界单位的非负 RGB 系数，厚度表示正入射路径长度。平行光滑界面使用实际捕获的几何法线、精确的介质菲涅耳反射和折射路径吸收。本次实现每像素选择最近的一层，透射读取该像素的背景画面；实体体积折射、粗糙透射和多层透明仍是后续扩展。
 
 ## 检查与更新 {#diagnostics_1}
 

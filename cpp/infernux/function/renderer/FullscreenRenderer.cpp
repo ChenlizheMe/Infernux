@@ -206,7 +206,7 @@ struct FullscreenPipelineCache::Impl
 {
     struct PipelineEntry
     {
-        FullscreenPipelineEntry rhi;
+        std::shared_ptr<FullscreenPipeline> pipeline;
         uint64_t lastUse = 0;
     };
 
@@ -217,16 +217,12 @@ struct FullscreenPipelineCache::Impl
     size_t capacity = 0;
     uint64_t useSequence = 0;
 
-    void DestroyPipeline(PipelineEntry &entry)
+    std::shared_ptr<FullscreenPipeline> CreatePipeline(const FullscreenPipelineKey &key, bool prepare)
     {
-        entry = {};
-    }
-
-    PipelineEntry CreatePipeline(const FullscreenPipelineKey &key)
-    {
-        PipelineEntry entry;
-        if (!host || !device || (!key.useDynamicRendering && !key.renderTargetLayout.IsValid()))
-            return entry;
+        auto pipeline = std::make_shared<FullscreenPipeline>(*device, key.shaderName);
+        auto &entry = pipeline->m_entry;
+        if (!key.useDynamicRendering && !key.renderTargetLayout.IsValid())
+            return pipeline;
         if (key.colorCount == 0 || key.colorCount > key.colorFormats.size() ||
             key.colorCount > device->GetCapabilities().limits.maxColorAttachments)
             throw std::invalid_argument("Fullscreen pass exceeds the device color attachment limit: " + key.shaderName);
@@ -266,21 +262,79 @@ struct FullscreenPipelineCache::Impl
         // Geometry's shared view layout includes Forward+ buffers even when a
         // fullscreen entry only reads canonical lights. Reflect its actual set-1
         // subset so unused storage bindings do not consume the device's limit.
-        entry.rhi.program =
+        entry.program =
             std::make_shared<DeviceShaderProgram>(*device, SelectGraphicsShaderEntries(*key.program->code));
-        const auto &resources = entry.rhi.program->GetResources();
-        entry.rhi.hasPerView =
+        const auto &resources = entry.program->GetResources();
+        entry.hasPerView =
             std::any_of(resources.begin(), resources.end(), [](const auto &resource) { return resource.set == 1; });
-        entry.rhi.program->Apply(desc);
-        PrepareInputs(entry.rhi, key.program->schema);
-        entry.rhi.pipeline = device->CreateGraphicsPipeline(desc);
-        if (!entry.rhi.pipeline.IsValid())
-            throw std::runtime_error("Fullscreen pipeline creation failed: " + key.shaderName);
-        auto owner = std::make_shared<FullscreenPipelineOwner>(*device, entry.rhi.program, entry.rhi.pipeline);
-        entry.rhi.program = std::shared_ptr<DeviceShaderProgram>(owner, owner->program.get());
-        return entry;
+        entry.program->Apply(desc);
+        PrepareInputs(entry, key.program->schema);
+        if (prepare) {
+            pipeline->m_preparation = host->PreparePipeline(desc);
+            if (!pipeline->m_preparation.publish)
+                throw std::runtime_error("Fullscreen pipeline preparation failed: " + key.shaderName);
+        } else {
+            pipeline->Publish(device->CreateGraphicsPipeline(desc));
+        }
+        return pipeline;
+    }
+
+    std::shared_ptr<FullscreenPipeline> AcquirePipeline(const FullscreenPipelineKey &key, bool prepare)
+    {
+        const auto found = pipelines.find(key);
+        if (found != pipelines.end()) {
+            found->second.lastUse = ++useSequence;
+            return found->second.pipeline;
+        }
+        auto pipeline = CreatePipeline(key, prepare);
+        if (pipelines.size() == capacity) {
+            const auto oldest = std::min_element(
+                pipelines.begin(), pipelines.end(),
+                [](const auto &left, const auto &right) { return left.second.lastUse < right.second.lastUse; });
+            pipelines.erase(oldest);
+        }
+        pipelines.emplace(key, PipelineEntry{pipeline, ++useSequence});
+        return pipeline;
     }
 };
+
+FullscreenPipeline::FullscreenPipeline(rhi::Device &device, std::string shaderName)
+    : m_device(device), m_shaderName(std::move(shaderName))
+{
+}
+
+FullscreenPipeline::~FullscreenPipeline()
+{
+    auto &completion = m_preparation.completion;
+    if (completion.IsValid() && !completion.IsComplete()) {
+        // Keep the shader modules and layouts alive until Vulkan finishes.
+        completion.Cancel();
+        JobSystem::Get().WaitPassiveCompletion(completion);
+    }
+}
+
+void FullscreenPipeline::Publish(rhi::GraphicsPipelineHandle pipeline)
+{
+    if (!pipeline.IsValid())
+        throw std::runtime_error("Fullscreen pipeline creation failed: " + m_shaderName);
+    auto owner = std::make_shared<FullscreenPipelineOwner>(m_device, m_entry.program, pipeline);
+    m_entry.pipeline = pipeline;
+    m_entry.program = std::shared_ptr<DeviceShaderProgram>(owner, owner->program.get());
+}
+
+bool FullscreenPipeline::TryPublish()
+{
+    if (m_preparation.completion.IsValid() && !m_preparation.completion.IsComplete())
+        return false;
+    if (m_preparation.publish) {
+        auto publish = std::exchange(m_preparation.publish, {});
+        m_preparation.completion = {};
+        Publish(publish());
+    }
+    if (m_entry.program && !m_entry.pipeline.IsValid())
+        throw std::runtime_error("Fullscreen pipeline creation failed: " + m_shaderName);
+    return true;
+}
 
 FullscreenPipelineCache::FullscreenPipelineCache(std::shared_ptr<FullscreenRendererHost> host, size_t capacity)
 {
@@ -292,11 +346,7 @@ FullscreenPipelineCache::FullscreenPipelineCache(std::shared_ptr<FullscreenRende
     m_impl->capacity = capacity;
 }
 
-FullscreenPipelineCache::~FullscreenPipelineCache()
-{
-    for (auto &[key, entry] : m_impl->pipelines)
-        m_impl->DestroyPipeline(entry);
-}
+FullscreenPipelineCache::~FullscreenPipelineCache() = default;
 
 rhi::Device &FullscreenPipelineCache::GetDevice() const noexcept
 {
@@ -309,7 +359,7 @@ bool FullscreenPipelineCache::HasShader(const std::string &name, rhi::ShaderStag
         const auto &[key, pipeline] = item;
         if (!key.program || (key.shaderName != name && key.program->shaderId != name && key.program->assetGuid != name))
             return false;
-        return pipeline.rhi.pipeline.IsValid() &&
+        return pipeline.pipeline->Entry().pipeline.IsValid() &&
                std::any_of(key.program->code->entries.begin(), key.program->code->entries.end(),
                            [&](const auto &entry) { return entry.stage == stage; });
     });
@@ -441,21 +491,17 @@ const FullscreenPipelineEntry &FullscreenRenderer::EnsurePipeline(const Fullscre
 
 const FullscreenPipelineEntry &FullscreenPipelineCache::EnsurePipeline(const FullscreenPipelineKey &key)
 {
-    const auto found = m_impl->pipelines.find(key);
-    if (found != m_impl->pipelines.end()) {
-        found->second.lastUse = ++m_impl->useSequence;
-        return found->second.rhi;
+    const auto pipeline = m_impl->AcquirePipeline(key, false);
+    if (!pipeline->TryPublish()) {
+        JobSystem::Get().WaitPassiveCompletion(pipeline->m_preparation.completion);
+        (void)pipeline->TryPublish();
     }
-    if (m_impl->pipelines.size() == m_impl->capacity) {
-        const auto oldest = std::min_element(
-            m_impl->pipelines.begin(), m_impl->pipelines.end(),
-            [](const auto &left, const auto &right) { return left.second.lastUse < right.second.lastUse; });
-        m_impl->DestroyPipeline(oldest->second);
-        m_impl->pipelines.erase(oldest);
-    }
-    auto [it, inserted] = m_impl->pipelines.emplace(key, m_impl->CreatePipeline(key));
-    it->second.lastUse = ++m_impl->useSequence;
-    return it->second.rhi;
+    return pipeline->Entry();
+}
+
+std::shared_ptr<FullscreenPipeline> FullscreenPipelineCache::PreparePipeline(const FullscreenPipelineKey &key)
+{
+    return m_impl->AcquirePipeline(key, true);
 }
 
 void FullscreenRenderer::InvalidateShader(const std::string &shaderName)
@@ -479,9 +525,7 @@ void FullscreenPipelineCache::InvalidateShader(const std::string &shaderName)
             ++entry;
             continue;
         }
-        auto pipeline = std::move(entry->second);
         entry = m_impl->pipelines.erase(entry);
-        m_impl->DestroyPipeline(pipeline);
         ++retired;
     }
     if (retired > 0) {
@@ -553,7 +597,7 @@ FullscreenRenderer::PrepareParameters(const FullscreenProgram &program,
                 index,
                 static_cast<uint32_t>(fieldByName("_inx_buffer_offset_" + name).offset),
                 static_cast<uint32_t>(fieldByName("_inx_buffer_count_" + name).offset),
-                ShaderBufferElementLayout(input.at("element").get<std::string>()).GetElementStride(),
+                ShaderBufferElementLayout(input.at("element").get<std::string>()),
             });
         }
     }
@@ -604,7 +648,8 @@ void FullscreenRenderer::DrawProgram(rhi::GraphicsCommandEncoder &encoder, const
     }
     for (const auto &span : parameters.buffers) {
         const auto &input = inputs[span.input];
-        const auto count = static_cast<uint32_t>((input.byteSize - input.dataByteOffset) / span.stride);
+        const auto count = static_cast<uint32_t>((input.byteSize - input.dataByteOffset) /
+                                                 span.element.GetElementStride());
         std::memcpy(bytes.data() + span.offset, &input.dataByteOffset, sizeof(input.dataByteOffset));
         std::memcpy(bytes.data() + span.count, &count, sizeof(count));
     }

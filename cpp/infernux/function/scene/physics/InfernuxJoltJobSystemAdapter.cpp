@@ -14,7 +14,6 @@
 #include <exception>
 #include <stdexcept>
 #include <thread>
-#include <unordered_set>
 
 namespace infernux
 {
@@ -91,33 +90,38 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
 
     void AddJob(const JPH::JobSystem::JobHandle &handle) override
     {
-        auto *job = static_cast<AdapterJob *>(handle.GetPtr());
-        if (job == nullptr || !job->AttachBarrier(this)) {
-            return;
-        }
-
-        job->AddExternalReference();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_jobs.push_back(job);
-            if (m_finished.find(job) == m_finished.end()) {
-                ++m_pending;
-            }
-        }
-        m_owner->NotifyProgress();
+        AddJobs(&handle, 1);
     }
 
     void AddJobs(const JPH::JobSystem::JobHandle *handles, uint32_t count) override
     {
-        for (uint32_t index = 0; index < count; ++index) {
-            AddJob(handles[index]);
+        bool added = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (uint32_t index = 0; index < count; ++index) {
+                auto *job = static_cast<AdapterJob *>(handles[index].GetPtr());
+                if (!job)
+                    continue;
+                m_jobs.push_back(job);
+                if (!job->AttachBarrier(this)) {
+                    m_jobs.pop_back();
+                    continue;
+                }
+                // Completion takes the same lock, so it always sees the
+                // reference and counter for an attached job.
+                job->AddExternalReference();
+                ++m_pending;
+                added = true;
+            }
         }
+        if (added)
+            m_owner->NotifyProgress();
     }
 
     void Wait()
     {
+        std::vector<AdapterJob *> jobs;
         for (;;) {
-            std::vector<AdapterJob *> jobs;
             uint64_t generation;
             TaskGroup *group;
             {
@@ -131,14 +135,20 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
                     ReleaseCompletedLocked();
                     return;
                 }
-                jobs = m_jobs;
             }
 
             if (group && m_owner->m_jobSystem->RunPendingJobs(*group, 1))
                 continue;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ReleaseCompletedLocked();
+                if (m_pending == 0)
+                    return;
+                jobs = m_jobs;
+            }
             bool helped = false;
             for (AdapterJob *job : jobs) {
-                if (job == nullptr || job->IsDone()) {
+                if (job->IsDone()) {
                     continue;
                 }
                 const infernux::JobHandle execution = job->WaitForExecutionHandle();
@@ -176,27 +186,16 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
                 m_owner->m_progressCv.wait_for(lock, std::chrono::milliseconds(1),
                                                [this, generation] { return m_owner->m_progress != generation; });
             }
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                ReleaseCompletedLocked();
-            }
         }
     }
 
   protected:
-    void OnJobFinished(JPH::JobSystem::Job *job) override
+    void OnJobFinished(JPH::JobSystem::Job *) override
     {
         auto *owner = m_owner;
-        auto *adapterJob = static_cast<AdapterJob *>(job);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            auto it = std::find(m_jobs.begin(), m_jobs.end(), adapterJob);
-            if (it != m_jobs.end() && m_pending > 0) {
-                --m_pending;
-                m_finished.insert(adapterJob);
-            } else if (it == m_jobs.end()) {
-                m_finished.insert(adapterJob);
-            }
+            --m_pending;
         }
         owner->NotifyProgress();
     }
@@ -204,8 +203,8 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
   private:
     void ReleaseCompletedLocked()
     {
-        const auto end = std::remove_if(m_jobs.begin(), m_jobs.end(), [this](AdapterJob *job) {
-            if (job != nullptr && m_finished.erase(job) != 0) {
+        const auto end = std::remove_if(m_jobs.begin(), m_jobs.end(), [](AdapterJob *job) {
+            if (job->IsDone()) {
                 job->ReleaseExternalReference();
                 return true;
             }
@@ -217,7 +216,6 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
     InfernuxJoltJobSystemAdapter *m_owner = nullptr;
     std::mutex m_mutex;
     std::vector<AdapterJob *> m_jobs;
-    std::unordered_set<AdapterJob *> m_finished;
     uint32_t m_pending = 0;
 };
 

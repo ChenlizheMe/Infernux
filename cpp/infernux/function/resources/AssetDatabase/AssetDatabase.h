@@ -482,6 +482,7 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Resolve the deterministic project-local runtime CPU artifact path.
     /// Returns empty for resource types that do not produce a runtime artifact.
     [[nodiscard]] std::string GetRuntimeArtifactPath(const std::string &guid, ResourceType type) const;
+    [[nodiscard]] std::string GetSceneMeshArtifactPath(const std::string &key) const;
     [[nodiscard]] std::string GetSkinnedMeshArtifactPath(const std::string &guid) const;
 
     [[nodiscard]] bool IsStagingRuntimeArtifact(const std::string &guid, ResourceType type) const noexcept;
@@ -894,6 +895,8 @@ class AssetDatabase : public NativeLifetimeOwner
     void InstallPreparedRuntimeCatalog(RuntimeCatalogPreparation &preparation) noexcept;
     [[nodiscard]] std::string RuntimeArtifactRoot(const std::string &guid) const;
     void PublishQuerySnapshot(bool includeCatalog = true);
+    bool RecordAssetLoadFailure(const std::string &guid, const std::string &error);
+    void ReportRuntimeAssetFailure(const std::string &guid, const std::string &error, bool keepPublished);
     void PublishModelSubAssetEvents(const std::shared_ptr<const QuerySnapshot> &previous,
                                     const std::unordered_set<std::string> *changedGuids = nullptr);
     void UpdateModelSubAssets(const std::string &owner, const QuerySnapshot &previous, QuerySnapshot &snapshot,

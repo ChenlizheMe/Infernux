@@ -192,10 +192,15 @@ std::vector<uint32_t> SpirvWords(const std::vector<char> &bytes)
     return words;
 }
 
+infernux::ShaderTargetCode CompileTestComputeTarget(std::string source, const char *path)
+{
+    return infernux::CompileSlangNativeModule({"native_compute_fixture", path, std::move(source)},
+                                              infernux::ShaderCodeTarget::SpirV);
+}
+
 std::vector<uint32_t> CompileTestCompute(std::string source, const char *path)
 {
-    const auto target = infernux::CompileSlangNativeModule({"native_compute_fixture", path, std::move(source)},
-                                                           infernux::ShaderCodeTarget::SpirV);
+    const auto target = CompileTestComputeTarget(std::move(source), path);
     return SpirvWords(target.entries.front().code);
 }
 
@@ -815,14 +820,16 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const auto computeTarget = infernux::test::CompileSlangFixture(computePath);
     const auto computeCode = SpirvWords(computeTarget.entries.front().code);
     const auto reflectionTarget = infernux::test::CompileSlangFixture(reflectionPath);
-    const auto particleComputeCode = infernux::test::FixtureSpirv(particleComputePath);
+    const auto particleComputeCode = infernux::test::CompileSlangFixture(particleComputePath);
     auto particleResetSource = infernux::test::ReadSlangFixture(particleComputePath);
     particleResetSource.name += "_reset";
     particleResetSource.source = "#define INX_FIXTURE_ALIVE_DISPATCH\n" + particleResetSource.source;
     const auto particleResetCode =
-        SpirvWords(infernux::CompileSlangNativeModule(std::move(particleResetSource), infernux::ShaderCodeTarget::SpirV)
-                       .entries.front()
-                       .code);
+        infernux::CompileSlangNativeModule(std::move(particleResetSource), infernux::ShaderCodeTarget::SpirV);
+    auto particleTargets = std::make_shared<infernux::particle::ParticleSimulationTargets>();
+    particleTargets->fill(particleComputeCode);
+    (*particleTargets)[static_cast<size_t>(infernux::particle::GpuKernelStage::Bootstrap)] = particleResetCode;
+    (*particleTargets)[static_cast<size_t>(infernux::particle::GpuKernelStage::RenderReset)] = particleResetCode;
 
     if (!VerifyForwardPlusTileCoverage(resources))
         return false;
@@ -983,10 +990,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     managedProgram.stableId = "managed-emitter";
     managedProgram.capacity = 32;
     managedProgram.stateStride = 16;
-    for (auto &kernel : managedProgram.kernels)
-        kernel = particleComputeCode;
-    managedProgram.kernels[static_cast<size_t>(infernux::particle::GpuKernelStage::Bootstrap)] = particleResetCode;
-    managedProgram.kernels[static_cast<size_t>(infernux::particle::GpuKernelStage::RenderReset)] = particleResetCode;
+    managedProgram.shaderTargets = particleTargets;
 
     infernux::particle::GpuParticleOutputProgram primaryOutput;
     primaryOutput.id = 911;
@@ -1021,7 +1025,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     const bool initialPublicationSucceeded = publishManagedGraph({managedProgram});
     if (!Require(initialPublicationSucceeded, managedError.c_str()) ||
         !Require(particleSystems.Size() == 1 && particleSystems.Contains(managedProgram.id) &&
-                     particleSystems.ActiveArtifactRevision(managedProgram.id) == 1 && particleDrawRegistry.Size() == 1,
+                     particleSystems.ActiveArtifactRevision(managedProgram.id) == 1 && particleDrawRegistry.Size() == 0,
                  "GPU particle system was not published atomically"))
         return false;
     if (!Require(!particleSystems.RequiresCollisionScene(),
@@ -1047,13 +1051,6 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                      residentParticleTelemetry.scheduledSystemCount == 0,
                  "GPU particle resident telemetry is incorrect before scheduling"))
         return false;
-    const auto initialManagedEntries = particleDrawRegistry.SnapshotShared(3000, 3100);
-    if (!Require(initialManagedEntries->size() == 1 && (*initialManagedEntries)[0].ownerLayerMask == 1u << 4u &&
-                     !particleSystems.ActiveStateWasPreserved(managedProgram.id),
-                 "Initial GPU particle publication reported a preserved state"))
-        return false;
-    const auto initialManagedInstances = (*initialManagedEntries)[0].instances;
-    const auto initialManagedIndirect = (*initialManagedEntries)[0].indirectArguments;
     const auto primarySemantics = particleSystems.ActiveOutputSemantics(managedProgram.id, primaryOutput.id);
     if (!Require(primarySemantics && !primarySemantics->receiveSceneLighting && !primarySemantics->receiveShadows &&
                      primarySemantics->sortMode == infernux::particle::ParticleSortMode::FrontToBack,
@@ -1081,6 +1078,20 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
                      particleSystems.ActiveArtifactRevision(managedProgram.id) == 1,
                  "Custom lit ParticleSprite publication silently replaced the linked program"))
         return false;
+
+    infernux::particle::GpuParticleFrameRequest initialDraw;
+    initialDraw.frameIndex = 1;
+    initialDraw.simulate = false;
+    if (!Require(particleSystems.BeginFrame(managedProgram.id, initialDraw, {}),
+                 "Initial GPU particle draw request failed"))
+        return false;
+    const auto initialManagedEntries = particleDrawRegistry.SnapshotShared(3000, 3100);
+    if (!Require(initialManagedEntries->size() == 1 && initialManagedEntries->front().ownerLayerMask == 1u << 4u &&
+                     !particleSystems.ActiveStateWasPreserved(managedProgram.id),
+                 "Initial GPU particle frame did not publish its draw metadata"))
+        return false;
+    const auto initialManagedInstances = initialManagedEntries->front().instances;
+    const auto initialManagedIndirect = initialManagedEntries->front().indirectArguments;
 
     auto linkedParticleProgram = std::make_shared<infernux::ShaderProgramArtifact>(*infernux::particle_test::Surface());
     linkedParticleProgram->key.revision = 11;
@@ -1202,7 +1213,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     companionProgram.outputs[0].material->SetRenderQueue(3200);
     if (!Require(publishManagedGraph({companionProgram}) && particleSystems.Size() == 2 &&
                      particleSystems.Contains(companionProgram.id) &&
-                     particleSystems.ActiveOutputCount(companionProgram.id) == 1 && particleDrawRegistry.Size() == 3 &&
+                     particleSystems.ActiveOutputCount(companionProgram.id) == 1 && particleDrawRegistry.Size() == 2 &&
                      particleDeletionQueue.PendingCount() == 2,
                  "GPU particle batch did not publish a valid companion emitter"))
         return false;
@@ -1217,7 +1228,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     if (!Require(!publishManagedGraph({candidateManagedProgram, invalidCompanion}) &&
                      particleSystems.ActiveArtifactRevision(managedProgram.id) == 2 &&
                      particleSystems.ActiveArtifactRevision(companionProgram.id) == 2 &&
-                     particleDrawRegistry.Size() == 3 && particleDeletionQueue.PendingCount() == 2,
+                     particleDrawRegistry.Size() == 2 && particleDeletionQueue.PendingCount() == 2,
                  "Failed GPU particle batch disturbed its last-known-good emitters"))
         return false;
 
@@ -1373,12 +1384,7 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
     particleDesc.collisionSceneMeshVertices = particleCollisionMeshVertices;
     particleDesc.collisionSceneMeshIndices = particleCollisionMeshIndices;
     particleDesc.collisionSceneMeshBvhNodes = particleCollisionMeshBvhNodes;
-    for (auto &kernel : particleDesc.kernels)
-        kernel = {particleComputeCode.data(), particleComputeCode.size()};
-    particleDesc.kernels[static_cast<size_t>(infernux::particle::GpuKernelStage::Bootstrap)] = {
-        particleResetCode.data(), particleResetCode.size()};
-    particleDesc.kernels[static_cast<size_t>(infernux::particle::GpuKernelStage::RenderReset)] = {
-        particleResetCode.data(), particleResetCode.size()};
+    particleDesc.shaderTargets = particleTargets.get();
 
     infernux::particle::ParticleGpuRuntime particleRuntime;
     if (!Require(particleRuntime.Create(rhi, particleDesc), "Particle GPU runtime creation failed"))
@@ -2855,9 +2861,14 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
     RenderGraph sameFamilyGraph;
     if (!Require(compileQueueOwnershipFixture({0, 1}, {0, 0}, sameFamilyGraph),
-                 "Same-family queue ownership fixture failed to compile") ||
-        !Require(sameFamilyGraph.GetQueueOwnershipTransfers().empty(),
-                 "Queues in one family incorrectly emitted an ownership transfer") ||
+                 "Same-family queue ownership fixture failed to compile"))
+        return false;
+    const auto &sameFamilyTransfers = sameFamilyGraph.GetQueueOwnershipTransfers();
+    if (!Require(sameFamilyTransfers.size() == 1 &&
+                     sameFamilyTransfers.front().sourceBatch == infernux::rhi::InvalidSubmissionBatchIndex &&
+                     sameFamilyTransfers.front().targetBatch == 0 && sameFamilyTransfers.front().sourceFamily == 0 &&
+                     sameFamilyTransfers.front().targetFamily == 0,
+                 "Independent lanes in one family must only schedule the previous execution's handoff") ||
         !Require(!sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.empty() &&
                      sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().sourceBatch == 0 &&
                      (sameFamilyGraph.GetSubmissionPlan().batches[1].waitsFor.front().waitStages &
@@ -2926,9 +2937,15 @@ bool Run(const std::filesystem::path &computePath, const std::filesystem::path &
 
 int main(int argc, char **argv)
 {
+    std::cout << std::unitbuf;
     if (argc != 4) {
         std::cerr << "Expected compute, reflection, and particle Slang fixture paths\n";
         return 2;
     }
-    return Run(argv[1], argv[2], argv[3]) ? 0 : 1;
+    try {
+        return Run(argv[1], argv[2], argv[3]) ? 0 : 1;
+    } catch (const std::exception &error) {
+        std::cerr << "RenderGraph GPU test failed: " << error.what() << '\n';
+        return 1;
+    }
 }

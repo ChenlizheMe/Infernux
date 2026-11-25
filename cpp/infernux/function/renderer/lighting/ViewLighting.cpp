@@ -23,11 +23,13 @@ ShadowDepthRange VisibleShadowDepthRange(const RenderViewData &camera,
     float farthest = 0.0f;
     for (const auto &list : receivers) {
         for (const DrawCall &drawCall : list.get()) {
+            if (!drawCall.frustumVisible || !drawCall.receivesShadows)
+                continue;
             // Device-authored receivers cover the camera projection. Their final
             // GPU bounds cannot participate in a CPU-only tightening of cascades.
             if (drawCall.devicePose.value)
                 return {};
-            if (!drawCall.frustumVisible || !drawCall.worldBounds.IsValid())
+            if (!drawCall.worldBounds.IsValid())
                 continue;
             const glm::vec3 center = (drawCall.worldBounds.min + drawCall.worldBounds.max) * 0.5f;
             const glm::vec3 extent = (drawCall.worldBounds.max - drawCall.worldBounds.min) * 0.5f;

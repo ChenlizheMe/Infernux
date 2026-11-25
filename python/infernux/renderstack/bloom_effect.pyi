@@ -1,8 +1,8 @@
-"""Type stubs for infernux.renderstack.bloom_effect — Unity-aligned Bloom post-processing."""
+"""Type stubs for the HDR bloom effect."""
 
 from __future__ import annotations
 
-from typing import ClassVar, List, TYPE_CHECKING
+from typing import ClassVar, TYPE_CHECKING
 
 from infernux.renderstack.fullscreen_effect import FullScreenEffect
 
@@ -12,21 +12,7 @@ if TYPE_CHECKING:
 
 
 class BloomEffect(FullScreenEffect):
-    """Unity-aligned Bloom post-processing effect.
-
-    Uses a progressive downsample/upsample chain with soft threshold
-    and scatter-based diffusion, matching Unity URP's Bloom implementation.
-
-    Attributes:
-        threshold: Minimum brightness for bloom contribution (default 1.0).
-        intensity: Final bloom intensity multiplier (default 0.8).
-        scatter: Diffusion / spread factor (default 0.7).
-        clamp: Maximum brightness to prevent fireflies (default 65472).
-        tint_r: Red channel tint (0–1).
-        tint_g: Green channel tint (0–1).
-        tint_b: Blue channel tint (0–1).
-        max_iterations: Maximum downsample/upsample iterations (1–8).
-    """
+    """Blend a filtered bright-pass pyramid into scene-linear color."""
 
     name: ClassVar[str]
     injection_point: ClassVar[str]
@@ -40,5 +26,5 @@ class BloomEffect(FullScreenEffect):
     tint: list[float]
     max_iterations: int
 
-    def get_shader_list(self) -> List[str]: ...
+    def get_shader_list(self) -> list[str]: ...
     def setup_passes(self, graph: RenderGraph, bus: ResourceBus) -> None: ...

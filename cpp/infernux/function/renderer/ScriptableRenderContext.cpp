@@ -11,6 +11,11 @@
 
 namespace infernux
 {
+Scene *ScriptableRenderContext::GetScene() const noexcept
+{
+    return m_scene;
+}
+
 #if INFERNUX_FRAME_PROFILE
 ScriptableRenderContext::ProfileSnapshot g_srcProfileSnapshot;
 

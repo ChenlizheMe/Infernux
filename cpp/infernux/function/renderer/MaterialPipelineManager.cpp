@@ -243,13 +243,16 @@ bool MaterialPipelineManager::ReconfigureSampleCount(VkSampleCountFlagBits sampl
         hash = FoldPassPipelineHash(
             hash, newDefault,
             ShaderProgramVariantKey{data->programKey, ShaderCompileTarget::Forward, m_shaderDeviceContractKey});
-        const VkPipeline pipeline =
-            createOrReusePipeline(hash, data->shaderProgram.get(), data->material->GetRenderState(), newDefault);
-        if (pipeline == VK_NULL_HANDLE) {
-            INXLOG_ERROR("MaterialPipelineManager: failed to prepare ", static_cast<int>(sampleCount),
-                         "x MSAA pipeline generation for material '", name, "'");
-            destroyPrepared();
-            return false;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        if (data->pipeline != VK_NULL_HANDLE) {
+            pipeline = createOrReusePipeline(hash, data->shaderProgram.get(), data->material->GetRenderState(),
+                                             newDefault);
+            if (pipeline == VK_NULL_HANDLE) {
+                INXLOG_ERROR("MaterialPipelineManager: failed to prepare ", static_cast<int>(sampleCount),
+                             "x MSAA pipeline generation for material '", name, "'");
+                destroyPrepared();
+                return false;
+            }
         }
         prepared.forward.emplace(name, std::make_pair(pipeline, hash));
     }
@@ -391,21 +394,9 @@ MaterialPipelineManager::GetDefaultPassPipelineDescriptorFor(VkSampleCountFlagBi
         pipeline.depthFormat = rhi::PixelFormat::D32SFloat;
         pipeline.samples = rhi::SampleCount::One;
         break;
-    case ShaderCompileTarget::ThinSurface:
-        pipeline.colorFormats = {rhi::PixelFormat::RGBA32UInt, rhi::PixelFormat::RGBA32UInt};
-        pipeline.depthFormat = rhi::PixelFormat::D32SFloat;
-        pipeline.samples = rhi::SampleCount::One;
-        break;
     case ShaderCompileTarget::Forward:
     case ShaderCompileTarget::ForwardPlus:
         pipeline.colorFormats = {rhi::FromVkFormat(m_colorFormat)};
-        break;
-    case ShaderCompileTarget::TransparentBehind:
-    case ShaderCompileTarget::TransparentFront:
-        pipeline.colorFormats = {rhi::FromVkFormat(m_colorFormat)};
-        pipeline.depthFormat = rhi::PixelFormat::D32SFloat;
-        pipeline.samples = rhi::SampleCount::One;
-        pipeline.depthReadOnly = true;
         break;
     case ShaderCompileTarget::GBuffer:
         pipeline.colorFormats.assign(kGBufferColorFormats.begin(), kGBufferColorFormats.end());
@@ -486,7 +477,7 @@ MaterialPipelineManager::GetOrCreatePassRenderData(std::shared_ptr<InxMaterial> 
         !IsDescriptorSetLive(forward->descriptorSet))
         return nullptr;
     if (program.GetVariantKey().program != forward->programKey ||
-        (pipeline.target != ShaderCompileTarget::Forward &&
+        ((pipeline.target != ShaderCompileTarget::Forward || program.GetVariantKey().visibleInstances) &&
          program.GetDescriptorSetLayout(0) != forward->shaderProgram->GetDescriptorSetLayout(0))) {
         INXLOG_ERROR("Semantic material pipeline does not belong to the committed Forward generation");
         return nullptr;
@@ -648,42 +639,15 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
     renderData->fragModule = program->GetFragmentModule();
     renderData->pipelineLayout = program->GetPipelineLayout();
 
-    // Build the pipeline before touching the descriptor cache. Replacing a
-    // descriptor retires the previous set, so descriptor mutation cannot be
-    // allowed to precede a pipeline creation that may fail.
-    size_t pipelineKey = renderData->pipelineHash;
-    VkPipeline cachedPipeline = GetCachedPipeline(pipelineKey);
-
-    if (cachedPipeline != VK_NULL_HANDLE) {
-        renderData->pipeline = cachedPipeline;
-        renderData->isValid = true;
-    } else {
-        // Create new pipeline using shader program
-        renderData->pipeline = CreatePipelineWithProgram(program.get(), material->GetRenderState());
-
+    // Semantic passes share the Forward layout and descriptor set. Only the
+    // default Forward draw needs the matching Vulkan pipeline. Keep replacement
+    // transactional when the previous generation already used that pipeline.
+    if (!material->IsRenderPublication() || (lastKnownGood && lastKnownGood->pipeline != VK_NULL_HANDLE)) {
+        renderData->pipeline = AcquireDefaultForwardPipeline(*renderData);
         if (renderData->pipeline == VK_NULL_HANDLE) {
             INXLOG_ERROR("Failed to create pipeline for material: ", name);
             return keepLastKnownGood();
         }
-
-        renderData->isValid = true;
-
-        // Cache the pipeline — guard against hash collisions that would
-        // silently overwrite (and leak) a different VkPipeline handle.
-        auto cacheIt = m_pipelineCache.find(pipelineKey);
-        if (cacheIt != m_pipelineCache.end() && cacheIt->second != renderData->pipeline) {
-            if (!IsPipelineSharedByOthers("", cacheIt->second)) {
-                const VkPipeline stalePipeline = cacheIt->second;
-                if (m_deletionQueue) {
-                    const VkDevice device = m_device;
-                    m_deletionQueue->Retire(
-                        [device, stalePipeline] { vkDestroyPipeline(device, stalePipeline, nullptr); });
-                } else {
-                    vkDestroyPipeline(m_device, stalePipeline, nullptr);
-                }
-            }
-        }
-        m_pipelineCache[pipelineKey] = renderData->pipeline;
     }
 
     renderData->materialDescSet = m_descriptorManager.GetOrCreateDescriptorSet(*material, *program);
@@ -692,6 +656,7 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
         return keepLastKnownGood();
     }
     renderData->descriptorSet = renderData->materialDescSet->descriptorSet;
+    renderData->isValid = true;
 
     // Commit only after the full replacement is valid. Semantic pass entries
     // borrow Forward set 0 and are invalidated at this same commit point.
@@ -704,6 +669,34 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
     m_renderDataMap[name] = std::move(renderData);
 
     return result;
+}
+
+VkPipeline MaterialPipelineManager::AcquireDefaultForwardPipeline(const MaterialRenderData &data)
+{
+    if (VkPipeline cached = GetCachedPipeline(data.pipelineHash); cached != VK_NULL_HANDLE)
+        return cached;
+    VkPipeline pipeline = CreatePipelineWithProgram(data.shaderProgram.get(), data.material->GetRenderState());
+    if (pipeline != VK_NULL_HANDLE)
+        m_pipelineCache.emplace(data.pipelineHash, pipeline);
+    return pipeline;
+}
+
+VkPipeline MaterialPipelineManager::ResolveDefaultForwardPipeline(MaterialRenderData &data)
+{
+    if (data.pipeline != VK_NULL_HANDLE)
+        return data.pipeline;
+    const auto &name = data.material->GetMaterialKey();
+    const auto failed = m_failedForwardPipelineHashes.find(name);
+    if (failed != m_failedForwardPipelineHashes.end() && failed->second == data.pipelineHash)
+        return VK_NULL_HANDLE;
+    data.pipeline = AcquireDefaultForwardPipeline(data);
+    if (data.pipeline == VK_NULL_HANDLE) {
+        m_failedForwardPipelineHashes[name] = data.pipelineHash;
+        return VK_NULL_HANDLE;
+    }
+    SyncMaterialForwardPass(data.material.get(), data.pipeline, data.pipelineLayout, data.descriptorSet,
+                            data.shaderProgram);
+    return data.pipeline;
 }
 
 VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgram *program,
@@ -735,13 +728,17 @@ VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgra
     // Vertex input - expose only attributes consumed by this vertex shader.
     // This keeps shaders that do not use skinning inputs from producing Vulkan
     // validation warnings for locations 5/6.
-    auto bindingDescription = vk::GetVertexBindingDescription();
+    const std::array bindings{vk::GetVertexBindingDescription(),
+                              VkVertexInputBindingDescription{MeshVisibleInstanceBuffer, sizeof(uint32_t),
+                                                              VK_VERTEX_INPUT_RATE_INSTANCE}};
     auto attributeDescriptions = FilterVertexAttributesForReflection(program->GetVertexReflection());
 
     VkPipelineVertexInputStateCreateInfo vertexInputInfo{};
     vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInputInfo.vertexBindingDescriptionCount = attributeDescriptions.empty() ? 0u : 1u;
-    vertexInputInfo.pVertexBindingDescriptions = attributeDescriptions.empty() ? nullptr : &bindingDescription;
+    for (const auto &attribute : attributeDescriptions)
+        vertexInputInfo.vertexBindingDescriptionCount =
+            std::max(vertexInputInfo.vertexBindingDescriptionCount, attribute.binding + 1);
+    vertexInputInfo.pVertexBindingDescriptions = bindings.data();
     vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributeDescriptions.size());
     vertexInputInfo.pVertexAttributeDescriptions =
         attributeDescriptions.empty() ? nullptr : attributeDescriptions.data();

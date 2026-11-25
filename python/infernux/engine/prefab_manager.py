@@ -303,7 +303,9 @@ def _load_prefab_template_payload(file_path: str, resolved_guid: str, asset_data
             dependencies[path] = _get_file_stamp(path)
         return _read_resolved_prefab_document(path, database, dependencies=dependencies)["root_object"]
 
-    return _build_prefab_template_payload(prefab_data, resolved_guid, load_source)
+    template = _build_prefab_template_payload(prefab_data, resolved_guid, load_source)
+    from infernux.lib import _resolve_imported_scene_meshes
+    return _resolve_imported_scene_meshes(file_path, {"root_object": template})["root_object"]
 
 
 def _build_prefab_template_payload(prefab_data, resolved_guid, load_source):
@@ -822,6 +824,8 @@ def save_prefab(game_object, file_path: str, asset_database=None,
     if not file_path.lower().endswith(PREFAB_EXTENSION):
         file_path += PREFAB_EXTENSION
     try:
+        if game_object.scene is not None:
+            game_object.scene._prepare_asset_references_for_save()
         existing_save = expected_file_state is None or expected_file_state.exists
         previous = _read_prefab_document(file_path) if existing_save and os.path.isfile(file_path) else None
         prefab_data = serialize_prefab_document(

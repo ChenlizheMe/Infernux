@@ -88,6 +88,10 @@ SemanticTypeDescriptor DescribeLight()
     add("use_color_temperature", "useColorTemperature", "BOOL", false)["hidden"] = true;
     add("color_temperature", "colorTemperature", "FLOAT", 6500.0)["range"] = {1000.0, 20000.0};
     add("intensity", "intensity", "FLOAT", 1.0)["range"] = {0.0, 10.0};
+    add("sun", "sun", "BOOL", false);
+    add("sun_color_gradient", "sunColorGradient", "GRADIENT",
+        color_gradient::ToJson(Light::DefaultSunColorGradient(), ColorGradientMode::Linear))["hdr"] = true;
+    add("time_of_day", "timeOfDay", "FLOAT", 12.0)["range"] = {0.0, 24.0};
     add("range", "range", "FLOAT", 10.0)["range"] = {0.1, 100.0};
     add("spot_angle", "spotAngle", "FLOAT", 30.0)["range"] = {1.0, 179.0};
     add("outer_spot_angle", "outerSpotAngle", "FLOAT", 45.0)["range"] = {1.0, 179.0};
@@ -145,8 +149,55 @@ glm::vec3 Light::GetEffectiveColor() const
 
 void Light::UpdateEffectiveColorCache()
 {
+    if (m_sun) {
+        m_effectiveLinearColor = glm::max(
+            glm::vec3(color_gradient::Evaluate(m_sunColorGradient, m_timeOfDay / 24.0f, m_sunColorGradientMode)),
+            glm::vec3(0.0f));
+        return;
+    }
     const glm::vec3 filter = inx::color::SrgbToLinear(m_color);
     m_effectiveLinearColor = m_useColorTemperature ? filter * NormalizedBlackbodyLinear(m_colorTemperature) : filter;
+}
+
+const std::vector<ColorGradientKey> &Light::DefaultSunColorGradient()
+{
+    // Tiny Glade "flowery" sun_tint_color over the day, divided by noon's brightest channel.
+    static const std::vector<ColorGradientKey> keys{
+        {0.14706f, {0.000f, 0.000f, 0.000f, 1.0f}}, {0.20588f, {0.024f, 0.008f, 0.004f, 1.0f}},
+        {0.23529f, {0.076f, 0.023f, 0.010f, 1.0f}}, {0.26136f, {1.151f, 0.099f, 0.072f, 1.0f}},
+        {0.30000f, {1.289f, 0.229f, 0.134f, 1.0f}}, {0.33333f, {0.863f, 0.839f, 0.670f, 1.0f}},
+        {0.37121f, {0.606f, 0.549f, 0.369f, 1.0f}}, {0.40379f, {1.083f, 0.938f, 0.626f, 1.0f}},
+        {0.47727f, {1.000f, 0.845f, 0.557f, 1.0f}}, {0.57576f, {0.889f, 0.722f, 0.465f, 1.0f}},
+        {0.60606f, {0.961f, 0.716f, 0.500f, 1.0f}}, {0.65606f, {0.900f, 0.476f, 0.203f, 1.0f}},
+        {0.69091f, {0.775f, 0.343f, 0.132f, 1.0f}}, {0.73712f, {0.499f, 0.091f, 0.038f, 1.0f}},
+        {0.76912f, {0.000f, 0.000f, 0.000f, 1.0f}},
+    };
+    return keys;
+}
+
+nlohmann::json Light::GetSunColorGradientDocument() const
+{
+    return color_gradient::ToJson(m_sunColorGradient, m_sunColorGradientMode);
+}
+
+void Light::SetSunColorGradientDocument(const nlohmann::json &document)
+{
+    std::vector<ColorGradientKey> keys;
+    ColorGradientMode mode = ColorGradientMode::Linear;
+    color_gradient::FromJson(document, keys, mode, "Light");
+    if (keys == m_sunColorGradient && mode == m_sunColorGradientMode)
+        return;
+    SetPresentationValue(m_sunColorGradient, std::move(keys));
+    SetPresentationValue(m_sunColorGradientMode, mode);
+    UpdateEffectiveColorCache();
+}
+
+void Light::SetTimeOfDay(float hours)
+{
+    if (!std::isfinite(hours))
+        return;
+    SetPresentationValue(m_timeOfDay, glm::clamp(hours, 0.0f, 24.0f));
+    UpdateEffectiveColorCache();
 }
 
 nlohmann::json Light::SerializeDocument() const
@@ -175,6 +226,9 @@ nlohmann::json Light::SerializeDocument() const
     j["shadows"] = static_cast<int>(m_shadows);
     j["shadowStrength"] = m_shadowStrength;
     j["shadowSoftness"] = m_shadowSoftness;
+    j["sun"] = m_sun;
+    j["sunColorGradient"] = GetSunColorGradientDocument();
+    j["timeOfDay"] = m_timeOfDay;
 
     // Rendering
     j["renderMode"] = static_cast<int>(m_renderMode);
@@ -193,7 +247,20 @@ void Light::ValidateSerializedDocument(const nlohmann::json &j)
     ValidateComponentDocument(j, "Light",
                               {"lightType", "color", "useColorTemperature", "colorTemperature", "intensity", "range",
                                "spotAngle", "outerSpotAngle", "areaSize", "areaTwoSided", "shadows", "shadowStrength",
-                               "shadowSoftness", "renderMode", "cullingMask", "influenceDomains", "baked"});
+                               "shadowSoftness", "renderMode", "cullingMask", "influenceDomains", "baked"},
+                              {"sun", "sunColorGradient", "timeOfDay"});
+    if (j.contains("sun"))
+        RequireBoolean(j, "sun", "Light");
+    if (j.contains("sunColorGradient")) {
+        std::vector<ColorGradientKey> keys;
+        ColorGradientMode mode = ColorGradientMode::Linear;
+        color_gradient::FromJson(j["sunColorGradient"], keys, mode, "Light");
+    }
+    if (j.contains("timeOfDay")) {
+        const float hours = RequireFiniteFloat(j, "timeOfDay", "Light");
+        if (hours < 0.0f || hours > 24.0f)
+            throw std::invalid_argument("Light.timeOfDay must be between 0 and 24 hours");
+    }
     const int lightType = RequireInteger(j, "lightType", "Light");
     RequireFiniteVector(j, "color", 3, "Light");
     RequireBoolean(j, "useColorTemperature", "Light");
@@ -246,6 +313,12 @@ bool Light::DeserializeDocument(const nlohmann::json &j)
         m_color = glm::vec3(j["color"][0].get<float>(), j["color"][1].get<float>(), j["color"][2].get<float>());
         m_useColorTemperature = j["useColorTemperature"].get<bool>();
         m_colorTemperature = j["colorTemperature"].get<float>();
+        m_sun = j.value("sun", false);
+        m_sunColorGradient = DefaultSunColorGradient();
+        m_sunColorGradientMode = ColorGradientMode::Linear;
+        if (j.contains("sunColorGradient"))
+            color_gradient::FromJson(j["sunColorGradient"], m_sunColorGradient, m_sunColorGradientMode, "Light");
+        m_timeOfDay = j.value("timeOfDay", 12.0f);
         UpdateEffectiveColorCache();
         m_intensity = j["intensity"].get<float>();
         m_range = j["range"].get<float>();
@@ -291,7 +364,29 @@ std::unique_ptr<Component> Light::Clone() const
     clone->m_cullingMask = m_cullingMask;
     clone->m_influenceDomains = m_influenceDomains;
     clone->m_baked = m_baked;
+    clone->m_sun = m_sun;
+    clone->m_sunColorGradient = m_sunColorGradient;
+    clone->m_sunColorGradientMode = m_sunColorGradientMode;
+    clone->m_timeOfDay = m_timeOfDay;
     return clone;
+}
+
+void Light::SetSun(bool sun)
+{
+    if (sun && !m_sun) {
+        const GameObject *owner = GetGameObject();
+        if (Scene *scene = owner ? owner->GetScene() : nullptr) {
+            for (GameObject *object : scene->GetAllObjects()) {
+                Light *other = object ? object->GetComponent<Light>() : nullptr;
+                if (other && other != this && other->m_sun) {
+                    other->SetPresentationValue(other->m_sun, false);
+                    other->UpdateEffectiveColorCache();
+                }
+            }
+        }
+    }
+    SetPresentationValue(m_sun, sun);
+    UpdateEffectiveColorCache();
 }
 
 } // namespace infernux

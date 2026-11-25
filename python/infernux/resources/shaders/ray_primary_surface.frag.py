@@ -1,5 +1,5 @@
 import infernux.shader as shader
-from infernux.shader.lib.ray_surface_depth import ray_receiver_depth_bits
+from infernux.shader.lib.ray_surface_history import validate_ray_primary
 
 
 class RayPrimarySurface(shader.fullscreen):
@@ -17,9 +17,4 @@ class RayPrimarySurface(shader.fullscreen):
         replay = shader.load(self.replay_surface, pixel, 0)
         depth = shader.load(self.gbuffer_depth, pixel, 0)
         replay_depth = shader.load(self.replay_depth, pixel, 0)
-        if surface == 0 or replay.x != surface or replay_depth != depth:
-            return shader.uvec4(0)
-        frame = shader.load(self.gbuffer_normal, pixel, 0)
-        # Visibility above uses hardware depth. Outgoing rays and their history
-        # use the depth of the original triangle at this camera sample.
-        return shader.uvec4(surface, ray_receiver_depth_bits(replay_depth, replay.w), replay.y, shader.as_uint(frame.z))
+        return validate_ray_primary(surface, depth, replay_depth, replay, self.gbuffer_normal, pixel)

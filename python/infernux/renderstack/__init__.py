@@ -76,6 +76,7 @@ from infernux.renderstack.pixelation_effect import PixelationEffect, PixelationS
 from infernux.renderstack.tonemapping_effect import ToneMappingEffect
 from infernux.renderstack.vignette_effect import VignetteEffect
 from infernux.renderstack.color_adjustments_effect import ColorAdjustmentsEffect
+from infernux.renderstack.channel_mixer_effect import ChannelMixerEffect
 from infernux.renderstack.chromatic_aberration_effect import ChromaticAberrationEffect
 from infernux.renderstack.film_grain_effect import FilmGrainEffect
 from infernux.renderstack.motion_blur_effect import MotionBlurEffect
@@ -188,6 +189,7 @@ __all__ = [
     "ToneMappingEffect",
     "VignetteEffect",
     "ColorAdjustmentsEffect",
+    "ChannelMixerEffect",
     "ChromaticAberrationEffect",
     "FilmGrainEffect",
     "MotionBlurEffect",

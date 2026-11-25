@@ -83,6 +83,80 @@ void CheckHierarchy(const std::vector<Bounds> &bounds)
     assert(std::memcmp(incremental.data(), repeat.nodes.data(), incremental.size() * sizeof(BvhNode)) == 0);
 }
 
+uint8_t Byte(uint32_t word, uint32_t index)
+{
+    return static_cast<uint8_t>(word >> (8u * index));
+}
+
+float Float(uint32_t bits)
+{
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// Every triangle of the mesh is reached exactly once, inside its decoded leaf box.
+void CheckWide(const RayMeshPage &page, uint32_t wideRoot, size_t triangleCount)
+{
+    std::vector<uint32_t> pending{wideRoot};
+    std::vector<bool> seen(page.triangles.size());
+    size_t reached = 0;
+    while (!pending.empty()) {
+        const auto &node = page.wideNodes.at(pending.back());
+        pending.pop_back();
+        const auto &w = node.words;
+        const float origin[3] = {Float(w[0][0]), Float(w[0][1]), Float(w[0][2])};
+        float scale[3];
+        for (uint32_t axis = 0; axis < 3; ++axis)
+            scale[axis] = std::ldexp(1.0f, int(Byte(w[0][3], axis)) - 127);
+        const uint32_t innerMask = w[0][3] >> 24;
+        uint32_t inner = 0;
+        for (uint32_t slot = 0; slot < 8; ++slot) {
+            const auto half = slot / 4, lane = slot % 4;
+            const auto meta = Byte(w[1][2 + half], lane);
+            const float lo[3] = {origin[0] + Byte(w[2][half], lane) * scale[0],
+                                 origin[1] + Byte(w[2][2 + half], lane) * scale[1],
+                                 origin[2] + Byte(w[3][half], lane) * scale[2]};
+            const float hi[3] = {origin[0] + Byte(w[3][2 + half], lane) * scale[0],
+                                 origin[1] + Byte(w[4][half], lane) * scale[1],
+                                 origin[2] + Byte(w[4][2 + half], lane) * scale[2]};
+            if (meta == 0) {
+                assert(!(innerMask & (1u << slot)));
+                continue;
+            }
+            if (innerMask & (1u << slot)) {
+                assert(meta == ((1u << 5) | (24u + slot)));
+                pending.push_back(w[1][0] + inner++);
+                continue;
+            }
+            const uint32_t unary = meta >> 5;
+            assert(unary == 1u || unary == 3u || unary == 7u);
+            const uint32_t count = (unary & 1u) + ((unary >> 1) & 1u) + ((unary >> 2) & 1u);
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto &triangle = page.wideTriangles.at(w[1][1] + (meta & 31u) + i);
+                const auto index = triangle.words[0][3];
+                assert(!seen.at(index));
+                seen[index] = true;
+                const auto &source = page.triangles.at(index);
+                assert(triangle.words[1][3] == source.primitive);
+                const std::array<uint32_t, 3> vertices{source.a, source.b, source.c};
+                for (size_t cornerIndex = 0; cornerIndex < vertices.size(); ++cornerIndex) {
+                    const auto &corner = triangle.words[cornerIndex];
+                    const auto &position = page.positions.at(vertices[cornerIndex]);
+                    assert(Float(corner[0]) == position.x && Float(corner[1]) == position.y &&
+                           Float(corner[2]) == position.z);
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        const float value = Float(corner[axis]);
+                        assert(value >= lo[axis] && value <= hi[axis]);
+                    }
+                }
+                ++reached;
+            }
+        }
+    }
+    assert(reached == triangleCount);
+}
+
 void CheckVisibilityHistory(const RayInstancePage &page)
 {
     RenderLightingSource lights;
@@ -177,10 +251,68 @@ int main()
     const auto meshPage = pack.Take();
     assert(meshPage.placements[0].root == 0u);
     assert(meshPage.placements[1].root == kInvalidRayIndex);
-    assert(meshPage.placements[2].root == mesh.nodes.size());
-    assert(meshPage.nodes.size() == mesh.nodes.size() + basedMesh.nodes.size());
+    assert(meshPage.placements[2].root == 1u);
+    assert(meshPage.nodes.size() == 2u);
     assert(meshPage.positions.size() == 8u && meshPage.attributes.size() == 8u);
     assert(meshPage.triangles.size() == 4u && meshPage.triangles[2].a >= 4u);
+    assert(meshPage.wideTriangles.size() == meshPage.triangles.size());
+    CheckWide(meshPage, meshPage.placements[0].wideRoot, mesh.triangles.size());
+    CheckWide(meshPage, meshPage.placements[2].wideRoot, basedMesh.triangles.size());
+    {
+        // A larger mesh exercises inner children and multi-slot leaves.
+        std::vector<Vertex> grid;
+        std::vector<uint32_t> gridIndices;
+        for (uint32_t y = 0; y <= 24; ++y)
+            for (uint32_t x = 0; x <= 24; ++x) {
+                Vertex vertex{};
+                vertex.pos = {float(x), std::sin(float(x * y)) * 0.25f, float(y) * 0.5f};
+                grid.push_back(vertex);
+            }
+        for (uint32_t y = 0; y < 24; ++y)
+            for (uint32_t x = 0; x < 24; ++x) {
+                const uint32_t i = y * 25 + x;
+                gridIndices.insert(gridIndices.end(), {i, i + 1, i + 25, i + 1, i + 26, i + 25});
+            }
+        RayMeshBuild refit(grid, gridIndices, 0, uint32_t(gridIndices.size()), 0, nullptr, {}, true);
+        while (!refit.Advance(3u)) {
+        }
+        const std::vector<RayMesh> large{BuildRayMesh(grid, gridIndices, 0, uint32_t(gridIndices.size()), 0),
+                                         refit.Take()};
+        RayMeshPageBuild largePack(large);
+        assert(!largePack.Advance(0u));
+        while (!largePack.Advance(3u)) {
+        }
+        const auto largePage = largePack.Take();
+        RayMeshPageBuild wholePack(large);
+        assert(wholePack.Advance(UINT32_MAX));
+        const auto wholePage = wholePack.Take();
+        assert(largePage.wideNodes.size() == wholePage.wideNodes.size());
+        for (size_t i = 0; i < largePage.wideNodes.size(); ++i)
+            assert(largePage.wideNodes[i].words == wholePage.wideNodes[i].words);
+        assert(largePage.wideTriangles.size() == wholePage.wideTriangles.size());
+        for (size_t i = 0; i < largePage.wideTriangles.size(); ++i)
+            assert(largePage.wideTriangles[i].words == wholePage.wideTriangles[i].words);
+        assert(largePage.wideNodes.size() > 1u);
+        assert(largePage.nodes.size() == 1u + large[1].nodes.size());
+        assert(largePage.placements[1].root == 1u);
+        assert(largePage.nodes[1].first == 1u + large[1].nodes.front().first);
+        assert(largePage.nodes[1].second == 1u + large[1].nodes.front().second);
+        assert(largePage.wideTriangles.size() == large[0].triangles.size());
+        CheckWide(largePage, largePage.placements[0].wideRoot, large[0].triangles.size());
+
+        const std::vector<RayMesh> dynamicOnly{large[1]};
+        RayMeshPageBuild dynamicPack(dynamicOnly);
+        while (!dynamicPack.Advance(3u)) {
+        }
+        const auto dynamicPage = dynamicPack.Take();
+        assert(dynamicPage.nodes.size() == large[1].nodes.size());
+        assert(dynamicPage.triangles.size() == large[1].triangles.size());
+        assert(dynamicPage.wideNodes.empty() && dynamicPage.wideTriangles.empty());
+        const RayPageUpload dynamicUpload(dynamicPage);
+        const auto *dynamicHeaders = static_cast<const RayGeometryWord *>(dynamicUpload.Section(0).data);
+        assert(dynamicHeaders[1][0] == dynamicHeaders[1][1]);
+        assert(dynamicHeaders[1][1] * sizeof(RayGeometryWord) == dynamicUpload.bytes);
+    }
 
     std::vector<RayMeshInstance> instances{{meshPage.placements[0], glm::mat4(1.0f), 1u, 2u},
                                            {meshPage.placements[0], mirrored, 2u, 4u}};
@@ -194,7 +326,8 @@ int main()
     assert(page.instances[1].worldToObjectX[0] == -0.5f && page.instances[1].worldToObjectX[3] == 2.0f);
     assert(page.instances[1].worldToObjectY[1] == 0.25f && page.instances[1].worldToObjectY[3] == -2.0f);
     assert(page.instances[1].surfaceId == 2u && page.instances[1].layerMask == 4u);
-    assert(page.instances[0].orientation == 1.0f && page.instances[1].orientation == -1.0f);
+    assert(page.instances[0].wideRootAndOrientation == meshPage.placements[0].wideRoot);
+    assert(page.instances[1].wideRootAndOrientation == (meshPage.placements[0].wideRoot | kBvhLeafBit));
     assert((page.instances[1].objectToWorldX == std::array<float, 4>{-2.0f, 0.0f, 0.0f, 4.0f}));
     assert((page.instances[1].objectToWorldY == std::array<float, 4>{0.0f, 4.0f, 0.0f, 8.0f}));
     assert((page.instances[1].objectToWorldZ == std::array<float, 4>{0.0f, 0.0f, 1.0f, 12.0f}));
@@ -205,8 +338,10 @@ int main()
     const auto header = [](const RayPageUpload &upload) {
         return *static_cast<const RayGeometryWord *>(upload.Section(0).data);
     };
-    assert(header(meshUpload)[0] == 1u);
-    assert(header(meshUpload)[3] + 4 * meshPage.attributes.size() == meshUpload.bytes / sizeof(RayGeometryWord));
+    const auto *meshHeaders = static_cast<const RayGeometryWord *>(meshUpload.Section(0).data);
+    assert(header(meshUpload)[0] == 2u);
+    assert(header(meshUpload)[3] + 4 * meshPage.attributes.size() == meshHeaders[1][0]);
+    assert(meshHeaders[1][1] + 3u * meshPage.wideTriangles.size() == meshUpload.bytes / sizeof(RayGeometryWord));
     assert((header(instanceUpload) == RayGeometryWord{0u, 3u, 5u, 1u}));
     const auto *instanceHeaders = static_cast<const RayGeometryWord *>(instanceUpload.Section(0).data);
     assert((instanceHeaders[1] == RayGeometryWord{5u + 2u * kRayInstanceWords, 17u, 0u, 0u}));

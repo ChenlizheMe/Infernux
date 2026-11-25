@@ -47,6 +47,30 @@ struct RenderPoseBinding
     }
 };
 
+/// Draws can share a binding when they read the same allocations. Each
+/// instance still carries its own model and bounds indices.
+struct RenderPoseAllocations
+{
+    rhi::BufferHandle models;
+    rhi::BufferHandle previousModels;
+    rhi::BufferHandle bounds;
+
+    [[nodiscard]] bool operator==(const RenderPoseAllocations &other) const noexcept
+    {
+        return models == other.models && previousModels == other.previousModels && bounds == other.bounds;
+    }
+};
+
+[[nodiscard]] inline RenderPoseAllocations PoseAllocations(const RenderPoseBinding &current,
+                                                           const RenderPoseBinding &previous = {}) noexcept
+{
+    if (!current.value)
+        return {};
+    const auto &history = previous.value ? previous : current;
+    return {current.value->models->GetBuffer(), history.value->models->GetBuffer(),
+            current.value->bounds->GetBuffer()};
+}
+
 /// Shared publication endpoint for physics, neural animation and GPU scene work.
 /// The producer publishes a complete model/bounds pair; extraction captures one
 /// immutable value, while each view owns its own accepted motion history.

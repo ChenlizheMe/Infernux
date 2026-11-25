@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 
 from .shader_library import ShaderEmitter
-from .shader_types import BUFFER_ELEMENTS, RESOURCE_TYPES
+from .shader_types import BUFFER_ELEMENTS, BUFFER_TYPES, RESOURCE_TYPES
 
 @dataclass(frozen=True)
 class ShaderParameter:
@@ -54,6 +54,8 @@ def material_properties(parameters):
     fields = []
     for parameter in parameters:
         kind = parameter["kind"]
+        if kind == "buffer":
+            continue
         item = dict(parameter, type=kinds[kind])
         if kind in ("mat3", "mat4"):
             size = 3 if kind == "mat3" else 4
@@ -110,6 +112,15 @@ class ParameterAuthor(ShaderEmitter):
             self.error(statement, "The _inx_ prefix is reserved for engine state", code="author.parameter")
         self.field_nodes[name] = statement
         self.field_sources[name] = (self, statement)
+        if declaration == self.alias + ".material.buffer":
+            if self.domain != "mesh" or len(call.args) != 1 or call.keywords:
+                self.error(call, "Mesh buffers use shader.material.buffer(element_type)", code="author.parameter")
+            element = self.annotation(call.args[0])
+            if element not in BUFFER_TYPES:
+                self.error(call.args[0], "A material buffer uses a 32-bit numeric scalar or vector", code="author.type")
+            self.fields[name] = ShaderParameter(name, "buffer", element, name)
+            self.types["self." + name] = BUFFER_TYPES[element]
+            return
         if declaration == self.alias + ".input":
             if len(call.args) != 2:
                 self.error(call, "shader.input names a semantic and a typed GPU resource")
@@ -192,6 +203,8 @@ class ParameterAuthor(ShaderEmitter):
                         f"inx_parameters._inx_buffer_offset_{node.attr}, inx_parameters._inx_buffer_count_{node.attr})")
             if isinstance(field, ShaderInput) or (isinstance(field, ShaderParameter) and field.kind == "texture_2d"):
                 return resource_symbol(node.attr)
+            if isinstance(field, ShaderParameter) and field.kind == "buffer":
+                return "inx_material_buffer_" + field.name + "()"
             if field is None:
                 self.error(node, "Unknown shader parameter: " + node.attr)
             name = "inx_parameters." + node.attr
@@ -208,11 +221,25 @@ class ParameterAuthor(ShaderEmitter):
     def parameter_declarations(self, parameters):
         code = []
         descriptor_set = 0
-        for index, field in enumerate(field for field in parameters if field.kind == "texture_2d"):
+        textures = tuple(field for field in parameters if field.kind == "texture_2d")
+        for index, field in enumerate(textures):
             owner, node = self.field_sources[field.name]
             code.extend([owner.source_directive(node),
                          f"[[vk::binding({1 + 2 * index}, {descriptor_set})]] InxColor2D {resource_symbol(field.name)};"])
-        uniforms = tuple(field for field in parameters if field.kind != "texture_2d")
+        for index, field in enumerate(field for field in parameters if field.kind == "buffer"):
+            owner, node = self.field_sources[field.name]
+            resource = resource_symbol(field.name)
+            element = field.default
+            stride = 4 * (int(element[-1]) if element[-1].isdigit() else 1)
+            binding = 1 + 2 * len(textures) + index
+            if binding >= 15:  # The engine reserves material binding 15 for texture indices.
+                binding += 1
+            code.extend([owner.source_directive(node),
+                         f"[[vk::binding({binding}, {descriptor_set})]] ByteAddressBuffer {resource};",
+                         f"{BUFFER_TYPES[element]} inx_material_buffer_{field.name}() {{",
+                         f"    uint bytes; {resource}.GetDimensions(bytes);",
+                         f"    return inx_buffer_{element}({resource}, 0u, bytes / {stride}u);", "}"])
+        uniforms = tuple(field for field in parameters if field.kind not in {"texture_2d", "buffer"})
         histories = tuple(field for field in self.fields.values() if isinstance(field, ShaderInput) and field.kind == "History2D")
         buffers = tuple(field for field in self.fields.values() if isinstance(field, ShaderInput) and field.kind == "Buffer")
         if uniforms or histories or buffers:

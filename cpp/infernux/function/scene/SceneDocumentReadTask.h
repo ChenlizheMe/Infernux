@@ -7,9 +7,11 @@
 #include <nlohmann/json.hpp>
 #include <platform/filesystem/AtomicFile.h>
 #include <string>
+#include <vector>
 
 namespace infernux
 {
+class InxMesh;
 
 class SceneDocumentReadTicket
 {
@@ -43,6 +45,7 @@ class SceneDocumentReadTicket
         std::atomic<uint64_t> workerThread{0};
         mutable std::mutex mutex;
         nlohmann::json document;
+        std::vector<std::shared_ptr<InxMesh>> meshAssets;
         std::optional<AtomicFileState> fileState;
         std::string error;
     };

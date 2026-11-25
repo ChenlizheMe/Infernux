@@ -87,6 +87,9 @@ class PlatformPlayerHost(RuntimeWorldHost):
     def _request_full_speed_frame(self):
         """The browser already services every available animation frame."""
 
+    def _prepare_world_render_assets(self, identity):
+        """The platform renderer prepares its World resources at view capture."""
+
     def _dispatch_runtime_input(self):
         self._process_input(self._runtime_scene_manager.get_frame_delta_time())
 

@@ -187,7 +187,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
     RenderDomainMask submittedDomains = culling.visibleRenderers.Domains();
     m_orderedDrawCalls = culling.visibleRenderers.Consume();
-    const size_t baseOrderedDrawCallCount = m_orderedDrawCalls.size();
     m_orderedDrawCalls.reserve(m_orderedDrawCalls.size() + 16);
     submittedDomains |= ProcessPendingCommandBuffers();
 #if INFERNUX_FRAME_PROFILE
@@ -331,10 +330,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         mix(static_cast<uint64_t>(dc.meshGeometryView));
         hasForcedBufferUpdate = hasForcedBufferUpdate || dc.forceBufferUpdate;
     };
-    if (shadowSource) {
-        for (const DrawCall &dc : *shadowSource)
-            accumulateBufferIdentity(dc);
-    }
     for (const DrawCall &dc : m_orderedDrawCalls)
         accumulateBufferIdentity(dc);
 
@@ -348,20 +343,12 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     bool objectBuffersReady = true;
     if (!reuseObjectBuffers) {
         uint64_t lastEnsuredId = 0;
-        const auto ensure = [&](const std::vector<DrawCall> &draws, size_t start) {
-            for (size_t index = start; index < draws.size(); ++index) {
-                const auto &draw = draws[index];
-                if (draw.objectId == lastEnsuredId || !draw.meshVertices || !draw.meshIndices)
-                    continue;
-                lastEnsuredId = draw.objectId;
-                objectBuffersReady &= m_vkCore->PrepareObjectBuffers(draw);
-            }
-        };
-        // The scene's shadow list already contains all scene geometry. Only
-        // explicit draws, skybox and editor additions need a second traversal.
-        if (shadowSource)
-            ensure(*shadowSource, 0);
-        ensure(m_orderedDrawCalls, shadowSource ? baseOrderedDrawCallCount : 0);
+        for (const auto &draw : m_orderedDrawCalls) {
+            if (draw.objectId == lastEnsuredId || !draw.meshVertices || !draw.meshIndices)
+                continue;
+            lastEnsuredId = draw.objectId;
+            objectBuffersReady &= m_vkCore->PrepareObjectBuffers(draw);
+        }
     }
 #if INFERNUX_FRAME_PROFILE
     g_srcProfileSnapshot.ensureBuffersMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

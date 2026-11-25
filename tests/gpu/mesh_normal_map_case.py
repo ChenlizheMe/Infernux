@@ -107,6 +107,9 @@ class MeshNormalMapCase:
         self.pipeline = {'forward':DefaultForwardPipeline, 'forward_plus':DefaultForwardPlusPipeline,
                          'deferred':DefaultDeferredPipeline}[pipeline]()
         self.pipeline.msaa_samples = samples
+        if pipeline == 'deferred':
+            # Pixel comparisons need an unjittered camera.
+            self.pipeline.temporal_aa = False
         self.phases = len(SCALES)*len(STEPS)
         self.change(0)
 

@@ -23,6 +23,9 @@ class AdditiveShadowCase:
         self.pipeline = {'forward': DefaultForwardPipeline, 'forward_plus': DefaultForwardPlusPipeline,
                          'deferred': DefaultDeferredPipeline}[path]()
         self.pipeline.msaa_samples = 1
+        if path == 'deferred':
+            # Pixel comparisons need an unjittered camera.
+            self.pipeline.temporal_aa = False
         self.pipeline.shadow_resolution = 1024
         self.path = path
         camera_object = self.create_object('Additive Shadow Camera')

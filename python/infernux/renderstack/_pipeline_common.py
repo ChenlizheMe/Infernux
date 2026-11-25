@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 COLOR_TEXTURE = "color"
 DEPTH_TEXTURE = "depth"
 SHADOW_MAP_TEXTURE = "shadow_map"
+# Lit view passes sample it through the per-view lighting bindings.
+SUN_SHADOW_MASK_TEXTURE = "sun_shadow_mask"
 LIGHT_LIST_BUFFER = "light_list"
 SURFACE_RECORDS_BUFFER = "surface_records"
 MOTION_TEXTURE = "motion"
@@ -185,8 +187,11 @@ def add_forward_opaque_pass(
     clear_color: tuple[float, float, float, float] = FORWARD_CLEAR_COLOR,
     queue_range: tuple[int, int] | None = None,
     material_pass: str = "forward",
+    reads: tuple = (),
 ) -> None:
     with graph.add_pass(name) as p:
+        for texture in reads:
+            p.read(texture)
         p.write_color(COLOR_TEXTURE)
         p.write_depth(DEPTH_TEXTURE)
         p.set_clear(color=clear_color, depth=0.0)
@@ -214,11 +219,14 @@ def add_transparent_pass(
     name: str = "TransparentPass",
     queue_range: tuple[int, int] | None = None,
     material_pass: str = "forward",
+    reads: tuple = (),
 ) -> None:
     # Screen rays intersect opaque depth. Keep the corresponding opaque color.
     graph._record_scene_radiance(graph.get_texture(COLOR_TEXTURE))
     with graph.add_pass(name) as p:
         p.read(DEPTH_TEXTURE)
+        for texture in reads:
+            p.read(texture)
         p.write_color(COLOR_TEXTURE)
         p.draw_renderers(
             queue_range=queue_range or transparent_queue_range(),
@@ -256,8 +264,6 @@ def add_motion_vector_pass(
     with graph.add_pass(f"{source}/Motion") as render_pass:
         render_pass.read(depth)
         render_pass.write_color(draw_target)
-        if multisampled:
-            render_pass.write_resolve(target)
         if clear:
             render_pass.set_clear(color=(0.0, 0.0, 0.0, 0.0))
         render_pass.draw_renderers(
@@ -265,6 +271,13 @@ def add_motion_vector_pass(
             sort_mode=sort_mode,
             material_pass="motion",
         )
+    if multisampled:
+        # Depth resolves to the closest covered sample. Motion must come from
+        # that same surface, even when only one sample in the pixel covers it.
+        with graph.add_pass(f"{source}/ResolveMotion") as render_pass:
+            render_pass.set_textures({"depth_tex": depth, "motion_tex": draw_target})
+            render_pass.write_color(target)
+            render_pass.fullscreen_quad("infernux/internal/resolve_motion_msaa")
     return target
 
 
@@ -353,15 +366,23 @@ def add_base_color_buffer_pass(
     return target
 
 
-def add_standard_post_process_section(graph: "RenderGraph", result=None) -> None:
+def add_standard_post_process_section(graph: "RenderGraph", result=None, *, temporal_aa: bool = False) -> None:
     """Append the canonical camera-UI, post-process, and screen-UI tail.
 
     Screen UI is part of the standard camera output contract, not an optional
     RenderStack feature.  Keeping this tail unconditional also guarantees that
     a scene without RenderStack and an empty default RenderStack compile the
     same visible pipeline.
+
+    Temporal AA resolves after Camera UI and before every post-process effect.
     """
-    graph.screen_ui_section(resources=result_resources(result))
+    resources = result_resources(result)
+    if temporal_aa and result is not None:
+        from infernux.renderstack._temporal_aa import add_temporal_aa
+
+        graph.camera_ui_section(resources=resources or {COLOR_TEXTURE})
+        add_temporal_aa(graph, result)
+    graph.screen_ui_section(resources=resources)
 
 
 def ensure_standard_post_process_points(graph: "RenderGraph") -> None:

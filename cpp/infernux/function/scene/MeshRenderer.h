@@ -222,8 +222,12 @@ class MeshRenderer : public Component
     /// Stable cache identity for an engine-owned inline primitive.
     [[nodiscard]] std::string GetSharedInlineMeshGuid() const
     {
+        if (HasSharedInlineMesh() && m_cachedInlineMesh)
+            return CachedMeshGuidPrefix + m_inlineArtifactKey;
         return HasSharedInlineMesh() && !m_inlineMeshName.empty() ? BuiltinMeshGuidPrefix + m_inlineMeshName : "";
     }
+
+    [[nodiscard]] std::shared_ptr<const void> GetSharedInlineMeshOwner() const { return m_cachedInlineMesh; }
 
     /// @brief Get inline vertex data
     [[nodiscard]] const std::vector<Vertex> &GetInlineVertices() const
@@ -583,6 +587,8 @@ class MeshRenderer : public Component
     // Shared primitive mesh data (zero-copy pointer to static data)
     const std::vector<Vertex> *m_sharedVertices = nullptr;
     const std::vector<uint32_t> *m_sharedIndices = nullptr;
+    std::shared_ptr<InxMesh> m_cachedInlineMesh;
+    std::string m_inlineArtifactKey;
     bool m_useInlineMesh = false;
     std::string m_inlineMeshName; // display name for inline (primitive) meshes
     // Runtime-only GPU vertex storage is deliberately absent from scene

@@ -34,4 +34,4 @@ class DeferredLinearLighting(shader.fullscreen):
         diffuse = adjust_diffuse_lighting(diffuse, self.diffuse_intensity, self.diffuse_saturation)
         surface.occlusion *= ambient_occlusion_factor(
             self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast)
-        return shader.vec4(shader.lighting._shade_ray(surface, shading, metadata.y, diffuse, shader.vec4(0.0)), 1.0)
+        return shader.vec4(shader.lighting._shade_ray(surface, shading, metadata.y, diffuse), 1.0)

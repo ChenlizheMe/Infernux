@@ -166,7 +166,35 @@ void writePlaneCylinderContacts(uint world, uint4 pair, float3 plane, ContactBas
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint4> narrowphaseDispatches;
 [[vk::binding(9, 0)]] StructuredBuffer<uint> candidateCounts;
 [[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> narrowphaseStatus;
-groupshared uint candidateSums[PrimitiveCollisionThreads];
+groupshared uint candidateSums[2][PrimitiveCollisionThreads];
+
+uint resetNarrowphaseWorld(uint world, uint capacity)
+{
+    contactCount[world].store(0);
+    narrowphaseStatus[world].store(0);
+    return min(candidateCounts[world], capacity);
+}
+
+void publishNarrowphaseGrids(uint pairs)
+{
+    candidateOffsets[0] = 0;
+    contactRowTileCount[0].store(0);
+    contactRowGrid[0].store(0);
+    contactRowGrid[1].store(1);
+    contactRowGrid[2].store(1);
+    contactRowGrid[3].store(0);
+    narrowphaseDispatches[0] = linearDispatch<PrimitiveCollisionThreads>(pairs);
+    narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, contactSettings[0].w));
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_single_world_narrowphase()
+{
+    const uint pairs = resetNarrowphaseWorld(0, contactSettings[0].y);
+    candidateOffsets[1] = pairs;
+    publishNarrowphaseGrids(pairs);
+}
 
 [shader("compute")]
 [numthreads(PrimitiveCollisionThreads, 1, 1)]
@@ -179,39 +207,28 @@ void prepare_narrowphase(uint lane : SV_GroupIndex)
     const uint end = min(first + block, worlds);
     uint size = 0;
     for (uint world = first; world < end; ++world)
-    {
-        contactCount[world].store(0);
-        narrowphaseStatus[world].store(0);
-        size += min(candidateCounts[world], capacity);
-    }
-    candidateSums[lane] = size;
+        size += resetNarrowphaseWorld(world, capacity);
+    uint bank = 0;
+    uint inclusive = size;
+    candidateSums[bank][lane] = inclusive;
     GroupMemoryBarrierWithGroupSync();
+    [ForceUnroll]
     for (uint stride = 1; stride < PrimitiveCollisionThreads; stride *= 2)
     {
-        const uint previous = lane < stride ? 0 : candidateSums[lane - stride];
-        GroupMemoryBarrierWithGroupSync();
-        candidateSums[lane] += previous;
+        inclusive += lane < stride ? 0 : candidateSums[bank][lane - stride];
+        bank ^= 1u;
+        candidateSums[bank][lane] = inclusive;
         GroupMemoryBarrierWithGroupSync();
     }
 
-    uint start = candidateSums[lane] - size;
+    uint start = inclusive - size;
     for (uint world = first; world < end; ++world)
     {
         start += min(candidateCounts[world], capacity);
         candidateOffsets[world + 1] = start;
     }
     if (lane == 0)
-    {
-        candidateOffsets[0] = 0;
-        contactRowTileCount[0].store(0);
-        contactRowGrid[0].store(0);
-        contactRowGrid[1].store(1);
-        contactRowGrid[2].store(1);
-        contactRowGrid[3].store(0);
-        const uint pairs = candidateSums[PrimitiveCollisionThreads - 1];
-        narrowphaseDispatches[0] = linearDispatch<PrimitiveCollisionThreads>(pairs);
-        narrowphaseDispatches[1] = linearDispatch<ConvexCollisionThreads>(min(pairs, contactSettings[0].w));
-    }
+        publishNarrowphaseGrids(candidateSums[bank][PrimitiveCollisionThreads - 1]);
 }
 
 void collidePrimitivePair(uint4 pair, uint world, uint4 settings)

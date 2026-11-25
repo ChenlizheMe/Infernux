@@ -3,7 +3,7 @@
 #include "SceneRenderExtractor.h"
 #include "SceneRenderer.h"
 #include "function/renderer/GameScreenOutput.h"
-#include "function/renderer/gui/InxScreenUIRenderer.h"
+#include "function/renderer/gui/CompletedUISnapshot.h"
 #include <functional>
 #include <optional>
 
@@ -12,7 +12,10 @@ namespace infernux
 
 class Camera;
 class RuntimeWorld;
+class SceneManager;
 class AssetDependencyGraph;
+class RenderPipelineCallback;
+class ScriptableRenderContext;
 struct RenderViewPlan;
 using RenderViewPlans = std::unordered_map<uint64_t, std::shared_ptr<const RenderViewPlan>>;
 
@@ -22,14 +25,16 @@ struct RenderWorldPublication
     std::shared_ptr<const RenderWorldFrame> world;
     RenderViewPlans plans;
     std::unordered_map<uint64_t, bool> viewParticipation;
-    InxScreenUIRenderer::Snapshot worldUI;
-    std::unordered_map<uint64_t, InxScreenUIRenderer::Snapshot> preparedUI;
+    CompletedUIFrame worldUI;
+    std::unordered_map<uint64_t, CompletedUIFrame> preparedUI;
     std::optional<GameScreenSourceConfig> screenConfig;
     GameScreenColorContract screenColor;
     uint64_t renderPolicyRevision = 0;
 
     [[nodiscard]] bool Participates(uint64_t cameraId) const;
     [[nodiscard]] bool HasScreenViews() const;
+    [[nodiscard]] bool PrepareWorldUI(RenderPipelineCallback &pipeline, const RenderWorldPublication *previous);
+    [[nodiscard]] bool PrepareViewUI(RenderPipelineCallback &pipeline, ScriptableRenderContext &context);
 };
 
 /// Scene-side adapter that publishes extracted frames to the renderer
@@ -48,9 +53,12 @@ class SceneRenderBridge final
         return m_sceneRenderer;
     }
 
-    void UpdateCameraData(float *outPos, float *outLookAt, float *outUp);
     void OnWindowResize(uint32_t width, uint32_t height);
-    void PrepareFrame(bool useActiveCameraCulling = true);
+    void PrepareFrame(bool useActiveCameraCulling = true, bool reuseEditorPublication = false);
+    [[nodiscard]] const std::shared_ptr<const RenderWorldPublication> &AcquirePreparedEditorPublication() const noexcept
+    {
+        return m_preparedEditorPublication;
+    }
     void SetEditorViewedWorld(uint64_t worldId) noexcept
     {
         m_editorViewedWorld = worldId;
@@ -72,7 +80,8 @@ class SceneRenderBridge final
                                            const std::optional<GameScreenSourceConfig> &screenConfig);
     [[nodiscard]] bool PublishPausedAuthorPresentation(RuntimeWorld &world, const CaptureViews &capture,
                                                        uint64_t renderPolicyRevision,
-                                                       const std::optional<GameScreenSourceConfig> &screenConfig);
+                                                       const std::optional<GameScreenSourceConfig> &screenConfig,
+                                                       RenderPipelineCallback &pipeline);
     [[nodiscard]] std::shared_ptr<const RenderWorldPublication> AcquireLatestDisplayPublication(uint64_t worldId) const;
     /// Rebuild only render work from a complete World, retaining its exact
     /// geometry, camera, pose, lighting and UI owners. Never extracts or steps.
@@ -115,6 +124,7 @@ class SceneRenderBridge final
   private:
     SceneRenderBridge() = default;
     ~SceneRenderBridge() = default;
+    void PrepareRuntimePublications(SceneManager &manager);
 
     struct RuntimePublication
     {
@@ -140,6 +150,9 @@ class SceneRenderBridge final
     uint64_t m_editorViewedWorld = 0;
     bool m_runtimePrepared = false;
     SceneRenderer m_sceneRenderer;
+    std::shared_ptr<const RenderWorldPublication> m_preparedEditorPublication;
+    std::vector<uint64_t> m_preparedRuntimeOrder;
+    bool m_runtimePublicationsDirty = true;
 };
 
 } // namespace infernux

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -167,16 +168,30 @@ struct LoadedModule
 
 LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule &source,
                         const std::vector<ShaderSourceModule> &libraries, const std::vector<ShaderCodeTarget> &targets,
-                        bool precise)
+                        bool precise, const SlangBuiltinModuleIR &builtinIR)
 {
+    ShaderBuildTimer timer(ShaderBuildPhase::SlangModule);
+    // Diffuse candidates combine screen marching, world traversal and hit lighting.
+    // Normalize the resulting SPIR-V control flow before driver compilation.
+    const bool diffuseCandidates = source.source.find("inx_ray_diffuse_sample(") != std::string::npos;
+    slang::CompilerOptionEntry rayOptimization{};
+    rayOptimization.name = slang::CompilerOptionName::DownstreamArgs;
+    rayOptimization.value.kind = slang::CompilerOptionValueKind::String;
+    rayOptimization.value.stringValue0 = "spirv-opt";
+    rayOptimization.value.stringValue1 = "-O\n";
     std::vector<slang::TargetDesc> targetDescriptions;
     targetDescriptions.reserve(targets.size());
     for (const auto target : targets) {
         slang::TargetDesc description;
         description.floatingPointMode = precise ? SLANG_FLOATING_POINT_MODE_PRECISE : SLANG_FLOATING_POINT_MODE_DEFAULT;
         description.format = target == ShaderCodeTarget::SpirV ? SLANG_SPIRV : SLANG_WGSL;
-        if (target == ShaderCodeTarget::SpirV)
+        if (target == ShaderCodeTarget::SpirV) {
             description.profile = global->findProfile("spirv_1_5");
+            if (diffuseCandidates) {
+                description.compilerOptionEntries = &rayOptimization;
+                description.compilerOptionEntryCount = 1;
+            }
+        }
         targetDescriptions.push_back(description);
     }
 
@@ -203,7 +218,7 @@ LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule 
     const std::array searchPaths{SlangModuleFiles::Mount};
     description.searchPaths = searchPaths.data();
     description.searchPathCount = searchPaths.size();
-    Slang::ComPtr<ISlangFileSystem> files(new SlangModuleFiles(source, libraries));
+    Slang::ComPtr<ISlangFileSystem> files(new SlangModuleFiles(source, libraries, builtinIR));
     description.fileSystem = files;
 
     LoadedModule result;
@@ -216,6 +231,23 @@ LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule 
         throw ShaderCompilationError(FailureDiagnostics("compile", source.path, diagnostics));
     result.diagnostics = ReadDiagnostics(diagnostics, "compile");
     return result;
+}
+
+void RememberBuiltinModules(slang::ISession &session, SlangBuiltinModuleIR &cache)
+{
+    const auto &builtins = SlangBuiltinModules();
+    for (SlangInt index = 0; index < session.getLoadedModuleCount(); ++index) {
+        auto *module = session.getLoadedModule(index);
+        const std::string_view name = module->getName();
+        if (std::none_of(builtins.begin(), builtins.end(),
+                         [name](const auto *builtin) { return builtin->name == name; }))
+            continue;
+        if (cache.find(std::string(name)) != cache.end())
+            continue;
+        Slang::ComPtr<ISlangBlob> ir;
+        CheckCompilation(module->serialize(ir.writeRef()), "serialize_builtin", nullptr, module->getFilePath());
+        cache.emplace(name, std::move(ir));
+    }
 }
 
 bool SameSource(const ShaderSourceModule &left, const ShaderSourceModule &right)
@@ -235,9 +267,9 @@ struct ComputeModule
 
     ComputeModule(slang::IGlobalSession *global, const ShaderSourceModule &source,
                   const std::vector<ShaderSourceModule> &libraries, const std::vector<ShaderCodeTarget> &targets,
-                  bool precise)
+                  bool precise, const SlangBuiltinModuleIR &builtinIR)
         : source(source), libraries(libraries), targets(targets), precise(precise),
-          frontend(LoadModule(global, this->source, this->libraries, this->targets, precise))
+          frontend(LoadModule(global, this->source, this->libraries, this->targets, precise, builtinIR))
     {
     }
 
@@ -260,6 +292,10 @@ struct SlangCompiler::Impl
     // Slang sessions that share a global session must be used serially. The
     // Python caller releases the GIL before entering this compilation owner.
     std::mutex mutex;
+    // The file system of a live session can reference this process-local IR.
+    // Only immutable engine imports are retained across source snapshots.
+    // A module can depend on the target and floating-point options. Keep authored modules in their own sessions.
+    std::map<std::pair<std::vector<ShaderCodeTarget>, bool>, SlangBuiltinModuleIR> builtinModules;
     std::unique_ptr<ComputeModule> recentComputeModule;
 };
 
@@ -334,9 +370,12 @@ void ApplyAuthorMetadata(ShaderCompilation &result, const nlohmann::json &schema
     std::vector<std::pair<std::string, std::string>> fields;
     for (const auto &input : schema.at("inputs"))
         fields.emplace_back(input.at("name").get<std::string>(), input.at("kind").get<std::string>());
-    for (const auto &parameter : schema.at("parameters"))
+    for (const auto &parameter : schema.at("parameters")) {
         if (parameter.at("kind") == "texture_2d")
             fields.emplace_back(parameter.at("name").get<std::string>(), "texture_2d");
+        else if (parameter.at("kind") == "buffer")
+            fields.emplace_back(parameter.at("name").get<std::string>(), "buffer/" + parameter.at("default").get<std::string>());
+    }
     ApplyShaderAuthorResources(result, fields);
     if (const auto warning = schema.find("ray_surface_diagnostic"); warning != schema.end() && warning->is_object())
         result.diagnostics.push_back(
@@ -394,20 +433,21 @@ ShaderCompilation SlangCompiler::CompileProgram(const ShaderSourceModule &source
                                                 const std::string *entryPoint, bool *frontendReused)
 try {
     RecordShaderCompilationAttempt();
-    std::lock_guard lock(impl->mutex);
+    auto lock = MeasureShaderBuild(ShaderBuildPhase::SlangWait, [&] { return std::unique_lock(impl->mutex); });
     if (!impl->global)
         CheckCompilation(slang::createGlobalSession(impl->global.writeRef()), "initialize", nullptr);
 
+    auto &builtinIR = impl->builtinModules[{targets, precise}];
     LoadedModule uncached;
     const LoadedModule *frontend = &uncached;
     if (entryPoint) {
         auto &retained = impl->recentComputeModule;
         *frontendReused = retained && retained->Matches(source, libraries, targets, precise);
         if (!*frontendReused)
-            retained = std::make_unique<ComputeModule>(impl->global.get(), source, libraries, targets, precise);
+            retained = std::make_unique<ComputeModule>(impl->global.get(), source, libraries, targets, precise, builtinIR);
         frontend = &retained->frontend;
     } else {
-        uncached = LoadModule(impl->global.get(), source, libraries, targets, precise);
+        uncached = LoadModule(impl->global.get(), source, libraries, targets, precise, builtinIR);
     }
 
     ShaderCompilation result;
@@ -438,18 +478,22 @@ try {
         components.push_back(entry.get());
 
     Slang::ComPtr<slang::IComponentType> composed;
-    auto status = frontend->session->createCompositeComponentType(
-        components.data(), static_cast<SlangInt>(components.size()), composed.writeRef(), diagnostics.writeRef());
-    CheckCompilation(status, "compose", diagnostics, source.path);
-    AppendDiagnostics(result, diagnostics, "compose");
-
     Slang::ComPtr<slang::IComponentType> program;
-    diagnostics.setNull();
-    status = composed->link(program.writeRef(), diagnostics.writeRef());
-    CheckCompilation(status, "link", diagnostics, source.path);
-    AppendDiagnostics(result, diagnostics, "link");
+    {
+        ShaderBuildTimer timer(ShaderBuildPhase::SlangLink);
+        auto status = frontend->session->createCompositeComponentType(
+            components.data(), static_cast<SlangInt>(components.size()), composed.writeRef(), diagnostics.writeRef());
+        CheckCompilation(status, "compose", diagnostics, source.path);
+        AppendDiagnostics(result, diagnostics, "compose");
+
+        diagnostics.setNull();
+        status = composed->link(program.writeRef(), diagnostics.writeRef());
+        CheckCompilation(status, "link", diagnostics, source.path);
+        AppendDiagnostics(result, diagnostics, "link");
+    }
 
     for (SlangInt targetIndex = 0; targetIndex < static_cast<SlangInt>(targets.size()); ++targetIndex) {
+        ShaderBuildTimer timer(ShaderBuildPhase::SlangTarget);
         ShaderTargetCode target;
         target.target = targets[targetIndex];
         const std::string targetName = target.target == ShaderCodeTarget::SpirV ? "spirv" : "wgsl";
@@ -475,7 +519,7 @@ try {
         for (SlangInt entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
             Slang::ComPtr<slang::IBlob> code;
             diagnostics.setNull();
-            status = program->getEntryPointCode(entryIndex, targetIndex, code.writeRef(), diagnostics.writeRef());
+            auto status = program->getEntryPointCode(entryIndex, targetIndex, code.writeRef(), diagnostics.writeRef());
             CheckCompilation(status, "generate", diagnostics, source.path, targetName);
             AppendDiagnostics(result, diagnostics, "generate", targetName);
 
@@ -536,6 +580,8 @@ try {
         target.reflection = BlobText(reflection);
         result.targets.push_back(std::move(target));
     }
+    if (frontend->diagnostics.empty())
+        RememberBuiltinModules(*frontend->session.get(), builtinIR);
     MapAuthorRanges(result.diagnostics, sourceRanges);
     return result;
 } catch (const ShaderCompilationError &error) {

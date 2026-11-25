@@ -5,9 +5,11 @@
 
 #include "DescriptorBindTrace.h"
 #include "RhiVulkanTypes.h"
+#include "RenderStatisticsScope.h"
 
 #include <core/log/InxLog.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
+#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
 #include <function/renderer/rhi/RhiUpload.h>
 #include <platform/filesystem/AtomicFile.h>
 #include <platform/filesystem/InxPath.h>
@@ -707,7 +709,8 @@ const rhi::GraphicsCommandEncoder::Dispatch VulkanRhiDevice::s_graphicsDispatch 
     &VulkanRhiDevice::PushConstants,      &VulkanRhiDevice::Draw,
     &VulkanRhiDevice::DrawIndirect,       &VulkanRhiDevice::BindVertexBuffer,
     &VulkanRhiDevice::BindIndexBuffer,    &VulkanRhiDevice::DrawIndexed,
-    &VulkanRhiDevice::DrawIndexedIndirect};
+    &VulkanRhiDevice::DrawIndexedIndirect, nullptr,
+    &VulkanRhiDevice::SetScissor};
 
 const rhi::ComputeCommandEncoder::DispatchTable VulkanRhiDevice::s_computeDispatch = {
     &VulkanRhiDevice::BindComputePipeline,  &VulkanRhiDevice::BindComputeGroup,
@@ -799,6 +802,9 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
 void VulkanRhiDevice::CreatePipelineCache() noexcept
 {
     m_pipelineCache = VK_NULL_HANDLE;
+    m_pipelineCacheRevision.store(0, std::memory_order_relaxed);
+    m_persistedPipelineCacheRevision.store(0, std::memory_order_relaxed);
+    m_observedPipelineCacheRevision = 0;
     if (m_device == VK_NULL_HANDLE)
         return;
 
@@ -844,30 +850,65 @@ void VulkanRhiDevice::CreatePipelineCache() noexcept
         m_pipelineCache = VK_NULL_HANDLE;
 }
 
+bool VulkanRhiDevice::PersistPipelineCache() const noexcept
+{
+    try {
+        size_t size = 0;
+        if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0)
+            return false;
+        std::vector<char> data(size);
+        if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS)
+            return false;
+        // Readers keep their snapshot while another Player replaces the file.
+        AtomicFileWriter output(m_pipelineCachePath);
+        output.Append(std::string_view(data.data(), size));
+        return output.Publish().publication == FilePublication::Written;
+    } catch (const std::exception &error) {
+        INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: ", error.what());
+    } catch (...) {
+        INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: unknown filesystem error");
+    }
+    return false;
+}
+
+void VulkanRhiDevice::CheckpointPipelineCache()
+{
+    if (m_pipelineCachePath.empty() || m_pipelineCache == VK_NULL_HANDLE)
+        return;
+    const auto revision = m_pipelineCacheRevision.load(std::memory_order_relaxed);
+    if (revision == m_persistedPipelineCacheRevision.load(std::memory_order_relaxed))
+        return;
+
+    // Coalesce newly published pipelines so drawing a frame never serializes the cache.
+    constexpr auto quietPeriod = std::chrono::milliseconds(500);
+    const auto now = std::chrono::steady_clock::now();
+    if (revision != m_observedPipelineCacheRevision) {
+        m_observedPipelineCacheRevision = revision;
+        m_pipelineCacheCheckpointDue = now + quietPeriod;
+    }
+    if (now < m_pipelineCacheCheckpointDue ||
+        (m_pipelineCacheCheckpoint.IsValid() && !m_pipelineCacheCheckpoint.IsComplete()))
+        return;
+
+    m_pipelineCacheCheckpointDue = now + quietPeriod;
+    m_pipelineCacheCheckpoint = JobSystem::Get().Schedule(
+        [this, revision] {
+            if (PersistPipelineCache())
+                m_persistedPipelineCacheRevision.store(revision, std::memory_order_relaxed);
+        },
+        JobDomain::IO, JobPriority::Low, JobAffinity::WorkerOnly);
+}
+
 void VulkanRhiDevice::SaveAndDestroyPipelineCache() noexcept
 {
     if (m_device == VK_NULL_HANDLE || m_pipelineCache == VK_NULL_HANDLE)
         return;
-    if (!m_pipelineCachePath.empty()) {
-        try {
-            size_t size = 0;
-            if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) == VK_SUCCESS && size > 0) {
-                std::vector<char> data(size);
-                if (vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) == VK_SUCCESS) {
-                    // Each process owns an exclusive sibling temporary. Readers
-                    // see either complete cache; the last publisher wins.
-                    // Buffered output also works after runtime IO workers stop.
-                    AtomicFileWriter output(m_pipelineCachePath);
-                    output.Append(std::string_view(data.data(), size));
-                    (void)output.Publish();
-                }
-            }
-        } catch (const std::exception &error) {
-            INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: ", error.what());
-        } catch (...) {
-            INXLOG_WARN("VulkanRhiDevice: failed to persist pipeline cache: unknown filesystem error");
-        }
-    }
+    if (m_pipelineCacheCheckpoint.IsValid() && !m_pipelineCacheCheckpoint.IsComplete())
+        JobSystem::Get().WaitPassiveCompletion(m_pipelineCacheCheckpoint);
+    m_pipelineCacheCheckpoint = {};
+    const auto revision = m_pipelineCacheRevision.load(std::memory_order_relaxed);
+    if (!m_pipelineCachePath.empty() && revision != m_persistedPipelineCacheRevision.load(std::memory_order_relaxed))
+        (void)PersistPipelineCache();
     vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
     m_pipelineCache = VK_NULL_HANDLE;
 }
@@ -1973,7 +2014,10 @@ struct VulkanRhiDevice::NativeComputePipeline
 
         // This cache uses Vulkan's internal synchronization.
         infernux::RecordComputePipelineCreationAttempt();
-        if (vkCreateComputePipelines(device, cache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+        const auto result = MeasureShaderBuild(ShaderBuildPhase::ComputePipeline, [&] {
+            return vkCreateComputePipelines(device, cache, 1, &info, nullptr, &pipeline);
+        });
+        if (result != VK_SUCCESS) {
             if (pipeline != VK_NULL_HANDLE)
                 vkDestroyPipeline(device, pipeline, nullptr);
             pipeline = VK_NULL_HANDLE;
@@ -1987,6 +2031,7 @@ struct VulkanRhiDevice::NativeComputePipeline
         const auto handle = owner.Register<rhi::ComputePipelineHandle>(
             owner.m_computePipelines, owner.m_freeComputePipeline,
             GraphicsPipelinePayload{pipeline, layout, true, true, firstBinding});
+        owner.m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
         pipeline = VK_NULL_HANDLE;
         layout = VK_NULL_HANDLE;
         return handle;
@@ -2062,18 +2107,192 @@ rhi::ComputePipelinePreparation VulkanRhiDevice::PrepareComputePipeline(const rh
     return preparation;
 }
 
+namespace
+{
+VkResult CompileGraphicsPipeline(VkDevice device, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo &info,
+                                 VkPipeline &pipeline) noexcept
+{
+    RecordGraphicsPipelineCreationAttempt();
+    ShaderBuildTimer timer(ShaderBuildPhase::GraphicsPipeline);
+    return vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &pipeline);
+}
+} // namespace
+
 VkResult VulkanRhiDevice::CreateNativeGraphicsPipeline(const VkGraphicsPipelineCreateInfo &info,
                                                        VkPipeline &pipeline) const noexcept
 {
-    infernux::RecordGraphicsPipelineCreationAttempt();
-    return vkCreateGraphicsPipelines(m_device, m_pipelineCache, 1, &info, nullptr, &pipeline);
+    const auto result = CompileGraphicsPipeline(m_device, m_pipelineCache, info, pipeline);
+    if (result == VK_SUCCESS)
+        m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
+    return result;
 }
 
-rhi::GraphicsPipelineHandle VulkanRhiDevice::CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
+struct VulkanRhiDevice::NativeGraphicsPipeline
+{
+    rhi::GraphicsPipelineDesc desc;
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    VkShaderModule vertex = VK_NULL_HANDLE;
+    VkShaderModule fragment = VK_NULL_HANDLE;
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::string vertexEntryPoint;
+    std::string fragmentEntryPoint;
+
+    ~NativeGraphicsPipeline()
+    {
+        if (pipeline != VK_NULL_HANDLE)
+            vkDestroyPipeline(device, pipeline, nullptr);
+        if (layout != VK_NULL_HANDLE)
+            vkDestroyPipelineLayout(device, layout, nullptr);
+    }
+
+    void Compile() noexcept
+    {
+        std::array<VkFormat, rhi::GraphicsRenderingSignature::MaxColorTargets> dynamicColorFormats{};
+        VkPipelineRenderingCreateInfo dynamicRenderingInfo{};
+        if (desc.useDynamicRendering &&
+            !rhi::BuildVkPipelineRenderingInfo(desc.renderingSignature, dynamicColorFormats, dynamicRenderingInfo))
+            return;
+
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vertex;
+        stages[0].pName = vertexEntryPoint.c_str();
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fragment;
+        stages[1].pName = fragmentEntryPoint.c_str();
+
+        VkPipelineVertexInputStateCreateInfo vertexInput{};
+        vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        const auto &input = desc.vertexInput;
+        constexpr std::array<VkFormat, 18> vertexFormats{VK_FORMAT_R32_SFLOAT,        VK_FORMAT_R32G32_SFLOAT,
+                                                         VK_FORMAT_R32G32B32_SFLOAT,  VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                         VK_FORMAT_R32_SINT,          VK_FORMAT_R32G32_SINT,
+                                                         VK_FORMAT_R32G32B32_SINT,    VK_FORMAT_R32G32B32A32_SINT,
+                                                         VK_FORMAT_R32_UINT,          VK_FORMAT_R32G32_UINT,
+                                                         VK_FORMAT_R32G32B32_UINT,    VK_FORMAT_R32G32B32A32_UINT,
+                                                         VK_FORMAT_R16G16_SFLOAT,     VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                         VK_FORMAT_R8G8B8A8_UNORM,    VK_FORMAT_R8G8B8A8_SNORM,
+                                                         VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_UNORM};
+        std::array<VkVertexInputBindingDescription, rhi::VertexInputLayout::MaxBuffers> vertexBuffers{};
+        std::array<VkVertexInputAttributeDescription, rhi::VertexInputLayout::MaxAttributes> vertexAttributes{};
+        for (uint32_t slot = 0; slot < input.bufferCount; ++slot) {
+            vertexBuffers[slot] = {slot, input.buffers[slot].stride,
+                                   input.buffers[slot].stepMode == rhi::VertexStepMode::Vertex
+                                       ? VK_VERTEX_INPUT_RATE_VERTEX
+                                       : VK_VERTEX_INPUT_RATE_INSTANCE};
+        }
+        for (uint32_t index = 0; index < input.attributeCount; ++index) {
+            const auto &attribute = input.attributes[index];
+            vertexAttributes[index] = {attribute.location, attribute.bufferSlot,
+                                       vertexFormats[static_cast<size_t>(attribute.format)], attribute.offset};
+        }
+        vertexInput.vertexBindingDescriptionCount = input.bufferCount;
+        vertexInput.pVertexBindingDescriptions = vertexBuffers.data();
+        vertexInput.vertexAttributeDescriptionCount = input.attributeCount;
+        vertexInput.pVertexAttributeDescriptions = vertexAttributes.data();
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+        inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        inputAssembly.topology = GraphicsTopology(desc.topology);
+
+        VkPipelineViewportStateCreateInfo viewport{};
+        viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewport.viewportCount = 1;
+        viewport.scissorCount = 1;
+
+        const auto raster = GraphicsRasterState(desc.raster);
+
+        VkPipelineMultisampleStateCreateInfo multisample{};
+        multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisample.rasterizationSamples = rhi::ToVkSampleCount(desc.samples);
+
+        const auto depth = GraphicsDepthStencilState(desc.depth, desc.stencil);
+
+        std::array<VkPipelineColorBlendAttachmentState, rhi::GraphicsPipelineDesc::MaxColorTargets> attachments{};
+        for (uint32_t index = 0; index < desc.colorTargetCount; ++index) {
+            const auto &target = desc.colorTargets[index];
+            attachments[index] = GraphicsColorState(target);
+        }
+        VkPipelineColorBlendStateCreateInfo blend{};
+        blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        blend.attachmentCount = desc.colorTargetCount;
+        blend.pAttachments = desc.colorTargetCount > 0 ? attachments.data() : nullptr;
+
+        constexpr std::array<VkDynamicState, 2> dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynamic{};
+        dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamic.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
+        dynamic.pDynamicStates = dynamicStates.data();
+
+        VkGraphicsPipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = desc.useDynamicRendering ? &dynamicRenderingInfo : nullptr;
+        pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
+        pipelineInfo.pStages = stages.data();
+        pipelineInfo.pVertexInputState = &vertexInput;
+        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pViewportState = &viewport;
+        pipelineInfo.pRasterizationState = &raster;
+        pipelineInfo.pMultisampleState = &multisample;
+        pipelineInfo.pDepthStencilState = &depth;
+        pipelineInfo.pColorBlendState = &blend;
+        pipelineInfo.pDynamicState = &dynamic;
+        pipelineInfo.layout = layout;
+        pipelineInfo.renderPass = renderPass;
+        pipelineInfo.subpass = 0;
+
+        if (CompileGraphicsPipeline(device, cache, pipelineInfo, pipeline) != VK_SUCCESS && pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device, pipeline, nullptr);
+            pipeline = VK_NULL_HANDLE;
+        }
+    }
+
+    rhi::GraphicsPipelineHandle Publish(VulkanRhiDevice &owner)
+    {
+        if (pipeline == VK_NULL_HANDLE)
+            return {};
+        const auto handle = owner.Register<rhi::GraphicsPipelineHandle>(
+            owner.m_graphicsPipelines, owner.m_freeGraphicsPipeline, GraphicsPipelinePayload{pipeline, layout, true, true});
+        owner.m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
+        pipeline = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        return handle;
+    }
+};
+
+bool VulkanRhiDevice::CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex,
+                                                  VkShaderModule fragment, VkPipelineLayout layout,
+                                                  VkPipeline &pipeline) const
+{
+    NativeGraphicsPipeline native;
+    native.desc = desc;
+    native.device = m_device;
+    native.cache = m_pipelineCache;
+    native.vertex = vertex;
+    native.fragment = fragment;
+    native.vertexEntryPoint = desc.vertexEntryPoint;
+    native.fragmentEntryPoint = desc.fragmentEntryPoint;
+    native.layout = layout;
+    native.Compile();
+    native.layout = VK_NULL_HANDLE;
+    pipeline = std::exchange(native.pipeline, VK_NULL_HANDLE);
+    if (!pipeline)
+        return false;
+    m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+std::unique_ptr<VulkanRhiDevice::NativeGraphicsPipeline>
+VulkanRhiDevice::DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
 {
     if (!desc.vertexInput.IsValid())
         return {};
     if (m_device == VK_NULL_HANDLE || !desc.vertexShader.IsValid() || !desc.fragmentShader.IsValid() ||
+        !desc.vertexEntryPoint || !desc.fragmentEntryPoint ||
         !desc.HasValidRenderingContract() || desc.bindingLayoutCount > desc.bindingLayouts.size() ||
         desc.colorTargetCount > desc.colorTargets.size() || (desc.pushConstantBytes % 4u) != 0u ||
         (desc.pushConstantBytes > 0 && desc.pushConstantStages == rhi::ShaderStage::None))
@@ -2081,12 +2300,14 @@ rhi::GraphicsPipelineHandle VulkanRhiDevice::CreateGraphicsPipeline(const rhi::G
     if (!SupportsPipelineLayout(desc.bindingLayoutCount, desc.pushConstantBytes, "Graphics"))
         return {};
 
-    std::array<VkFormat, rhi::GraphicsRenderingSignature::MaxColorTargets> dynamicColorFormats{};
-    VkPipelineRenderingCreateInfo dynamicRenderingInfo{};
-    if (desc.useDynamicRendering &&
-        (!m_capabilityState.dynamicRendering.IsEnabled() || desc.renderingSignature.viewMask != 0 ||
-         !rhi::BuildVkPipelineRenderingInfo(desc.renderingSignature, dynamicColorFormats, dynamicRenderingInfo)))
+    if (desc.useDynamicRendering && (!m_capabilityState.dynamicRendering.IsEnabled() ||
+                                    desc.renderingSignature.viewMask != 0))
         return {};
+    for (uint32_t index = 0; index < desc.colorTargetCount; ++index) {
+        const auto format = desc.colorTargets[index].format;
+        if (!rhi::IsValidPixelFormat(format) || rhi::IsDepthFormat(format))
+            return {};
+    }
 
     const VkShaderModule vertex = Resolve(desc.vertexShader);
     const VkShaderModule fragment = Resolve(desc.fragmentShader);
@@ -2113,110 +2334,39 @@ rhi::GraphicsPipelineHandle VulkanRhiDevice::CreateGraphicsPipeline(const rhi::G
     layoutInfo.pSetLayouts = desc.bindingLayoutCount > 0 ? layouts.data() : nullptr;
     layoutInfo.pushConstantRangeCount = desc.pushConstantBytes > 0 ? 1u : 0u;
     layoutInfo.pPushConstantRanges = desc.pushConstantBytes > 0 ? &pushConstants : nullptr;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    if (vkCreatePipelineLayout(m_device, &layoutInfo, nullptr, &layout) != VK_SUCCESS)
+    auto native = std::make_unique<NativeGraphicsPipeline>();
+    native->desc = desc;
+    native->device = m_device;
+    native->cache = m_pipelineCache;
+    native->vertex = vertex;
+    native->fragment = fragment;
+    native->renderPass = renderPass;
+    native->vertexEntryPoint = desc.vertexEntryPoint;
+    native->fragmentEntryPoint = desc.fragmentEntryPoint;
+    if (vkCreatePipelineLayout(m_device, &layoutInfo, nullptr, &native->layout) != VK_SUCCESS)
         return {};
+    return native;
+}
 
-    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertex;
-    stages[0].pName = desc.vertexEntryPoint;
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment;
-    stages[1].pName = desc.fragmentEntryPoint;
-
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    const auto &input = desc.vertexInput;
-    constexpr std::array<VkFormat, 18> vertexFormats{VK_FORMAT_R32_SFLOAT,        VK_FORMAT_R32G32_SFLOAT,
-                                                     VK_FORMAT_R32G32B32_SFLOAT,  VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                     VK_FORMAT_R32_SINT,          VK_FORMAT_R32G32_SINT,
-                                                     VK_FORMAT_R32G32B32_SINT,    VK_FORMAT_R32G32B32A32_SINT,
-                                                     VK_FORMAT_R32_UINT,          VK_FORMAT_R32G32_UINT,
-                                                     VK_FORMAT_R32G32B32_UINT,    VK_FORMAT_R32G32B32A32_UINT,
-                                                     VK_FORMAT_R16G16_SFLOAT,     VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                     VK_FORMAT_R8G8B8A8_UNORM,    VK_FORMAT_R8G8B8A8_SNORM,
-                                                     VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_UNORM};
-    std::array<VkVertexInputBindingDescription, rhi::VertexInputLayout::MaxBuffers> vertexBuffers{};
-    std::array<VkVertexInputAttributeDescription, rhi::VertexInputLayout::MaxAttributes> vertexAttributes{};
-    for (uint32_t slot = 0; slot < input.bufferCount; ++slot) {
-        vertexBuffers[slot] = {slot, input.buffers[slot].stride,
-                               input.buffers[slot].stepMode == rhi::VertexStepMode::Vertex
-                                   ? VK_VERTEX_INPUT_RATE_VERTEX
-                                   : VK_VERTEX_INPUT_RATE_INSTANCE};
-    }
-    for (uint32_t index = 0; index < input.attributeCount; ++index) {
-        const auto &attribute = input.attributes[index];
-        vertexAttributes[index] = {attribute.location, attribute.bufferSlot,
-                                   vertexFormats[static_cast<size_t>(attribute.format)], attribute.offset};
-    }
-    vertexInput.vertexBindingDescriptionCount = input.bufferCount;
-    vertexInput.pVertexBindingDescriptions = vertexBuffers.data();
-    vertexInput.vertexAttributeDescriptionCount = input.attributeCount;
-    vertexInput.pVertexAttributeDescriptions = vertexAttributes.data();
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
-    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = GraphicsTopology(desc.topology);
-
-    VkPipelineViewportStateCreateInfo viewport{};
-    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewport.viewportCount = 1;
-    viewport.scissorCount = 1;
-
-    const auto raster = GraphicsRasterState(desc.raster);
-
-    VkPipelineMultisampleStateCreateInfo multisample{};
-    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = rhi::ToVkSampleCount(desc.samples);
-
-    const auto depth = GraphicsDepthStencilState(desc.depth, desc.stencil);
-
-    std::array<VkPipelineColorBlendAttachmentState, rhi::GraphicsPipelineDesc::MaxColorTargets> attachments{};
-    for (uint32_t index = 0; index < desc.colorTargetCount; ++index) {
-        const auto &target = desc.colorTargets[index];
-        if (!rhi::IsValidPixelFormat(target.format) || rhi::IsDepthFormat(target.format)) {
-            vkDestroyPipelineLayout(m_device, layout, nullptr);
-            return {};
-        }
-        attachments[index] = GraphicsColorState(target);
-    }
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = desc.colorTargetCount;
-    blend.pAttachments = desc.colorTargetCount > 0 ? attachments.data() : nullptr;
-
-    constexpr std::array<VkDynamicState, 2> dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamic{};
-    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
-    dynamic.pDynamicStates = dynamicStates.data();
-
-    VkGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.pNext = desc.useDynamicRendering ? &dynamicRenderingInfo : nullptr;
-    pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
-    pipelineInfo.pStages = stages.data();
-    pipelineInfo.pVertexInputState = &vertexInput;
-    pipelineInfo.pInputAssemblyState = &inputAssembly;
-    pipelineInfo.pViewportState = &viewport;
-    pipelineInfo.pRasterizationState = &raster;
-    pipelineInfo.pMultisampleState = &multisample;
-    pipelineInfo.pDepthStencilState = &depth;
-    pipelineInfo.pColorBlendState = &blend;
-    pipelineInfo.pDynamicState = &dynamic;
-    pipelineInfo.layout = layout;
-    pipelineInfo.renderPass = renderPass;
-    pipelineInfo.subpass = 0;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (CreateNativeGraphicsPipeline(pipelineInfo, pipeline) != VK_SUCCESS) {
-        vkDestroyPipelineLayout(m_device, layout, nullptr);
+rhi::GraphicsPipelineHandle VulkanRhiDevice::CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
+{
+    const auto native = DescribeGraphicsPipeline(desc);
+    if (!native)
         return {};
-    }
-    return Register<rhi::GraphicsPipelineHandle>(m_graphicsPipelines, m_freeGraphicsPipeline,
-                                                 GraphicsPipelinePayload{pipeline, layout, true, true});
+    native->Compile();
+    return native->Publish(*this);
+}
+
+rhi::GraphicsPipelinePreparation VulkanRhiDevice::PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
+{
+    std::shared_ptr<NativeGraphicsPipeline> native = DescribeGraphicsPipeline(desc);
+    if (!native)
+        return {};
+    rhi::GraphicsPipelinePreparation preparation;
+    preparation.publish = [this, native] { return native->Publish(*this); };
+    preparation.completion = JobSystem::Get().Schedule([native] { native->Compile(); }, JobDomain::Render,
+                                                       JobPriority::High, JobAffinity::WorkerOnly);
+    return preparation;
 }
 
 rhi::RenderTargetLayoutHandle VulkanRhiDevice::RegisterRenderTargetLayout(VkRenderPass renderPass)
@@ -2622,7 +2772,7 @@ void VulkanRhiDevice::BindPipeline(void *context, rhi::GraphicsPipelineHandle pi
 #endif
         return;
     }
-    vkCmdBindPipeline(command.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, native->pipeline);
+    RenderStatisticsScope::BindGraphicsPipeline(command.commandBuffer, native->pipeline);
 #if INFERNUX_FRAME_PROFILE
     ++command.pipelineBinds;
 #endif
@@ -2670,12 +2820,21 @@ void VulkanRhiDevice::PushConstants(void *context, rhi::GraphicsPipelineHandle p
     }
 }
 
+void VulkanRhiDevice::SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    const auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
+    const VkRect2D rect{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {width, height}};
+    vkCmdSetScissor(command.commandBuffer, 0, 1, &rect);
+}
+
 void VulkanRhiDevice::Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
                            uint32_t firstInstance)
 {
     auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
-    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid())
+    if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid()) {
         vkCmdDraw(command.commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+        RenderStatisticsScope::Draw(command.commandBuffer);
+    }
 }
 
 void VulkanRhiDevice::BindVertexBuffer(void *context, uint32_t slot, rhi::BufferHandle buffer, uint64_t offset,
@@ -2703,6 +2862,7 @@ void VulkanRhiDevice::DrawIndexed(void *context, uint32_t indexCount, uint32_t i
     auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
     assert(command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid());
     vkCmdDrawIndexed(command.commandBuffer, indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+    RenderStatisticsScope::Draw(command.commandBuffer);
 }
 
 void VulkanRhiDevice::DrawIndexedIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset,
@@ -2712,6 +2872,7 @@ void VulkanRhiDevice::DrawIndexedIndirect(void *context, rhi::BufferHandle argum
     const VkBuffer native = command.device->Resolve(arguments);
     assert(native != VK_NULL_HANDLE && command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid());
     vkCmdDrawIndexedIndirect(command.commandBuffer, native, offset, drawCount, stride);
+    RenderStatisticsScope::Draw(command.commandBuffer, drawCount);
 }
 
 void VulkanRhiDevice::DrawIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset, uint32_t drawCount,
@@ -2720,8 +2881,10 @@ void VulkanRhiDevice::DrawIndirect(void *context, rhi::BufferHandle arguments, u
     auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
     const VkBuffer native = command.device ? command.device->Resolve(arguments) : VK_NULL_HANDLE;
     if (command.commandBuffer != VK_NULL_HANDLE && command.boundPipeline.IsValid() && native != VK_NULL_HANDLE &&
-        drawCount > 0)
+        drawCount > 0) {
         vkCmdDrawIndirect(command.commandBuffer, native, offset, drawCount, stride);
+        RenderStatisticsScope::Draw(command.commandBuffer, drawCount);
+    }
 }
 
 bool VulkanRhiDevice::CanRecordCompute(void *context, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group)
@@ -2829,6 +2992,8 @@ void VulkanRhiDevice::CopyBuffer(void *context, rhi::BufferHandle source, rhi::B
     }
     const VkBufferCopy copy{region.sourceOffset, region.destinationOffset, region.byteSize};
     vkCmdCopyBuffer(command.commandBuffer, nativeSource, nativeDestination, 1, &copy);
+    if (auto *stats = RenderStatisticsScope::Current(command.commandBuffer))
+        stats->graphBufferCopyBytes += region.byteSize;
 }
 
 bool VulkanRhiDevice::FillBuffer(void *context, rhi::BufferHandle destination, uint64_t offset, uint64_t byteSize,

@@ -6,7 +6,7 @@ struct LocalBound
 {
     float4 center;
     float4 halfExtent;
-    float4 radii; // bounding radius, margin + gap, maximum explicit pair margin + gap
+    float4 radii; // bounding radius, margin + gap, max explicit pair margin + gap, uses distance sensor
     uint4 geometry; // type, body row, collision type mask, collision affinity mask
 };
 

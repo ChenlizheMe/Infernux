@@ -110,6 +110,14 @@ def preserve_ui_float_precision(candidate, original):
 #  Naming / formatting
 # ═══════════════════════════════════════════════════════════════════════════
 
+# Field names spell these in lower case; the UI keeps them upper case so an
+# acronym never renders as a capitalised word ("Temporal Aa", "Ssao Strength").
+_DISPLAY_ACRONYMS = frozenset({
+    "aa", "ao", "csm", "dof", "fov", "fx", "gi", "hdr", "ibl", "lod", "msaa",
+    "pbr", "rt", "sdf", "ssao", "ssr", "taa", "ui", "uv", "vfx", "vr",
+})
+
+
 @lru_cache(maxsize=512)
 def format_display_name(name: str, *, title_case: bool = False) -> str:
     """Format identifiers for UI display.
@@ -117,6 +125,7 @@ def format_display_name(name: str, *, title_case: bool = False) -> str:
     Rules:
     - one or more leading underscores become a single ``[Inner]`` prefix
     - remaining underscores become spaces
+    - known acronyms keep upper case (``temporal_aa`` -> ``Temporal AA``)
     - optional title-casing only affects lowercase words so CamelCase survives
     """
     if not name:
@@ -129,7 +138,9 @@ def format_display_name(name: str, *, title_case: bool = False) -> str:
     if title_case:
         words = []
         for word in body.split(" "):
-            if word.islower():
+            if word in _DISPLAY_ACRONYMS:
+                words.append(word.upper())
+            elif word.islower():
                 words.append(word.title())
             else:
                 words.append(word)
@@ -443,7 +454,7 @@ def has_field_changed(field_type, old_value, new_value) -> bool:
 #  Info-text / tooltip helper
 # ═══════════════════════════════════════════════════════════════════════════
 
-def render_section_kicker(ctx, label: str) -> None:
+def render_section_kicker(ctx, label: str, *, wrap: bool = False) -> None:
     """Section labels use the same quiet typography and divider in every Inspector."""
     from .igui import IGUI
     from .dpi import editor_dpi_scale
@@ -451,7 +462,7 @@ def render_section_kicker(ctx, label: str) -> None:
     ctx.push_style_color(ImGuiCol.Text, *Theme.TEXT_DISABLED)
     ctx.push_ui_font(Theme.EDITOR_SMALL_FONT_SIZE)
     with IGUI.mono_font(ctx):
-        ctx.label(label)
+        (ctx.text_wrapped if wrap else ctx.label)(label)
     ctx.pop_font()
     ctx.pop_style_color(1)
     ctx.separator()

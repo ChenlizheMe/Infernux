@@ -135,6 +135,11 @@ void ComputeBuffer::PublishStorage()
     m_host.device.PublishPrivateBuffer(GetBuffer());
 }
 
+void ComputeBuffer::EnableOverwriteStorageReuse() noexcept
+{
+    m_state->m_reuseOverwrites = true;
+}
+
 std::shared_ptr<ComputeBuffer> ComputeBuffer::Freeze()
 {
     if (IsFrozen())
@@ -182,6 +187,8 @@ const ComputeHost &ComputeBuffer::GetHost() const noexcept
 void ComputeBuffer::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const
 {
     GetAllocation()->AppendRetainedStorage(blocks);
+    if (const auto &previous = m_state->m_previousAllocation)
+        previous->AppendRetainedStorage(blocks);
 }
 
 void ComputeBufferAllocation::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const

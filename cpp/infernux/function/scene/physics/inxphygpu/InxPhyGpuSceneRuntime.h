@@ -196,6 +196,7 @@ struct InxPhyGpuSceneRayBatch
     /// Materialize the ordinary scene hits on the owner thread after submission.
     /// Consumes the host readback. The batch retains the queried world's layout.
     [[nodiscard]] std::vector<RaycastHit> ReadHostHits(uint32_t *total = nullptr) const;
+    [[nodiscard]] RaycastHit ReadHostHit() const;
 
   private:
     friend class InxPhyGpuSceneRuntime;
@@ -244,6 +245,8 @@ struct InxPhyGpuSceneSweepSource
 /// Admission and receipt collection use the engine's FrameWorkOwner.
 class InxPhyGpuSceneRuntime final
 {
+    struct FixedMotionPlan;
+
   public:
     InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeHost &host, ShaderCodeTarget target,
                           const InxPhyGpuSceneModel &scene, std::vector<InxPhyGpuRegisteredWorld> worlds,
@@ -277,6 +280,7 @@ class InxPhyGpuSceneRuntime final
         return m_initialPublication.has_value();
     }
     [[nodiscard]] std::optional<InxPhyGpuFixedPublication> TakeInitial();
+    [[nodiscard]] bool PrepareFixedPipelines() { return m_step->PrepareSceneFixedPipelines(); }
     [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime> Rebuild(const InxPhyGpuSceneSetup &setup,
                                                                  const InxPhyGpuFixedPublication &previous,
                                                                  PhysicsFixedInputs input, uint32_t substeps) const;
@@ -296,7 +300,7 @@ class InxPhyGpuSceneRuntime final
         std::vector<rhi::ComputeDispatchDesc> dispatches;
         std::function<void()> seal;
         std::vector<rhi::ComputeBufferRead> reads;
-        std::function<void(InxPhyGpuFixedPublication &, const rhi::PreparedComputeBatch &)> accept;
+        std::shared_ptr<const FixedMotionPlan> motion;
     };
     using FixedOutputPreparation = std::function<FixedOutput(const InxPhyGpuBodyPoseRows &)>;
 
@@ -382,6 +386,7 @@ class InxPhyGpuSceneRuntime final
                              const std::shared_ptr<const particle::GpuParticleCollisionDevicePayload> &previous,
                              uint64_t revision, ParticleConsumer publish);
     [[nodiscard]] FrameWorkWaitResult WaitForProgress(uint64_t nanoseconds);
+    [[nodiscard]] FrameWorkWaitResult WaitForSubmittedReceipt(uint64_t nanoseconds);
     void Retire() noexcept;
     [[nodiscard]] bool CanRetire() const noexcept;
 
@@ -425,7 +430,8 @@ class InxPhyGpuSceneRuntime final
         FixedOutputPreparation prepareFixedOutput{};
         std::function<void()> sealFixedOutput{};
         size_t fixedOutputReadCount = 0;
-        std::function<void(InxPhyGpuFixedPublication &, const rhi::PreparedComputeBatch &)> acceptFixedOutput{};
+        std::shared_ptr<const FixedMotionPlan> fixedMotion{};
+        std::vector<std::array<float, 4>> fixedMotionWords{};
     };
     struct Receipt
     {
@@ -467,7 +473,6 @@ class InxPhyGpuSceneRuntime final
     FrameWorkOwner::SourceId m_source = 0;
     std::unique_ptr<InxPhyGpuStep> m_step;
     std::unique_ptr<InxPhyGpuParticleExport> m_particles;
-    struct FixedMotionPlan;
     std::shared_ptr<const FixedMotionPlan> m_fixedMotionPlan;
     std::shared_ptr<const InxPhyGpuSceneLayout> m_layout;
     std::shared_ptr<const InxPhyGpuScenePoseTargets> m_poseTargets;

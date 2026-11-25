@@ -45,13 +45,16 @@ def shader_assets(engine, monkeypatch):
         AssetManager.delete_asset(str(path))
 
 
-def test_query_tracks_resource_host_lifetime(engine, monkeypatch):
+def test_query_tracks_resource_host_lifetime(engine, monkeypatch, shader_assets):
+    name = "tests/public_query_lifetime"
+    shader_assets(name, filename="PublicQueryLifetime.frag.py")
+    assert Shader.reload(name, "fragment")
     monkeypatch.setattr(AssetManager, "_engine", None)
-    assert not Shader.is_loaded("infernux/lit", "fragment")
+    assert not Shader.is_loaded(name, "fragment")
     monkeypatch.setattr(AssetManager, "_engine", SimpleNamespace(_engine=engine))
-    assert Shader.is_loaded("infernux/lit", "fragment")
+    assert Shader.is_loaded(name, "fragment")
     monkeypatch.setattr(AssetManager, "_engine", None)
-    assert not Shader.is_loaded("infernux/lit", "fragment")
+    assert not Shader.is_loaded(name, "fragment")
 
 
 def test_reload_publishes_standalone_asset_by_name_and_path(shader_assets):

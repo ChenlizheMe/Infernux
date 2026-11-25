@@ -45,7 +45,8 @@ struct alignas(16) RayInstance
     uint32_t root;
     uint32_t surfaceId;
     uint32_t layerMask;
-    float orientation = 1.0f;
+    // The high bit is set for a mirrored transform. The remaining bits address the wide BLAS.
+    uint32_t wideRootAndOrientation = 0;
     std::array<float, 4> objectToWorldX;
     std::array<float, 4> objectToWorldY;
     std::array<float, 4> objectToWorldZ;
@@ -53,7 +54,7 @@ struct alignas(16) RayInstance
 
 static_assert(sizeof(RayPosition) == 16 && sizeof(RayTriangle) == 16 && sizeof(RayInstance) == 112);
 static_assert(sizeof(RayVertexAttributes) == 64);
-static_assert(offsetof(RayInstance, root) == 48 && offsetof(RayInstance, orientation) == 60);
+static_assert(offsetof(RayInstance, root) == 48 && offsetof(RayInstance, wideRootAndOrientation) == 60);
 static_assert(offsetof(RayInstance, objectToWorldX) == 64);
 inline constexpr uint32_t kRayInstanceWords = sizeof(RayInstance) / sizeof(RayGeometryWord);
 
@@ -68,12 +69,15 @@ struct RayMesh
     std::vector<uint32_t> sourceVertices;
     std::vector<std::vector<uint32_t>> refitLevels;
     std::vector<uint32_t> refitLeaves;
+    bool gpuRefit = false;
 };
 
 struct RayMeshPlacement
 {
     spatial::Bounds bounds;
+    // Index of the immutable local bounds (or the binary topology used for GPU refit).
     uint32_t root = kInvalidRayIndex;
+    uint32_t wideRoot = 0;
 };
 
 struct RayMeshInstance
@@ -84,14 +88,40 @@ struct RayMeshInstance
     uint32_t layerMask;
 };
 
+/// Eight-wide compressed node (Ylitie et al. 2017). Five uvec4 words:
+///   0: origin xyz, exponents xyz (biased bytes) | inner-child mask << 24
+///   1: first inner child, first leaf triangle, slot metadata 0-3, 4-7
+///   2-4: quantized child bounds, lo.x lo.y lo.z hi.x hi.y hi.z (8 bytes each)
+/// Inner children occupy consecutive nodes in slot order. Slot metadata holds
+/// 0 for an empty slot, 0b001'11sss (24 + slot) for an inner child, or a unary
+/// triangle count in the upper three bits and the leaf's triangle offset below.
+struct alignas(16) RayWideNode
+{
+    std::array<RayGeometryWord, 5> words{};
+};
+
+/// Leaf triangles in node order: three object-space corners; corner a stores the
+/// original page triangle index in w so hits resolve shading attributes as before,
+/// corner b stores the primitive.
+struct alignas(16) RayWideTriangle
+{
+    std::array<RayGeometryWord, 3> words{};
+};
+
+static_assert(sizeof(RayWideNode) == 80 && sizeof(RayWideTriangle) == 48);
+
 /// Object-space slices live in this page independently of the instance transforms.
 struct RayMeshPage
 {
+    // Static slices keep one bounds record for mixed TLAS refit. Deformed slices also keep their links.
     std::vector<spatial::BvhNode> nodes;
     std::vector<RayPosition> positions;
     std::vector<RayTriangle> triangles;
     std::vector<RayVertexAttributes> attributes;
     std::vector<RayMeshPlacement> placements;
+    // Static traversal uses a wide root stored directly in each instance.
+    std::vector<RayWideNode> wideNodes;
+    std::vector<RayWideTriangle> wideTriangles;
 };
 
 struct RayInstancePage
@@ -171,7 +201,7 @@ struct RayPageUpload
     RayPageUpload(const RayInstancePage &page, RayGeometryStatus status, uint32_t visibilitySerial = 0,
                   const std::vector<RayGeometryWord> &visibility = {});
     [[nodiscard]] RayGeometryBytes Section(size_t index) const noexcept;
-    static constexpr size_t sectionCount = 6;
+    static constexpr size_t sectionCount = 7;
     uint64_t bytes = 0;
 
   private:

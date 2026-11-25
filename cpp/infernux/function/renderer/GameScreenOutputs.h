@@ -1,9 +1,10 @@
 #pragma once
 
-// Internal owner implementation, included only by InxRenderer.cpp.
+// Internal owner implementation for the renderer and its frame submission.
 #include "GameScreenOutput.h"
 #include "InxVkCoreModular.h"
 #include "RenderWorld.h"
+#include "SceneMeshStatistics.h"
 #include "SceneRenderTarget.h"
 #include "VulkanFrameSubmission.h"
 #include "core/threading/FrameWorkOwner.h"
@@ -46,6 +47,12 @@ class GameScreenOutputs final
     };
     struct Output
     {
+        struct PendingSample
+        {
+            std::shared_ptr<const GameScreenSample> sample;
+            std::shared_ptr<GameScreenStatisticsCapture> statistics;
+        };
+
         uint64_t worldId = 0, generation = 1, nextSequence = 1, nextSlot = 1;
         const rhi::RenderViewId id = rhi::AllocateRenderViewId();
         GameScreenOutputConfig config;
@@ -60,13 +67,16 @@ class GameScreenOutputs final
         bool workWithheld = false;
         bool waitingForPublication = false;
         bool forceSample = false, requiredBufferWork = false;
+        bool statisticsRequested = false;
+        uint64_t statisticsAcceptedGeneration = 0;
+        GameScreenStatisticsSample statistics;
         std::string error;
         std::string publicationWaitReason;
         std::vector<std::shared_ptr<Slot>> slots;
         std::shared_ptr<Slot> work;
         std::shared_ptr<const GameScreenAdmission> admission;
         std::shared_ptr<const GameScreenSample> front, lastAccepted;
-        std::vector<std::shared_ptr<const GameScreenSample>> pending;
+        std::vector<PendingSample> pending;
         std::shared_ptr<const RenderWorldFrame> acceptedSource;
         std::weak_ptr<const RenderWorldFrame> omittedSource;
         struct Consumer
@@ -129,6 +139,7 @@ class GameScreenOutputs final
             if (world == keepWorld || !output->consumers.erase(consumer) || !output->consumers.empty() ||
                 output->requiredBufferWork)
                 continue;
+            output->config = m_defaultConfig;
             Reconfigure(*output, false);
             output->front.reset();
             output->lastAccepted.reset();
@@ -178,6 +189,9 @@ class GameScreenOutputs final
     void SetDefaultConfig(const GameScreenOutputConfig &config)
     {
         m_defaultConfig = config;
+        for (auto &[world, output] : m_outputs)
+            if (output->consumers.empty() && !output->requiredBufferWork)
+                output->config = config;
     }
 
     bool Requested(uint64_t worldId) const
@@ -213,6 +227,7 @@ class GameScreenOutputs final
             if (output->requiredBufferWork && !required.count(world)) {
                 output->requiredBufferWork = false;
                 if (output->consumers.empty()) {
+                    output->config = m_defaultConfig;
                     Reconfigure(*output, false);
                     output->work.reset();
                     output->admission.reset();
@@ -542,21 +557,18 @@ class GameScreenOutputs final
             return true;
         }
         const auto previous = output->lastAccepted;
-        const bool mixedPrevious = checkPrevious && contract.preservesPreviousColor && previous && output->admission &&
-                                   previous->generation == output->admission->generation &&
-                                   previous->displayEncoded != contract.firstDisplayEncoded;
+        const auto issue =
+            contract.Check(checkPrevious && previous && output->admission &&
+                                   previous->generation == output->admission->generation
+                               ? std::optional{previous->displayEncoded}
+                               : std::nullopt);
+        const bool mixedPrevious = issue == GameScreenColorIssue::PreservedFrame;
         if (contract.compatible)
             output->colorDiagnostic.Reset();
         if (checkPrevious && !mixedPrevious)
             output->preserveColorDiagnostic.Reset();
-        if (!contract.compatible || mixedPrevious) {
-            const std::string message =
-                mixedPrevious
-                    ? "Screen color encoding changed while a Camera preserves the previous image. Use a full color "
-                      "clear "
-                      "or keep the previous output encoding."
-                    : "Screen Cameras preserve pixels with different output color encodings. All contributing Cameras "
-                      "must use the same encoding, or begin with a full color clear.";
+        if (issue != GameScreenColorIssue::None) {
+            const std::string message = GameScreenColorMessage(issue);
             auto &diagnostic = mixedPrevious ? output->preserveColorDiagnostic : output->colorDiagnostic;
             if (!diagnostic)
                 diagnostic = InxLog::GetInstance().CreateOwnedDiagnostic(
@@ -581,7 +593,8 @@ class GameScreenOutputs final
 
     /// The final camera's Graphics batch covers the whole screen stack.
     void PublishOnCompletion(vk::VulkanFrameSubmission &submission, uint64_t worldId,
-                             const std::shared_ptr<const RenderWorldFrame> &source, uint32_t completionWork)
+                             const std::shared_ptr<const RenderWorldFrame> &source, uint32_t completionWork,
+                             const std::shared_ptr<GameScreenStatisticsCapture> &statistics)
     {
         const auto output = Find(worldId);
         const auto admission = output ? output->admission : nullptr;
@@ -607,14 +620,18 @@ class GameScreenOutputs final
         sample->storageOwner = output->work->pixels;
         const auto workOwner = output->work;
         submission.OnWorkAccepted(
-            completionWork, [this, output, sample, source, admission, workOwner](rhi::SubmissionTicket ticket) {
+            completionWork, [this, output, sample, source, admission, workOwner, statistics](rhi::SubmissionTicket ticket) {
                 sample->completion = ticket;
                 m_core.GetBackendContext().Queues().WatchWorkCompletion(ticket, sample->receipt);
                 sample->retirementEpoch = m_core.GetLastSubmittedCompletionEpoch();
                 if (!output->retired) {
                     output->acceptedSource = source;
                     output->forceSample = false;
-                    output->pending.push_back(sample);
+                    if (statistics) {
+                        output->statisticsRequested = false;
+                        output->statisticsAcceptedGeneration = sample->generation;
+                    }
+                    output->pending.push_back({sample, statistics});
                     output->lastAccepted = sample;
                     if (output->admission == admission) {
                         output->work.reset();
@@ -630,6 +647,7 @@ class GameScreenOutputs final
         // Retain pixels through the real frame owner even if retirement/source
         // switch removes the registry entry before the GPU completes.
         submission.Retain(sample);
+        submission.Retain(statistics);
     }
 
     void Poll()
@@ -638,19 +656,25 @@ class GameScreenOutputs final
         for (auto &[world, output] : m_outputs) {
             auto &pending = output->pending;
             for (auto it = pending.begin(); it != pending.end();) {
-                const auto &sample = *it;
-                if (sample->receipt->failed) {
+                const auto &sample = it->sample;
+                if (sample->receipt->Failed()) {
                     output->error = "Graphics work completion failed or its device owner stopped";
                     INXLOG_ERROR(output->error, ", World=", world);
                     it = pending.erase(it);
                     continue;
                 }
-                if (!sample->receipt->complete) {
+                if (!sample->receipt->Succeeded()) {
                     ++it;
                     continue;
                 }
-                if (!output->retired && (!output->front || sample->sequence > output->front->sequence)) {
-                    output->front = sample;
+                if (!output->retired) {
+                    if (it->statistics && sample->generation == output->generation &&
+                        sample->sequence > output->statistics.sequence) {
+                        it->statistics->ResolveMeshReadbacks(m_core.GetDeviceContext().GetRhiDevice());
+                        output->statistics = {sample->generation, sample->sequence, it->statistics->totals};
+                    }
+                    if (!output->front || sample->sequence > output->front->sequence)
+                        output->front = sample;
                 }
                 it = pending.erase(it);
             }

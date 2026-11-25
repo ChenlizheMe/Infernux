@@ -178,7 +178,7 @@ struct PhysicsRigidbodyStateSelection
     };
     PhysicsStateFields fields = PhysicsStateFields::None;
     std::vector<World> worlds;
-    std::vector<std::pair<size_t, uint32_t>> order;
+    std::vector<std::pair<size_t, uint32_t>> order; // World slot and index in its sorted selection.
 };
 
 /// Fixed-step wall time. Jolt includes its collision/solver jobs and their wait.
@@ -234,7 +234,7 @@ class PhysicsWorld
     /// Native hosts supply device services before initialization. These are
     /// host-owned facilities, not part of the Python Rigidbody interface.
     void BindGpuServices(std::unique_ptr<rhi::ComputeHost> host, FrameWorkOwner *work);
-    void Initialize();
+    void Initialize(bool exportGpuRenderPoses = true);
 
     /// Shut down Jolt (call on engine cleanup).
     ///
@@ -276,6 +276,9 @@ class PhysicsWorld
     /// Budgeted author-only GPU pose publication after the Transform frame cache.
     /// Retains the previous complete pose while this same-source control waits.
     void RefreshRenderPoses();
+    /// Bind the initial device poses before the first zero-Fixed render extraction.
+    [[nodiscard]] bool ServiceInitialRenderPoses();
+    [[nodiscard]] bool PrepareInitialGpuFixed();
     /// Settle the admitted physical prefix and zero-dt authors without consuming Fixed.
     [[nodiscard]] bool ServicePausedAuthorPresentation();
     [[nodiscard]] bool ServicePresentationPoseReads(const std::vector<Transform *> &world,
@@ -527,7 +530,8 @@ class PhysicsWorld
     [[nodiscard]] PhysicsRigidbodyStateSelection
     SelectRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields) const;
     void PrepareRigidbodyStates(const PhysicsRigidbodyStateSelection &selection);
-    [[nodiscard]] std::optional<std::vector<PhysicsBodyMotionState>>
+    /// Borrowed rows are valid until the owner next advances or edits a publication.
+    [[nodiscard]] std::optional<std::vector<const PhysicsBodyMotionState *>>
     ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &selection) const;
     [[nodiscard]] PhysicsRigidbodyStateBatch
     GatherRigidbodyStates(const std::vector<Rigidbody *> &bodies, PhysicsStateFields fields, bool includeBoxes,
@@ -604,6 +608,11 @@ class PhysicsWorld
     /// collider shape changes. Query consumers can retain this token with
     /// their results instead of inferring validity from object counts.
     [[nodiscard]] uint64_t GetQueryGeneration() const noexcept;
+
+    /// Sample the last completed physics state without draining GPU work.
+    /// False means no hover sample is ready yet; a ready miss has no body.
+    bool SamplePointerHover(const glm::vec3 &origin, const glm::vec3 &direction, uint32_t layers, RaycastHit &hit);
+    void CancelPointerHover() noexcept;
 
     /// Cast a ray against one authored Collider sub-shape. Unlike a world
     /// query, this intentionally ignores layer, trigger and pair filters.
@@ -829,6 +838,7 @@ class PhysicsWorld
     [[nodiscard]] bool HasCpuControl(const PhysicsDomain &domain) const noexcept;
     [[nodiscard]] bool HasRunningGpuFixed(const PhysicsDomain &domain) const noexcept;
     bool HasDomainControl(PhysicsDomain &domain) const;
+    bool HasDomainControl(PhysicsDomain &domain, bool poseOnly) const;
     void CompleteDomainStep(PhysicsDomain &domain);
     void RegisterDomain(PhysicsDomain &domain);
     void EnsureCpuReady(PhysicsDomain &domain);
@@ -838,20 +848,28 @@ class PhysicsWorld
     void FailStep(PhysicsDomain &domain) noexcept;
     bool AdvanceFixedStep(PhysicsDomain &domain, bool synchronous);
     bool TryBeginFixed(PhysicsDomain &domain, bool synchronous);
-    bool PrepareInxPhyGpuTopology(PhysicsDomain &domain, PhysicsFixedInputs input, uint32_t substeps, bool synchronous);
+    bool PrepareInxPhyGpuTopology(PhysicsDomain &domain, uint32_t substeps, bool synchronous);
     bool PollInxPhyGpuTopology(PhysicsDomain &domain, bool synchronous);
     bool StageInxPhyGpuSetup(PhysicsDomain &domain);
     void AcceptInxPhyGpuGeometry(PhysicsDomain &domain);
+    void LaunchInxPhyGpuTopologies(const std::vector<PhysicsDomain *> &domains, uint32_t substeps);
+    [[nodiscard]] bool HasQueuedInxPhyGpuWork() const noexcept;
+    bool DispatchQueuedInxPhyGpuWork();
+    bool DispatchInxPhyGpuTopologies();
+    void RemoveQueuedInxPhyGpuTopology(PhysicsDomain &domain) noexcept;
     [[nodiscard]] bool HasReadyInxPhyGpuBatch();
     enum class GpuSceneBatchProgress { None, Advanced, Settled };
     GpuSceneBatchProgress AdvanceReadyInxPhyGpuBatch();
-    bool DispatchInxPhyGpuFixed();
+    bool WaitForSubmittedFixedBatch(uint64_t timeoutNanoseconds);
+    bool DispatchInxPhyGpuFixed(bool collectPausedGroup);
+    void ServiceAdmittedGpuBatches();
     /// Capture authored GPU topology at the pre-solver boundary.
     [[nodiscard]] std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup>
     CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const;
     bool AdvanceInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous);
-    bool ServiceInxPhyGpuEdits(PhysicsDomain &domain, bool synchronous);
-    bool PrepareInxPhyGpuEdit(PhysicsDomain &domain, bool synchronous, std::vector<PhysicsGpuSceneEdit> &edits);
+    bool ServiceInxPhyGpuEdits(PhysicsDomain &domain);
+    void CollectInxPhyGpuEdit(PhysicsDomain &domain, std::vector<PhysicsGpuSceneEdit> &edits);
+    bool DispatchQueuedInxPhyGpuEdits();
     void DispatchInxPhyGpuEdits(std::vector<PhysicsGpuSceneEdit> edits);
     void AcceptInxPhyGpuPublication(PhysicsDomain &,
                                     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication>,
@@ -885,7 +903,7 @@ class PhysicsWorld
     void FlushAuthoring(PhysicsDomain &domain) const;
     GpuPublicationReader &EnsureGpuPublicationReader();
     void SealSpatialQuery(PhysicsDomain &domain) const;
-    void PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &domains) const;
+    void PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &domains, bool poseOnly = false) const;
     const physics::inxphygpu::InxPhyGpuFixedPublication &InxPhyGpuQueryPublication(const PhysicsDomain &domain) const;
     [[nodiscard]] const physics::inxphygpu::InxPhyGpuFixedPublication &
     ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const;
@@ -928,6 +946,7 @@ class PhysicsWorld
     [[nodiscard]] PhysicsDomain &ResolveStateSelectionWorld(const PhysicsRigidbodyStateSelection::World &world) const;
 
     bool m_initialized = false;
+    bool m_exportGpuRenderPoses = true;
     std::thread::id m_ownerThreadId{};
     std::unique_ptr<CpuServices> m_cpuServices;
     std::unique_ptr<rhi::ComputeHost> m_gpuHost;
@@ -939,6 +958,8 @@ class PhysicsWorld
     std::unordered_map<uint32_t, BodyRegistration> m_bodyActors;
     std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
     std::unordered_set<PhysicsDomain *> m_domains;
+    std::vector<PhysicsDomain *> m_pendingGpuTopologies;
+    std::vector<PhysicsGpuSceneEdit> m_pendingGpuEdits;
     std::vector<PhysicsDomain *> m_pendingGpuFixed;
     std::vector<std::shared_ptr<PhysicsGpuSceneBatch>> m_runningGpuBatches;
     mutable std::unique_ptr<physics::inxphygpu::InxPhyGpuPairQuery> m_gpuPairQuery;

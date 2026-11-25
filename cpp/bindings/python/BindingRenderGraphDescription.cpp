@@ -4,7 +4,6 @@
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/RenderGraphDescription.h>
 #include <function/renderer/RendererSelection.h>
-#include <function/renderer/raytracing/RayWorldTailCache.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
@@ -16,7 +15,6 @@ namespace infernux
 {
 void RegisterRenderGraphDescriptionBindings(py::module_ &m)
 {
-    m.def("_ray_tail_batch_size", [] { return infernux::raytracing::RayTailCacheConfig{}.batchSize; });
     m.def("_gbuffer_formats", [] { return kGBufferColorFormats; });
     // ========================================================================
     // RenderGraph topology binding types
@@ -32,10 +30,7 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
         .value("MOTION", ShaderCompileTarget::Motion)
         .value("NORMAL", ShaderCompileTarget::Normal)
         .value("BASE_COLOR", ShaderCompileTarget::BaseColor)
-        .value("RAY_SURFACE", ShaderCompileTarget::RaySurface)
-        .value("TRANSPARENT_BEHIND", ShaderCompileTarget::TransparentBehind)
-        .value("TRANSPARENT_FRONT", ShaderCompileTarget::TransparentFront)
-        .value("THIN_SURFACE", ShaderCompileTarget::ThinSurface);
+        .value("RAY_SURFACE", ShaderCompileTarget::RaySurface);
 
     py::enum_<rhi::CompareFunction>(m, "DepthCompare", "Depth comparison against a graph attachment")
         .value("NEVER", rhi::CompareFunction::Never)
@@ -59,8 +54,6 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
         .value("COPY_TEXTURE_TO_BUFFER", GraphCommandType::CopyTextureToBuffer)
         .value("COPY_BUFFER_TO_TEXTURE", GraphCommandType::CopyBufferToTexture)
         .value("COMPUTE_WORK", GraphCommandType::ComputeWork)
-        .value("RAY_TAIL_PREPARE", GraphCommandType::RayTailPrepare)
-        .value("RAY_TAIL_MERGE", GraphCommandType::RayTailMerge)
         .value("PRESENT", GraphCommandType::Present);
 
     py::enum_<GraphPassType>(m, "GraphPassType", "Execution domain of a graph pass")
@@ -72,9 +65,7 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
     py::enum_<GraphMaterialFilter>(m, "GraphMaterialFilter", "Shading-model compatibility filter for renderer lists")
         .value("ALL", GraphMaterialFilter::All)
         .value("DEFERRED_COMPATIBLE", GraphMaterialFilter::DeferredCompatible)
-        .value("DEFERRED_UNSUPPORTED", GraphMaterialFilter::DeferredUnsupported)
-        .value("THIN_SHEET", GraphMaterialFilter::ThinSheet)
-        .value("ORDINARY_TRANSPARENT", GraphMaterialFilter::OrdinaryTransparent);
+        .value("DEFERRED_UNSUPPORTED", GraphMaterialFilter::DeferredUnsupported);
 
     py::enum_<GraphBufferUsage>(m, "GraphBufferUsage", py::arithmetic(), "Allowed uses of a graph buffer")
         .value("NONE", GraphBufferUsage::None)
@@ -191,11 +182,7 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
         .value("WORLD_SURFACES", GraphFrameBuffer::WorldSurfaces)
         .value("WORLD_RAY_GEOMETRY", GraphFrameBuffer::WorldRayGeometry)
         .value("WORLD_RAY_MESHES", GraphFrameBuffer::WorldRayMeshes)
-        .value("WORLD_RAY_LIT_MATERIALS", GraphFrameBuffer::WorldRayLitMaterials)
-        .value("WORLD_RAY_TAIL_READ", GraphFrameBuffer::WorldRayTailRead)
-        .value("WORLD_RAY_TAIL_WRITE", GraphFrameBuffer::WorldRayTailWrite)
-        .value("WORLD_RAY_TAIL_REQUESTS", GraphFrameBuffer::WorldRayTailRequests)
-        .value("WORLD_RAY_TAIL_CONTROL", GraphFrameBuffer::WorldRayTailControl);
+        .value("WORLD_RAY_LIT_MATERIALS", GraphFrameBuffer::WorldRayLitMaterials);
 
     py::class_<GraphBufferDesc>(m, "GraphBufferDesc", "Description of a buffer resource in the graph")
         .def(py::init<>())
@@ -235,7 +222,6 @@ void RegisterRenderGraphDescriptionBindings(py::module_ &m)
                        "Optional single-sample resolve target for color slot 0")
         .def_readwrite("buffer_accesses", &GraphPassDesc::bufferAccesses, "Typed buffer accesses")
         .def_readwrite("side_effect", &GraphPassDesc::sideEffect, "Retain the pass for externally observable work")
-        .def_readwrite("ray_tail_batch", &GraphPassDesc::rayTailBatch)
         .def_readwrite("events", &GraphPassDesc::events)
         .def_readwrite("clear_color", &GraphPassDesc::clearColor, "Whether to clear color buffer")
         .def_readwrite("clear_depth", &GraphPassDesc::clearDepth, "Whether to clear depth buffer")

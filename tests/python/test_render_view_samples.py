@@ -34,16 +34,27 @@ def _assert_motion_samples(description, samples):
     assert any(history in p.read_textures for p in description.passes)
     motion_passes = [p for p in description.passes if p.name.endswith("/Motion")]
     assert motion_passes
+    motion_outputs = set()
     for p in motion_passes:
-        color = textures[dict(p.write_colors)[0]]
+        motion_output = dict(p.write_colors)[0]
+        color = textures[motion_output]
         assert color.samples == samples
-        assert bool(p.resolve_color) == (samples > 1)
-        if p.resolve_color:
-            assert textures[p.resolve_color].samples == 1
+        assert not p.resolve_color
         for name in p.read_textures:
             texture = textures[name]
             if texture.is_depth:
                 assert (texture.samples or description.msaa_samples) == samples
+        resolve_name = p.name.removesuffix("/Motion") + "/ResolveMotion"
+        resolve_passes = [candidate for candidate in description.passes if candidate.name == resolve_name]
+        if samples > 1:
+            motion_resolve, = resolve_passes
+            assert set(motion_resolve.read_textures) == {motion_output, *p.read_textures}
+            motion_output = dict(motion_resolve.write_colors)[0]
+            assert textures[motion_output].samples == 1
+        else:
+            assert not resolve_passes
+        motion_outputs.add(motion_output)
+    assert motion_outputs.intersection(resolve.read_textures)
 
 
 class _DslPipeline(RenderPipeline):
@@ -56,14 +67,29 @@ class _DslPipeline(RenderPipeline):
         pipeline.screen_ui()
 
 
-@pytest.mark.parametrize("samples,declarative", [(1, False), (4, False), (1, True), (8, True)])
-def test_taa_motion_and_resolves_follow_camera_target(samples, declarative):
-    stack = _stack(_DslPipeline() if declarative else None)
+@pytest.mark.parametrize("samples", [1, 8])
+def test_taa_motion_and_resolves_follow_camera_target(samples):
+    stack = _stack(_DslPipeline())
     _assert_motion_samples(stack.build_graph(output_samples=samples), samples)
     # Building a target variant cannot rewrite the author's screen quality.
     _assert_motion_samples(stack.build_graph(), 4)
-    if not declarative:
-        assert int(stack.pipeline.msaa_samples) == 4
+
+
+def test_builtin_forward_anti_aliasing_replaces_the_temporal_effect():
+    from infernux.renderstack.forward_parameters import AntiAliasing
+
+    stack = _stack()
+    description = stack.build_graph()
+    # The default Forward pipeline keeps MSAA; a TAA effect slot adds nothing to it.
+    assert description.msaa_samples == 4 and description.temporal_jitter is False
+    assert not any(p.name.endswith("TAA_Resolve") for p in description.passes)
+
+    stack.pipeline.anti_aliasing = AntiAliasing.TAA
+    description = stack.build_graph()
+    assert description.msaa_samples == 1 and description.temporal_jitter is True
+    resolve, = (p for p in description.passes if p.name.endswith("TAA_Resolve"))
+    assert dict(resolve.write_colors)[0].endswith("_taa_history/write")
+    assert int(stack.pipeline.msaa_samples) == 4
 
 
 class _Context:

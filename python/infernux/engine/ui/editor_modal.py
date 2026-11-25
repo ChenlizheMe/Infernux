@@ -117,6 +117,8 @@ def _render_action(ctx, action: EditorModalAction, width: float, height: float, 
     suffix = action.semantic_id.replace(".", "_")
     ctx.button(f"{action.label}##{suffix}", action.callback, width=width, height=height)
     Theme.pop_button_kind_style(ctx, pushed)
+    if action.kind == "primary":
+        Theme.chamfer_last_item(ctx, Theme.CHAMFER_BUTTON, Theme.POPUP_BG)
     ctx.record_semantic_item(
         "button", action.label, action.enabled,
         f"{semantic_prefix}.{action.semantic_id.rsplit('.', 1)[-1]}",

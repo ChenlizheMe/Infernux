@@ -8,8 +8,10 @@
 #include "Component.h"
 #include <algorithm>
 #include <cmath>
+#include <core/types/ColorGradient.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <vector>
 
 namespace infernux
 {
@@ -273,6 +275,35 @@ class Light : public Component
         SetPresentationValue(m_shadowSoftness, decltype(m_shadowSoftness)(glm::clamp(softness, 0.25f, 8.0f)));
     }
 
+    /// @brief The scene's single Sun: directional light 0, screen-space shadows and the sky disc.
+    [[nodiscard]] bool IsSun() const
+    {
+        return m_sun;
+    }
+    /// Marking a Sun clears the flag on every other Light in the same scene.
+    void SetSun(bool sun);
+
+    /// The Sun's color over a 24 h day (linear RGB, HDR); it replaces the authored color while
+    /// this light is the Sun. The default follows Tiny Glade's day, 1 at noon's brightest channel.
+    [[nodiscard]] const std::vector<ColorGradientKey> &GetSunColorGradient() const
+    {
+        return m_sunColorGradient;
+    }
+    [[nodiscard]] ColorGradientMode GetSunColorGradientMode() const
+    {
+        return m_sunColorGradientMode;
+    }
+    [[nodiscard]] nlohmann::json GetSunColorGradientDocument() const;
+    void SetSunColorGradientDocument(const nlohmann::json &document);
+    [[nodiscard]] static const std::vector<ColorGradientKey> &DefaultSunColorGradient();
+
+    /// Hour on a 24 h clock picking the Sun's color and the sky's; the direction stays the transform's.
+    [[nodiscard]] float GetTimeOfDay() const
+    {
+        return m_timeOfDay;
+    }
+    void SetTimeOfDay(float hours);
+
     // ========================================================================
     // Rendering
     // ========================================================================
@@ -362,6 +393,10 @@ class Light : public Component
     LightShadows m_shadows = LightShadows::Hard;
     float m_shadowStrength = 1.0f;
     float m_shadowSoftness = 1.5f;
+    bool m_sun = false;
+    std::vector<ColorGradientKey> m_sunColorGradient = DefaultSunColorGradient();
+    ColorGradientMode m_sunColorGradientMode = ColorGradientMode::Linear;
+    float m_timeOfDay = 12.0f;
 
     // Rendering
     LightRenderMode m_renderMode = LightRenderMode::Auto;

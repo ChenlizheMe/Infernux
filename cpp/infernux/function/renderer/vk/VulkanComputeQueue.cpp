@@ -429,7 +429,7 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
     const VulkanSubmissionExecutor::BatchRecorder recorder = [&](uint32_t, VkCommandBuffer commands) {
         rhi::TimestampRegionHandle region;
         if (m_timestamps) {
-            m_timestamps->BeginFrame(commands, index);
+            m_timestamps->BeginFrame(commands, index, false);
             region = m_timestamps->BeginRegion(commands, "compute_submission", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
         RecordingContext context(*m_context, commands, *m_queues, sync, m_replayPool);

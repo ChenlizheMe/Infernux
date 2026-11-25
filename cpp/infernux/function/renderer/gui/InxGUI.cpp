@@ -816,6 +816,7 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
         // Asset publication never frees fonts referenced by recorded UI. A
         // rare font edit drains GPU consumers here before returning glyph
         // rectangles to the dynamic atlas. Ordinary frames perform no wait.
+        m_vkCore_ptr->WaitForPresentation();
         m_vkCore_ptr->GetDeviceContext().WaitIdle();
         textlayout::CollectRetiredFonts();
     }
@@ -857,11 +858,16 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
     }
 
     auto &input = InputManager::Instance();
-    // The SDL backend updates cursor visibility before ImGui builds its UI.
-    // Keep its cursor in sync with the active gameplay or editor capture.
-    if (input.IsCursorHidden() && (SDL_GetWindowFlags(m_window_ptr) & SDL_WINDOW_INPUT_FOCUS) != 0)
-        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    auto &io = ImGui::GetIO();
+    const auto configFlags = io.ConfigFlags;
+    // InputManager owns the native pointer during Scene capture or a game
+    // cursor override. Leave ImGui's cursor shape intact for the release.
+    if (input.IsCursorHidden() && (SDL_GetWindowFlags(m_window_ptr) & SDL_WINDOW_INPUT_FOCUS) != 0) {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        io.WantSetMousePos = false;
+    }
     ImGui_ImplSDL3_NewFrame();
+    io.ConfigFlags = configFlags;
     // The SDL backend zeroes DisplaySize when minimized for presentation.
     // Agent-only GUI frames still use the window's authoritative logical
     // dimensions; zero-sized docking would destroy the saved split ratios.

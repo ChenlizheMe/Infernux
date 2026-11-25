@@ -50,7 +50,8 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Prepare(rhi::ComputeHost &host, const
 PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
     const PhysicsGpuPoseSource &source, std::vector<PhysicsGpuMotionBinding> selected, PhysicsStateFields fields,
     bool includeActivity, const PhysicsGpuRenderPoses *packer, std::vector<rhi::ComputeBufferUpdate> &updates,
-    std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads)
+    std::vector<rhi::ComputeDispatchDesc> &dispatches, std::vector<rhi::ComputeBufferRead> &reads,
+    const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus)
 {
     PhysicsGpuMotionRead read;
     using Lanes = PhysicsGpuPoseSource;
@@ -64,9 +65,15 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
                           (has(PhysicsStateFields::LinearVelocity) ? 1u << Lanes::LinearVelocity : 0u) |
                           (has(PhysicsStateFields::AngularVelocity) ? 1u << Lanes::AngularVelocity : 0u);
     read.m_laneOffsets.fill(UINT8_MAX);
-    for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane)
-        if (mask & (1u << lane))
+    uint32_t firstLane = Lanes::RowWords;
+    uint32_t lastLane = 0;
+    for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
+        if (mask & (1u << lane)) {
             read.m_laneOffsets[lane] = read.m_rowWords++;
+            firstLane = std::min(firstLane, lane);
+            lastLane = lane;
+        }
+    }
 
     read.m_rows.resize(read.m_selected.size());
     std::vector<std::pair<uint32_t, size_t>> rows;
@@ -78,61 +85,78 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
         rows.emplace_back(body.pose.row, index);
     }
     std::sort(rows.begin(), rows.end());
-    constexpr auto laneBytes = 4 * sizeof(float);
-    std::vector<rhi::ComputeBufferRead> ranges;
     std::vector<uint32_t> uniqueRows;
-    if (packer && mask != 0)
-        uniqueRows.reserve(rows.size());
+    uniqueRows.reserve(rows.size());
     uint32_t previous = UINT32_MAX;
     for (const auto &[row, index] : rows) {
         if (row != previous) {
-            if (packer && mask != 0)
-                uniqueRows.push_back(row);
-            const auto base = (source.firstRow + row) * Lanes::RowBytes;
-            for (uint32_t lane = 0; lane < Lanes::RowWords; ++lane) {
-                if ((mask & (1u << lane)) == 0)
-                    continue;
-                const auto offset = base + lane * laneBytes;
-                if (ranges.empty() || ranges.back().offset + ranges.back().byteSize != offset) {
-                    ranges.push_back({source.states, offset, laneBytes});
-                    read.m_transferWords.push_back(1);
-                } else {
-                    ranges.back().byteSize += laneBytes;
-                    ++read.m_transferWords.back();
-                }
-            }
-            ++read.m_uniqueRows;
+            uniqueRows.push_back(row);
             previous = row;
         }
-        read.m_rows[index] = static_cast<uint32_t>(read.m_uniqueRows - 1);
+        read.m_rows[index] = static_cast<uint32_t>(uniqueRows.size() - 1);
     }
-    if (packer && ranges.size() > 1) {
-        packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads);
-        read.m_transferWords.assign(1, read.m_uniqueRows * read.m_rowWords);
-    } else if (!ranges.empty()) {
-        reads.insert(reads.end(), std::make_move_iterator(ranges.begin()), std::make_move_iterator(ranges.end()));
+    read.m_uniqueRows = uniqueRows.size();
+    if (mask == 0 || uniqueRows.empty())
+        return read;
+
+    // Compare the source span with the useful words before creating transfer
+    // descriptors. A sparse selection can be gathered in one device pass.
+    const auto span = uint64_t{uniqueRows.back() - uniqueRows.front()} * Lanes::RowWords + lastLane + 1 - firstLane;
+    const auto words = read.m_uniqueRows * read.m_rowWords;
+    constexpr auto laneBytes = sizeof(Word);
+    if (span == words) {
+        const auto offset = (source.firstRow + uniqueRows.front()) * Lanes::RowBytes + firstLane * laneBytes;
+        reads.push_back({source.states, offset, words * laneBytes});
+        read.m_transferWords.push_back(words);
+        return read;
+    }
+    if (packer) {
+        packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads, fixedStatus);
+        read.m_packsFixedStatus = bool(fixedStatus);
+        read.m_transferWords.push_back(words);
+        return read;
+    }
+    for (const auto row : uniqueRows) {
+        const auto base = (source.firstRow + row) * Lanes::RowBytes;
+        for (uint32_t lane = firstLane; lane <= lastLane; ++lane) {
+            if ((mask & (1u << lane)) == 0)
+                continue;
+            const auto offset = base + lane * laneBytes;
+            if (read.m_transferWords.empty() || reads.back().offset + reads.back().byteSize != offset) {
+                reads.push_back({source.states, offset, laneBytes});
+                read.m_transferWords.push_back(1);
+            } else {
+                reads.back().byteSize += laneBytes;
+                ++read.m_transferWords.back();
+            }
+        }
     }
     return read;
 }
 
 std::vector<PhysicsBodyMotionState> PhysicsGpuMotionRead::Read(std::vector<bool> *sleeping) const
 {
-    return ReadFrom(packet.get(), sleeping);
+    std::vector<Word> raw;
+    ReadWords(packet.get(), raw);
+    return Decode(raw, sleeping);
 }
 
-std::vector<PhysicsBodyMotionState>
-PhysicsGpuMotionRead::ReadFrom(const rhi::PreparedComputeBatch *source, std::vector<bool> *sleeping) const
+void PhysicsGpuMotionRead::ReadWords(const rhi::PreparedComputeBatch *source, std::vector<Word> &raw) const
 {
-    using Word = std::array<float, 4>;
-    std::vector<Word> raw(m_uniqueRows * m_rowWords);
+    raw.resize(m_uniqueRows * m_rowWords + m_packsFixedStatus);
     size_t wordsRead = 0;
     for (size_t receipt = 0; receipt < m_transferWords.size(); ++receipt) {
         const size_t words = m_transferWords[receipt];
         const auto readback = source->Readback(receipt);
         (void)readback->IsComplete();
-        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word));
+        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word) + (m_packsFixedStatus ? sizeof(uint32_t) : 0));
         wordsRead += words;
     }
+}
+
+std::vector<PhysicsBodyMotionState> PhysicsGpuMotionRead::Decode(const std::vector<Word> &raw,
+                                                                 std::vector<bool> *sleeping) const
+{
     using Lanes = PhysicsGpuPoseSource;
     const auto has = [this](PhysicsStateFields field) { return HasPhysicsStateField(m_fields, field); };
     if (sleeping) {
@@ -213,6 +237,8 @@ struct ActiveHierarchy
     {
         if (!object)
             return false;
+        if (!object->GetParent())
+            return object->IsActive();
         path.clear();
         const auto *ancestor = object;
         while (ancestor && values.find(ancestor) == values.end()) {
@@ -269,6 +295,7 @@ struct PhysicsGpuRenderBindings::Snapshot
     std::vector<TransformValue> transforms;
     std::vector<RendererValue> renderers;
     std::unordered_map<uint32_t, uint64_t> continuity;
+    uint64_t bodyIdentityRevision = 0;
     uint64_t lifetime = 0;
 };
 
@@ -278,7 +305,8 @@ using Snapshot = PhysicsGpuRenderBindings::Snapshot;
 
 bool SameSnapshot(const Snapshot &a, const Snapshot &b)
 {
-    if (a.transforms.size() != b.transforms.size() || a.renderers.size() != b.renderers.size() ||
+    if (a.bodyIdentityRevision != b.bodyIdentityRevision ||
+        a.transforms.size() != b.transforms.size() || a.renderers.size() != b.renderers.size() ||
         a.continuity != b.continuity)
         return false;
     for (size_t i = 0; i < a.transforms.size(); ++i) {
@@ -385,12 +413,19 @@ struct PhysicsGpuRenderBindings::Impl
         uint64_t continuity = 0;
         SnapshotPtr snapshot;
         uint32_t transform = NoNode;
+        uint32_t element = NoNode;
+        uint64_t coverage = 0;
     };
     std::unordered_map<MeshRenderer *, Entry> entries;
     std::unordered_map<uint32_t, uint64_t> continuity;
+    std::shared_ptr<RenderPoseBuffer> source;
+    std::weak_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> preparedLayout;
+    std::shared_ptr<const Prepared> prepared;
     SnapshotPtr published;
+    std::weak_ptr<const Prepared> publishedBindings;
     uint64_t numericalGeneration = 0;
     uint64_t nextContinuity = 0;
+    uint64_t nextCoverage = 0;
     uint64_t lifetime = 1;
 
     static void ClearOwned(MeshRenderer *identity, const Entry &entry)
@@ -409,14 +444,20 @@ PhysicsGpuRenderBindings::~PhysicsGpuRenderBindings()
     Clear();
 }
 
-PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeWorld &world) const
+PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeWorld &world,
+                                                                        uint64_t bodyIdentityRevision,
+                                                                        bool reuseAccepted) const
 {
+    if (reuseAccepted && m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision)
+        return m_impl->published;
+
     const WorldExecutionScope ownerScope(&world);
     const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
     if (renderers.empty() && m_impl->entries.empty())
         return {};
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->continuity = m_impl->continuity;
+    snapshot->bodyIdentityRevision = bodyIdentityRevision;
     snapshot->lifetime = m_impl->lifetime;
     auto &transforms = TransformECSStore::Instance();
     auto &physics = PhysicsECSStore::Instance();
@@ -425,23 +466,22 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
         Transform *parent = nullptr;
         PhysicsActorHandle actor;
         uint32_t bodyId = UINT32_MAX;
+        uint32_t snapshotIndex = NoNode;
         bool hasActor = false;
     };
     std::unordered_map<const Transform *, Ancestry> ancestry;
-    std::unordered_map<const Transform *, uint32_t> indices;
     ActiveHierarchy active;
-    std::vector<Transform *> ancestryPath, capturePath;
+    std::vector<Transform *> path;
     ancestry.reserve(renderers.size());
-    indices.reserve(renderers.size());
     snapshot->renderers.reserve(renderers.size());
     const auto captureAncestry = [&](Transform *transform) -> const Ancestry & {
-        ancestryPath.clear();
+        path.clear();
         auto *ancestor = transform;
         while (ancestor && ancestry.find(ancestor) == ancestry.end()) {
-            ancestryPath.push_back(ancestor);
+            path.push_back(ancestor);
             ancestor = ancestor->GetParent();
         }
-        for (auto it = ancestryPath.rbegin(); it != ancestryPath.rend(); ++it) {
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
             auto *current = *it;
             Ancestry value;
             value.parent = current->GetParent();
@@ -455,18 +495,20 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
         return ancestry.at(transform);
     };
     const auto captureTransform = [&](Transform *transform) -> uint32_t {
-        if (const auto found = indices.find(transform); found != indices.end())
-            return found->second;
-        capturePath.clear();
-        auto *ancestor = transform;
-        while (ancestor && indices.find(ancestor) == indices.end()) {
-            capturePath.push_back(ancestor);
-            ancestor = ancestry.at(ancestor).parent;
+        path.clear();
+        uint32_t parentIndex = NoNode;
+        for (auto *ancestor = transform; ancestor;) {
+            const auto &entry = ancestry.at(ancestor);
+            if (entry.snapshotIndex != NoNode) {
+                parentIndex = entry.snapshotIndex;
+                break;
+            }
+            path.push_back(ancestor);
+            ancestor = entry.parent;
         }
-        uint32_t parentIndex = ancestor ? indices.at(ancestor) : NoNode;
-        for (auto it = capturePath.rbegin(); it != capturePath.rend(); ++it) {
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
             auto *current = *it;
-            const auto &capturedAncestry = ancestry.at(current);
+            auto &capturedAncestry = ancestry.at(current);
             Snapshot::TransformValue value;
             value.identity = current;
             value.reference = PhysicsTargetReference(current);
@@ -491,7 +533,7 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
             value.authored = transforms.GetAuthoredPoseRevision(handle);
             parentIndex = static_cast<uint32_t>(snapshot->transforms.size());
             snapshot->transforms.push_back(std::move(value));
-            indices.emplace(current, parentIndex);
+            capturedAncestry.snapshotIndex = parentIndex;
         }
         return parentIndex;
     };
@@ -507,14 +549,15 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
         if (source && (existing == m_impl->entries.end() || existing->second.reference.GetComponent() != renderer ||
                        source != existing->second.source))
             continue; // Explicit user/NN pose bindings have priority.
-        const auto &path = captureAncestry(object->GetTransform());
-        if (!path.hasActor || renderer->RequiresCpuPoseForGeometry())
+        if (renderer->RequiresCpuPoseForGeometry() || !captureAncestry(object->GetTransform()).hasActor)
             continue;
         const auto transform = captureTransform(object->GetTransform());
         snapshot->renderers.push_back({renderer, PhysicsTargetReference(renderer), transform,
                                        renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0),
                                        renderer->GetLocalBoundsMin(), renderer->GetLocalBoundsMax()});
     }
+    if (m_impl->published && SameSnapshot(*snapshot, *m_impl->published))
+        return m_impl->published;
     return snapshot;
 }
 
@@ -523,7 +566,7 @@ bool PhysicsGpuRenderBindings::NeedsExport(const Snapshot &snapshot, uint64_t nu
     if (snapshot.renderers.empty() && m_impl->entries.empty())
         return false;
     if (!m_impl->published || m_impl->numericalGeneration != numericalGeneration ||
-        !SameSnapshot(snapshot, *m_impl->published))
+        (&snapshot != m_impl->published.get() && !SameSnapshot(snapshot, *m_impl->published)))
         return true;
     for (const auto &renderer : snapshot.renderers) {
         const auto entry = m_impl->entries.find(renderer.identity);
@@ -547,8 +590,8 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     std::vector<uint32_t> nodeIndices(captured.transforms.size(), NoNode);
     for (size_t i = 0; i < actors.size(); ++i)
         if (actors[i]) {
-            nodeIndices[i] = static_cast<uint32_t>(prepared.nodes.size());
-            prepared.nodes.emplace_back();
+            nodeIndices[i] = static_cast<uint32_t>(prepared.poses.nodes.size());
+            prepared.poses.nodes.emplace_back();
         }
     struct OrdinaryChain
     {
@@ -567,7 +610,7 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         const auto &parent = transform.parent == NoNode ? noParent : chains[transform.parent];
         auto &chain = chains[i];
         if (actors[i]) {
-            auto &node = prepared.nodes[nodeIndices[i]];
+            auto &node = prepared.poses.nodes[nodeIndices[i]];
             node.bodyParent = {actors[i]->row, parent.root == NoNode ? NoNode : nodeIndices[parent.root], 0, 0};
             node.localScale = Float4(glm::vec4(transform.scale, 0));
             node.parentRotation = {parent.rotation.x, parent.rotation.y, parent.rotation.z, parent.rotation.w};
@@ -602,18 +645,26 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         binding.drawPivot = Float4(glm::vec4(renderer.pivot, 0));
         binding.boundsCenter = Float4(glm::vec4((renderer.boundsMin + renderer.boundsMax) * 0.5f, 0));
         binding.boundsExtent = Float4(glm::vec4((renderer.boundsMax - renderer.boundsMin) * 0.5f, 0));
-        prepared.bindings.push_back(binding);
+        prepared.poses.bindings.push_back(binding);
         prepared.targets.push_back(
             {i, captured.transforms[root].actor, actors[root]->id, Continuity(captured, actors[root]->id)});
     }
     return prepared;
 }
 
-PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(SnapshotPtr snapshot,
-                                                                         const ResolveBody &resolve) const
+PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(
+    SnapshotPtr snapshot, const std::shared_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> &layout,
+    const ResolveBody &resolve) const
 {
+    // A layout freezes the body rows of every enrolled world. Rebuild only
+    // when those rows or the captured render hierarchy change.
+    auto &cached = m_impl->prepared;
+    if (!cached || cached->snapshot != snapshot || m_impl->preparedLayout.lock() != layout) {
+        cached = std::make_shared<Prepared>(Prepare(std::move(snapshot), resolve));
+        m_impl->preparedLayout = layout;
+    }
     Export result;
-    result.bindings = Prepare(std::move(snapshot), resolve);
+    result.bindings = cached;
     return result;
 }
 
@@ -621,39 +672,20 @@ PhysicsGpuRenderPoseBatch
 PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &source, const std::vector<Export *> &exports,
                                              const PhysicsGpuRenderPoses &program)
 {
-    using namespace physics::gpu_render;
-    size_t nodeCount = 0, outputCount = 0;
-    for (const auto *output : exports) {
-        if (output->bindings.bindings.empty())
-            continue;
-        nodeCount += output->bindings.nodes.size();
-        outputCount += output->bindings.bindings.size();
-    }
-    if (nodeCount > UINT32_MAX / 8 || outputCount > UINT32_MAX / 4)
-        throw std::length_error("GPU physics render batch exceeds its device index range");
-    std::vector<PoseNode> nodes;
-    std::vector<PoseBinding> bindings;
-    nodes.reserve(nodeCount);
-    bindings.reserve(outputCount);
+    std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> inputs;
+    inputs.reserve(exports.size());
+    size_t outputCount = 0;
     for (auto *output : exports) {
-        auto &prepared = output->bindings;
-        if (prepared.bindings.empty())
+        const auto &poses = output->bindings->poses;
+        if (poses.bindings.empty())
             continue;
-        const auto firstNode = static_cast<uint32_t>(nodes.size());
-        output->firstOutput = static_cast<uint32_t>(bindings.size());
-        for (auto &node : prepared.nodes) {
-            if (node.bodyParent.y != PoseNoParent)
-                node.bodyParent.y += firstNode;
-            nodes.push_back(node);
-        }
-        for (auto &binding : prepared.bindings) {
-            binding.nodeIndex.x += firstNode;
-            bindings.push_back(binding);
-        }
-        prepared.nodes.clear();
-        prepared.bindings.clear();
+        if (poses.bindings.size() > UINT32_MAX / 4 - outputCount)
+            throw std::length_error("GPU physics render batch exceeds its device index range");
+        output->firstOutput = static_cast<uint32_t>(outputCount);
+        outputCount += poses.bindings.size();
+        inputs.emplace_back(output->bindings, &poses);
     }
-    return program.Prepare(source, nodes, bindings);
+    return program.Prepare(source, inputs);
 }
 
 void PhysicsGpuRenderBindings::SealDeviceExports(const std::vector<Export *> &exports,
@@ -667,26 +699,42 @@ void PhysicsGpuRenderBindings::SealDeviceExports(const std::vector<Export *> &ex
     }
 }
 
-bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGeneration)
+bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGeneration, bool authorUnchanged)
 {
-    const auto &prepared = work.bindings;
+    const auto &prepared = *work.bindings;
     const auto &models = work.models;
     const auto &bounds = work.bounds;
     const auto &snapshot = *prepared.snapshot;
     if (snapshot.lifetime != m_impl->lifetime)
         return false; // A completed old job cannot reacquire bindings after Stop.
+    auto &source = m_impl->source;
+    if (authorUnchanged && source && m_impl->published == prepared.snapshot &&
+        m_impl->publishedBindings.lock() == work.bindings && snapshot.continuity == m_impl->continuity) {
+        source->Publish(models, bounds, work.firstOutput, work.firstOutput);
+        m_impl->numericalGeneration = numericalGeneration;
+        return true;
+    }
+    m_impl->publishedBindings.reset();
     auto &physics = PhysicsECSStore::Instance();
     const auto currentHierarchy = CurrentHierarchy(snapshot);
     ActiveHierarchy active;
     std::unordered_map<const Snapshot *, HierarchyComparison> hierarchyComparisons;
-    std::unordered_set<MeshRenderer *> retained;
-    std::vector<size_t> outputs;
-    outputs.reserve(prepared.targets.size());
+    struct PendingBinding
+    {
+        uint32_t output;
+        Impl::Entry *entry;
+    };
+    std::vector<PendingBinding> pendingBindings;
+    const auto count = static_cast<uint32_t>(prepared.targets.size());
+    const bool reuseSource = source && source->GetCount() == count;
+    const auto coverage = ++m_impl->nextCoverage;
+    size_t retainedCount = 0;
+    bool hasOutputs = false;
     bool allPublished = true;
     // Inspect the complete automatic set before changing any endpoint. Scene
     // extraction then sees either the previous or this completed generation,
     // even when an author edited one child while its export was pending.
-    for (size_t output = 0; output < prepared.targets.size(); ++output) {
+    for (uint32_t output = 0; output < prepared.targets.size(); ++output) {
         const auto &target = prepared.targets[output];
         const auto &captured = snapshot.renderers[target.renderer];
         auto *renderer = captured.identity;
@@ -701,7 +749,11 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto &current = renderer->GetPoseBuffer();
         if (current && (found == m_impl->entries.end() || current != found->second.source))
             continue;
-        retained.insert(renderer);
+        auto *entry = found != m_impl->entries.end() ? &found->second : nullptr;
+        if (entry) {
+            entry->coverage = coverage;
+            ++retainedCount;
+        }
         const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
         const auto currentContinuity = m_impl->continuity.find(target.bodyId);
         if (pivot != captured.pivot || renderer->GetLocalBoundsMin() != captured.boundsMin ||
@@ -711,59 +763,69 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
             allPublished = false;
             continue;
         }
-        outputs.push_back(output);
+        hasOutputs = true;
+        // A sealed allocation changes every step, but the row bindings often
+        // stay fixed. Only revisit bindings that need new metadata or a rebind.
+        if (!reuseSource || !entry || entry->source != source || entry->snapshot != prepared.snapshot ||
+            entry->element != output || entry->actor != target.actor || entry->bodyId != target.bodyId ||
+            entry->bodyContinuity != target.continuity || current != entry->source)
+            pendingBindings.push_back({output, entry});
     }
     // Removed components and explicit replacement sources no longer belong
     // to the automatic publication. Clearing them cannot release a user source.
-    for (auto it = m_impl->entries.begin(); it != m_impl->entries.end();) {
-        if (retained.find(it->first) == retained.end()) {
-            Impl::ClearOwned(it->first, it->second);
-            it = m_impl->entries.erase(it);
-        } else
-            ++it;
-    }
+    if (retainedCount != m_impl->entries.size())
+        for (auto it = m_impl->entries.begin(); it != m_impl->entries.end();) {
+            if (it->second.coverage != coverage) {
+                Impl::ClearOwned(it->first, it->second);
+                it = m_impl->entries.erase(it);
+            } else
+                ++it;
+        }
     if (!allPublished) {
         m_impl->published.reset();
         return false;
     }
-    for (const auto output : outputs) {
+    // A world's meshes select rows from one accepted pose allocation. Publish
+    // that range once while retaining the row and continuity of each endpoint.
+    if (!hasOutputs) {
+        source.reset();
+    } else {
+        if (!reuseSource)
+            source = std::make_shared<RenderPoseBuffer>(models, bounds, count, work.firstOutput, work.firstOutput);
+        else
+            source->Publish(models, bounds, work.firstOutput, work.firstOutput);
+    }
+    for (const auto &[output, existing] : pendingBindings) {
         const auto &target = prepared.targets[output];
         const auto &captured = snapshot.renderers[target.renderer];
         auto *renderer = captured.identity;
-        auto found = m_impl->entries.find(renderer);
-        if (found != m_impl->entries.end() && found->second.reference.GetComponent() != renderer) {
-            m_impl->entries.erase(found);
-            found = m_impl->entries.end();
-        }
         const auto &current = renderer->GetPoseBuffer();
-        if (found == m_impl->entries.end())
-            found = m_impl->entries.emplace(renderer, Impl::Entry{}).first;
-        auto &entry = found->second;
-        bool rebind = !entry.source || entry.actor != target.actor || entry.bodyId != target.bodyId ||
-                      entry.bodyContinuity != target.continuity || current != entry.source || !entry.snapshot;
-        if (!rebind) {
+        auto &entry = existing ? *existing : m_impl->entries.try_emplace(renderer).first->second;
+        bool rebind = entry.source != source || entry.element != output || entry.actor != target.actor ||
+                      entry.bodyId != target.bodyId || entry.bodyContinuity != target.continuity ||
+                      current != entry.source;
+        if (!rebind && entry.snapshot != prepared.snapshot) {
             auto &comparison = hierarchyComparisons[entry.snapshot.get()];
             if (!comparison.previous)
                 comparison.previous = entry.snapshot;
             rebind = !comparison.Matches(snapshot, entry.transform, captured.transform);
         }
-        const auto deviceRow = work.firstOutput + static_cast<uint32_t>(output);
-        if (!entry.source)
-            entry.source = std::make_shared<RenderPoseBuffer>(models, bounds, 1, deviceRow, deviceRow);
-        else
-            entry.source->Publish(models, bounds, deviceRow, deviceRow);
+        entry.source = source;
         entry.reference = captured.reference;
         entry.actor = target.actor;
         entry.bodyId = target.bodyId;
         entry.bodyContinuity = target.continuity;
         entry.snapshot = prepared.snapshot;
         entry.transform = captured.transform;
+        entry.element = output;
         if (rebind) {
             entry.continuity = ++m_impl->nextContinuity;
-            renderer->SetPoseBuffer(entry.source, 0, entry.continuity);
+            renderer->SetPoseBuffer(source, output, entry.continuity);
         }
     }
     m_impl->published = prepared.snapshot;
+    if (source && m_impl->entries.size() == count)
+        m_impl->publishedBindings = work.bindings;
     m_impl->numericalGeneration = numericalGeneration;
     return true;
 }
@@ -784,7 +846,12 @@ void PhysicsGpuRenderBindings::RetireBody(uint32_t bodyId) noexcept
             ++it;
     }
     m_impl->continuity.erase(bodyId);
+    m_impl->prepared.reset();
+    m_impl->preparedLayout.reset();
     m_impl->published.reset();
+    m_impl->publishedBindings.reset();
+    if (m_impl->entries.empty())
+        m_impl->source.reset();
 }
 
 void PhysicsGpuRenderBindings::Clear() noexcept
@@ -794,7 +861,11 @@ void PhysicsGpuRenderBindings::Clear() noexcept
         Impl::ClearOwned(renderer, entry);
     m_impl->entries.clear();
     m_impl->continuity.clear();
+    m_impl->source.reset();
+    m_impl->prepared.reset();
+    m_impl->preparedLayout.reset();
     m_impl->published.reset();
+    m_impl->publishedBindings.reset();
     m_impl->numericalGeneration = 0;
 }
 

@@ -403,24 +403,27 @@ class PlayerGUI(InxGUIRenderable):
             return
         if pointer.touch_frame is not None:
             x, y, held, down, up, canceled = pointer.touch_frame
-            if pointer.touch_query_shared:
+            button_state = (held, down, up)
+            if pointer.touch_query_shared or not dispatcher.needs_scene_hit_for(button_state, canceled=canceled):
                 dispatcher.process(
                     camera, (x, y), (float(game_w), float(game_h)),
                     hit=pointer.touch_hit,
-                    button_state=(held, down, up), canceled=canceled,
+                    button_state=button_state, canceled=canceled,
                 )
             else:
                 dispatcher.process(
                     camera, (x, y), (float(game_w), float(game_h)),
-                    button_state=(held, down, up), canceled=canceled,
+                    button_state=button_state, canceled=canceled,
                 )
             return
         x, y, _sx, _sy, held, down, up = Input.get_game_mouse_frame_state(0) if mouse_frame is None else mouse_frame
-        if scene_hit is None and not pointer.mouse_query_shared:
-            dispatcher.process(camera, (x, y), (float(game_w), float(game_h)), button_state=(held, down, up))
+        button_state = (held, down, up)
+        if not pointer.mouse_query_shared and dispatcher.needs_scene_hit_for(button_state):
+            dispatcher.process(camera, (x, y), (float(game_w), float(game_h)),
+                               button_state=button_state, defer_hover=True)
         else:
             dispatcher.process(camera, (x, y), (float(game_w), float(game_h)), hit=scene_hit,
-                               button_state=(held, down, up))
+                               button_state=button_state)
 
     def _process_ui_events(self, game_w: int, game_h: int, *, mouse_frame=None):
         """Convert mouse and every active touch to independent UI pointers."""
@@ -447,13 +450,25 @@ class PlayerGUI(InxGUIRenderable):
             Input.get_game_mouse_frame_state(0) if mouse_frame is None else mouse_frame
         )
 
-        def map_pointer(x, y, pick_scene):
-            mapped = map_runtime_ui_pointer(surfaces, camera, x, y, game_w, game_h, include_scene_hit=pick_scene)
+        def map_pointer(x, y, pick_scene, hover_picker=None):
+            mapped = map_runtime_ui_pointer(
+                surfaces, camera, x, y, game_w, game_h,
+                include_scene_hit=pick_scene, hover_picker=hover_picker,
+            )
             return mapped if pick_scene else (mapped, None)
 
-        pick_scene = pointer.mouse.needs_scene_hit()
-        pointer.mouse_query_shared = pick_scene and pointer.touch_frame is None
-        mouse_positions, scene_hit = map_pointer(gx, gy, pointer.mouse_query_shared)
+        touch_frame = pointer.touch_frame
+        if touch_frame is None:
+            pick_scene = False
+            pointer.mouse_query_shared = pointer.mouse.needs_scene_hit_for((mouse_held, mouse_down, mouse_up))
+        else:
+            pick_scene = pointer.mouse.needs_scene_hit_for(touch_frame[2:5], canceled=touch_frame[5])
+            pointer.mouse_query_shared = False
+        mouse_positions, scene_hit = map_pointer(
+            gx, gy, pointer.mouse_query_shared,
+            pointer.mouse.hover_picker_for((mouse_held, mouse_down, mouse_up))
+            if pointer.mouse_query_shared else None,
+        )
 
         pointers = _mouse_pointer_frames(
             mouse_positions,

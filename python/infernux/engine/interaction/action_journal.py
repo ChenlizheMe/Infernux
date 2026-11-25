@@ -81,6 +81,7 @@ class JournalEntry:
     command_id: str = ""
     timestamp: float = 0.0
     revision: int = 0
+    runtime_world_id: int = 0
 
     def __post_init__(self) -> None:
         if not self.operation_id:
@@ -144,6 +145,7 @@ class EditorActionJournal:
         transaction_id: str = "",
         operation_id: str = "",
         command_id: str = "",
+        runtime_world_id: int = 0,
     ) -> JournalPushResult:
         if origin is ActionOrigin.EXTERNAL:
             self._dispose_action(action)
@@ -154,6 +156,7 @@ class EditorActionJournal:
         can_merge = bool(
             previous is not None
             and previous.origin is origin
+            and previous.runtime_world_id == runtime_world_id
             and previous.transaction_id == str(transaction_id or "")
             and previous.action.can_merge(action)
         )
@@ -190,6 +193,7 @@ class EditorActionJournal:
             transaction_id=str(transaction_id or ""),
             command_id=str(command_id or ""),
             operation_id=str(operation_id or getattr(action, "operation_id", "")),
+            runtime_world_id=runtime_world_id,
         )
         self._entries.append(entry)
         self._cursor += 1
@@ -252,6 +256,28 @@ class EditorActionJournal:
         emit_signal("world.changed")
         self._dispose_action(entry.action)
 
+    def discard_retired_world_entries(self, live_world_ids: set[int]) -> tuple[JournalEntry, ...]:
+        """Retire the applied and redo entries for closed runtime worlds."""
+        kept, dropped = [], []
+        cursor = self._cursor
+        for index, entry in enumerate(self._entries):
+            if entry.runtime_world_id and entry.runtime_world_id not in live_world_ids:
+                dropped.append(entry)
+                if index < self._cursor:
+                    cursor -= 1
+            else:
+                kept.append(entry)
+        if not dropped:
+            return ()
+        self._entries = kept
+        self._cursor = cursor
+        self._revision += 1
+        from infernux.host.queries import emit_signal
+        emit_signal("world.changed")
+        retired = tuple(dropped)
+        self._dispose_entries(retired)
+        return retired
+
     def operation_entries(self, operation_id: str) -> tuple[JournalEntry, ...]:
         """Return the contiguous applied tail owned by one user operation."""
         operation_id = str(operation_id or "").strip()
@@ -293,6 +319,7 @@ class EditorActionJournal:
             command_id=str(command_id or ""),
             timestamp=entries[-1].timestamp,
             revision=max(entry.revision for entry in entries),
+            runtime_world_id=entries[0].runtime_world_id,
         )
         self._entries.append(entry)
         self._cursor = len(self._entries)

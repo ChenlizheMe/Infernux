@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ParticleRuntimeApi.h"
-#include <function/renderer/shader/ShaderProgramCode.h>
+#include "ParticleShaderCode.h"
 
 #include "ParticleGpuContactRuntime.h"
 #include "ParticleGpuContinuationRuntime.h"
@@ -18,20 +18,12 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace infernux::particle
 {
 
 class ParticleComputePipeline;
-using CompiledParticleShader = std::shared_ptr<const ShaderTargetCode>;
-
-inline bool IsCompiledParticleShaderValid(const CompiledParticleShader &shader) noexcept
-{
-    return shader && shader->entries.size() == 1 && shader->entries[0].stage == rhi::ShaderStage::Compute &&
-           !shader->entries[0].code.empty();
-}
 
 enum class GpuKernelStage : uint8_t
 {
@@ -47,6 +39,22 @@ enum class GpuKernelStage : uint8_t
     Count,
 };
 
+using ParticleSimulationTargets = std::array<ShaderTargetCode, static_cast<size_t>(GpuKernelStage::Count)>;
+
+inline bool HasParticleSimulationTargets(const ParticleSimulationTargets *targets, bool fused) noexcept
+{
+    if (!targets)
+        return false;
+    for (size_t index = 0; index < targets->size(); ++index) {
+        if (!fused && static_cast<GpuKernelStage>(index) == GpuKernelStage::UpdateRenderingFused)
+            continue;
+        const auto &entries = (*targets)[index].entries;
+        if (entries.size() != 1 || entries.front().stage != rhi::ShaderStage::Compute || entries.front().code.empty())
+            return false;
+    }
+    return true;
+}
+
 enum class GpuParticleOffscreenPolicy : uint32_t
 {
     AlwaysSimulate = 0,
@@ -59,75 +67,6 @@ struct alignas(16) GpuParticleSimulationControl
     uint32_t simulationAllowed = 1;
     GpuParticleOffscreenPolicy policy = GpuParticleOffscreenPolicy::AlwaysSimulate;
     uint32_t reserved = 0;
-};
-
-struct ShaderBytecode
-{
-    const uint32_t *words = nullptr;
-    size_t wordCount = 0;
-    const char *wgsl = nullptr;
-    size_t wgslByteSize = 0;
-    const char *entryPoint = "main";
-
-    [[nodiscard]] static ShaderBytecode FromSpirV(const uint32_t *sourceWords, size_t sourceWordCount,
-                                                  const char *entry = "main") noexcept
-    {
-        return {sourceWords, sourceWordCount, nullptr, 0, entry};
-    }
-
-    [[nodiscard]] static ShaderBytecode FromWgsl(const char *source, size_t byteSize,
-                                                 const char *entry = "main") noexcept
-    {
-        return {nullptr, 0, source, byteSize, entry};
-    }
-
-    [[nodiscard]] bool IsSpirV() const noexcept
-    {
-        return words != nullptr && wordCount >= 5 && words[0] == 0x07230203u && wgsl == nullptr && wgslByteSize == 0;
-    }
-
-    [[nodiscard]] bool IsWgsl() const noexcept
-    {
-        return wgsl != nullptr && wgslByteSize != 0 && words == nullptr && wordCount == 0;
-    }
-
-    [[nodiscard]] bool IsValid() const noexcept
-    {
-        return IsSpirV() || IsWgsl();
-    }
-
-    [[nodiscard]] rhi::ShaderModuleDesc ModuleDesc(bool writableStorage = true) const noexcept
-    {
-        return IsWgsl() ? rhi::ShaderModuleDesc::FromWgsl(wgsl, wgslByteSize, writableStorage)
-                        : rhi::ShaderModuleDesc::FromSpirV(words, wordCount);
-    }
-};
-
-/// Own one concrete target program. Copies preserve its format and original
-/// byte length; a WGSL module is never stored in a SPIR-V word container.
-class ShaderBytecodeStorage
-{
-  public:
-    void Assign(ShaderBytecode source)
-    {
-        m_entryPoint = source.entryPoint;
-        if (source.IsWgsl())
-            m_code = std::string(source.wgsl, source.wgslByteSize);
-        else
-            m_code = std::vector<uint32_t>(source.words, source.words + source.wordCount);
-    }
-
-    [[nodiscard]] ShaderBytecode View() const noexcept
-    {
-        if (const auto *text = std::get_if<std::string>(&m_code))
-            return ShaderBytecode::FromWgsl(text->data(), text->size(), m_entryPoint.c_str());
-        const auto &words = std::get<std::vector<uint32_t>>(m_code);
-        return ShaderBytecode::FromSpirV(words.data(), words.size(), m_entryPoint.c_str());
-    }
-
-  private:
-    std::variant<std::vector<uint32_t>, std::string> m_code;
-    std::string m_entryPoint = "main";
 };
 
 struct GpuMeshInterfaceDesc
@@ -213,7 +152,7 @@ struct GpuEmitterDesc
     uint32_t eventTypeCount = 0;
     bool collisionEnabled = false;
     bool supportsFusedUpdateRendering = false;
-    std::array<ShaderBytecode, static_cast<size_t>(GpuKernelStage::Count)> kernels{};
+    const ParticleSimulationTargets *shaderTargets = nullptr;
     std::vector<GpuMeshInterfaceDesc> meshInterfaces;
     GpuVectorFieldLayoutDesc vectorFields;
     rhi::BufferHandle collisionSceneHeader;
@@ -226,8 +165,7 @@ struct GpuEmitterDesc
     /// Zero capacity means that the compiled emitter contains no suspension
     /// points and therefore pays no continuation resource cost.
     GpuParticleContinuationDesc continuation;
-    // Buffer-only stages pass reflected code and graph-spawn resources during Create.
-    const std::array<ShaderTargetCode, static_cast<size_t>(GpuKernelStage::Count)> *reflectedKernels = nullptr;
+    // Native graphs bind the spawn domain when commands are recorded.
     std::vector<rhi::BufferBinding> reflectedSpawnBindings;
 };
 
@@ -432,7 +370,7 @@ class ParticleGpuRuntime
                                       std::shared_ptr<ResidentState> residentState,
                                       const ParticleGpuContinuationRuntime *previousContinuation,
                                       const ParticleGpuContactRuntime *previousContacts);
-    void PrepareReflectedStages(const GpuEmitterDesc &desc, const std::vector<rhi::BufferBinding> &core);
+    void PrepareReflectedStages(const GpuEmitterDesc &desc, const ParticleStageInputs &inputs);
     [[nodiscard]] bool UpdateVectorFieldMetadata(const GpuParticleTransforms &transforms);
     [[nodiscard]] bool UpdateMeshInterfaceMetadata(const GpuParticleTransforms &transforms);
     void PrepareUpload(rhi::BufferHandle buffer, const void *data, size_t byteSize);
@@ -441,7 +379,6 @@ class ParticleGpuRuntime
                 rhi::BindGroupHandle graphSpawnGroup, rhi::BufferHandle indirectArguments = {},
                 uint64_t indirectOffset = 0) const;
     [[nodiscard]] static uint32_t GroupCount(uint32_t invocationCount) noexcept;
-    [[nodiscard]] uint32_t BindingLayoutCount() const noexcept;
 
     rhi::Device *m_device = nullptr;
     uint32_t m_capacity = 0;
@@ -457,15 +394,10 @@ class ParticleGpuRuntime
     std::unique_ptr<VectorFieldState> m_vectorFields;
     std::unique_ptr<ParticleGpuContinuationRuntime> m_continuation;
     std::unique_ptr<ParticleGpuContactRuntime> m_contacts;
-    rhi::BindingLayoutHandle m_emptyDataInterfaceLayout;
-    rhi::BindGroupHandle m_emptyDataInterfaceGroup;
     rhi::BindingLayoutHandle m_graphSpawnLayout;
-    rhi::BindingLayoutHandle m_layout;
-    rhi::BindGroupHandle m_group;
     rhi::BindingLayoutHandle m_collisionSceneLayout;
     rhi::BindGroupHandle m_collisionSceneGroup;
     std::array<rhi::BufferHandle, 7> m_collisionSceneBuffers{};
-    std::array<rhi::ComputePipelineHandle, static_cast<size_t>(GpuKernelStage::Count)> m_pipelines{};
     std::unique_ptr<ReflectedStages> m_reflectedStages;
     GpuParticleTransforms m_cachedTransforms{};
     bool m_hasCachedTransforms = false;

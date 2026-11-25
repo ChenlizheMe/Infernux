@@ -14,6 +14,7 @@ __version__ = ENGINE_VERSION
 # ── Runtime API (used by game scripts) ─────────────────────────────
 from infernux.engine import release_engine, run_headless, Engine, LogLevel
 from infernux.application import Application
+from infernux.quality_settings import QualitySettings
 from infernux.screen import Insets, Rect, RectOffset, Screen
 from infernux.acceptance import RuntimeAcceptance, RuntimeAcceptanceManifest, RuntimeAcceptanceTest
 from infernux.math import Vector2, Vector3, vec4f, quatf, vector2, vector3, vector4, quaternion
@@ -128,6 +129,7 @@ __all__ = [
     # Engine
     "Engine",
     "Application",
+    "QualitySettings",
     "World",
     "WorldManager",
     "Screen",

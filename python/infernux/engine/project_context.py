@@ -10,6 +10,7 @@ from typing import Iterator, Optional, Protocol
 from infernux.debug import Debug
 from infernux._source_kinds import is_gpu_source
 from infernux.engine.path_utils import (
+    is_lexical_path_within,
     is_path_within,
     portable_path,
     portable_relative_path,
@@ -234,7 +235,7 @@ def resolve_package_path(
 
     if Application.is_player():
         return None
-    root = resolved_path(project_root or _context().root) if (project_root or _context().root) else ""
+    root = resolved_path(project_root) if project_root else _context().root
     if not root:
         return None
     candidate = resolved_path(raw if os.path.isabs(raw) else os.path.join(root, raw))
@@ -279,7 +280,7 @@ def get_assets_root() -> Optional[str]:
 def get_project_script_roots(project_root: Optional[str] = None) -> tuple[str, ...]:
     """Return the authoritative Editor source roots for one project."""
 
-    root = resolved_path(project_root or _context().root) if (project_root or _context().root) else ""
+    root = resolved_path(project_root) if project_root else _context().root
     if not root:
         return ()
     return (
@@ -325,7 +326,7 @@ def package_script_reference(path: str, project_root: Optional[str] = None) -> s
     roots = get_project_script_roots(project_root)
     if not package_root or not role or len(roots) != 2:
         return ""
-    return portable_path(relative_path(package_root, roots[1])).strip("/")
+    return relative_path(package_root, roots[1], resolve=False).strip("/")
 
 
 def _package_script_layout(
@@ -337,32 +338,36 @@ def _package_script_layout(
     roots = get_project_script_roots(project_root)
     if len(roots) != 2:
         return "", "", ""
-    packages_root = roots[1]
-    candidate = resolved_path(path)
-    if not is_path_within(candidate, packages_root, allow_root=False):
+    return _resolved_package_script_layout(resolved_path(path), roots[1], project_root)
+
+
+def _resolved_package_script_layout(
+    candidate: str, packages_root: str, project_root: Optional[str],
+) -> tuple[str, str, str]:
+    # Canonicalize at the boundary. Ancestor comparisons can then share
+    # the resolved candidate and root without querying them again.
+    if not is_lexical_path_within(candidate, packages_root, allow_root=False):
         return "", "", ""
 
     current = os.path.dirname(candidate)
-    while is_path_within(current, packages_root, allow_root=False):
+    while is_lexical_path_within(current, packages_root, allow_root=False):
         try:
-            has_manifest = any(
-                entry.is_file()
-                and entry.name.casefold() in {"inx_package.json", "inxpackage.json"}
-                for entry in os.scandir(current)
-            )
+            with os.scandir(current) as entries:
+                has_manifest = any(
+                    entry.name.casefold() in {"inx_package.json", "inxpackage.json"}
+                    and entry.is_file()
+                    for entry in entries
+                )
         except OSError:
             has_manifest = False
         if has_manifest:
-            logical = portable_path(relative_path(candidate, current))
+            logical = relative_path(candidate, current, resolve=False)
             first, separator, remainder = logical.partition("/")
             role = first.casefold()
             if separator and role in {"runtime", "editor"}:
                 return current, role, remainder
             return "", "", ""
-        parent = os.path.dirname(current)
-        if parent == current:
-            break
-        current = parent
+        current = os.path.dirname(current)
     # Player builds intentionally omit package control manifests.  The staged
     # runtime registry is then the authoritative package boundary, especially
     # for namespaced references such as ``vendor/tool``.
@@ -385,10 +390,10 @@ def _package_script_layout(
         if not reference or any(part in {"", ".", ".."} for part in parts):
             continue
         package_root = resolved_path(os.path.join(packages_root, *parts))
-        if is_path_within(candidate, package_root, allow_root=False):
+        if is_lexical_path_within(candidate, package_root, allow_root=False):
             registered_roots.append((len(parts), package_root))
     for _depth, package_root in sorted(registered_roots, reverse=True):
-        logical = portable_path(relative_path(candidate, package_root))
+        logical = relative_path(candidate, package_root, resolve=False)
         first, separator, remainder = logical.partition("/")
         role = first.casefold()
         if separator and role in {"runtime", "editor"}:
@@ -397,11 +402,11 @@ def _package_script_layout(
     # Packages/<name>/{runtime,editor}/... without writing a manifest.  The
     # first directory is then the package identity boundary; namespaced
     # references use an explicit manifest to remove that ambiguity.
-    relative = portable_path(relative_path(candidate, packages_root))
+    relative = relative_path(candidate, packages_root, resolve=False)
     parts = relative.split("/")
     role = parts[1].casefold() if len(parts) >= 2 else ""
     if len(parts) >= 3 and role in {"runtime", "editor"}:
-        package_root = resolved_path(os.path.join(packages_root, parts[0]))
+        package_root = os.path.join(packages_root, parts[0])
         return package_root, role, "/".join(parts[2:])
     return "", "", ""
 
@@ -470,31 +475,29 @@ def is_project_component_script(
 
 def is_reloadable_script(path: str, project_root: Optional[str] = None) -> bool:
     """Editor/runtime libraries and component sources share one reload domain."""
-    if is_project_script(path, project_root):
-        return True
-    role = package_script_role(path, project_root)
-    if role != "editor":
-        return False
-    reference = package_script_reference(path, project_root).casefold()
-    return reference not in _disabled_package_references(project_root or get_project_root())
+    return _is_script_in_domain(path, project_root, include_editor=True)
 
 
 def is_project_script(path: str, project_root: Optional[str] = None) -> bool:
     """Include packaged libraries while sharing the same source ownership rules."""
-    if is_gpu_source(path):
+    return _is_script_in_domain(path, project_root, include_editor=False)
+
+
+def _is_script_in_domain(path: str, project_root: Optional[str], *, include_editor: bool) -> bool:
+    host_source = not is_gpu_source(path)
+    if not host_source and not include_editor:
         return False
     roots = get_project_script_roots(project_root)
     if not roots:
         return False
-    root = resolved_path(project_root or _context().root)
     candidate = resolved_path(path)
-    if is_path_within(candidate, roots[0], allow_root=False):
+    if host_source and is_lexical_path_within(candidate, roots[0], allow_root=False):
         return True
-    package_root, role, _ = _package_script_layout(candidate, project_root)
-    if role != "runtime":
+    package_root, role, _ = _resolved_package_script_layout(candidate, roots[1], project_root)
+    if not ((role == "runtime" and host_source) or (role == "editor" and include_editor)):
         return False
-    reference = portable_path(relative_path(package_root, roots[1])).casefold()
-    return reference not in _disabled_package_references(root)
+    reference = relative_path(package_root, roots[1], resolve=False).casefold()
+    return reference not in _disabled_package_references(project_root or _context().root)
 
 
 def _disabled_package_references(project_root: str) -> frozenset[str]:
@@ -582,22 +585,22 @@ def get_script_module_name(
         return None
 
     root = project_root or _script_project_root(resolved)
-    active_root = resolved_path(root) if root else ""
-    assets_root = resolved_path(os.path.join(active_root, "Assets")) if active_root else None
+    roots = get_project_script_roots(root)
+    if not roots:
+        return None
+    assets_root, packages_root = roots
     resolved_abs = resolved_path(resolved)
     rel_path = ""
     prefix: list[str] = []
-    if assets_root and is_path_within(resolved_abs, assets_root):
-        rel_path = relative_path(resolved_abs, assets_root)
+    if is_lexical_path_within(resolved_abs, assets_root):
+        rel_path = relative_path(resolved_abs, assets_root, resolve=False)
     else:
-        package_root, role, role_relative = _package_script_layout(
-            resolved_abs,
-            active_root,
+        package_root, role, role_relative = _resolved_package_script_layout(
+            resolved_abs, packages_root, root,
         )
-        roots = get_project_script_roots(active_root)
-        if not package_root or not role or len(roots) != 2:
+        if not package_root or not role:
             return None
-        reference = portable_path(relative_path(package_root, roots[1]))
+        reference = relative_path(package_root, packages_root, resolve=False)
         reference_parts = [
             _package_reference_module_segment(part)
             for part in reference.split("/")

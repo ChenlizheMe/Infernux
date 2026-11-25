@@ -233,6 +233,7 @@ static void BindSceneEnvironment(NativeClass<Scene> &cls)
                 d["sky_ground_color"] =
                     py::make_tuple(env.skyGroundColor.r, env.skyGroundColor.g, env.skyGroundColor.b);
                 d["sky_exposure"] = env.skyExposure;
+                d["sky_season"] = env.skySeason;
                 d["ambient_source"] = env.ambientSource;
                 d["ambient_intensity"] = env.ambientIntensity;
                 d["ambient_color"] = py::make_tuple(env.ambientColor.r, env.ambientColor.g, env.ambientColor.b);
@@ -262,6 +263,8 @@ static void BindSceneEnvironment(NativeClass<Scene> &cls)
                 readColor("sky_ground_color", env.skyGroundColor);
                 if (d.contains("sky_exposure"))
                     env.skyExposure = glm::clamp(d["sky_exposure"].cast<float>(), 0.0f, 8.0f);
+                if (d.contains("sky_season"))
+                    env.skySeason = glm::clamp(d["sky_season"].cast<int>(), 0, 4);
                 if (d.contains("ambient_source"))
                     env.ambientSource = glm::clamp(d["ambient_source"].cast<int>(), 0, 2);
                 if (d.contains("ambient_intensity"))

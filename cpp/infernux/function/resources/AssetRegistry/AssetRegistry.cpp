@@ -432,7 +432,10 @@ bool AssetRegistry::ReloadAsset(const std::string &guid)
         if (!loaderIt->second->Reload(it->second.payload, path, guid, m_assetDb.get()))
             return false;
     } catch (const std::exception &error) {
-        m_assetDb->ReportRuntimeLoadFailure(guid, std::string("Runtime reload failed: ") + error.what());
+        // RenderTexture validates and prepares its replacement before changing
+        // either live generation. Keep that owner and its camera attachments.
+        const bool keepPublished = it->second.type == ResourceType::RenderTexture;
+        m_assetDb->ReportRuntimeAssetFailure(guid, std::string("Runtime reload failed: ") + error.what(), keepPublished);
         return false;
     }
     RefreshEntryBytes(it->second);

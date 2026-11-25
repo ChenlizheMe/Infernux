@@ -1,9 +1,11 @@
 import gc
 import math
 import os
+import sys
 import weakref
 from typing import TYPE_CHECKING
 
+from infernux import lib
 from infernux.lib import Infernux, InxGUIRenderable, LogLevel, RuntimeMode, lib_dir
 from infernux.engine.runtime_world_host import RuntimeWorldHost
 from infernux.engine.project_context import set_project_root
@@ -50,6 +52,8 @@ class Engine(RuntimeWorldHost):
         self._gui_objects = {}
         self._play_mode_manager = None
         self._player_runtime = None
+        self._requested_present_mode = None
+        self._editor_present_mode_before_play = None
         # Editor and Player share one on-demand Python dispatch plan. Native
         # SceneManager consumes its revision/count summary and owns phase order;
         # Python retains arbitrary user callables and publishes a new immutable
@@ -122,14 +126,15 @@ class Engine(RuntimeWorldHost):
         }
         return aliases.get(text)
 
-    def _apply_startup_present_mode(self):
+    def _apply_startup_present_mode(self, default=None):
         raw = os.environ.get("INFERNUX_PRESENT_MODE")
-        if raw is None:
-            return
-        mode = self._parse_present_mode(raw)
-        if mode is None:
-            raise ValueError(f"Invalid INFERNUX_PRESENT_MODE value: {raw!r}")
-        self.set_present_mode(mode)
+        mode = default
+        if raw is not None:
+            mode = self._parse_present_mode(raw)
+            if mode is None:
+                raise ValueError(f"Invalid INFERNUX_PRESENT_MODE value: {raw!r}")
+        if mode is not None:
+            self.set_present_mode(mode)
 
     def _apply_startup_play_fps_cap(self):
         raw = os.environ.get("INFERNUX_PLAYER_FPS_CAP")
@@ -175,9 +180,17 @@ class Engine(RuntimeWorldHost):
             set_project_root(project_path)
 
             if graphical:
+                default_present_mode = None
+                if player:
+                    from infernux.engine.build_settings import load_build_settings, normalize_build_settings
+
+                    player_settings = normalize_build_settings(load_build_settings(project_path))
+                    pacing = player_settings["frame_pacing"]
+                    self._engine.set_play_fps_cap(pacing["max_fps"])
+                    default_present_mode = 2 if pacing["vsync"] else 0
+                self._apply_startup_present_mode(default_present_mode)
                 if player:
                     self.pump_events()
-                self._apply_startup_present_mode()
                 self._apply_startup_play_fps_cap()
                 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 
@@ -197,8 +210,6 @@ class Engine(RuntimeWorldHost):
 
                 from infernux.host.commands import MainThreadCommandQueue
                 MainThreadCommandQueue.instance().set_wake_callback(self._engine.request_full_speed_frame)
-                from infernux.engine.build_settings import load_build_settings, normalize_build_settings
-                player_settings = normalize_build_settings(load_build_settings(project_path))
                 self._player_runtime = PlayerRuntimeSession(
                     asset_database=self.get_asset_database(),
                     native_engine=self._engine,
@@ -212,6 +223,8 @@ class Engine(RuntimeWorldHost):
                 self._play_mode_manager = PlayModeManager()
                 self._play_mode_manager.set_asset_database(self.get_asset_database())
                 self._play_mode_manager._native_engine = self._engine
+                if graphical:
+                    self._play_mode_manager.add_state_change_listener(self._preserve_editor_present_mode)
                 MainThreadCommandQueue.instance().set_wake_callback(
                     self._engine.request_editor_wake if graphical else None)
                 if not graphical:
@@ -230,6 +243,10 @@ class Engine(RuntimeWorldHost):
     def _request_full_speed_frame(self):
         if self._mode != RuntimeMode.Headless:
             self._engine.request_full_speed_frame()
+
+    def _prepare_world_render_assets(self, identity):
+        if self._engine.has_renderer:
+            self._engine._prepare_scene_render_assets(identity)
 
     def _initialize_headless_authoring(self, project_path) -> None:
         """Create the non-visual editor services required for authoring.
@@ -558,6 +575,10 @@ class Engine(RuntimeWorldHost):
                 # rendering side effect.  Play has no authoring writes, so the
                 # per-frame persistence/deferred-load polls are pure overhead.
                 _AssetManager.flush_scheduled_saves()
+            if not _PLAYER_MODE:
+                # Authoring documents have independent lifetimes from the
+                # simulated World. Keep saves and close confirmations moving
+                # while Play is running, including writes accepted before Play.
                 _AssetManager.poll_pending_asset_writes()
                 _DocumentRegistry.instance().process_pending_saves()
                 _DocumentRegistry.instance().process_deferred_saves()
@@ -1110,20 +1131,13 @@ class Engine(RuntimeWorldHost):
 
     @staticmethod
     def _is_editor_panel_renderable(gui_object) -> bool:
-        panel_types = []
-        try:
-            from infernux.engine.ui.editor_panel import EditorPanel
-
-            panel_types.append(EditorPanel)
-        except ImportError:
-            pass
-        try:
-            from infernux.lib import EditorPanel as NativeEditorPanel
-
-            panel_types.append(NativeEditorPanel)
-        except ImportError:
-            pass
-        return bool(panel_types) and isinstance(gui_object, tuple(panel_types))
+        native_panel = getattr(lib, "EditorPanel", None)
+        if native_panel is not None and isinstance(gui_object, native_panel):
+            return True
+        # A Python panel already loaded its defining module when it was created.
+        module = sys.modules.get("infernux.engine.ui.editor_panel")
+        panel = getattr(module, "EditorPanel", None)
+        return panel is not None and isinstance(gui_object, panel)
 
     def _register_gui_unchecked(
         self, name: str, gui_object: InxGUIRenderable, *, priority: int = 0
@@ -1207,7 +1221,18 @@ class Engine(RuntimeWorldHost):
     def set_present_mode(self, mode: int):
         """Set swapchain present mode: 0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED."""
         if self._engine:
-            self._engine.set_present_mode(int(mode))
+            self._requested_present_mode = int(mode)
+            self._engine.set_present_mode(self._requested_present_mode)
+
+    def _preserve_editor_present_mode(self, event):
+        from infernux.engine.play_mode import PlayModeState
+
+        if event.new_state is PlayModeState.ENTERING:
+            mode = self._requested_present_mode
+            self._editor_present_mode_before_play = self.get_present_mode() if mode is None else mode
+        elif event.new_state is PlayModeState.EDIT and self._editor_present_mode_before_play is not None:
+            self.set_present_mode(self._editor_present_mode_before_play)
+            self._editor_present_mode_before_play = None
 
     def get_present_mode(self) -> int:
         """Get current swapchain present mode: 0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED."""

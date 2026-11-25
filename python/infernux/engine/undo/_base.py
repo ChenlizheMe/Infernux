@@ -99,6 +99,10 @@ class UndoCommand(ABC):
         """Worlds whose document revisions this command changes; 0 means active."""
         return (self.scene_world_id(),)
 
+    def uses_scene_world(self) -> bool:
+        """Whether the command must replay in its submission world."""
+        return self.marks_dirty
+
     def merge(self, other: UndoCommand) -> None:
         pass
 
@@ -188,6 +192,9 @@ class CompoundCommand(UndoCommand):
             if command.marks_dirty
             for world_id in command.scene_world_ids()
         ))
+
+    def uses_scene_world(self) -> bool:
+        return any(command.uses_scene_world() for command in self._commands)
 
 
 class LambdaCommand(UndoCommand):

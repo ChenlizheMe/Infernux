@@ -49,7 +49,7 @@ void BudgetGpuTiming::EndPass(VkCommandBuffer commands, bool last)
 
 std::optional<rhi::GpuTimestampFrame> BudgetGpuTiming::Collect(const rhi::WorkCompletionReceipt &receipt)
 {
-    if (!receipt.complete || !m_finished)
+    if (!receipt.Succeeded() || !m_finished)
         return {};
     if (!m_submitted) {
         m_queries.MarkSubmitted(0);
@@ -61,7 +61,6 @@ std::optional<rhi::GpuTimestampFrame> BudgetGpuTiming::Collect(const rhi::WorkCo
     return frame;
 }
 
-#if INFERNUX_FRAME_PROFILE
 namespace
 {
 thread_local GpuTimestampQueries *s_recordingQueries = nullptr;
@@ -71,7 +70,6 @@ GpuTimestampQueries *GpuTimestampQueries::CurrentRecording() noexcept
 {
     return s_recordingQueries;
 }
-#endif
 
 GpuTimestampQueries::~GpuTimestampQueries()
 {
@@ -126,10 +124,8 @@ bool GpuTimestampQueries::Initialize(const VkDeviceContext &context, uint32_t fr
 
 void GpuTimestampQueries::Destroy() noexcept
 {
-#if INFERNUX_FRAME_PROFILE
     if (s_recordingQueries == this)
         s_recordingQueries = nullptr;
-#endif
     if (m_device != VK_NULL_HANDLE) {
         for (auto &frame : m_frames) {
             if (frame.pool != VK_NULL_HANDLE) {
@@ -148,13 +144,10 @@ void GpuTimestampQueries::Destroy() noexcept
     m_device = VK_NULL_HANDLE;
 }
 
-void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex,
-                                     [[maybe_unused]] bool publishRecording)
+void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex, bool publishRecording)
 {
-#if INFERNUX_FRAME_PROFILE
     if (publishRecording)
         s_recordingQueries = nullptr;
-#endif
     m_recordingFrame = std::numeric_limits<uint32_t>::max();
     if (!m_capabilities.supported || commandBuffer == VK_NULL_HANDLE || frameIndex >= m_frames.size()) {
         return;
@@ -172,10 +165,8 @@ void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t fra
     else
         vkCmdResetQueryPool(commandBuffer, frame.pool, 0, m_maxQueriesPerFrame);
     m_recordingFrame = frameIndex;
-#if INFERNUX_FRAME_PROFILE
     if (publishRecording)
         s_recordingQueries = this;
-#endif
 }
 
 rhi::TimestampRegionHandle GpuTimestampQueries::BeginRegion(VkCommandBuffer commandBuffer, std::string_view name,
@@ -224,10 +215,8 @@ void GpuTimestampQueries::FinishFrame([[maybe_unused]] VkCommandBuffer commandBu
         frame.recorded = frame.queryCount > 0;
     }
     m_recordingFrame = std::numeric_limits<uint32_t>::max();
-#if INFERNUX_FRAME_PROFILE
     if (s_recordingQueries == this)
         s_recordingQueries = nullptr;
-#endif
 }
 
 void GpuTimestampQueries::MarkSubmitted(uint32_t frameIndex) noexcept

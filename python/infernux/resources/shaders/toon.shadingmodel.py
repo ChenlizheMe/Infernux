@@ -27,7 +27,9 @@ class Toon(shader.shadingmodel):
         radiance = light.color * light.attenuation * light.shadow
         return (diffuse + specular) * radiance * shader.step(0.0001, ndot_l)
 
-    def shade(self, surface: shader.SurfaceData, ctx: shader.ShadingContext) -> shader.vec3:
+    def ambient(self, surface: shader.SurfaceData, ctx: shader.ShadingContext) -> shader.vec3:
         normal = shader.normalize(surface.normal_ws)
-        ambient = shader.lighting.ambient(ctx, normal) * surface.albedo * shader.saturate(surface.occlusion) * 0.65
-        return shader.lighting.direct(surface, ctx) + ambient + surface.emission
+        return shader.lighting.ambient(ctx, normal) * surface.albedo * shader.saturate(surface.occlusion) * 0.65
+
+    def shade(self, surface: shader.SurfaceData, ctx: shader.ShadingContext) -> shader.vec3:
+        return shader.lighting.direct(surface, ctx) + self.ambient(surface, ctx) + surface.emission

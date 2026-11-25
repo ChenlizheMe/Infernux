@@ -341,6 +341,7 @@ class EditorAutomationHost:
             "shader_compile_attempt_count", "graphics_pipeline_create_attempt_count",
             "compute_pipeline_create_attempt_count",
         )}
+        result["shader_build_totals"]["time_ms"] = dict(frame["shader_build_time_ms"])
         result["resources"] = {
             "resident_mesh_vertex_buffers": int(native.resident_mesh_vertex_buffer_count),
             "pending_mesh_uploads": int(native.pending_mesh_gpu_upload_count),

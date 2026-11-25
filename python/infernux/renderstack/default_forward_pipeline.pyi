@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from infernux.renderstack._indirect_lighting import IndirectLightingParameters
 from infernux.renderstack.render_pipeline import RenderPipeline
-from infernux.renderstack.forward_parameters import DefaultForwardParameters, MSAASamples as MSAASamples
+from infernux.renderstack.forward_parameters import (
+    AntiAliasing as AntiAliasing,
+    DefaultForwardParameters,
+    MSAASamples as MSAASamples,
+)
 
 if TYPE_CHECKING:
     from infernux.rendergraph.graph import RenderGraph
 
 
-class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
+class DefaultForwardPipeline(IndirectLightingParameters, DefaultForwardParameters, RenderPipeline):
     """Standard forward rendering pipeline (default pipeline).
 
     Defines a standard forward rendering topology::
@@ -31,11 +36,13 @@ class DefaultForwardPipeline(DefaultForwardParameters, RenderPipeline):
 
     Attributes:
         shadow_resolution: Shadow map resolution (default 4096).
-        msaa_samples: Anti-aliasing sample count (X1/Off, X2, X4, or X8; default X4).
+        anti_aliasing: None, MSAA or TAA (default MSAA).
+        msaa_samples: MSAA sample count when ``anti_aliasing`` is MSAA (X1/Off, X2, X4, or X8; default X4).
     """
 
     name: str
     shadow_resolution: int
+    anti_aliasing: AntiAliasing
     msaa_samples: MSAASamples
 
-    def define_topology(self, graph: RenderGraph) -> None: ...
+    def define_topology(self, graph: RenderGraph, *, preview: bool = ...) -> None: ...

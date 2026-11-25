@@ -6,8 +6,9 @@ from infernux.components import ParticleSystem
 from infernux.core.asset_ref import ParticleGraphRef
 from infernux.core.assets import AssetManager
 from infernux.particle import ParticleScriptCompiler
+from infernux.physics import PhysicsBackend
 from infernux.runtime_services import install_runtime_service, remove_runtime_service
-from tests.python.test_integration_physics import TestColliderCollisionIgnore as _Cases
+from tests.python.test_integration_physics import _physics_play
 from tests.python.test_play_enter_recovery import authoring_project as _collider_authoring_project
 
 
@@ -41,16 +42,15 @@ class Contacts(ParticleScript):
 
 
 class TestParticleContactLifecycle:
-    _normal_play = _Cases._normal_play
-
     @pytest.mark.parametrize("capacity", [4095, 4096])
     @pytest.mark.parametrize("wait", [False, True])
-    def test_gpu_contacts_survive_multi_contact_deletion_and_slot_reuse(self, engine, scene, tmp_path, capacity, wait, _normal_play):
+    def test_gpu_contacts_survive_multi_contact_deletion_and_slot_reuse(self, engine, scene, tmp_path, capacity, wait, _physics_play):
         database = engine.get_asset_database()
         path = tmp_path / "Contacts.particlegraph"
         ParticleScriptCompiler().parse(contact_source(capacity, wait)).save(str(path))
         imported = AssetManager.import_asset(str(path), database=database)
         assert imported.succeeded, imported.error
+        scene._set_authoring_physics_backend(PhysicsBackend.GPU)
         scene.create_game_object("Camera").add_component("Camera")
         first = scene.create_game_object("First trigger")
         first_box = first.add_component("BoxCollider")
@@ -67,8 +67,8 @@ class TestParticleContactLifecycle:
         request = None
         evidence = []
         try:
-            runtime = _normal_play.start()
-            with _normal_play.scope():
+            runtime = _physics_play.start()
+            with _physics_play.scope():
                 first = runtime.find("First trigger")
                 second = runtime.find("Second trigger")
                 first_box = first.get_component("BoxCollider")
@@ -139,7 +139,7 @@ class TestParticleContactLifecycle:
         finally:
             engine.set_pre_scene_update_callback(None)
             if component is not None:
-                with _normal_play.scope():
+                with _physics_play.scope():
                     component._remove_native_batch()
             assert remove_runtime_service("gpu-particles", engine)
             assert database.delete_asset(str(path))

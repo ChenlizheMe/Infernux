@@ -12,6 +12,8 @@ inline const ShaderSourceModule &GetSlangGeometryModule()
 {
     static const ShaderSourceModule module{"inx_geometry", "<infernux/shader/geometry>",
                                            R"slang(import inx_lit_scattering;
+[__AttributeUsage(_AttributeTargets.Var)]
+public struct InxNonFilteringSamplerAttribute {};
 public struct InxFragmentOutput
 {
     public float4 color : SV_Target0;

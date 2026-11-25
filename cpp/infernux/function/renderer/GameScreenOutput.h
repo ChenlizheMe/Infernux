@@ -1,11 +1,13 @@
 #pragma once
 
 #include "rhi/RenderViewContext.h"
+#include "rhi/RenderStatistics.h"
 #include "rhi/RhiDescriptors.h"
 #include "rhi/RhiSubmission.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace infernux
@@ -44,6 +46,22 @@ struct GameScreenSourceConfig
     rhi::SampleCount samples = rhi::SampleCount::One;
 };
 
+enum class GameScreenColorIssue
+{
+    None,
+    MixedLayers,
+    PreservedFrame,
+};
+
+inline const char *GameScreenColorMessage(GameScreenColorIssue issue) noexcept
+{
+    if (issue == GameScreenColorIssue::PreservedFrame)
+        return "Screen color encoding changed while a Camera preserves the previous image. Use a full color clear "
+               "or keep the previous output encoding.";
+    return "Screen Cameras preserve pixels with different output color encodings. All contributing Cameras "
+           "must use the same encoding, or begin with a full color clear.";
+}
+
 /// All color contributors to a screen must agree when they preserve pixels.
 /// A full color replacement starts a new domain; depth never changes it.
 struct GameScreenColorContract
@@ -61,6 +79,13 @@ struct GameScreenColorContract
         }
         hasColor = true;
         displayEncoded = encoded;
+    }
+
+    [[nodiscard]] GameScreenColorIssue Check(std::optional<bool> previous = {}) const noexcept
+    {
+        if (hasColor && preservesPreviousColor && previous && *previous != firstDisplayEncoded)
+            return GameScreenColorIssue::PreservedFrame;
+        return compatible ? GameScreenColorIssue::None : GameScreenColorIssue::MixedLayers;
     }
 };
 
@@ -93,6 +118,12 @@ struct GameScreenSample
     std::shared_ptr<const GameScreenAdmission> admission;
     std::shared_ptr<const rhi::RenderTextureGeneration> image;
     std::shared_ptr<const void> storageOwner;
+};
+
+struct GameScreenStatisticsSample
+{
+    uint64_t generation = 0, sequence = 0;
+    std::shared_ptr<const rhi::RenderStatistics> totals;
 };
 
 struct GameScreenOutputStatus

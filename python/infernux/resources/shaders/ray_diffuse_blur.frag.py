@@ -1,5 +1,7 @@
 import infernux.shader as shader
-from infernux.shader.lib.ray_sh_filter import sh_bilateral, sh_facing, sh_guide_normal, sh_guide_pixel, sh_normal_weight
+from infernux.shader.lib.ray_sh_filter import (
+    sh_bilateral, sh_facing, sh_guide_normal, sh_guide_phase, sh_guide_pixel, sh_normal_weight,
+)
 
 
 class RayDiffuseBlur(shader.fullscreen):
@@ -18,9 +20,9 @@ class RayDiffuseBlur(shader.fullscreen):
         cell = shader.ivec2(ctx.position.xy)
         extent = shader.ivec2(shader.dimensions(self.state, 0))
         full = shader.ivec2(shader.dimensions(self.primary, 0))
-        index = shader._view_sample_index()
-        site = sh_guide_pixel(cell, extent, full, index)
-        geometry = shader.load(self.guide, site >> 1, 0)
+        phase = sh_guide_phase(shader._view_sample_index())
+        site = sh_guide_pixel(cell, full, phase)
+        geometry = shader.load(self.guide, cell, 0)
         depth = shader.as_float(geometry.x)
         age = shader.load(self.state, cell, 0).x
         if depth <= 0.0:
@@ -40,12 +42,17 @@ class RayDiffuseBlur(shader.fullscreen):
             at = cell + offset * step
             if shader.any(at < shader.ivec2(0)) or shader.any(at >= extent):
                 continue
-            pt = sh_guide_pixel(at, extent, full, index)
-            guide = shader.load(self.guide, pt >> 1, 0)
+            neighbor_age = shader.load(self.state, at, 0).x
+            if neighbor_age <= 0.0:
+                continue
+            guide = shader.load(self.guide, at, 0)
             normal = sh_guide_normal(guide.y)
-            other_vis = shader.load(self.visibility, pt, 0).x if self.use_visibility else 0.0
+            other_vis = shader.load(self.visibility, sh_guide_pixel(at, full, phase), 0).x if self.use_visibility else 0.0
             weight = sh_bilateral(depth, shader.as_float(guide.x), facing, visibility, other_vis)
             weight *= sh_normal_weight(n, normal)
+            # A new estimate at a jittered edge can replace a mature neighbor
+            # in one frame. Its confidence should follow the samples it represents.
+            weight *= shader.saturate(neighbor_age / shader.max(age, 1.0))
             if mature:
                 weight *= shader.exp2(-shader.float(offset.x * offset.x + offset.y * offset.y))
             red += shader.load(self.red_sh, at, 0) * weight

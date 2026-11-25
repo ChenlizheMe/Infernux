@@ -50,9 +50,7 @@ class GpuTimestampQueries
     {
         return m_frames[frameIndex].serial;
     }
-#if INFERNUX_FRAME_PROFILE
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static GpuTimestampQueries *CurrentRecording() noexcept;
-#endif
 
     [[nodiscard]] const rhi::TimestampQueryCapabilities &Capabilities() const noexcept
     {

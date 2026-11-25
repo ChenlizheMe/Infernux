@@ -97,10 +97,8 @@ void VulkanQueueManager::Destroy() noexcept
                     vkDestroyFence(m_device, fence, nullptr);
             }
         }
-        for (auto &receipt : m_workCompletions) {
-            receipt->complete = false;
-            receipt->failed = true; // Destruction is not an observed successful completion.
-        }
+        for (const auto &receipt : m_workCompletions)
+            receipt->Resolve(false);
         m_workCompletions.clear();
         m_workObservation = uint64_t(-1);
         m_graphicsFrameFences.clear();
@@ -235,8 +233,12 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
     } catch (const std::bad_alloc &) {
         result = VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS) {
+        std::unique_lock presentLock(m_presentMutex, std::defer_lock);
+        if (ticket.queue == rhi::QueueRole::Present && HasIndependentPresentationQueueLocked())
+            presentLock.lock();
         result = vkQueueSubmit(queue.queue, count, submits, fence);
+    }
     queue.nextSubmissionSerial += count;
     if (result == VK_SUCCESS) {
         queue.lastSubmitted = queue.nextSubmissionSerial - 1;
@@ -250,13 +252,32 @@ VkResult VulkanQueueManager::SubmitReserved(rhi::SubmissionTicket ticket, const 
     return result;
 }
 
-VkResult VulkanQueueManager::Present(const VkPresentInfoKHR &presentInfo) noexcept
+bool VulkanQueueManager::HasIndependentPresentationQueueLocked() const noexcept
+{
+    const auto lane = LaneIndex(rhi::QueueRole::Present);
+    return m_queues[lane].queue != VK_NULL_HANDLE && lane != LaneIndex(rhi::QueueRole::Graphics) &&
+           lane != LaneIndex(rhi::QueueRole::Compute) && lane != LaneIndex(rhi::QueueRole::Transfer);
+}
+
+bool VulkanQueueManager::HasIndependentPresentationQueue() const noexcept
 {
     std::lock_guard lock(m_mutex);
+    return HasIndependentPresentationQueueLocked();
+}
+
+VkResult VulkanQueueManager::Present(const VkPresentInfoKHR &presentInfo) noexcept
+{
+    std::unique_lock lock(m_mutex);
     const auto &queue = m_queues[LaneIndex(rhi::QueueRole::Present)];
     if (m_device == VK_NULL_HANDLE || queue.queue == VK_NULL_HANDLE)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return vkQueuePresentKHR(queue.queue, &presentInfo);
+    const auto handle = queue.queue;
+    if (HasIndependentPresentationQueueLocked()) {
+        std::lock_guard presentLock(m_presentMutex);
+        lock.unlock();
+        return vkQueuePresentKHR(handle, &presentInfo);
+    }
+    return vkQueuePresentKHR(handle, &presentInfo);
 }
 
 VkResult VulkanQueueManager::WaitIdleForPresentation() noexcept
@@ -301,6 +322,11 @@ VkResult VulkanQueueManager::WaitIdleQueues(const std::array<rhi::QueueRole, 4> 
     });
     if (m_device == VK_NULL_HANDLE)
         return VK_ERROR_DEVICE_LOST;
+
+    std::unique_lock presentLock(m_presentMutex, std::defer_lock);
+    const auto rolesEnd = roles.begin() + static_cast<std::ptrdiff_t>(roleCount);
+    if (std::find(roles.begin(), rolesEnd, rhi::QueueRole::Present) != rolesEnd)
+        presentLock.lock();
 
     std::array<VkQueue, 4> drained{};
     size_t drainedCount = 0;
@@ -513,10 +539,8 @@ void VulkanQueueManager::WatchWorkCompletion(rhi::SubmissionTicket ticket,
 void VulkanQueueManager::FailWorkCompletions() noexcept
 {
     std::lock_guard lock(m_mutex);
-    for (auto &receipt : m_workCompletions) {
-        receipt->complete = false;
-        receipt->failed = true;
-    }
+    for (const auto &receipt : m_workCompletions)
+        receipt->Resolve(false);
     m_workCompletions.clear();
 }
 
@@ -537,9 +561,9 @@ void VulkanQueueManager::ObserveWorkCompletions(uint64_t opportunity)
             failed[lane] = queue.timeline == VK_NULL_HANDLE ||
                            vkGetSemaphoreCounterValue(m_device, queue.timeline, &values[lane]) != VK_SUCCESS;
         }
-        receipt.failed = failed[lane];
-        receipt.complete = !receipt.failed && values[lane] >= receipt.submission.serial;
-        if (receipt.complete || receipt.failed)
+        if (failed[lane] || values[lane] >= receipt.submission.serial)
+            receipt.Resolve(!failed[lane]);
+        if (receipt.IsSettled())
             it = m_workCompletions.erase(it);
         else
             ++it;

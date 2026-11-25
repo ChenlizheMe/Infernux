@@ -64,6 +64,9 @@ def test_published_skybox_draws_authored_material(engine, scene, skybox_asset, s
     ]
     previous_rendering = engine.is_play_mode_rendering()
     pipeline = getattr(pipelines, pipeline_name)()
+    if hasattr(pipeline, "temporal_aa"):
+        # Repeated frames must match exactly; a jittered camera never does.
+        pipeline.temporal_aa = False
     results, failures = [], []
     try:
         for obj, _ in previous:

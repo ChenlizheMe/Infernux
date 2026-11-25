@@ -72,6 +72,7 @@ def draw_field(
     display_name: str | None = None,
     show_metadata: bool = True,
     show_header: bool = True,
+    enabled: bool = True,
 ) -> bool:
     """Draw one serialized field row and return True when *on_change* fired.
 
@@ -94,9 +95,11 @@ def draw_field(
             ctx.dummy(0, metadata.space * editor_dpi_scale(ctx))
         if show_header and metadata.header:
             from .inspector_utils import render_section_kicker
-            render_section_kicker(ctx, t(metadata.header))
+            render_section_kicker(ctx, t(metadata.header), wrap=True)
 
     changed = False
+    if not enabled:
+        ctx.begin_disabled()
     ctx.begin_group()
     try:
         if reference and component is None and not metadata.readonly:
@@ -118,6 +121,8 @@ def draw_field(
                 changed = True
     finally:
         ctx.end_group()
+        if not enabled:
+            ctx.end_disabled()
 
     if metadata.tooltip and ctx.is_item_hovered():
         ctx.set_tooltip(t(metadata.tooltip))

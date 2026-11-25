@@ -38,6 +38,22 @@ from infernux.plugins.cli import main as package_cli_main
 from infernux.ui import UIButton
 
 
+@pytest.mark.parametrize("metadata", [{}, {"generator": "publisher", "build_notes": "release"}])
+def test_release_manifest_accepts_platform_publisher_metadata(monkeypatch, metadata):
+    from infernux.plugins import github_releases
+
+    document = {
+        "$schema": github_releases.RELEASE_MANIFEST_SCHEMA,
+        "reference": "infernux/platform-windows",
+        "version": "0.4.8",
+        "engine": "==0.4.8",
+        "artifact": {"name": "infernux.platform-windows.inxpkg"},
+        **metadata,
+    }
+    monkeypatch.setattr(github_releases, "_request_bytes", lambda *args, **kwargs: json.dumps(document).encode())
+    assert github_releases._release_manifest({"browser_download_url": "https://example.invalid/release.json"}) == document
+
+
 class _FakeInxPack:
     archives: dict[str, dict[str, bytes]] = {}
 

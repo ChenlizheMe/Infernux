@@ -61,16 +61,28 @@ class SceneViewOverlaysMixin:
         from infernux.engine.scene_manager import SceneFileManager
         scene_file_manager = SceneFileManager.instance()
         if scene_file_manager and scene_file_manager.is_prefab_mode:
-            ctx.set_cursor_pos_x(cursor_start_x + scene_width / 2.0 - 60.0 * dpi)
+            exit_label = t("scene_view.exit_prefab_mode")
+            icon_w = 14.0 * dpi
+            button_w = ctx.calc_text_width(exit_label) + icon_w + 30.0 * dpi
+            ctx.set_cursor_pos_x(cursor_start_x + (scene_width - button_w) / 2.0)
             ctx.set_cursor_pos_y(cursor_start_y + 8.0 * dpi)
 
-            # Use a prominent color for the exit button
-            ctx.push_style_color(ImGuiCol.Button, *Theme.PREFAB_BTN_NORMAL)
-            ctx.push_style_color(ImGuiCol.ButtonHovered, *Theme.PREFAB_BTN_HOVERED)
-            ctx.push_style_color(ImGuiCol.ButtonActive, *Theme.PREFAB_BTN_ACTIVE)
+            # Prefab mode reads as a World-domain banner, not an accent action.
+            ctx.push_style_color(ImGuiCol.Button, *Theme.SCENE_OVERLAY_PILL_BG)
+            ctx.push_style_color(ImGuiCol.ButtonHovered, *Theme.ROLE_BG_HOVER)
+            ctx.push_style_color(ImGuiCol.ButtonActive, *Theme.ROW_SELECTED)
 
-            exit_label = t("scene_view.exit_prefab_mode")
-            exit_clicked = ctx.button(exit_label)
+            back_icon = ctx.editor_icon("glyphs/back")
+            ctx.push_style_var_vec2(ImGuiStyleVar.ButtonTextAlign, 1.0, 0.5)
+            exit_clicked = ctx.button(exit_label + "##prefab_exit", width=button_w, height=28.0 * dpi)
+            ctx.pop_style_var(1)
+            x0, y0 = ctx.get_item_rect_min_x(), ctx.get_item_rect_min_y()
+            y1 = ctx.get_item_rect_max_y()
+            ctx.draw_filled_rect(x0, y0, x0 + 3.0 * dpi, y1, *Theme.DOMAIN_WORLD)
+            if back_icon:
+                top = (y0 + y1 - icon_w) * 0.5
+                ctx.draw_image_rect(back_icon, x0 + 10.0 * dpi, top, x0 + 10.0 * dpi + icon_w, top + icon_w,
+                                    0, 0, 1, 1, *Theme.PREFAB_TEXT)
             record_item = getattr(ctx, "record_semantic_item", None)
             if callable(record_item):
                 record_item(

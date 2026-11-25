@@ -74,29 +74,21 @@ def cooked_shader_library_path(source: Path) -> Path | None:
 
 
 _RAY_ARGUMENTS = ("float3", "float3", "float", "float", "uint", "float")
+# Probe volume: meta, offsets, octahedral irradiance and depth tiles, grid window and probe counts.
+_PROBE_VOLUME = ("InxColor2D", "InxColor2D", "InxColor2D", "InxColor2D", "float4", "float4")
 _RAY_FUNCTIONS = {"ray.trace_closest": ("inx_world_ray_closest", "InxRaySurfaceHit", _RAY_ARGUMENTS),
                   "ray.trace_visibility": ("inx_world_ray_visibility", "bool", _RAY_ARGUMENTS),
+                  "ray._diffuse_candidates": ("inx_ray_diffuse_sample", "InxDiffuseCandidate", (
+                      "float3", "float3", "float3", "uint2", "bool", "InxUInt2DGather", "float4",
+                      "InxHistory2D", "InxUInt2D", "float4")),
+                  "ray._trace_diffuse_world": ("inx_trace_diffuse_world", "InxDiffuseCandidate", ("uint4", "uint4")),
                   "ray._diffuse_sample": ("inx_ray_diffuse_sample", "InxRaySignal", (
-                      "float3", "float3", "float3", "uint2", "bool", "InxUInt2D", "float4", "InxHistory2D", "InxUInt2D",
-                      "InxBuffer_uint4",)),
-                  "ray._thin_reflection": ("inx_ray_thin_reflection", "float4", (
-                      "float3", "float3", "InxBuffer_uint4", "float2", "InxBuffer_uint4")),
-                  "ray._radiance_parts": ("inx_ray_radiance_parts", "float4", (
-                      "float3", "float3", "InxBuffer_uint4", "uint", "int", "float")),
-                  "ray._tail_pixel": ("inx_ray_tail_pixel", "uint2", ("uint", "uint2")),
-                  "ray._tail_request": ("inx_ray_tail_primary_request", "InxRayTailRequest", (
-                      "InxSurfaceData", "InxShadingContext", "float3", "uint", "bool", "bool")),
-                  "ray._tail_thin_request": ("inx_ray_tail_thin_request", "InxRayTailRequest", ("float3", "float3")),
-                  "ray._tail_estimate": ("inx_ray_tail_estimate", "float4", (
-                      "InxBuffer_uint4", "InxBuffer_uint4", "InxBuffer_uint4", "uint")),
-                  "ray._indirect_signal": ("inx_ray_indirect_signal", "InxRaySignal", (
-                      "InxSurfaceData", "InxShadingContext", "float3", "InxBuffer_uint4", "uint", "bool", "bool", "InxBuffer_uint4", "uint2")),
-                  "ray._path_temporal": ("inx_ray_path_temporal", "InxRayPathEstimate", (
-                      "InxSurfaceData", "InxShadingContext", "float3", "InxBuffer_uint4", "uint", "bool", "InxBuffer_uint4",
-                      "uint4", "uint2", "float4", "uint2")),
-                  "ray._replay_path": ("inx_ray_replay_path", "InxRaySignal", (
-                      "InxSurfaceData", "InxShadingContext", "float3", "InxBuffer_uint4", "uint", "bool", "bool", "InxBuffer_uint4", "uint2")),
-                  "ray._path_neighbor": ("inx_ray_path_neighbor", "int2", ("uint2",))}
+                      "float3", "float3", "float3", "uint2", "bool", "float4", "uint4", "uint4", "InxBuffer_uint4", *_PROBE_VOLUME)),
+                  "ray._trace_probe": ("inx_trace_probe", "InxProbeHit", ("float3", "float3")),
+                  "ray._probe_radiance": ("inx_ray_probe_radiance", "float4", (
+                      "float3", "uint4", "uint", *_PROBE_VOLUME, "InxBuffer_uint4", "uint")),
+                  "ray._reference_radiance": ("inx_ray_reference_radiance", "float4", (
+                      "float3", "float3", "InxBuffer_uint4", "uint", "uint"))}
 _ENGINE_FUNCTIONS = {"frame_time": ("inx_frame_time", "float", ()),
                      "frame_delta_time": ("inx_frame_delta_time", "float", ()),
                      "_previous_ray_geometry_serial": ("inx_previous_ray_geometry_serial", "uint", ()),
@@ -111,7 +103,20 @@ _ENGINE_FUNCTIONS = {"frame_time": ("inx_frame_time", "float", ()),
                      "camera": ("inx_camera_context", "InxCameraContext", ()), **_RAY_FUNCTIONS}
 _ENGINE_FUNCTIONS.update({
     "lighting._shade_ray": ("inx_evaluate_material_ray", "float3", (
-        "InxSurfaceData", "InxShadingContext", "uint", "float4", "float4")),
+        "InxSurfaceData", "InxShadingContext", "uint", "float4")),
+    "lighting._indirect_delta": ("inx_evaluate_indirect_delta", "float3", (
+        "InxSurfaceData", "InxShadingContext", "uint", "float", "float4")),
+    "lighting._sun_shadow": ("inx_sun_shadow_moments", "float3", ("float3", "float3", "float", "float2")),
+    "lighting.sun": ("inx_sun", "float4", ()),
+    "lighting.sun_radiance": ("inx_sun_radiance", "float3", ()),
+    "lighting.time_of_day": ("inx_time_of_day", "float", ()),
+    "lighting.sky_horizon": ("inx_sky_horizon", "float3", ()),
+    "lighting.sky_zenith": ("inx_sky_zenith", "float3", ()),
+    "lighting.sky_ground": ("inx_sky_ground", "float3", ()),
+    "lighting.sky_tint": ("inx_sky_tint", "float3", ("float3",)),
+    "lighting.sun_disc": ("inx_sun_disc", "float3", ("float3",)),
+    "lighting.sky_gradient": ("inx_sky_gradient", "float3", ("float3",)),
+    "lighting.sky": ("inx_sky", "float3", ("float3",)),
     "lighting.particle_pbr": ("inx_particle_pbr", "float3", ("InxSurfaceData", "InxParticleInput")),
     "lighting.six_way_smoke": ("inx_particle_six_way_smoke", "float3", (
         "InxParticleInput", "float3", "float3", "float3", "float", "float", "float", "float", "float")),
@@ -123,10 +128,14 @@ _ENGINE_MODULES = {"inx_ui_context": ("UIContext", "WorldUIContext"),
                                  "_ray_lighting_changed", "_ray_proposals_changed", "_view_jitter_delta_uv",
                                  "_view_jitter_pixels", "_view_sample_index", "view", "ViewContext"),
                    "inx_camera": ("camera", "CameraContext"),
+                   "inx_lighting": ("lighting._sun_shadow", "lighting.sun", "lighting.sun_radiance",
+                                    "lighting.time_of_day", "lighting.sky_horizon", "lighting.sky_zenith",
+                                    "lighting.sky_ground", "lighting.sky_tint", "lighting.sun_disc",
+                                    "lighting.sky_gradient", "lighting.sky"),
                    "inx_math": ("inverse", "matrix_comp_mult", "outer_product")}
 _CONSTRUCTORS = {"ShadingContext": ("InxShadingContext", "inx_shading_context"),
                  "FragmentOutput": ("InxFragmentOutput", "inx_fragment_output"),
-                 "ThinSheetData": ("InxThinSheetData", "inx_thin_sheet_data")}
+}
 
 
 def engine_imports(body, alias, *, graph, owner):
@@ -143,7 +152,7 @@ def engine_imports(body, alias, *, graph, owner):
         from .shader import _world_ray_module
 
         modules.append(_world_ray_module(graph, owner, ray_use).name)
-    if any(alias + "." + name in names for name in ("lighting.shade", "lighting._shade_ray")):
+    if any(alias + "." + name in names for name in ("lighting.shade", "lighting._shade_ray", "lighting._indirect_delta")):
         from .shading_model import surface_lighting_module
 
         modules.append(surface_lighting_module(graph, owner, body[0]).name)
@@ -153,7 +162,8 @@ def engine_imports(body, alias, *, graph, owner):
 def uses_surface_lighting(body, alias, functions):
     return any(function.lighting_specialization for function in functions.values()) or any(
         isinstance(node, ast.Call) and qualified(node.func) in {
-            alias + ".lighting.shade", alias + ".lighting._shade_ray", alias + ".lighting.particle_pbr",
+            alias + ".lighting.shade", alias + ".lighting._shade_ray", alias + ".lighting._indirect_delta",
+            alias + ".lighting.particle_pbr",
             alias + ".lighting.six_way_smoke"}
         for declaration in body for node in ast.walk(declaration)
     )
@@ -369,7 +379,7 @@ class ShaderEmitter(SlangEmitter):
                 self.error(node, f"shader.{operation} takes {arity} typed positional arguments")
             if kind not in RESOURCE_ELEMENTS:
                 self.error(node, "Texture operations receive a declared GPU image")
-            if (kind == "InxUInt2D" or kind in MULTISAMPLED_TYPES) and operation not in {"load", "dimensions"}:
+            if (RESOURCE_ELEMENTS[kind] == "uint4" or kind in MULTISAMPLED_TYPES) and operation not in {"load", "dimensions"}:
                 self.error(node, "Integer and multisampled images use shader.load with pixel coordinates", code="author.type")
             image, *arguments = (self.visit(argument) for argument in node.args)
             if operation == "dimensions":

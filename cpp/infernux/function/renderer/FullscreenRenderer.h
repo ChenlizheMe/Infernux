@@ -3,6 +3,8 @@
 #include <function/renderer/rhi/RenderCoreApi.h>
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDescriptors.h>
+#include <function/renderer/rhi/RhiDevice.h>
+#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
 #include <function/renderer/shader/ShaderParameterValue.h>
 #include <function/renderer/shader/ShaderProgramCode.h>
 #include <function/renderer/shader/ShaderValueCopy.h>
@@ -12,11 +14,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-
-namespace infernux::rhi
-{
-class Device;
-}
 
 namespace infernux
 {
@@ -56,7 +53,7 @@ struct FullscreenParameters
         uint32_t input;
         uint32_t offset;
         uint32_t count;
-        uint32_t stride;
+        rhi::ComputeBufferDesc element;
     };
 
     std::vector<char> defaults;
@@ -94,6 +91,10 @@ class FullscreenRendererHost
     [[nodiscard]] virtual uint32_t GetCurrentFrame() const noexcept = 0;
 
     [[nodiscard]] virtual std::shared_ptr<const FullscreenProgram> AcquireProgram(const std::string &name) = 0;
+    [[nodiscard]] virtual rhi::GraphicsPipelinePreparation PreparePipeline(const rhi::GraphicsPipelineDesc &desc)
+    {
+        return {{}, [this, desc] { return GetRhiDevice().CreateGraphicsPipeline(desc); }};
+    }
     virtual void ReportInfo(const std::string &message)
     {
         (void)message;
@@ -141,6 +142,28 @@ struct FullscreenPipelineEntry
     std::vector<int32_t> resourceInputs;
 };
 
+class FullscreenPipeline
+{
+  public:
+    explicit FullscreenPipeline(rhi::Device &device, std::string shaderName);
+    INFERNUX_RENDER_CORE_API ~FullscreenPipeline();
+
+    [[nodiscard]] INFERNUX_RENDER_CORE_API bool TryPublish();
+    [[nodiscard]] const FullscreenPipelineEntry &Entry() const noexcept
+    {
+        return m_entry;
+    }
+
+  private:
+    friend class FullscreenPipelineCache;
+
+    void Publish(rhi::GraphicsPipelineHandle pipeline);
+    rhi::Device &m_device;
+    std::string m_shaderName;
+    FullscreenPipelineEntry m_entry;
+    rhi::GraphicsPipelinePreparation m_preparation;
+};
+
 struct FullscreenResourceInput
 {
     rhi::TextureViewHandle view;
@@ -168,6 +191,8 @@ class FullscreenPipelineCache
     FullscreenPipelineCache &operator=(const FullscreenPipelineCache &) = delete;
 
     INFERNUX_RENDER_CORE_API const FullscreenPipelineEntry &EnsurePipeline(const FullscreenPipelineKey &key);
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<FullscreenPipeline>
+    PreparePipeline(const FullscreenPipelineKey &key);
     INFERNUX_RENDER_CORE_API void InvalidateShader(const std::string &shaderName);
 
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<const FullscreenProgram>
@@ -197,7 +222,6 @@ class FullscreenRenderer
     INFERNUX_RENDER_CORE_API void Destroy();
 
     INFERNUX_RENDER_CORE_API const FullscreenPipelineEntry &EnsurePipeline(const FullscreenPipelineKey &key);
-
     /// Retire every cached pipeline compiled from @p shaderName. The next
     /// record resolves the newly published module and builds a fresh pipeline.
     INFERNUX_RENDER_CORE_API void InvalidateShader(const std::string &shaderName);

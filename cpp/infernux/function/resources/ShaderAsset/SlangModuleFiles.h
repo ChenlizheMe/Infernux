@@ -12,14 +12,28 @@
 #include "SlangUIModule.h"
 #include <SlangRayModules.h>
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <new>
 #include <slang-com-helper.h>
+#include <slang-com-ptr.h>
 #include <unordered_map>
 
 namespace infernux
 {
+
+inline const auto &SlangBuiltinModules()
+{
+    static const std::array modules{&GetSlangGeometryModule(), &GetSlangMathModule(), &GetSlangCameraModule(),
+                                    &GetSlangLitScatteringModule(), &GetSlangLightingModule(), &GetSlangFrameModule(),
+                                    &GetSlangParticleModule(), &GetSlangParticleLightingModule(), &GetSlangUIContextModule(),
+                                    &GetSlangRayLayoutModule(), &GetSlangRayTraversalModule(), &GetSlangRayTransportModule(),
+                                    &GetSlangRayScreenTraceModule(), &GetSlangRayBsdfModule()};
+    return modules;
+}
+
+using SlangBuiltinModuleIR = std::unordered_map<std::string, Slang::ComPtr<ISlangBlob>>;
 
 class SlangModuleBlob final : public ISlangBlob
 {
@@ -53,22 +67,12 @@ class SlangModuleFiles final : public ISlangFileSystemExt
   public:
     static constexpr const char *Mount = "__infernux_modules__";
 
-    SlangModuleFiles(const ShaderSourceModule &source, const std::vector<ShaderSourceModule> &libraries)
+    SlangModuleFiles(const ShaderSourceModule &source, const std::vector<ShaderSourceModule> &libraries,
+                     const SlangBuiltinModuleIR &builtins)
+        : m_builtinIR(builtins)
     {
-        Add(GetSlangGeometryModule());
-        Add(GetSlangMathModule());
-        Add(GetSlangCameraModule());
-        Add(GetSlangLitScatteringModule());
-        Add(GetSlangLightingModule());
-        Add(GetSlangFrameModule());
-        Add(GetSlangParticleModule());
-        Add(GetSlangParticleLightingModule());
-        Add(GetSlangUIContextModule());
-        Add(GetSlangRayLayoutModule());
-        Add(GetSlangRayTraversalModule());
-        Add(GetSlangRayTransportModule());
-        Add(GetSlangRayBsdfModule());
-        Add(GetSlangRayTailCacheModule());
+        for (const auto *module : SlangBuiltinModules())
+            Add(*module);
         for (const auto &library : libraries)
             Add(library);
         Add(source);
@@ -90,6 +94,11 @@ class SlangModuleFiles final : public ISlangFileSystemExt
     try {
         *outBlob = nullptr;
         const auto file = Path(path);
+        if (auto *ir = FindIR(file)) {
+            *outBlob = ir;
+            ir->addRef();
+            return SLANG_OK;
+        }
         const auto found = m_sources.find(file.generic_u8string());
         std::string bytes;
         if (found != m_sources.end()) {
@@ -130,7 +139,7 @@ class SlangModuleFiles final : public ISlangFileSystemExt
     SLANG_NO_THROW SlangResult SLANG_MCALL getPathType(const char *path, SlangPathType *out) override
     {
         const auto file = Path(path);
-        if (m_sources.find(file.generic_u8string()) != m_sources.end()) {
+        if (m_sources.find(file.generic_u8string()) != m_sources.end() || FindIR(file)) {
             *out = SLANG_PATH_TYPE_FILE;
             return SLANG_OK;
         }
@@ -177,6 +186,14 @@ class SlangModuleFiles final : public ISlangFileSystemExt
     {
         return std::filesystem::u8path(value).lexically_normal();
     }
+    ISlangBlob *FindIR(const std::filesystem::path &file) const
+    {
+        if (file.extension() != ".slang-module" || file.parent_path() != Mount)
+            return nullptr;
+        const auto name = file.stem().generic_u8string();
+        auto found = m_builtinIR.find(std::string(name.begin(), name.end()));
+        return found == m_builtinIR.end() ? nullptr : found->second.get();
+    }
     void Add(const ShaderSourceModule &module)
     {
         const auto name = (Path(Mount) / Path(module.name + ".slang")).generic_u8string();
@@ -197,6 +214,7 @@ class SlangModuleFiles final : public ISlangFileSystemExt
     std::atomic<uint32_t> m_refCount{0};
     using PathKey = decltype(std::filesystem::path{}.generic_u8string());
     std::unordered_map<PathKey, const ShaderSourceModule *> m_sources;
+    const SlangBuiltinModuleIR &m_builtinIR;
 };
 
 } // namespace infernux

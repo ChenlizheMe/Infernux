@@ -1,18 +1,21 @@
 /**
  * @file VkCoreDraw.cpp
- * @brief InxVkCoreModular — Drawing and per-object buffer management
+ * @brief InxVkCoreModular — Vulkan frame and scene draw recording
  *
  * Split from InxVkCoreModular.cpp for maintainability.
- * Contains: DrawFrame, DrawSceneFiltered,
- *           SetDrawCalls, mesh binding, and unused buffer collection.
  */
 
 #include "InxError.h"
 #include "InxVkCoreModular.h"
 #include "ProfileConfig.h"
 #include "RendererSelection.h"
+#include "SceneDrawRouting.h"
+#include "VkSceneMeshVisibility.h"
+#include "MeshVertexLayout.h"
 #include "SceneRenderGraph.h"
 #include "vk/DescriptorBindTrace.h"
+#include "vk/GpuPassTiming.h"
+#include "vk/RenderStatisticsScope.h"
 #include "vk/RhiVulkanTypes.h"
 #include "vk/VkRenderUtils.h"
 #include "vk/VkTypes.h"
@@ -43,34 +46,50 @@
 namespace infernux
 {
 
-namespace
-{
-
-using lighting::ShadowPassParameters;
-
-VkIndexType ToVkIndexType(MeshIndexFormat format)
-{
-    if (format == MeshIndexFormat::UInt16)
-        return VK_INDEX_TYPE_UINT16;
-    if (format == MeshIndexFormat::UInt32)
-        return VK_INDEX_TYPE_UINT32;
-    throw std::logic_error("Vulkan draw received an unresolved mesh index format");
-}
-
-bool IsPackagedPlayerRuntime()
-{
-    const char *playerMode = std::getenv("_INFERNUX_PLAYER_MODE");
-    return playerMode != nullptr && std::strcmp(playerMode, "1") == 0;
-}
-
-} // namespace
-
 // ============================================================================
 // Rendering
 // ============================================================================
 
+void InxVkCoreModular::WaitForPresentation()
+{
+    if (m_presentJob.IsValid())
+        JobSystem::Get().WaitPassiveCompletion(m_presentJob);
+}
+
+void InxVkCoreModular::ApplyPresentationResult(const QueuedPresentation &presentation)
+{
+    switch (presentation.result) {
+    case vk::SwapchainResult::Success:
+        if (m_firstVisiblePresentationPending) {
+            m_firstVisiblePresentationPending = false;
+            m_firstVisiblePresentationCompleted = true;
+            SDL_Log("INFERNUX_FIRST_REVEAL_PRESENT");
+        }
+        m_backend.Device().GetRhiDevice().CheckpointPipelineCache();
+        break;
+    case vk::SwapchainResult::SurfaceLost:
+        m_presentationSurfaceLost = true;
+        INXLOG_WARN("Platform presentation surface was lost while presenting; scheduling a surface rebind");
+        break;
+    case vk::SwapchainResult::NeedRecreate:
+        m_framebufferResized = true;
+        break;
+    default:
+        throw std::runtime_error("Failed to present the submitted frame");
+    }
+}
+
+InxVkCoreModular::PresentationTiming InxVkCoreModular::PollQueuedPresentation()
+{
+    if (!m_presentJob.IsValid() || !m_presentJob.IsComplete())
+        return {};
+    m_presentJob = {};
+    ApplyPresentationResult(m_queuedPresentation);
+    return {m_queuedPresentation.acceptedNs};
+}
+
 InxVkCoreModular::PresentationTiming InxVkCoreModular::DrawFrame(WindowOutput output,
-                                                                 std::array<double, 6> *phaseTimings)
+                                                               std::array<double, 6> *phaseTimings, bool asynchronous)
 try {
     struct DrawBufferBindingsScope
     {
@@ -96,16 +115,11 @@ try {
     auto &presentation = m_backend.Presentation();
     const VkExtent2D extent = presentation.GetExtent();
     uint32_t imageIndex = 0;
-    int64_t acquireWaitNs = 0;
     bool presenting = false;
     if (output != WindowOutput::Disabled && extent.width && extent.height) {
-        const auto beforeAcquire = std::chrono::steady_clock::now();
         const auto result = presentation.AcquireNextImage(frameSlot, imageIndex);
         switch (result) {
         case vk::SwapchainResult::Success:
-            acquireWaitNs =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - beforeAcquire)
-                    .count();
             presenting = true;
             break;
         case vk::SwapchainResult::SkipFrame:
@@ -170,7 +184,8 @@ try {
     const rhi::DeviceId device = m_backend.Device().GetDeviceId();
     PrepareWorldRayMaterialPages(m_frameSubmission);
     std::vector<uint32_t> frameDependencies;
-    if (m_framePreSetupBuilder && !m_framePreSetupBuilder(m_frameSubmission, frameDependencies)) {
+    if (m_framePreSetupBuilder &&
+        !m_framePreSetupBuilder(m_frameSubmission, frameDependencies, asyncCompute || frameComputeHasWork)) {
         throw std::runtime_error("Failed to publish pre-setup queue ownership releases");
     }
 
@@ -214,22 +229,22 @@ try {
             "GpuParticle/InlineSimulation");
     }
 
-#if INFERNUX_FRAME_PROFILE
-    const uint32_t timingStart = m_frameSubmission.AddWork(
-        device, rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame, m_presentationView.id,
-        rhi::PipelineStage::AllCommands, std::move(frameDependencies),
-        [this](VkCommandBuffer commandBuffer) {
-            m_gpuTimestampQueries.BeginFrame(commandBuffer, m_currentFrame);
-            m_frameTimestampRegion =
-                m_gpuTimestampQueries.BeginRegion(commandBuffer, "Frame", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            return true;
-        },
-        "Frame/GpuTimingStart");
-    frameDependencies = {timingStart};
-    constexpr size_t timingWorkCount = 1;
-#else
-    constexpr size_t timingWorkCount = 0;
-#endif
+    const bool gpuTiming = INFERNUX_FRAME_PROFILE != 0 || vk::gpu_pass_timing::Enabled();
+    size_t timingWorkCount = 0;
+    if (gpuTiming) {
+        const uint32_t timingStart = m_frameSubmission.AddWork(
+            device, rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame, m_presentationView.id,
+            rhi::PipelineStage::AllCommands, std::move(frameDependencies),
+            [this](VkCommandBuffer commandBuffer) {
+                m_gpuTimestampQueries.BeginFrame(commandBuffer, m_currentFrame);
+                m_frameTimestampRegion =
+                    m_gpuTimestampQueries.BeginRegion(commandBuffer, "Frame", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                return true;
+            },
+            "Frame/GpuTimingStart");
+        frameDependencies = {timingStart};
+        timingWorkCount = 1;
+    }
 
     std::vector<uint32_t> presentationDependencies = frameDependencies;
     if (m_frameSubmissionBuilder && !m_frameSubmissionBuilder(m_frameSubmission, frameDependencies, particleComputeWork,
@@ -254,16 +269,14 @@ try {
     if (!presenting && m_frameSubmission.WorkCount() == timingWorkCount)
         return {};
 
-#if INFERNUX_FRAME_PROFILE
-    const auto finishTimings = [this](VkCommandBuffer commandBuffer) {
+    const auto finishTimings = [this, gpuTiming](VkCommandBuffer commandBuffer) {
+        if (!gpuTiming)
+            return true;
         m_gpuTimestampQueries.EndRegion(commandBuffer, m_frameTimestampRegion, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         m_frameTimestampRegion = {};
         m_gpuTimestampQueries.FinishFrame(commandBuffer, m_currentFrame);
         return true;
     };
-#else
-    const auto finishTimings = [](VkCommandBuffer) { return true; };
-#endif
     uint32_t presentationWork = 0;
     const bool captureWindow = output == WindowOutput::DisplayAndCapture;
     if (presenting) {
@@ -277,13 +290,11 @@ try {
             throw std::runtime_error("Swapchain GUI RenderGraph produced no submission work");
         presentationWork = guiRange.workItems.back();
     }
-#if INFERNUX_FRAME_PROFILE
-    else {
+    else if (gpuTiming) {
         (void)m_frameSubmission.AddWork(device, rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame,
                                         rhi::InvalidRenderViewId, rhi::PipelineStage::AllGraphics,
                                         presentationDependencies, finishTimings, "Frame/Finalize");
     }
-#endif
 
     if (asyncCompute && !primeAsyncCompute) {
         std::vector<uint32_t> exportDependencies{simulationWork};
@@ -459,11 +470,8 @@ try {
         // consumes the same exported indirect buffers.
         m_previousFrameCompletion = executeResult.completionTicket;
     }
-#if INFERNUX_FRAME_PROFILE
-    if (submitResult == VK_SUCCESS) {
+    if (gpuTiming && submitResult == VK_SUCCESS)
         m_gpuTimestampQueries.MarkSubmitted(m_currentFrame);
-    }
-#endif
 #if INFERNUX_FRAME_PROFILE
     _tNow = Clock::now();
     m_drawSubMs[2] += std::chrono::duration<double, std::milli>(_tNow - _tPrev).count();
@@ -477,28 +485,34 @@ try {
     }
     PresentationTiming timing;
     if (presenting) {
-        const auto beforePresent = std::chrono::steady_clock::now();
-        const auto result = presentation.Present(m_backend.Queues(), imageIndex);
-        if (result == vk::SwapchainResult::Success) {
-            const auto acceptedAt = std::chrono::steady_clock::now();
-            timing.acceptedNs =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(acceptedAt.time_since_epoch()).count();
-            timing.hostWaitNs =
-                acquireWaitNs +
-                std::chrono::duration_cast<std::chrono::nanoseconds>(acceptedAt - beforePresent).count();
-            if (m_firstVisiblePresentationPending) {
-                m_firstVisiblePresentationPending = false;
-                m_firstVisiblePresentationCompleted = true;
-                SDL_Log("INFERNUX_FIRST_REVEAL_PRESENT");
-            }
-        }
-        if (result == vk::SwapchainResult::SurfaceLost) {
-            m_presentationSurfaceLost = true;
-            INXLOG_WARN("Platform presentation surface was lost while presenting; scheduling a surface rebind");
-        } else if (result == vk::SwapchainResult::NeedRecreate) {
-            m_framebufferResized = true;
-        } else if (result == vk::SwapchainResult::Error) {
-            throw std::runtime_error("Failed to present the submitted frame");
+        const bool paceDisplay = asynchronous && !m_firstVisiblePresentationPending;
+        const auto present = [this, imageIndex, paceDisplay] {
+            QueuedPresentation receipt;
+            receipt.result = m_backend.Presentation().Present(m_backend.Queues(), imageIndex, paceDisplay);
+            if (receipt.result == vk::SwapchainResult::Success)
+                receipt.acceptedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            return receipt;
+        };
+        if (asynchronous && presentation.GetActivePresentMode() != VK_PRESENT_MODE_IMMEDIATE_KHR &&
+            m_backend.Queues().HasIndependentPresentationQueue()) {
+            // Keep one submitted image in flight. The next Host can service
+            // input, Fixed and Update while the driver waits for the display.
+            m_queuedPresentation = {};
+            m_presentJob = JobSystem::Get().Schedule([this, present] {
+                m_queuedPresentation = present();
+                if (m_queuedPresentation.result == vk::SwapchainResult::Success) {
+                    // Leave a FIFO display slot before queuing another image. Some drivers
+                    // block work queue submissions while a full display queue is presented.
+                    const auto slot = m_backend.Presentation().WaitForDisplaySlot(50'000'000);
+                    if (slot != vk::SwapchainResult::Success && slot != vk::SwapchainResult::SkipFrame)
+                        m_queuedPresentation.result = slot;
+                }
+            }, JobDomain::Render, JobPriority::High, JobAffinity::WorkerOnly);
+        } else {
+            const auto receipt = present();
+            ApplyPresentationResult(receipt);
+            timing.acceptedNs = receipt.acceptedNs;
         }
     }
 #if INFERNUX_FRAME_PROFILE
@@ -692,7 +706,8 @@ void InxVkCoreModular::DrawSceneFiltered(
     const std::string &sortMode, const std::string &overrideMaterial, const std::string &passTag,
     const MaterialPassPipelineDescriptor *pipelineDescriptor, GraphMaterialFilter materialFilter,
     const RendererSelection *selection, uint64_t excludedObjectId, bool requireSourceDepthWrite,
-    RenderInstanceHistory *motionHistory, const std::shared_ptr<InxMaterial> &overridePublication)
+    RenderInstanceHistory *motionHistory, const std::shared_ptr<InxMaterial> &overridePublication,
+    VkSceneMeshVisibility *meshVisibility)
 {
     const MaterialPassPipelineDescriptor activePass =
         pipelineDescriptor ? *pipelineDescriptor : m_materialPipelineManager.GetDefaultPassPipelineDescriptor();
@@ -716,10 +731,10 @@ void InxVkCoreModular::DrawSceneFiltered(
 #endif
 
     // Fast early-out when no draw calls are staged
-    if (drawCalls().empty() || (selection && selection->Size() == 0))
+    if ((!meshVisibility && drawCalls().empty()) || (selection && selection->Size() == 0))
         return;
 
-    if (!m_drawQueueValuesOverflow) {
+    if (!meshVisibility && !m_drawQueueValuesOverflow) {
         const bool queuePresent =
             std::any_of(m_drawQueueValues.begin(), m_drawQueueValues.end(),
                         [queueMin, queueMax](int queue) { return queue >= queueMin && queue <= queueMax; });
@@ -768,7 +783,7 @@ void InxVkCoreModular::DrawSceneFiltered(
     const bool skyboxPass = drawSet == RenderDrawSet::Skybox;
     const uint64_t materialPublicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
     auto staticFilterCache = m_staticFilteredListCaches.end();
-    if (!selection && excludedObjectId == 0 && !requireSourceDepthWrite && overrideMaterial.empty() &&
+    if (!meshVisibility && !selection && excludedObjectId == 0 && !requireSourceDepthWrite && overrideMaterial.empty() &&
         sortMode != "back_to_front") {
         staticFilterCache =
             std::find_if(m_staticFilteredListCaches.begin(), m_staticFilteredListCaches.end(),
@@ -801,14 +816,16 @@ void InxVkCoreModular::DrawSceneFiltered(
         const size_t drawCallIndex = hasCachedSkyboxIndices ? m_skyboxDrawCallIndices[candidateIndex] : candidateIndex;
         ++filterCandidateCount;
         const DrawCall &dc = activeDrawCalls[drawCallIndex];
-        if (excludedObjectId != 0 && dc.objectId == excludedObjectId)
+        if (meshVisibility && meshVisibility->instances.count(dc.identity))
             continue;
-        const auto *parameters =
-            selection ? selection->Find(dc.identity) : (overrideMatRaw ? nullptr : &dc.parameterBlock);
-        if (selection && !parameters)
+        if (excludedObjectId != 0 && dc.objectId == excludedObjectId)
             continue;
         const DrawListMetadata *metadata = hasListMetadata ? &m_drawListMetadata[drawCallIndex] : nullptr;
         const auto &drawMaterial = GetDrawMaterial(dc);
+        const auto binding = ResolveSceneDrawMaterial(dc, drawMaterial, selection, overrideMatOwner);
+        if (!binding.material)
+            continue;
+        const auto *parameters = binding.parameters;
         const InxMaterial *expectedMaterial = drawMaterial.get();
         const uint64_t requiredIndexEnd = static_cast<uint64_t>(dc.indexStart) + dc.indexCount;
         if (metadata && (metadata->objectId != dc.objectId || metadata->material != expectedMaterial))
@@ -833,7 +850,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         if (drawSet != DrawSetForDomain(dc.identity.domain))
             continue;
 
-        const std::shared_ptr<InxMaterial> *materialOwner = overrideMatOwner ? &overrideMatOwner : &drawMaterial;
+        const auto *materialOwner = binding.material;
         InxMaterial *material =
             overrideMatRaw ? overrideMatRaw : (metadata ? metadata->material : materialOwner->get());
         if (!material)
@@ -850,29 +867,16 @@ void InxVkCoreModular::DrawSceneFiltered(
         const InxMaterial *sourceMaterial = metadata ? metadata->material : expectedMaterial;
         const int queue = metadata ? metadata->renderQueue
                                    : (sourceMaterial ? sourceMaterial->GetRenderQueue() : material->GetRenderQueue());
-        if (!skyboxPass && (queue < queueMin || queue > queueMax))
+        const auto &sourceTag = sourceMaterial ? sourceMaterial->GetPassTag() : material->GetPassTag();
+        if (!skyboxPass &&
+            !SceneDrawMatchesSource(queue, sourceTag, queueMin, queueMax, passTag, overrideMatRaw != nullptr))
             continue;
 
         if (materialFilter != GraphMaterialFilter::All) {
             const auto *committed = ResolveMeshMaterial(*materialOwner);
             const auto *artifact =
                 committed ? m_shaderCache.FindProgramArtifact(committed->programKey.stages) : nullptr;
-            const bool deferredCompatible = artifact && artifact->FindVariant(ShaderCompileTarget::GBuffer);
-            const bool thinSheet = artifact && artifact->FindVariant(ShaderCompileTarget::ThinSurface);
-            if ((materialFilter == GraphMaterialFilter::DeferredCompatible && !deferredCompatible) ||
-                (materialFilter == GraphMaterialFilter::DeferredUnsupported && deferredCompatible) ||
-                (materialFilter == GraphMaterialFilter::ThinSheet && !thinSheet) ||
-                (materialFilter == GraphMaterialFilter::OrdinaryTransparent && thinSheet))
-                continue;
-        }
-
-        // Pass tag filter. Override passes are selectors, so an untagged source
-        // must not leak into a tagged outline/depth/etc. pass. Legacy regular
-        // passes retain the empty-source wildcard behavior.
-        if (!passTag.empty() && !skyboxPass) {
-            const std::string &matTag = sourceMaterial ? sourceMaterial->GetPassTag() : material->GetPassTag();
-            const bool strictSourceTag = overrideMatRaw != nullptr;
-            if ((strictSourceTag && matTag != passTag) || (!strictSourceTag && !matTag.empty() && matTag != passTag))
+            if (!SceneDrawMatchesMaterial(materialFilter, artifact))
                 continue;
         }
 
@@ -888,14 +892,13 @@ void InxVkCoreModular::DrawSceneFiltered(
                                  "' cannot draw a device pose with CPU transparency sorting; this draw is suspended");
                 continue;
             }
-            glm::vec4 viewPos = viewMatrix * glm::vec4(glm::vec3(dc.worldMatrix[3]), 1.0f);
-            sortKey = viewPos.z;
+            sortKey = SceneDrawViewDepth(dc, viewMatrix);
         }
 
         // Material + mesh hash for grouping optimization
         size_t matHash = std::hash<void *>{}(static_cast<void *>(material));
         if (dc.devicePose.value) {
-            const auto poseHash = std::hash<const void *>{}(dc.devicePose.value.get());
+            const auto poseHash = rhi::HandleHash<rhi::BufferTag>{}(dc.devicePose.value->models->GetBuffer());
             matHash ^= poseHash + 0x9e3779b9u + (matHash << 6u) + (matHash >> 2u);
         }
         if (parameters && *parameters) {
@@ -933,6 +936,24 @@ void InxVkCoreModular::DrawSceneFiltered(
              bufferLease ? bufferLease->indexFormat : MeshIndexFormat::UInt32,
              bufferLease ? bufferLease->GetVertexUpload() : rhi::SubmissionTicket{},
              bufferLease ? bufferLease->indexBuffer->GetUploadSubmission() : rhi::SubmissionTicket{}});
+    }
+
+    if (meshVisibility) {
+        for (const auto &head : meshVisibility->heads) {
+            auto entry = meshVisibility->sources[head.firstInstance];
+            const InxMaterial &material = *entry.material;
+            if (!SceneDrawMatchesSource(material.GetRenderQueue(), material.GetPassTag(), queueMin, queueMax,
+                                        passTag, false))
+                continue;
+            if (materialFilter != GraphMaterialFilter::All) {
+                const auto *committed = ResolveMeshMaterial(*entry.materialOwner);
+                if (!SceneDrawMatchesMaterial(materialFilter, committed ? committed->shaderArtifact.get() : nullptr))
+                    continue;
+            }
+            entry.visibilityBatch = head.batch;
+            entry.visibilityFirst = head.firstInstance;
+            m_eligibleScratch.push_back(entry);
+        }
     }
 
     // A stable static publication already owns a sorted, fully resolved list.
@@ -977,7 +998,7 @@ void InxVkCoreModular::DrawSceneFiltered(
     // single instanced draw regardless of ordering.  Sorting would only
     // permute elements within that single batch, so we skip it entirely.
     bool uniformBatch = reusedStaticFilter && staticFilterCache->uniformBatch;
-    if (!reusedStaticFilter && m_eligibleScratch.size() > 1) {
+    if (!meshVisibility && !reusedStaticFilter && m_eligibleScratch.size() > 1) {
         const size_t firstMatHash = m_eligibleScratch[0].materialHash;
         const InxMaterial *firstMaterial = m_eligibleScratch[0].material;
         const VkBuffer firstVB = m_eligibleScratch[0].vertexBuf;
@@ -1029,10 +1050,8 @@ void InxVkCoreModular::DrawSceneFiltered(
                 std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
             }
         } else if (sortMode == "back_to_front") {
-            auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) { return a.sortKey > b.sortKey; };
-            if (!std::is_sorted(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp)) {
-                std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
-            }
+            SortSceneDrawsBackToFront(m_eligibleScratch, &SortableDrawCall::sortKey,
+                                      [](const auto &entry) -> const DrawCall & { return *entry.dc; });
         } else {
             auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
                 if (a.materialHash != b.materialHash)
@@ -1049,7 +1068,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
     } // size() > 1
 
-    if (!reusedStaticFilter && !selection && overrideMaterial.empty() && sortMode != "back_to_front" &&
+    if (!meshVisibility && !reusedStaticFilter && !selection && overrideMaterial.empty() && sortMode != "back_to_front" &&
         m_eligibleScratch.size() >= 256 &&
         std::all_of(m_eligibleScratch.begin(), m_eligibleScratch.end(), [](const SortableDrawCall &entry) {
             return entry.dc && entry.dc->isStatic && !entry.dc->skinBoneMatrices;
@@ -1082,214 +1101,13 @@ void InxVkCoreModular::DrawSceneFiltered(
     stageStart = stageNow;
 #endif
 
-    // ---- Upload instance model matrices to SSBO (set 2, binding 1) ----
-    ResetPerFrameGpuStreamOffsets();
-
-    const uint32_t frameIndex = m_currentFrame % m_maxFramesInFlight;
     const size_t totalEligible = eligibleDraws.size();
-    uint32_t writeBase = m_instanceWriteOffset;
-    const bool needsInstanceAuxiliary = ShaderCompileTargetUsesInstanceAuxiliary(activePass.target);
-    // InstanceAuxBuffer contents are just as immutable as model matrices for a
-    // static, unskinned publication. Keep one uploaded copy in every
-    // frame-in-flight buffer instead of excluding Forward/Forward+/GBuffer
-    // from the static range cache merely because they consume object identity,
-    // layer mask, or transform history.
-    const bool staticUnskinnedSequence = staticFilteredSequenceKey != 0 && !motionHistory;
-    bool reusedStaticRange = false;
-    if (staticUnskinnedSequence) {
-        for (const StaticInstanceRange &range : m_staticInstanceRanges) {
-            if (range.drawListActivation != m_drawListActivation || range.sequenceKey != staticFilteredSequenceKey ||
-                range.frameIndex != frameIndex || range.instanceCount != totalEligible)
-                continue;
-            const VkBuffer activeInstanceBuffer =
-                frameIndex < m_instanceBuffers.size() && m_instanceBuffers[frameIndex].buffer
-                    ? m_instanceBuffers[frameIndex].buffer->GetBuffer()
-                    : VK_NULL_HANDLE;
-            const VkBuffer activeSkinInstanceBuffer =
-                frameIndex < m_skinInstanceBuffers.size() && m_skinInstanceBuffers[frameIndex].buffer
-                    ? m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()
-                    : VK_NULL_HANDLE;
-            const VkBuffer activeInstanceAuxBuffer =
-                frameIndex < m_instanceAuxBuffers.size() && m_instanceAuxBuffers[frameIndex].buffer
-                    ? m_instanceAuxBuffers[frameIndex].buffer->GetBuffer()
-                    : VK_NULL_HANDLE;
-            if (range.instanceBuffer != activeInstanceBuffer || range.skinInstanceBuffer != activeSkinInstanceBuffer)
-                continue;
-            if (needsInstanceAuxiliary && range.instanceAuxBuffer != activeInstanceAuxBuffer)
-                continue;
-            writeBase = range.firstInstance;
-            reusedStaticRange = true;
-            break;
-        }
-    }
-
-    if (needsInstanceAuxiliary)
-        PrepareInstanceAuxiliary(writeBase + totalEligible);
-
-    if (!reusedStaticRange && totalEligible > 0 && frameIndex < m_instanceBuffers.size()) {
-        size_t requiredBoneMatrices = m_skinPaletteWriteOffset;
-        if (motionHistory) {
-            m_previousMotionScratch.clear();
-            m_previousMotionScratch.reserve(totalEligible);
-        }
-        for (const auto &entry : eligibleDraws) {
-            const auto *palette = entry.dc->skinBoneMatrices.get();
-            const auto boneCount = palette ? palette->size() : 0;
-            requiredBoneMatrices += boneCount;
-            if (motionHistory) {
-                const auto *previous =
-                    motionHistory->Previous(entry.dc->identity, entry.dc->skinContinuity, entry.dc->devicePose);
-                m_previousMotionScratch.push_back(previous);
-                if (previous && previous->skin.get() != palette)
-                    requiredBoneMatrices += boneCount;
-            }
-        }
-        const VkBuffer previousInstanceBuffer =
-            m_instanceBuffers[frameIndex].buffer ? m_instanceBuffers[frameIndex].buffer->GetBuffer() : VK_NULL_HANDLE;
-        const VkBuffer previousSkinInstanceBuffer =
-            frameIndex < m_skinInstanceBuffers.size() && m_skinInstanceBuffers[frameIndex].buffer
-                ? m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()
-                : VK_NULL_HANDLE;
-        const VkBuffer previousSkinPaletteBuffer =
-            frameIndex < m_skinPaletteBuffers.size() && m_skinPaletteBuffers[frameIndex].buffer
-                ? m_skinPaletteBuffers[frameIndex].buffer->GetBuffer()
-                : VK_NULL_HANDLE;
-
-        EnsureInstanceBufferCapacity(frameIndex, writeBase + totalEligible);
-        EnsureSkinBuffersCapacity(frameIndex, writeBase + totalEligible, requiredBoneMatrices);
-        const bool instanceBufferChanged = m_instanceBuffers[frameIndex].buffer &&
-                                           previousInstanceBuffer != m_instanceBuffers[frameIndex].buffer->GetBuffer();
-        const bool skinBufferChanged =
-            frameIndex < m_skinInstanceBuffers.size() && frameIndex < m_skinPaletteBuffers.size() &&
-            ((m_skinInstanceBuffers[frameIndex].buffer &&
-              previousSkinInstanceBuffer != m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()) ||
-             (m_skinPaletteBuffers[frameIndex].buffer &&
-              previousSkinPaletteBuffer != m_skinPaletteBuffers[frameIndex].buffer->GetBuffer()));
-        if (instanceBufferChanged || skinBufferChanged)
-            (void)PublishGlobalsDescriptorRevision(frameIndex);
-
-        auto &instFrame = m_instanceBuffers[frameIndex];
-        auto &skinInstFrame = m_skinInstanceBuffers[frameIndex];
-        auto &skinPaletteFrame = m_skinPaletteBuffers[frameIndex];
-        bool instanceMatricesWritten = false;
-        if (instFrame.buffer) {
-            void *mapped = instFrame.mapped;
-            if (!mapped) {
-                mapped = instFrame.buffer->Map();
-                instFrame.mapped = mapped;
-            }
-            if (mapped) {
-                glm::mat4 *matrices = static_cast<glm::mat4 *>(mapped);
-                for (size_t i = 0; i < totalEligible; ++i) {
-                    if (!eligibleDraws[i].dc->devicePose.value)
-                        matrices[writeBase + i] = eligibleDraws[i].dc->worldMatrix;
-                }
-                instanceMatricesWritten = true;
-            }
-        }
-
-        bool instanceAuxiliaryWritten = !needsInstanceAuxiliary;
-        if (needsInstanceAuxiliary) {
-            instanceAuxiliaryWritten = true;
-            for (size_t i = 0; i < totalEligible; ++i) {
-                const DrawCall &draw = *eligibleDraws[i].dc;
-                const uint64_t pickingId = draw.pickingObjectId != 0 ? draw.pickingObjectId : draw.objectId;
-                const auto *previous = motionHistory ? m_previousMotionScratch[i] : nullptr;
-                GPUInstanceAuxData auxiliary{previous ? previous->model : draw.worldMatrix, PackGPUObjectId(pickingId),
-                                             (previous ? kGPUInstanceAuxFlagValidHistory : 0u) |
-                                                 (draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows),
-                                             draw.layerMask};
-                auxiliary.poseIndices.w = draw.surfaceId;
-                ApplyDevicePose(auxiliary, draw.devicePose, previous ? &previous->devicePose : nullptr);
-                instanceAuxiliaryWritten &=
-                    WriteInstanceAuxiliary(frameIndex, writeBase + static_cast<uint32_t>(i), auxiliary);
-            }
-        }
-
-        bool skinInstancesWritten = false;
-        if (skinInstFrame.buffer && skinPaletteFrame.buffer) {
-            auto *skinInstances = static_cast<GPUSkinInstanceData *>(skinInstFrame.mapped);
-            if (!skinInstances) {
-                skinInstances = static_cast<GPUSkinInstanceData *>(skinInstFrame.buffer->Map());
-                skinInstFrame.mapped = skinInstances;
-            }
-            auto *skinBones = static_cast<glm::mat4 *>(skinPaletteFrame.mapped);
-            if (!skinBones) {
-                skinBones = static_cast<glm::mat4 *>(skinPaletteFrame.buffer->Map());
-                skinPaletteFrame.mapped = skinBones;
-            }
-            if (skinInstances && skinBones) {
-                auto appendPalette = [&](const std::vector<glm::mat4> *palette) {
-                    const uint32_t offset = m_skinPaletteWriteOffset;
-                    if (!palette || palette->empty())
-                        return offset;
-                    std::memcpy(&skinBones[offset], palette->data(), palette->size() * sizeof(glm::mat4));
-                    m_skinPaletteWriteOffset += static_cast<uint32_t>(palette->size());
-                    return offset;
-                };
-                auto resolveSkinData = [&](size_t index) {
-                    GPUSkinInstanceData skinData{};
-                    const auto *palette = eligibleDraws[index].dc->skinBoneMatrices.get();
-                    if (!palette || palette->empty())
-                        return skinData;
-
-                    skinData.boneCount = static_cast<uint32_t>(palette->size());
-                    skinData.flags = kGPUSkinFlagEnabled;
-                    if (!motionHistory) {
-                        const void *key = static_cast<const void *>(palette);
-                        auto cached = m_skinPaletteFrameCache.find(key);
-                        if (cached != m_skinPaletteFrameCache.end())
-                            return cached->second;
-                        skinData.boneOffset = appendPalette(palette);
-                        skinData.previousBoneOffset = skinData.boneOffset;
-                        m_skinPaletteFrameCache[key] = skinData;
-                        return skinData;
-                    }
-
-                    skinData.boneOffset = appendPalette(palette);
-                    const auto *previous = m_previousMotionScratch[index];
-                    skinData.previousBoneOffset = previous && previous->skin.get() != palette
-                                                      ? appendPalette(previous->skin.get())
-                                                      : skinData.boneOffset;
-                    return skinData;
-                };
-
-                for (size_t i = 0; i < totalEligible; ++i) {
-                    skinInstances[writeBase + i] = resolveSkinData(i);
-                }
-                skinInstancesWritten = true;
-            }
-        }
-        m_instanceWriteOffset += static_cast<uint32_t>(totalEligible);
-        if (staticUnskinnedSequence && instanceMatricesWritten && skinInstancesWritten && instanceAuxiliaryWritten) {
-            const auto staleRange = std::remove_if(
-                m_staticInstanceRanges.begin(), m_staticInstanceRanges.end(), [&](const StaticInstanceRange &range) {
-                    return range.drawListActivation == m_drawListActivation &&
-                           range.sequenceKey == staticFilteredSequenceKey && range.frameIndex == frameIndex;
-                });
-            m_staticInstanceRanges.erase(staleRange, m_staticInstanceRanges.end());
-            StaticInstanceRange range;
-            range.drawListActivation = m_drawListActivation;
-            range.sequenceKey = staticFilteredSequenceKey;
-            range.frameIndex = frameIndex;
-            range.firstInstance = writeBase;
-            range.instanceCount = static_cast<uint32_t>(totalEligible);
-            range.instanceBuffer = m_instanceBuffers[frameIndex].buffer
-                                       ? m_instanceBuffers[frameIndex].buffer->GetBuffer()
-                                       : VK_NULL_HANDLE;
-            range.skinInstanceBuffer = m_skinInstanceBuffers[frameIndex].buffer
-                                           ? m_skinInstanceBuffers[frameIndex].buffer->GetBuffer()
-                                           : VK_NULL_HANDLE;
-            range.instanceAuxBuffer = m_instanceAuxBuffers[frameIndex].buffer
-                                          ? m_instanceAuxBuffers[frameIndex].buffer->GetBuffer()
-                                          : VK_NULL_HANDLE;
-            range.lastUsedFrame = m_ensureFrameCounter;
-            m_staticInstanceRanges.push_back(std::move(range));
-        }
-    }
-    if (reusedStaticRange)
-        m_instanceWriteOffset =
-            std::max<uint32_t>(m_instanceWriteOffset, writeBase + static_cast<uint32_t>(totalEligible));
+    const bool hasDirect = !meshVisibility || std::any_of(eligibleDraws.begin(), eligibleDraws.end(), [](const auto &draw) {
+        return draw.visibilityBatch == UINT32_MAX;
+    });
+    const uint32_t writeBase = hasDirect ? PrepareMeshInstanceStream(
+        eligibleDraws, ShaderCompileTargetUsesInstanceAuxiliary(activePass.target), motionHistory,
+        staticFilteredSequenceKey) : 0;
 
     // ---- Draw loop with instanced batching ----
     VkPipeline currentPipeline = VK_NULL_HANDLE;
@@ -1319,11 +1137,13 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
     };
 
-    std::unordered_map<const InxMaterial *, ResolvedMaterialPass> resolvedMaterialCache;
+    std::array<std::unordered_map<const InxMaterial *, ResolvedMaterialPass>, 2> materialCaches;
     // Draw count is not a useful estimate of unique materials. Reserving one
     // hash bucket per instance wastes memory when renderers share a material.
     const size_t expectedUniqueMaterials = std::min<size_t>(totalEligible, 256);
-    resolvedMaterialCache.reserve(expectedUniqueMaterials);
+    materialCaches[0].reserve(expectedUniqueMaterials);
+    if (meshVisibility)
+        materialCaches[1].reserve(expectedUniqueMaterials);
     size_t materialResolveCalls = 0;
     size_t materialCacheHits = 0;
     size_t materialUpdateCalls = 0;
@@ -1336,7 +1156,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         m_materialPassResolutionCacheGeneration = publicationGeneration;
     };
 
-    auto resolveMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner,
+    auto resolveMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner, bool visibleInstances,
                                    MaterialRenderData *forward = nullptr) -> ResolvedMaterialPass {
         if (!owner)
             return {};
@@ -1347,12 +1167,13 @@ void InxVkCoreModular::DrawSceneFiltered(
             return {};
         const MaterialPassPipelineDescriptor defaultForward =
             m_materialPipelineManager.GetDefaultPassPipelineDescriptor(ShaderCompileTarget::Forward);
-        if (activePass == defaultForward) {
-            return {forward->pipeline, forward->pipelineLayout, forward->descriptorSet, forward->shaderProgram};
+        if (!visibleInstances && activePass == defaultForward) {
+            return {m_materialPipelineManager.ResolveDefaultForwardPipeline(*forward), forward->pipelineLayout,
+                    forward->descriptorSet, forward->shaderProgram};
         }
 
         ShaderProgramPublication program = forward->shaderProgram;
-        if (activePass.target != ShaderCompileTarget::Forward) {
+        if (visibleInstances || activePass.target != ShaderCompileTarget::Forward) {
             // Every semantic pass belongs to the same committed generation as
             // Forward. The material may currently hold a rejected shader pair,
             // so resolving from the mutable asset fields would mix two ABIs.
@@ -1372,7 +1193,8 @@ void InxVkCoreModular::DrawSceneFiltered(
                 }
                 return {};
             }
-            program = m_shaderCache.MaterializeProgramVariant(artifact, activePass.target, forward->shaderProgram);
+            program = m_shaderCache.MaterializeProgramVariant(artifact, activePass.target, forward->shaderProgram,
+                                                              visibleInstances);
             if (!program)
                 return {};
         }
@@ -1395,11 +1217,12 @@ void InxVkCoreModular::DrawSceneFiltered(
         return {pass->pipeline, pass->pipelineLayout, pass->descriptorSet, pass->shaderProgram};
     };
 
-    const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner) {
+    const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner, bool visibleInstances) {
         if (!owner)
             return ResolvedMaterialPass{};
 
         syncPersistentMaterialPassCache();
+        auto &resolvedMaterialCache = materialCaches[visibleInstances];
         const auto cacheIt = resolvedMaterialCache.find(owner.get());
         if (cacheIt != resolvedMaterialCache.end()) {
             ++materialCacheHits;
@@ -1421,7 +1244,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
 
         const MaterialPassResolutionCacheKey persistentKey{owner.get(),
-                                                           MaterialPassPipelineDescriptorHash{}(activePass)};
+                                                           MaterialPassPipelineDescriptorHash{}(activePass), visibleInstances};
         const auto persistentIt = m_materialPassResolutionCache.find(persistentKey);
         if (persistentIt != m_materialPassResolutionCache.end()) {
             auto &cached = persistentIt->second;
@@ -1440,7 +1263,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         }
 
         ++materialResolveCalls;
-        ResolvedMaterialPass resolved = resolveMaterialPass(owner, forward);
+        ResolvedMaterialPass resolved = resolveMaterialPass(owner, visibleInstances, forward);
         if (resolved.IsValid()) {
             resolvedMaterialCache.emplace(owner.get(), resolved);
             MaterialPassResolutionCacheEntry cached;
@@ -1461,12 +1284,14 @@ void InxVkCoreModular::DrawSceneFiltered(
         m_backend.Device().GetRhiDevice().Resolve(ResolveViewGlobalsBinding(viewGlobals));
 
     const auto previousPose = [&](size_t index) -> const RenderPoseBinding & {
-        const auto *previous = motionHistory ? m_previousMotionScratch[index] : nullptr;
-        return previous ? previous->devicePose : eligibleDraws[index].dc->devicePose;
+        const auto &draw = *eligibleDraws[index].dc;
+        const auto *previous = motionHistory ? (hasDirect ? m_previousMotionScratch[index] :
+            motionHistory->Previous(draw.identity, draw.skinContinuity, draw.devicePose)) : nullptr;
+        return previous ? previous->devicePose : draw.devicePose;
     };
     const auto samePoseSources = [&](size_t first, size_t second) {
-        return eligibleDraws[first].dc->devicePose.value == eligibleDraws[second].dc->devicePose.value &&
-               previousPose(first).value == previousPose(second).value;
+        return PoseAllocations(eligibleDraws[first].dc->devicePose, previousPose(first)) ==
+               PoseAllocations(eligibleDraws[second].dc->devicePose, previousPose(second));
     };
 
     // Batch accumulation: consecutive entries sharing (pipeline, descriptorSet, VB, IB, submesh) are
@@ -1496,11 +1321,32 @@ void InxVkCoreModular::DrawSceneFiltered(
         if (batchUsesPushConstants)
             vkCmdPushConstants(cmdBuf, batchPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants),
                                &pushData);
-        vkCmdDrawIndexed(cmdBuf, batchIndexCount, batchInstanceCount, batchIndexStart, batchVertexStart,
-                         writeBase + static_cast<uint32_t>(batchFirstInstance));
+        const auto &first = eligibleDraws[batchFirstInstance];
+        const bool indirect = first.visibilityBatch != UINT32_MAX;
+        if (indirect) {
+            auto &device = m_backend.Device().GetRhiDevice();
+            const auto &gpu = *meshVisibility->active;
+            const VkBuffer visible = device.Resolve(gpu.VisibleInstances());
+            const VkDeviceSize offset = gpu.VisibleByteOffset(first.visibilityBatch);
+            vkCmdBindVertexBuffers(cmdBuf, MeshVisibleInstanceBuffer, 1, &visible, &offset);
+            vkCmdDrawIndexedIndirect(cmdBuf, device.Resolve(gpu.Arguments()),
+                                     VkDeviceSize(first.visibilityBatch) * SceneMeshVisibilityFrame::ArgumentStride,
+                                     1, SceneMeshVisibilityFrame::ArgumentStride);
+            vk::RenderStatisticsScope::Draw(cmdBuf, 1);
+            if (vk::RenderStatisticsScope::Current(cmdBuf))
+                meshVisibility->submittedBatches.push_back(first.visibilityBatch);
+        } else {
+            vkCmdDrawIndexed(cmdBuf, batchIndexCount, batchInstanceCount, batchIndexStart, batchVertexStart,
+                             writeBase + static_cast<uint32_t>(batchFirstInstance));
+            vk::RenderStatisticsScope::MeshDraw(cmdBuf, batchIndexCount, batchInstanceCount);
+        }
         if (motionHistory) {
-            for (size_t index = batchFirstInstance; index < batchFirstInstance + batchInstanceCount; ++index) {
-                const auto &draw = *eligibleDraws[index].dc;
+            const auto &motionSources = indirect ? meshVisibility->sources : eligibleDraws;
+            const size_t firstSource = indirect ? first.visibilityFirst : batchFirstInstance;
+            const size_t sourceCount = indirect ? meshVisibility->plan.batches[first.visibilityBatch].instanceCount
+                                                 : batchInstanceCount;
+            for (size_t index = firstSource; index < firstSource + sourceCount; ++index) {
+                const auto &draw = *motionSources[index].dc;
                 motionHistory->Record(draw.identity, draw.worldMatrix, draw.skinBoneMatrices, draw.skinContinuity,
                                       draw.devicePose);
             }
@@ -1514,6 +1360,7 @@ void InxVkCoreModular::DrawSceneFiltered(
 
     for (size_t idx = 0; idx < totalEligible; ++idx) {
         const auto &entry = eligibleDraws[idx];
+        const bool indirect = entry.visibilityBatch != UINT32_MAX;
         const DrawCall &dc = *entry.dc;
         // A stale-lease clamp draws the leased buffer's complete previous
         // geometry instead of this frame's not-yet-published range.
@@ -1522,7 +1369,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         // Once a batch has established valid Vulkan state, subsequent
         // consecutive instances with the same material/mesh can extend it
         // without repeating material-pipeline and descriptor validation.
-        if (batchInstanceCount > 0) {
+        if (!indirect && batchInstanceCount > 0 && eligibleDraws[batchFirstInstance].visibilityBatch == UINT32_MAX) {
             const DrawCall &batchFirst = *eligibleDraws[batchFirstInstance].dc;
             const bool batchingAllowed =
                 allowBatching || (batchFirst.allowTransparentInstancing && dc.allowTransparentInstancing);
@@ -1541,7 +1388,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         // incrementing a shared_ptr reference count for every instance.
         const std::shared_ptr<InxMaterial> *matOwner = entry.materialOwner;
         InxMaterial *matRaw = matOwner->get();
-        ResolvedMaterialPass resolved = resolveCachedMaterialPass(*matOwner);
+        ResolvedMaterialPass resolved = resolveCachedMaterialPass(*matOwner, indirect);
         // Missing authored materials use the default at extraction. A rejected
         // explicit program retains its own accepted publication or suspends;
         // substituting another shader here breaks all-pass coverage and ABI.
@@ -1584,7 +1431,8 @@ void InxVkCoreModular::DrawSceneFiltered(
             emitBatch();
             continue;
         }
-        const VkDescriptorSet poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx));
+        const VkDescriptorSet poseGlobals = ResolvePoseGlobalsBinding(
+            globalsDescSet, dc.devicePose, previousPose(idx), indirect ? meshVisibility->active : nullptr);
 
         const bool requiresMaterialBuffer =
             std::any_of(resolved.program->GetDescriptorBindings().begin(),
@@ -1621,7 +1469,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         // Check if this entry can extend the current batch. Transparent
         // instancing is opt-in so normal alpha surfaces retain per-object draws.
         bool canExtendBatch = false;
-        if (batchInstanceCount > 0) {
+        if (!indirect && batchInstanceCount > 0 && eligibleDraws[batchFirstInstance].visibilityBatch == UINT32_MAX) {
             const DrawCall &batchFirst = *eligibleDraws[batchFirstInstance].dc;
             const bool batchingAllowed =
                 allowBatching || (batchFirst.allowTransparentInstancing && dc.allowTransparentInstancing);
@@ -1644,7 +1492,7 @@ void InxVkCoreModular::DrawSceneFiltered(
 
         // ---- Bind new state ----
         if (pipeline != currentPipeline) {
-            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
             currentPipeline = pipeline;
         }
 
@@ -1664,13 +1512,13 @@ void InxVkCoreModular::DrawSceneFiltered(
                                 "' -- forcing pipeline refresh");
                 }
 
-                resolved = resolveMaterialPass(*matOwner);
+                resolved = resolveMaterialPass(*matOwner, indirect);
                 if (resolved.IsValid()) {
                     pipeline = resolved.pipeline;
                     pipelineLayout = resolved.layout;
                     descriptorSet = resolved.descriptorSet;
                     if (pipeline != currentPipeline) {
-                        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                        vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
                         currentPipeline = pipeline;
                     }
                 }
@@ -1751,7 +1599,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         if (entry.indexBuf != currentIndexBuffer || entry.indexFormat != currentIndexFormat) {
             if (uploadReads)
                 uploadReads->Add(entry.indexUpload, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
-            vkCmdBindIndexBuffer(cmdBuf, entry.indexBuf, 0, ToVkIndexType(entry.indexFormat));
+            vkCmdBindIndexBuffer(cmdBuf, entry.indexBuf, 0, ToVkMeshIndexType(entry.indexFormat));
             currentIndexBuffer = entry.indexBuf;
             currentIndexFormat = entry.indexFormat;
         }
@@ -1796,1907 +1644,6 @@ void InxVkCoreModular::DrawSceneFiltered(
 // Shadow Caster Draw — renders shadow-casting objects with shadow pipeline
 // ============================================================================
 
-void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width, uint32_t height, int queueMin,
-                                         int queueMax, ShadowCameraResourceId resourceId, rhi::BufferHandle viewGlobals,
-                                         const lighting::ShadowFrame &shadowFrame, int lightIndex, VkFormat depthFormat,
-                                         const ShadowViewDrawCallback &additionalDraws)
-{
-#if INFERNUX_FRAME_PROFILE
-    using Clock = std::chrono::high_resolution_clock;
-    const auto totalStart = Clock::now();
-    auto stageStart = totalStart;
-#endif
-
-    // NOTE: hard/soft shadow selection is NOT a property of this pass.
-    // The shadow map only stores depth; stable PCF filtering happens in the
-    // lit pass via shadowParams.w, driven
-    // by the Light component. A former "shadowType" string parameter here was
-    // a dead end and has been removed.
-
-    (void)lightIndex;
-
-    // Skip if shadow pipeline infrastructure not ready (lazy init)
-    if (!EnsureShadowPipeline(depthFormat) || !EnsureShadowCameraResources(resourceId))
-        return;
-    auto resourcesIt = m_shadowCameraResources.find(resourceId);
-    if (resourcesIt == m_shadowCameraResources.end())
-        return;
-    ShadowCameraResources &cameraResources = resourcesIt->second;
-    const uint32_t viewCount =
-        std::min<uint32_t>(static_cast<uint32_t>(shadowFrame.views.size()), lighting::MaxShadowViews);
-    if (viewCount == 0)
-        return;
-
-#if INFERNUX_FRAME_PROFILE
-    ++m_drawShadowCalls;
-#endif
-
-    const uint32_t frameIndex = m_currentFrame % m_maxFramesInFlight;
-
-    auto &stream = cameraResources.streamFrames[frameIndex];
-    const VkBuffer viewGlobalsBuffer = m_backend.Device().GetRhiDevice().Resolve(viewGlobals);
-    if (stream.globalsBuffer != viewGlobalsBuffer) {
-        stream.globalsBuffer = viewGlobalsBuffer;
-        UpdateShadowCameraStreamDescriptor(stream);
-    }
-
-    for (uint32_t viewIndex = 0; viewIndex < viewCount; ++viewIndex) {
-        const uint32_t bufferIndex = frameIndex * lighting::MaxShadowViews + viewIndex;
-        if (bufferIndex >= cameraResources.mappedPointers.size() || !cameraResources.mappedPointers[bufferIndex])
-            return;
-        const lighting::ShadowView &shadowView = shadowFrame.views[viewIndex];
-        UniformBufferObject view{};
-        view.model = view.view = glm::mat4(1.0f);
-        view.proj = view.previousViewProj = shadowView.viewProjection;
-        view.inverseViewProj = glm::inverse(shadowView.viewProjection);
-        const auto parameters = shadowView.PassParameters();
-        auto *mapped = static_cast<char *>(cameraResources.mappedPointers[bufferIndex]);
-        std::memcpy(mapped, &view, sizeof(view));
-        std::memcpy(mapped + m_shadowUniformParametersOffset, &parameters, sizeof(parameters));
-    }
-
-    // Bind shadow pipeline once
-    // NOTE: Per-material shadow pipelines override this in the inner loop
-    VkPipeline lastBoundPipeline = VK_NULL_HANDLE;
-
-    // Pre-build draw list (filter once, reuse for all cascades and, for an
-    // immutable static publication, across frames).
-    const uint64_t shadowMaterialPublicationGeneration = m_materialPipelineManager.GetPublicationGeneration();
-    const bool reusedShadowScratch =
-        m_shadowScratchValid && m_shadowScratchDrawListActivation == m_drawListActivation &&
-        m_shadowScratchMaterialPublicationGeneration == shadowMaterialPublicationGeneration &&
-        m_shadowScratchDepthFormat == depthFormat && m_shadowScratchQueueMin == queueMin &&
-        m_shadowScratchQueueMax == queueMax;
-#if INFERNUX_FRAME_PROFILE
-    auto stageNow = Clock::now();
-#endif
-    const auto &activeShadowDrawCalls = shadowDrawCalls();
-    const bool hasShadowListMetadata = m_shadowListMetadataSource == m_shadowDrawCallsPtr &&
-                                       m_shadowListMetadata.size() == activeShadowDrawCalls.size() &&
-                                       m_shadowListBufferRevision == m_objectBufferRevision;
-    const bool usesMainDrawListMetadata = !m_shadowDrawCallsPtr && m_drawListMetadataSource == m_drawCallsPtr &&
-                                          m_drawListMetadata.size() == activeShadowDrawCalls.size() &&
-                                          m_drawListBufferRevision == m_objectBufferRevision;
-    std::vector<DrawListMetadata> fallbackBufferLeases;
-    if (!reusedShadowScratch) {
-        m_shadowDrawScratch.clear();
-        m_shadowDrawScratch.reserve(activeShadowDrawCalls.size());
-        m_resolvedShadowMaterialsScratch.clear();
-        m_resolvedShadowMaterialsScratch.reserve(std::min<size_t>(activeShadowDrawCalls.size(), 256));
-        if (!hasShadowListMetadata && !usesMainDrawListMetadata)
-            fallbackBufferLeases.reserve(activeShadowDrawCalls.size());
-        const InxMaterial *lastResolvedShadowMaterial = nullptr;
-        ResolvedShadowMaterial lastResolvedShadowResources{};
-        for (size_t drawCallIndex = 0; drawCallIndex < activeShadowDrawCalls.size(); ++drawCallIndex) {
-            const DrawCall &dc = activeShadowDrawCalls[drawCallIndex];
-            if (DrawSetForDomain(dc.identity.domain) != RenderDrawSet::Scene)
-                continue;
-            // Empty renderer slots use DefaultLit in both color and shadow
-            // draws, including the first primitive in a fresh project.
-            const auto &material = GetDrawMaterial(dc);
-            const DrawListMetadata *metadata =
-                hasShadowListMetadata ? &m_shadowListMetadata[drawCallIndex]
-                                      : (usesMainDrawListMetadata ? &m_drawListMetadata[drawCallIndex] : nullptr);
-            const uint64_t requiredIndexEnd = static_cast<uint64_t>(dc.indexStart) + dc.indexCount;
-            if (metadata && (metadata->objectId != dc.objectId || metadata->material != material.get() ||
-                             requiredIndexEnd > metadata->indexCapacity))
-                metadata = nullptr;
-            if (!dc.castsShadows || !material)
-                continue;
-            const int renderQueue = metadata ? metadata->renderQueue : material->GetRenderQueue();
-            if (renderQueue < queueMin || renderQueue > queueMax)
-                continue;
-            const DrawListMetadata *bufferLease =
-                metadata && metadata->HasVertexBuffer() && metadata->indexBuffer ? metadata : nullptr;
-            if (!bufferLease) {
-                const auto bufferIt = m_perObjectBuffers.find(dc.objectId);
-                if (bufferIt != m_perObjectBuffers.end() && bufferIt->second.HasVertexBuffer() &&
-                    bufferIt->second.indexBuffer && requiredIndexEnd <= bufferIt->second.indexCount) {
-                    fallbackBufferLeases.push_back({dc.objectId, material.get(), renderQueue,
-                                                    bufferIt->second.vertexBuffer, bufferIt->second.indexBuffer,
-                                                    bufferIt->second.indexCount, bufferIt->second.residentVertexHandle,
-                                                    bufferIt->second.indexFormat});
-                    bufferLease = &fallbackBufferLeases.back();
-                }
-            }
-            if (!bufferLease)
-                continue;
-
-            ResolvedShadowMaterial resources{};
-            if (material.get() == lastResolvedShadowMaterial) {
-                resources = lastResolvedShadowResources;
-            } else {
-                auto resolved = m_resolvedShadowMaterialsScratch.find(material.get());
-                if (resolved == m_resolvedShadowMaterialsScratch.end()) {
-                    const VkDescriptorSet descriptorSet = EnsureMaterialShadowPipeline(material, depthFormat);
-                    resources.program = material->GetPassShaderProgram(ShaderCompileTarget::Shadow);
-                    resources.pipeline = material->GetPassPipeline(ShaderCompileTarget::Shadow);
-                    resources.descriptorSet = descriptorSet;
-                    resolved = m_resolvedShadowMaterialsScratch.emplace(material.get(), resources).first;
-                } else {
-                    resources = resolved->second;
-                }
-                lastResolvedShadowMaterial = material.get();
-                lastResolvedShadowResources = resources;
-            }
-            const VkPipeline pip = resources.pipeline;
-            VkDescriptorSet shadowMatDesc = resources.descriptorSet;
-            if (pip == VK_NULL_HANDLE || shadowMatDesc == VK_NULL_HANDLE)
-                continue;
-            if (dc.parameterBlock) {
-                const auto *descriptor =
-                    m_materialPipelineManager.GetDescriptorManager().GetOrCreateRendererDescriptorSet(
-                        *material, *resources.program, dc.parameterBlock);
-                if (!descriptor || !descriptor->isValid)
-                    continue;
-                shadowMatDesc = descriptor->descriptorSet;
-                if (descriptor->usesBindlessTextureABI)
-                    m_backend.Device().GetRhiDevice().MarkBindlessTexturesUsed(
-                        descriptor->bindlessTextureIndices.data(), descriptor->bindlessTextureIndices.size());
-            }
-            if (dc.devicePose.value && !resources.program->UsesDevicePoseABI())
-                continue;
-            m_shadowDrawScratch.push_back({&dc, bufferLease->GetVertexHandle(), bufferLease->indexBuffer->GetBuffer(),
-                                           pip, resources.program, shadowMatDesc, dc.worldBounds,
-                                           bufferLease->indexFormat, bufferLease->GetVertexUpload(),
-                                           bufferLease->indexBuffer->GetUploadSubmission()});
-        }
-
-#if INFERNUX_FRAME_PROFILE
-        stageNow = Clock::now();
-        m_drawSubMs[10] += std::chrono::duration<double, std::milli>(stageNow - stageStart).count();
-        stageStart = stageNow;
-        m_drawShadowEligible += static_cast<uint64_t>(m_shadowDrawScratch.size());
-#endif
-
-        if (m_shadowDrawScratch.empty() && !additionalDraws) {
-#if INFERNUX_FRAME_PROFILE
-            m_drawSubMs[9] += std::chrono::duration<double, std::milli>(Clock::now() - totalStart).count();
-#endif
-            return;
-        }
-
-        // Sort shadow draw scratch by (pipeline, VB, submesh) for instanced batching.
-        // Stable scene extraction commonly already produces this order (and one
-        // uniform batch compares equivalent throughout), so avoid an unconditional
-        // O(N log N) sort for large standard-GameObject scenes.
-        const auto shadowDrawLess = [](const ShadowDraw &a, const ShadowDraw &b) {
-            if (a.shadowPipeline != b.shadowPipeline)
-                return a.shadowPipeline < b.shadowPipeline;
-            if (a.shadowMaterialDescSet != b.shadowMaterialDescSet)
-                return a.shadowMaterialDescSet < b.shadowMaterialDescSet;
-            const VkBuffer va = a.vertexBuf;
-            const VkBuffer vb_b = b.vertexBuf;
-            if (va != vb_b)
-                return va < vb_b;
-            if (a.indexBuf != b.indexBuf)
-                return a.indexBuf < b.indexBuf;
-            if (a.indexFormat != b.indexFormat)
-                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
-            if (a.dc->indexStart != b.dc->indexStart)
-                return a.dc->indexStart < b.dc->indexStart;
-            return a.dc->indexCount < b.dc->indexCount;
-        };
-        if (!std::is_sorted(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), shadowDrawLess))
-            std::sort(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), shadowDrawLess);
-
-        // Build a lightweight hierarchy over the stable, batch-sorted caster
-        // list. It is deliberately independent of scene type: any large static
-        // renderer publication benefits, while intersecting boundary groups
-        // still fall back to exact per-object tests.
-        constexpr uint32_t kShadowCullGroupSize = 64;
-        m_shadowCullGroups.clear();
-        m_shadowCullGroups.reserve((m_shadowDrawScratch.size() + kShadowCullGroupSize - 1) / kShadowCullGroupSize);
-        for (uint32_t first = 0; first < m_shadowDrawScratch.size(); first += kShadowCullGroupSize) {
-            ShadowCullGroup group;
-            group.first = first;
-            group.count =
-                std::min<uint32_t>(kShadowCullGroupSize, static_cast<uint32_t>(m_shadowDrawScratch.size()) - first);
-            group.layerMaskIntersection = UINT32_MAX;
-            group.allBoundsValid = true;
-            bool haveBounds = false;
-            for (uint32_t offset = 0; offset < group.count; ++offset) {
-                const ShadowDraw &draw = m_shadowDrawScratch[first + offset];
-                group.layerMaskUnion |= draw.dc->layerMask;
-                group.layerMaskIntersection &= draw.dc->layerMask;
-                if (draw.dc->devicePose.value || !draw.worldBounds.IsValid()) {
-                    group.allBoundsValid = false;
-                    continue;
-                }
-                if (!haveBounds) {
-                    group.worldBounds = draw.worldBounds;
-                    haveBounds = true;
-                } else {
-                    group.worldBounds.min = glm::min(group.worldBounds.min, draw.worldBounds.min);
-                    group.worldBounds.max = glm::max(group.worldBounds.max, draw.worldBounds.max);
-                }
-            }
-            group.allBoundsValid &= haveBounds;
-            m_shadowCullGroups.push_back(group);
-        }
-        m_shadowAllVisible.resize(m_shadowDrawScratch.size());
-        for (uint32_t index = 0; index < m_shadowAllVisible.size(); ++index)
-            m_shadowAllVisible[index] = index;
-
-        m_shadowScratchStatic =
-            !m_shadowDrawScratch.empty() &&
-            std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc && draw.dc->isStatic && !draw.dc->skinBoneMatrices;
-            });
-        m_shadowScratchUniformBatch = m_shadowDrawScratch.size() > 1;
-        if (m_shadowScratchUniformBatch) {
-            const ShadowDraw &first = m_shadowDrawScratch.front();
-            for (size_t index = 1; index < m_shadowDrawScratch.size(); ++index) {
-                const ShadowDraw &draw = m_shadowDrawScratch[index];
-                if (draw.shadowPipeline != first.shadowPipeline ||
-                    draw.shadowMaterialDescSet != first.shadowMaterialDescSet || draw.vertexBuf != first.vertexBuf ||
-                    draw.indexBuf != first.indexBuf || draw.indexFormat != first.indexFormat ||
-                    draw.dc->indexStart != first.dc->indexStart || draw.dc->indexCount != first.dc->indexCount ||
-                    draw.dc->vertexStart != first.dc->vertexStart) {
-                    m_shadowScratchUniformBatch = false;
-                    break;
-                }
-            }
-        }
-        m_shadowScratchDrawListActivation = m_drawListActivation;
-        m_shadowScratchMaterialPublicationGeneration = shadowMaterialPublicationGeneration;
-        m_shadowScratchDepthFormat = depthFormat;
-        m_shadowScratchQueueMin = queueMin;
-        m_shadowScratchQueueMax = queueMax;
-        m_shadowScratchValid = m_shadowScratchStatic && (hasShadowListMetadata || usesMainDrawListMetadata);
-    }
-
-#if INFERNUX_FRAME_PROFILE
-    stageNow = Clock::now();
-    m_drawSubMs[12] += std::chrono::duration<double, std::milli>(stageNow - stageStart).count();
-    stageStart = stageNow;
-#endif
-
-    uint64_t issuedDraws = 0;
-
-    // Static shadow cache eligibility is intentionally strict. A single
-    // dynamic or skinned entry keeps the original per-view cull/upload path,
-    // while a fully static submission is validated field-for-field before any
-    // cached visibility is reused. This also catches edits made to objects
-    // that are still marked static.
-    const bool staticShadowSubmission = m_shadowScratchStatic;
-    auto &staticShadowCache = cameraResources.staticSubmissionCache;
-    auto stateMatches = [](const ShadowCameraResources::StaticShadowDrawState &cached, const ShadowDraw &current) {
-        const DrawCall &draw = *current.dc;
-        return cached.objectId == draw.objectId && cached.layerMask == draw.layerMask &&
-               cached.receivesShadows == draw.receivesShadows &&
-               std::memcmp(&cached.worldMatrix, &draw.worldMatrix, sizeof(glm::mat4)) == 0 &&
-               cached.worldBounds.min.x == draw.worldBounds.min.x &&
-               cached.worldBounds.min.y == draw.worldBounds.min.y &&
-               cached.worldBounds.min.z == draw.worldBounds.min.z &&
-               cached.worldBounds.max.x == draw.worldBounds.max.x &&
-               cached.worldBounds.max.y == draw.worldBounds.max.y &&
-               cached.worldBounds.max.z == draw.worldBounds.max.z && cached.vertexBuffer == current.vertexBuf &&
-               cached.indexBuffer == current.indexBuf && cached.indexFormat == current.indexFormat &&
-               cached.pipeline == current.shadowPipeline &&
-               cached.materialDescriptor == current.shadowMaterialDescSet && cached.indexStart == draw.indexStart &&
-               cached.indexCount == draw.indexCount && cached.vertexStart == draw.vertexStart;
-    };
-    auto captureState = [](const ShadowDraw &current) {
-        const DrawCall &draw = *current.dc;
-        ShadowCameraResources::StaticShadowDrawState state;
-        state.objectId = draw.objectId;
-        state.layerMask = draw.layerMask;
-        state.receivesShadows = draw.receivesShadows;
-        state.worldMatrix = draw.worldMatrix;
-        state.worldBounds = draw.worldBounds;
-        state.vertexBuffer = current.vertexBuf;
-        state.indexBuffer = current.indexBuf;
-        state.indexFormat = current.indexFormat;
-        state.pipeline = current.shadowPipeline;
-        state.materialDescriptor = current.shadowMaterialDescSet;
-        state.indexStart = draw.indexStart;
-        state.indexCount = draw.indexCount;
-        state.vertexStart = draw.vertexStart;
-        return state;
-    };
-
-    bool staticShadowStateUnchanged = reusedShadowScratch && staticShadowSubmission && staticShadowCache.valid;
-    if (!reusedShadowScratch)
-        staticShadowStateUnchanged = staticShadowSubmission && staticShadowCache.valid &&
-                                     staticShadowCache.draws.size() == m_shadowDrawScratch.size();
-    if (staticShadowStateUnchanged && !reusedShadowScratch) {
-        for (size_t index = 0; index < m_shadowDrawScratch.size(); ++index) {
-            if (!stateMatches(staticShadowCache.draws[index], m_shadowDrawScratch[index])) {
-                staticShadowStateUnchanged = false;
-                break;
-            }
-        }
-    }
-    if (staticShadowSubmission && !staticShadowStateUnchanged) {
-        staticShadowCache.draws.clear();
-        staticShadowCache.draws.reserve(m_shadowDrawScratch.size());
-        for (const ShadowDraw &draw : m_shadowDrawScratch)
-            staticShadowCache.draws.push_back(captureState(draw));
-        for (auto &view : staticShadowCache.views) {
-            view.valid = false;
-            view.fullSequence = false;
-            view.visibleIndices.clear();
-        }
-        staticShadowCache.valid = true;
-    } else if (!staticShadowSubmission) {
-        staticShadowCache.valid = false;
-    }
-
-    std::array<Frustum, lighting::MaxShadowViews> shadowFrustums{};
-    for (uint32_t viewIndex = 0; viewIndex < viewCount; ++viewIndex)
-        shadowFrustums[viewIndex].ExtractFromMatrix(shadowFrame.views[viewIndex].viewProjection);
-
-    if (frameIndex >= cameraResources.streamFrames.size())
-        return;
-    auto &shadowStream = cameraResources.streamFrames[frameIndex];
-    if (shadowStream.frameSerial != m_ensureFrameCounter) {
-        shadowStream.frameSerial = m_ensureFrameCounter;
-        shadowStream.instanceWriteOffset = 0;
-        shadowStream.skinPaletteWriteOffset = 0;
-        shadowStream.skinPaletteCache.clear();
-    }
-
-    size_t maxShadowBoneMatrices = shadowStream.skinPaletteWriteOffset;
-    for (const auto &sd : m_shadowDrawScratch) {
-        if (sd.dc->skinBoneMatrices)
-            maxShadowBoneMatrices += sd.dc->skinBoneMatrices->size() * viewCount;
-    }
-    const size_t maxShadowInstances =
-        static_cast<size_t>(shadowStream.instanceWriteOffset) + m_shadowDrawScratch.size() * viewCount;
-    if (!EnsureShadowCameraStreamCapacity(cameraResources, frameIndex, maxShadowInstances, maxShadowBoneMatrices))
-        return;
-
-    const VkDescriptorSet shadowStreamDescSet = shadowStream.descriptorSet;
-    if (shadowStreamDescSet == VK_NULL_HANDLE)
-        return;
-
-    for (uint32_t viewIndex = 0; viewIndex < viewCount; ++viewIndex) {
-        const uint32_t descIdx = frameIndex * lighting::MaxShadowViews + viewIndex;
-        if (descIdx >= cameraResources.descriptorSets.size())
-            break;
-
-        const lighting::ShadowView &shadowView = shadowFrame.views[viewIndex];
-        if (!shadowView.atlas.IsValid())
-            continue;
-        const uint32_t tileX = shadowView.atlas.x + shadowView.atlas.guard;
-        const uint32_t tileY = shadowView.atlas.y + shadowView.atlas.guard;
-        const uint32_t tileW = std::min(shadowView.atlas.InnerSize(), width - std::min(tileX, width));
-        const uint32_t tileH = std::min(shadowView.atlas.InnerSize(), height - std::min(tileY, height));
-        if (tileW == 0 || tileH == 0)
-            continue;
-
-        VkViewport viewport{};
-        viewport.x = static_cast<float>(tileX);
-        viewport.y = static_cast<float>(tileY);
-        viewport.width = static_cast<float>(tileW);
-        viewport.height = static_cast<float>(tileH);
-        viewport.minDepth = 0.0f;
-        viewport.maxDepth = 1.0f;
-        vkCmdSetViewport(cmdBuf, 0, 1, &viewport);
-
-        VkRect2D scissor{};
-        scissor.offset = {static_cast<int32_t>(tileX), static_cast<int32_t>(tileY)};
-        scissor.extent = {tileW, tileH};
-        vkCmdSetScissor(cmdBuf, 0, 1, &scissor);
-
-        // The complete shadow descriptor state is bound per batch below. Set 0
-        // belongs to this camera and this shadow view.
-        VkDescriptorSet cascadeDescSet = cameraResources.descriptorSets[descIdx];
-        if (cascadeDescSet == VK_NULL_HANDLE)
-            continue;
-
-        const Frustum &shadowFrustum = shadowFrustums[viewIndex];
-        VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
-        VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
-        MeshIndexFormat currentIndexFormat = MeshIndexFormat::UInt32;
-        // Per-cascade frustum cull into a compact index list, then upload
-        // model matrices for visible objects and batch by (pipeline, VB, IB, submesh).
-        // Directional cascades must not cull against the light-space near
-        // plane: casters between the light and the cascade volume are pancaked
-        // onto the near plane by the shadow vertex shader, so rejecting them
-        // here would punch holes into shadows cast by tall or distant objects.
-        const bool ignoreNearPlane = shadowView.type == lighting::ShadowViewType::DirectionalCascade;
-        const std::vector<uint32_t> *visibleIndices = nullptr;
-        auto &cachedView = staticShadowCache.views[viewIndex];
-        const bool cachedVisibility =
-            staticShadowSubmission && cachedView.valid && cachedView.cullingMask == shadowView.cullingMask &&
-            cachedView.type == shadowView.type &&
-            (cachedView.fullSequence ||
-             std::memcmp(&cachedView.viewProjection, &shadowView.viewProjection, sizeof(glm::mat4)) == 0);
-        if (cachedVisibility) {
-            visibleIndices = cachedView.fullSequence ? &m_shadowAllVisible : &cachedView.visibleIndices;
-        } else {
-            m_shadowViewVisible.clear();
-            m_shadowViewVisible.reserve(m_shadowDrawScratch.size());
-            for (const ShadowCullGroup &group : m_shadowCullGroups) {
-                if ((group.layerMaskUnion & shadowView.cullingMask) == 0u)
-                    continue;
-
-                const Frustum::AABBRelation relation =
-                    group.allBoundsValid ? shadowFrustum.ClassifyAABB(group.worldBounds, ignoreNearPlane)
-                                         : Frustum::AABBRelation::Intersecting;
-                if (relation == Frustum::AABBRelation::Outside)
-                    continue;
-
-                const bool everyLayerAccepted = (group.layerMaskIntersection & shadowView.cullingMask) != 0u;
-                if (relation == Frustum::AABBRelation::Inside && everyLayerAccepted) {
-                    for (uint32_t offset = 0; offset < group.count; ++offset)
-                        m_shadowViewVisible.push_back(group.first + offset);
-                    continue;
-                }
-
-                for (uint32_t offset = 0; offset < group.count; ++offset) {
-                    const uint32_t drawIndex = group.first + offset;
-                    const ShadowDraw &draw = m_shadowDrawScratch[drawIndex];
-                    if ((draw.dc->layerMask & shadowView.cullingMask) == 0u)
-                        continue;
-                    if (!draw.dc->devicePose.value && relation == Frustum::AABBRelation::Intersecting &&
-                        draw.worldBounds.IsValid() && !shadowFrustum.IntersectsAABB(draw.worldBounds, ignoreNearPlane))
-                        continue;
-                    m_shadowViewVisible.push_back(drawIndex);
-                }
-            }
-            const bool everyCasterLayerAccepted =
-                std::all_of(m_shadowCullGroups.begin(), m_shadowCullGroups.end(), [&](const ShadowCullGroup &group) {
-                    return (group.layerMaskIntersection & shadowView.cullingMask) != 0u;
-                });
-            // Compacting and uploading a list that already contains nearly all
-            // static casters costs more CPU than letting fixed-function clipping
-            // reject the small outside tail. Canonicalizing dense views to the
-            // full sequence also makes their per-frame-in-flight uploads stable.
-            // A large static submission that resolves to one cheap instanced
-            // batch is usually faster when its immutable matrix stream is
-            // reused verbatim. Re-compacting even one cascade copies several
-            // megabytes every frame and prevents every frame-in-flight stream
-            // from becoming resident. Keep the conservative dense-view rule
-            // for arbitrary geometry, and extend it only to simple uniform
-            // batches whose full index workload remains bounded.
-            constexpr uint64_t kSimpleStaticShadowIndexBudget = 4ull * 1024ull * 1024ull;
-            const uint64_t fullSequenceIndexWork =
-                m_shadowScratchUniformBatch && !m_shadowDrawScratch.empty()
-                    ? static_cast<uint64_t>(m_shadowAllVisible.size()) *
-                          static_cast<uint64_t>(m_shadowDrawScratch.front().dc->indexCount)
-                    : std::numeric_limits<uint64_t>::max();
-            const bool cheapUniformFullSequence = m_shadowScratchUniformBatch && m_shadowAllVisible.size() >= 4096 &&
-                                                  fullSequenceIndexWork <= kSimpleStaticShadowIndexBudget &&
-                                                  m_shadowViewVisible.size() * 4 >= m_shadowAllVisible.size();
-            const bool useFullStaticSequence =
-                staticShadowSubmission && everyCasterLayerAccepted && !m_shadowAllVisible.empty() &&
-                (m_shadowViewVisible.size() * 5 >= m_shadowAllVisible.size() * 4 || cheapUniformFullSequence);
-            visibleIndices = useFullStaticSequence ? &m_shadowAllVisible : &m_shadowViewVisible;
-            if (staticShadowSubmission) {
-                // Adaptive CSM may move the light-space matrix by tiny amounts
-                // while selecting the exact same static casters. Preserve the
-                // visibility generation in that case so every frame-in-flight
-                // stream can reuse its already uploaded matrix range.
-                const bool sameVisibility = cachedView.valid && cachedView.cullingMask == shadowView.cullingMask &&
-                                            cachedView.type == shadowView.type &&
-                                            cachedView.fullSequence == useFullStaticSequence &&
-                                            (useFullStaticSequence || cachedView.visibleIndices == m_shadowViewVisible);
-                cachedView.viewProjection = shadowView.viewProjection;
-                cachedView.cullingMask = shadowView.cullingMask;
-                cachedView.type = shadowView.type;
-                if (!sameVisibility) {
-                    cachedView.fullSequence = useFullStaticSequence;
-                    if (useFullStaticSequence)
-                        cachedView.visibleIndices.clear();
-                    else
-                        cachedView.visibleIndices = m_shadowViewVisible;
-                    cachedView.generation = staticShadowCache.nextGeneration++;
-                    if (staticShadowCache.nextGeneration == 0)
-                        staticShadowCache.nextGeneration = 1;
-                }
-                cachedView.valid = true;
-                visibleIndices = cachedView.fullSequence ? &m_shadowAllVisible : &cachedView.visibleIndices;
-            }
-        }
-
-#if INFERNUX_FRAME_PROFILE
-        stageNow = Clock::now();
-        m_drawSubMs[13] += std::chrono::duration<double, std::milli>(stageNow - stageStart).count();
-        stageStart = stageNow;
-#endif
-
-        const uint32_t visibleCount = static_cast<uint32_t>(visibleIndices->size());
-        if (visibleCount == 0) {
-            if (additionalDraws) {
-                additionalDraws(viewIndex, shadowView,
-                                {cameraResources.bindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
-                lastBoundPipeline = VK_NULL_HANDLE;
-            }
-            continue;
-        }
-
-        // Each camera appends into its own frame-local shadow instance stream.
-        const uint32_t writeBase = shadowStream.instanceWriteOffset;
-        if (!shadowStream.instanceMapped || !shadowStream.skinInstanceMapped || !shadowStream.skinPaletteMapped)
-            continue;
-        const VkBuffer instanceBuffer =
-            shadowStream.instanceBuffer ? shadowStream.instanceBuffer->GetBuffer() : VK_NULL_HANDLE;
-        const VkBuffer skinInstanceBuffer =
-            shadowStream.skinInstanceBuffer ? shadowStream.skinInstanceBuffer->GetBuffer() : VK_NULL_HANDLE;
-        auto &staticUpload = shadowStream.staticViewUploads[viewIndex];
-        const bool reuseStaticUpload =
-            staticShadowSubmission && cachedView.valid && staticUpload.valid &&
-            staticUpload.visibilityGeneration == cachedView.generation && staticUpload.firstInstance == writeBase &&
-            staticUpload.instanceCount == visibleCount && staticUpload.instanceBuffer == instanceBuffer &&
-            staticUpload.skinInstanceBuffer == skinInstanceBuffer;
-        if (!reuseStaticUpload) {
-            auto *matrices = static_cast<glm::mat4 *>(shadowStream.instanceMapped);
-            auto *auxiliary = static_cast<GPUInstanceAuxData *>(shadowStream.auxiliaryMapped);
-            for (uint32_t vi = 0; vi < visibleCount; ++vi) {
-                const auto &draw = *m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
-                if (!draw.devicePose.value)
-                    matrices[writeBase + vi] = draw.worldMatrix;
-                auxiliary[writeBase + vi] = {
-                    draw.worldMatrix,
-                    glm::uvec2(static_cast<uint32_t>(draw.objectId), static_cast<uint32_t>(draw.objectId >> 32u)),
-                    draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows, draw.layerMask};
-                ApplyDevicePose(auxiliary[writeBase + vi], draw.devicePose);
-            }
-
-            auto *skinInstances = static_cast<GPUSkinInstanceData *>(shadowStream.skinInstanceMapped);
-            auto *skinBones = static_cast<glm::mat4 *>(shadowStream.skinPaletteMapped);
-            auto resolveSkinData = [&](const std::vector<glm::mat4> *palette) {
-                GPUSkinInstanceData skinData{};
-                if (!palette || palette->empty())
-                    return skinData;
-                const void *key = static_cast<const void *>(palette);
-                auto cached = shadowStream.skinPaletteCache.find(key);
-                if (cached != shadowStream.skinPaletteCache.end())
-                    return cached->second;
-
-                skinData.boneOffset = shadowStream.skinPaletteWriteOffset;
-                skinData.boneCount = static_cast<uint32_t>(palette->size());
-                skinData.flags = kGPUSkinFlagEnabled;
-                std::memcpy(&skinBones[shadowStream.skinPaletteWriteOffset], palette->data(),
-                            palette->size() * sizeof(glm::mat4));
-                shadowStream.skinPaletteWriteOffset += static_cast<uint32_t>(palette->size());
-                shadowStream.skinPaletteCache[key] = skinData;
-                return skinData;
-            };
-
-            for (uint32_t vi = 0; vi < visibleCount; ++vi) {
-                const DrawCall *dc = m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
-                skinInstances[writeBase + vi] = resolveSkinData(dc ? dc->skinBoneMatrices.get() : nullptr);
-            }
-            if (staticShadowSubmission) {
-                staticUpload.visibilityGeneration = cachedView.generation;
-                staticUpload.firstInstance = writeBase;
-                staticUpload.instanceCount = visibleCount;
-                staticUpload.instanceBuffer = instanceBuffer;
-                staticUpload.skinInstanceBuffer = skinInstanceBuffer;
-                staticUpload.valid = true;
-            } else {
-                staticUpload.valid = false;
-            }
-        }
-        shadowStream.instanceWriteOffset += visibleCount;
-
-#if INFERNUX_FRAME_PROFILE
-        stageNow = Clock::now();
-        m_drawSubMs[14] += std::chrono::duration<double, std::milli>(stageNow - stageStart).count();
-        stageStart = stageNow;
-#endif
-
-        // Batch accumulation: consecutive visible entries sharing (pipeline, VB, IB, submesh)
-        // are emitted as a single instanced draw call.
-        size_t batchStart = 0;
-        uint32_t batchCount = 0;
-        VkPipeline batchPipeline = VK_NULL_HANDLE;
-        VkDescriptorSet batchShadowMaterialDescSet = VK_NULL_HANDLE;
-        uint32_t batchIdxStart = 0;
-        uint32_t batchIdxCount = 0;
-        int32_t batchVtxStart = 0;
-        auto &rhiDevice = m_backend.Device().GetRhiDevice();
-        const VkDescriptorSet bindlessSet = rhiDevice.Resolve(rhiDevice.GetBindlessTextureTableBinding().group);
-
-        auto *uploadReads = vk::SubmissionReadScope::Current(cmdBuf);
-        auto emitShadowBatch = [&]() {
-            if (batchCount == 0)
-                return;
-            const auto &first = m_shadowDrawScratch[(*visibleIndices)[batchStart]];
-            const VkPipelineLayout layout = first.program->GetPipelineLayout();
-            const auto poseGlobals = ResolvePoseGlobalsBinding(shadowStreamDescSet, first.dc->devicePose);
-            const std::array<VkDescriptorSet, 4> descriptorSets = {batchShadowMaterialDescSet, cascadeDescSet,
-                                                                   poseGlobals, bindlessSet};
-            vkdebug::CmdBindDescriptorSetsTracked(
-                "VkCoreDraw.DrawShadowCasters.AllSets", cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
-                first.program->UsesBindlessTextureABI() ? 4u : 3u, descriptorSets.data(), 0, nullptr);
-            struct PushData
-            {
-                glm::mat4 model;
-                glm::mat4 normalMat;
-            } pushData;
-            pushData.model = m_shadowDrawScratch[(*visibleIndices)[batchStart]].dc->worldMatrix;
-            pushData.normalMat = glm::mat4(1.0f);
-            if (!first.program->GetVertexReflection().GetPushConstants().empty())
-                vkCmdPushConstants(cmdBuf, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushData), &pushData);
-            vkCmdDrawIndexed(cmdBuf, batchIdxCount, batchCount, batchIdxStart, batchVtxStart,
-                             writeBase + static_cast<uint32_t>(batchStart));
-            issuedDraws += batchCount;
-#if INFERNUX_FRAME_PROFILE
-            ++m_drawShadowActualDraws;
-#endif
-            batchCount = 0;
-        };
-
-        for (uint32_t vi = 0; vi < visibleCount; ++vi) {
-            const auto &sd = m_shadowDrawScratch[(*visibleIndices)[vi]];
-
-            const VkBuffer vb = sd.vertexBuf;
-
-            bool canExtend =
-                batchCount > 0 &&
-                sd.dc->devicePose.value == m_shadowDrawScratch[(*visibleIndices)[batchStart]].dc->devicePose.value &&
-                sd.shadowPipeline == batchPipeline && vb == currentVertexBuffer && sd.indexBuf == currentIndexBuffer &&
-                sd.indexFormat == currentIndexFormat && sd.shadowMaterialDescSet == batchShadowMaterialDescSet &&
-                sd.dc->indexStart == batchIdxStart && sd.dc->indexCount == batchIdxCount &&
-                sd.dc->vertexStart == batchVtxStart;
-
-            if (canExtend) {
-                ++batchCount;
-                continue;
-            }
-
-            emitShadowBatch();
-
-            // Bind per-material shadow pipeline if changed
-            if (sd.shadowPipeline != lastBoundPipeline) {
-                vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, sd.shadowPipeline);
-                lastBoundPipeline = sd.shadowPipeline;
-            }
-
-            if (vb != currentVertexBuffer) {
-                if (uploadReads)
-                    uploadReads->Add(sd.vertexUpload, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
-                VkDeviceSize offsets[] = {0};
-                vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vb, offsets);
-                currentVertexBuffer = vb;
-            }
-            if (sd.indexBuf != currentIndexBuffer || sd.indexFormat != currentIndexFormat) {
-                if (uploadReads)
-                    uploadReads->Add(sd.indexUpload, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
-                vkCmdBindIndexBuffer(cmdBuf, sd.indexBuf, 0, ToVkIndexType(sd.indexFormat));
-                currentIndexBuffer = sd.indexBuf;
-                currentIndexFormat = sd.indexFormat;
-            }
-
-            batchStart = vi;
-            batchCount = 1;
-            batchPipeline = sd.shadowPipeline;
-            batchShadowMaterialDescSet = sd.shadowMaterialDescSet;
-            batchIdxStart = sd.dc->indexStart;
-            batchIdxCount = sd.dc->indexCount;
-            batchVtxStart = sd.dc->vertexStart;
-            if (m_shadowScratchUniformBatch) {
-                batchCount = visibleCount;
-                break;
-            }
-        }
-
-        emitShadowBatch();
-
-        if (additionalDraws) {
-            additionalDraws(viewIndex, shadowView,
-                            {cameraResources.bindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
-            // The callback owns its RHI pipeline state. Geometry must bind its
-            // pipeline again before recording the next cascade.
-            lastBoundPipeline = VK_NULL_HANDLE;
-        }
-
-#if INFERNUX_FRAME_PROFILE
-        stageNow = Clock::now();
-        m_drawSubMs[15] += std::chrono::duration<double, std::milli>(stageNow - stageStart).count();
-        stageStart = stageNow;
-#endif
-    }
-
-#if INFERNUX_FRAME_PROFILE
-    stageNow = Clock::now();
-    m_drawSubMs[11] += std::chrono::duration<double, std::milli>(stageNow - totalStart).count();
-    m_drawSubMs[9] += std::chrono::duration<double, std::milli>(stageNow - totalStart).count();
-    m_drawShadowIssued += issuedDraws;
-#endif
-}
-
-// ============================================================================
-// Shadow Pipeline Management
-// ============================================================================
-
-InxVkCoreModular::ShadowCameraResourceId InxVkCoreModular::CreateShadowCameraResources()
-{
-    const ShadowCameraResourceId resourceId = m_nextShadowCameraResourceId++;
-    m_shadowCameraResources.try_emplace(resourceId);
-    return resourceId;
-}
-
-void InxVkCoreModular::DestroyShadowCameraResources(ShadowCameraResources &resources) noexcept
-{
-    const VkDevice device = GetDevice();
-    const VmaAllocator allocator = m_backend.Device().GetVmaAllocator();
-    auto uniformBuffers = std::make_shared<std::vector<VkBuffer>>(std::move(resources.uniformBuffers));
-    auto allocations = std::make_shared<std::vector<VmaAllocation>>(std::move(resources.allocations));
-    auto streamFrames =
-        std::make_shared<std::vector<ShadowCameraResources::StreamFrame>>(std::move(resources.streamFrames));
-    resources.mappedPointers.clear();
-    resources.descriptorSets.clear();
-    if (device != VK_NULL_HANDLE) {
-        auto &rhiDevice = m_backend.Device().GetRhiDevice();
-        for (const auto group : resources.bindGroups)
-            rhiDevice.Release(group);
-        rhiDevice.Release(resources.bindingLayout);
-        auto &descriptorManager = rhiDevice.GetDescriptorManager();
-        for (const auto &lease : resources.descriptorLeases)
-            descriptorManager.Retire(lease);
-        for (const auto &lease : resources.streamDescriptorLeases)
-            descriptorManager.Retire(lease);
-    }
-    resources.bindGroups.clear();
-    resources.bindingLayout = {};
-    resources.descriptorLeases.clear();
-    resources.streamDescriptorLeases.clear();
-    resources.staticSubmissionCache = {};
-    if (allocator != VK_NULL_HANDLE) {
-        m_deletionQueue.Retire([allocator, uniformBuffers, allocations, streamFrames]() mutable {
-            for (size_t index = 0; index < uniformBuffers->size(); ++index) {
-                if ((*uniformBuffers)[index] != VK_NULL_HANDLE)
-                    vmaDestroyBuffer(allocator, (*uniformBuffers)[index], (*allocations)[index]);
-            }
-            streamFrames->clear();
-        });
-    }
-}
-
-void InxVkCoreModular::DestroyShadowCameraResources(ShadowCameraResourceId resourceId) noexcept
-{
-    auto found = m_shadowCameraResources.find(resourceId);
-    if (found == m_shadowCameraResources.end())
-        return;
-    DestroyShadowCameraResources(found->second);
-    m_shadowCameraResources.erase(found);
-}
-
-bool InxVkCoreModular::EnsureShadowCameraResources(ShadowCameraResourceId resourceId)
-{
-    if (resourceId == 0 || m_perViewDescSetLayout == VK_NULL_HANDLE || m_globalsDescSetLayout == VK_NULL_HANDLE)
-        return false;
-    auto found = m_shadowCameraResources.find(resourceId);
-    if (found == m_shadowCameraResources.end())
-        return false;
-    ShadowCameraResources &resources = found->second;
-    if (!resources.descriptorSets.empty() && resources.streamFrames.size() == m_maxFramesInFlight)
-        return true;
-
-    const uint32_t totalSets = m_maxFramesInFlight * lighting::MaxShadowViews;
-    auto &rhiDevice = m_backend.Device().GetRhiDevice();
-    auto &descriptorManager = rhiDevice.GetDescriptorManager();
-    resources.bindingLayout = rhiDevice.RegisterBindingLayout(m_perViewDescSetLayout);
-    resources.bindGroups.reserve(totalSets);
-    resources.descriptorSets.resize(totalSets, VK_NULL_HANDLE);
-    resources.descriptorLeases.reserve(totalSets);
-    for (uint32_t index = 0; index < totalSets; ++index) {
-        auto lease = descriptorManager.Allocate(m_perViewDescSetLayout, vk::DescriptorArena::ViewPersistent);
-        if (!lease.IsValid()) {
-            INXLOG_ERROR("Failed to allocate camera-local shadow descriptor set ", index);
-            DestroyShadowCameraResources(resources);
-            return false;
-        }
-        resources.descriptorSets[index] = lease.set;
-        resources.bindGroups.push_back(rhiDevice.RegisterBindGroup(lease.set));
-        resources.descriptorLeases.push_back(lease);
-    }
-
-    const VkDeviceSize uboSize = m_shadowUniformParametersOffset + sizeof(ShadowPassParameters);
-    resources.uniformBuffers.resize(totalSets, VK_NULL_HANDLE);
-    resources.allocations.resize(totalSets, VK_NULL_HANDLE);
-    resources.mappedPointers.resize(totalSets, nullptr);
-    const VmaAllocator allocator = m_backend.Device().GetVmaAllocator();
-    for (uint32_t index = 0; index < totalSets; ++index) {
-        VkBufferCreateInfo bufferInfo{};
-        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = uboSize;
-        bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VmaAllocationCreateInfo memoryInfo{};
-        memoryInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        memoryInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        memoryInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VmaAllocationInfo allocation{};
-        if (vmaCreateBuffer(allocator, &bufferInfo, &memoryInfo, &resources.uniformBuffers[index],
-                            &resources.allocations[index], &allocation) != VK_SUCCESS) {
-            INXLOG_ERROR("Failed to create camera-local shadow UBO");
-            DestroyShadowCameraResources(resources);
-            return false;
-        }
-        resources.mappedPointers[index] = allocation.pMappedData;
-        const std::array<VkDescriptorBufferInfo, 2> infos{
-            {{resources.uniformBuffers[index], 0, sizeof(UniformBufferObject)},
-             {resources.uniformBuffers[index], m_shadowUniformParametersOffset, sizeof(ShadowPassParameters)}}};
-        std::array<VkWriteDescriptorSet, 2> writes{};
-        for (uint32_t slot = 0; slot < writes.size(); ++slot) {
-            writes[slot].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[slot].dstSet = resources.descriptorSets[index];
-            writes[slot].dstBinding = slot == 0 ? 5u : 7u;
-            writes[slot].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[slot].descriptorCount = 1;
-            writes[slot].pBufferInfo = &infos[slot];
-        }
-        vkUpdateDescriptorSets(GetDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    }
-
-    std::vector<VkDescriptorSet> streamDescriptorSets(m_maxFramesInFlight, VK_NULL_HANDLE);
-    resources.streamDescriptorLeases.reserve(m_maxFramesInFlight);
-    for (uint32_t index = 0; index < m_maxFramesInFlight; ++index) {
-        auto lease = descriptorManager.Allocate(m_globalsDescSetLayout, vk::DescriptorArena::ViewPersistent);
-        if (!lease.IsValid()) {
-            INXLOG_ERROR("Failed to allocate camera-local shadow stream descriptor set ", index);
-            DestroyShadowCameraResources(resources);
-            return false;
-        }
-        streamDescriptorSets[index] = lease.set;
-        resources.streamDescriptorLeases.push_back(lease);
-    }
-
-    resources.streamFrames.resize(m_maxFramesInFlight);
-    for (uint32_t frameIndex = 0; frameIndex < m_maxFramesInFlight; ++frameIndex) {
-        resources.streamFrames[frameIndex].descriptorSet = streamDescriptorSets[frameIndex];
-        if (!EnsureShadowCameraStreamCapacity(resources, frameIndex, INSTANCE_BUFFER_INITIAL_CAPACITY,
-                                              SKIN_PALETTE_BUFFER_INITIAL_CAPACITY)) {
-            INXLOG_ERROR("Failed to create camera-local shadow instance streams for frame ", frameIndex);
-            DestroyShadowCameraResources(resources);
-            return false;
-        }
-    }
-    return true;
-}
-
-void InxVkCoreModular::UpdateShadowCameraStreamDescriptor(ShadowCameraResources::StreamFrame &frame)
-{
-    if (frame.descriptorSet == VK_NULL_HANDLE || frame.globalsBuffer == VK_NULL_HANDLE || !frame.instanceBuffer ||
-        !frame.skinInstanceBuffer || !frame.skinPaletteBuffer)
-        return;
-
-    std::array<VkDescriptorBufferInfo, 7> infos{};
-    infos[0] = {frame.globalsBuffer, 0, sizeof(EngineGlobalsUBO)};
-    infos[1] = {frame.instanceBuffer->GetBuffer(), 0, VK_WHOLE_SIZE};
-    infos[2] = {frame.skinInstanceBuffer->GetBuffer(), 0, VK_WHOLE_SIZE};
-    infos[3] = {frame.skinPaletteBuffer->GetBuffer(), 0, VK_WHOLE_SIZE};
-    infos[4] = {frame.auxiliaryBuffer->GetBuffer(), 0, VK_WHOLE_SIZE};
-
-    infos[5] = infos[1];
-    infos[6] = infos[1];
-    std::array<VkWriteDescriptorSet, 7> writes{};
-    for (uint32_t binding = 0; binding < writes.size(); ++binding) {
-        writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[binding].dstSet = frame.descriptorSet;
-        writes[binding].dstBinding = binding;
-        writes[binding].descriptorType =
-            binding == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[binding].descriptorCount = 1;
-        writes[binding].pBufferInfo = &infos[binding];
-    }
-    vkUpdateDescriptorSets(GetDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-}
-
-bool InxVkCoreModular::EnsureShadowCameraStreamCapacity(ShadowCameraResources &resources, uint32_t frameIndex,
-                                                        size_t instanceCount, size_t skinPaletteCount)
-{
-    if (frameIndex >= resources.streamFrames.size())
-        return false;
-    auto &frame = resources.streamFrames[frameIndex];
-    const bool growInstances = !frame.instanceBuffer || !frame.skinInstanceBuffer ||
-                               frame.instanceCapacity < std::max<size_t>(instanceCount, 1);
-    const bool growPalette =
-        !frame.skinPaletteBuffer || frame.skinPaletteCapacity < std::max<size_t>(skinPaletteCount, 1);
-    if (!growInstances && !growPalette)
-        return true;
-
-    size_t newInstanceCapacity = std::max<size_t>(frame.instanceCapacity, INSTANCE_BUFFER_INITIAL_CAPACITY);
-    while (newInstanceCapacity < std::max<size_t>(instanceCount, 1))
-        newInstanceCapacity *= 2;
-    size_t newPaletteCapacity = std::max<size_t>(frame.skinPaletteCapacity, SKIN_PALETTE_BUFFER_INITIAL_CAPACITY);
-    while (newPaletteCapacity < std::max<size_t>(skinPaletteCount, 1))
-        newPaletteCapacity *= 2;
-
-    auto newInstances = m_resourceManager.CreateStorageBuffer(newInstanceCapacity * sizeof(glm::mat4), false);
-    auto newSkinInstances =
-        m_resourceManager.CreateStorageBuffer(newInstanceCapacity * sizeof(GPUSkinInstanceData), false);
-    auto newSkinPalette = m_resourceManager.CreateStorageBuffer(newPaletteCapacity * sizeof(glm::mat4), false);
-    auto newAuxiliary = m_resourceManager.CreateStorageBuffer(newInstanceCapacity * sizeof(GPUInstanceAuxData), false);
-    if (!newInstances || !newSkinInstances || !newSkinPalette || !newAuxiliary)
-        return false;
-
-    void *newInstanceMapped = newInstances->Map();
-    void *newSkinInstanceMapped = newSkinInstances->Map();
-    void *newSkinPaletteMapped = newSkinPalette->Map();
-    void *newAuxiliaryMapped = newAuxiliary->Map();
-    if (!newInstanceMapped || !newSkinInstanceMapped || !newSkinPaletteMapped || !newAuxiliaryMapped)
-        return false;
-
-    if (frame.instanceBuffer && frame.instanceMapped && frame.instanceWriteOffset > 0) {
-        std::memcpy(newInstanceMapped, frame.instanceMapped,
-                    static_cast<size_t>(frame.instanceWriteOffset) * sizeof(glm::mat4));
-    }
-    if (frame.skinInstanceBuffer && frame.skinInstanceMapped && frame.instanceWriteOffset > 0) {
-        std::memcpy(newSkinInstanceMapped, frame.skinInstanceMapped,
-                    static_cast<size_t>(frame.instanceWriteOffset) * sizeof(GPUSkinInstanceData));
-    }
-    if (frame.skinPaletteBuffer && frame.skinPaletteMapped && frame.skinPaletteWriteOffset > 0) {
-        std::memcpy(newSkinPaletteMapped, frame.skinPaletteMapped,
-                    static_cast<size_t>(frame.skinPaletteWriteOffset) * sizeof(glm::mat4));
-    }
-
-    if (frame.auxiliaryBuffer && frame.instanceWriteOffset > 0)
-        std::memcpy(newAuxiliaryMapped, frame.auxiliaryMapped,
-                    static_cast<size_t>(frame.instanceWriteOffset) * sizeof(GPUInstanceAuxData));
-    frame.auxiliaryBuffer = std::move(newAuxiliary);
-    frame.auxiliaryMapped = newAuxiliaryMapped;
-    frame.instanceBuffer = std::move(newInstances);
-    frame.skinInstanceBuffer = std::move(newSkinInstances);
-    frame.skinPaletteBuffer = std::move(newSkinPalette);
-    frame.instanceMapped = newInstanceMapped;
-    frame.skinInstanceMapped = newSkinInstanceMapped;
-    frame.skinPaletteMapped = newSkinPaletteMapped;
-    frame.instanceCapacity = newInstanceCapacity;
-    frame.skinPaletteCapacity = newPaletteCapacity;
-    UpdateShadowCameraStreamDescriptor(frame);
-    return true;
-}
-
-bool InxVkCoreModular::EnsureShadowPipeline(VkFormat depthFormat)
-{
-    if (m_shadowPipelineReady)
-        return true;
-
-    VkDevice device = GetDevice();
-    if (device == VK_NULL_HANDLE || depthFormat == VK_FORMAT_UNDEFINED)
-        return false;
-
-    VkPhysicalDeviceProperties properties;
-    vkGetPhysicalDeviceProperties(m_backend.Device().GetPhysicalDevice(), &properties);
-    const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
-    m_shadowUniformParametersOffset = (sizeof(UniformBufferObject) + alignment - 1) & ~(alignment - 1);
-
-    // --- Create shadow depth sampler ---
-    if (m_shadowDepthSampler == VK_NULL_HANDLE) {
-        if (!CreateShadowDepthSampler()) {
-            return false;
-        }
-    }
-
-    m_shadowPipelineReady = true;
-    // INXLOG_INFO("Shadow pipeline infrastructure created successfully");
-    return true;
-}
-
-bool InxVkCoreModular::CreateShadowDepthSampler()
-{
-    VkSamplerCreateInfo samplerInfo{};
-    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    // Shaders gather four raw depth texels and compare before interpolation.
-    // Keeping this a regular depth sampler also permits the engine's fully-lit
-    // fallback descriptor when a graph has no shadow pass.
-    samplerInfo.magFilter = VK_FILTER_NEAREST;
-    samplerInfo.minFilter = VK_FILTER_NEAREST;
-    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-    samplerInfo.compareEnable = VK_FALSE;
-    samplerInfo.compareOp = VK_COMPARE_OP_NEVER;
-    samplerInfo.maxLod = 1.0f;
-
-    if (vkCreateSampler(GetDevice(), &samplerInfo, nullptr, &m_shadowDepthSampler) != VK_SUCCESS) {
-        INXLOG_ERROR("Failed to create shadow depth sampler");
-        return false;
-    }
-    return true;
-}
-
-void InxVkCoreModular::CleanupShadowPipeline()
-{
-    VkDevice device = GetDevice();
-    if (device == VK_NULL_HANDLE)
-        return;
-
-    for (auto &[resourceId, resources] : m_shadowCameraResources) {
-        (void)resourceId;
-        DestroyShadowCameraResources(resources);
-    }
-    m_shadowCameraResources.clear();
-    const VkSampler retiredDepthSampler = std::exchange(m_shadowDepthSampler, VK_NULL_HANDLE);
-
-    auto retiredPipelines = std::move(m_shadowPipelineCache);
-    m_shadowPipelineCache.clear();
-    m_deletionQueue.Retire([device, retiredDepthSampler, retiredPipelines = std::move(retiredPipelines)]() mutable {
-        for (const auto &[key, pipeline] : retiredPipelines) {
-            (void)key;
-            vkDestroyPipeline(device, pipeline, nullptr);
-        }
-        retiredPipelines.clear();
-        if (retiredDepthSampler != VK_NULL_HANDLE)
-            vkDestroySampler(device, retiredDepthSampler, nullptr);
-    });
-    m_shadowPipelineReady = false;
-}
-
-// ============================================================================
-// Per-object buffer management
-// ============================================================================
-
-void InxVkCoreModular::RegisterMeshUploadWork(FrameWorkOwner &owner)
-{
-    FrameWorkSource source;
-    source.observe = [this] { PumpPendingMeshUploads(); };
-    source.refresh = source.observe;
-    source.describe = [this, &owner] {
-        FrameWorkFacts facts;
-        facts.pending = !m_pendingSharedMeshBuffers.empty();
-        for (const auto &[key, upload] : m_pendingSharedMeshBuffers) {
-            if (m_requiredMeshOnly && upload.requiredFrame != m_ensureFrameCounter)
-                continue;
-            const bool vertex = upload.vertexUpload->GetSubmittedBytes() != upload.vertexUpload->GetSize();
-            const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-            const auto unit = vertex ? sizeof(float) : key.IndexBytes();
-            const auto order = [this](uint64_t token) { return std::pair(token <= m_lastMeshGpuToken, token); };
-            if (m_resourceManager.PlanBufferUploadBlock(*ticket, owner, unit) &&
-                (!facts.gpu.ready || order(upload.token) < order(facts.gpu.token)))
-                facts.gpu = {upload.token, 0, true, false};
-        }
-        return facts;
-    };
-    source.advance = [this, &owner](bool, uint64_t token) {
-        for (auto &[key, upload] : m_pendingSharedMeshBuffers) {
-            if (upload.token != token)
-                continue;
-            m_lastMeshGpuToken = token;
-            const bool vertex = upload.vertexUpload->GetSubmittedBytes() != upload.vertexUpload->GetSize();
-            const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-            const auto unit = vertex ? sizeof(float) : key.IndexBytes();
-            const auto bytes = m_resourceManager.PlanBufferUploadBlock(*ticket, owner, unit);
-            return bytes && AppendMeshUploadBlock(key, upload, vertex, bytes, &owner);
-        }
-        return false;
-    };
-    m_meshWorkSource = owner.AddSource(std::move(source));
-}
-
-bool InxVkCoreModular::AdvanceRequiredMeshUploads(const std::function<FrameGpuAvailability()> &gpuAvailability)
-{
-    const auto required = [this](const auto &entry) { return entry.second.requiredFrame == m_ensureFrameCounter; };
-    if (!std::any_of(m_pendingSharedMeshBuffers.begin(), m_pendingSharedMeshBuffers.end(), required))
-        return false;
-    struct RequiredScope
-    {
-        bool &only;
-        ~RequiredScope()
-        {
-            only = false;
-        }
-    } scope{m_requiredMeshOnly};
-    m_requiredMeshOnly = true;
-    // The source retains all pending ownership. Only this admission selects
-    // the previous opportunity's actual view inputs; companions stay background.
-    (void)m_frameWorkOwner->AdvanceRequired(m_meshWorkSource, gpuAvailability);
-    return std::any_of(m_pendingSharedMeshBuffers.begin(), m_pendingSharedMeshBuffers.end(), required);
-}
-
-bool InxVkCoreModular::AppendMeshUploadBlock(const SharedMeshKey &key, PendingSharedMeshBuffers &upload, bool vertex,
-                                             VkDeviceSize bytes, FrameWorkOwner *owner)
-{
-    const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-    const auto offset = ticket->GetSubmittedBytes();
-    const auto unit = vertex ? sizeof(float) : key.IndexBytes();
-    if (!vertex && key.indexFormat == MeshIndexFormat::UInt16)
-        return m_resourceManager.TryAppendIndex16Upload(ticket, upload.indices->data() + offset / unit, bytes, owner);
-
-    const auto *data = vertex ? reinterpret_cast<const std::byte *>(upload.vertices->data())
-                              : reinterpret_cast<const std::byte *>(upload.indices->data());
-    if (!m_resourceManager.TryAppendBufferUpload(ticket, data + offset, bytes, owner, bytes == unit, unit,
-                                                 {vertex ? upload.indexUpload.get() : nullptr}))
-        return false;
-    if (vertex && offset == 0) {
-        ++m_submittedMeshUploadCount;
-        m_asyncMeshUploadCount += ticket->IsAsync();
-    }
-    return true;
-}
-
-void InxVkCoreModular::PrepareSceneAssets(const std::vector<DrawCall> &draws)
-{
-    AdvanceEnsureFrame();
-    std::unordered_set<uint64_t> geometry;
-    std::unordered_set<InxMaterial *> materials;
-    auto *database = AssetRegistry::Instance().GetAssetDatabase();
-    for (const auto &draw : draws) {
-        if (draw.meshVertices && draw.meshIndices && geometry.insert(draw.objectId).second)
-            (void)PrepareObjectBuffers(draw);
-        const auto &material = draw.material;
-        if (!material || !materials.insert(material.get()).second)
-            continue;
-        PrepareMaterialTextureAssets(material);
-        for (const auto &[name, property] : material->GetAllProperties()) {
-            if (property.type != MaterialPropertyType::Texture2D || material->HasRuntimeTextureOverride(name))
-                continue;
-            const auto &guid = std::get<std::string>(property.value);
-            const auto metadata = database->GetMetaByGuid(guid);
-            if (metadata && metadata->GetResourceType() == ResourceType::Texture)
-                (void)ResolveTextureForMaterial(guid, name, material->GetTextureSampler(name), true);
-        }
-    }
-
-    // The explicit scene-open operation can wait for transfers. Reuse the
-    // incremental uploader and bound each batch by its staging footprint.
-    for (;;) {
-        PumpPendingMeshUploads();
-        VkDeviceSize remaining = rhi::UploadStagingPoolBytes;
-        bool hasWork = false;
-        for (auto &[key, upload] : m_pendingSharedMeshBuffers) {
-            if (upload.requestedFrame != m_ensureFrameCounter)
-                continue;
-            hasWork = true;
-            for (const bool vertex : {true, false}) {
-                const auto &ticket = vertex ? upload.vertexUpload : upload.indexUpload;
-                if (ticket->GetSubmittedBytes() == ticket->GetSize())
-                    continue;
-                if (ticket->IsPending())
-                    break;
-                const auto bytes = (std::min)(ticket->GetSize() - ticket->GetSubmittedBytes(),
-                                              VkDeviceSize{rhi::MaxPooledUploadStagingClass});
-                const auto staging = vk::VkResourceManager::GetUploadStagingBytes(bytes);
-                if (staging > remaining)
-                    break;
-                if (AppendMeshUploadBlock(key, upload, vertex, bytes, nullptr))
-                    remaining -= staging;
-                if (ticket->GetSubmittedBytes() != ticket->GetSize())
-                    break;
-            }
-        }
-        if (!hasWork)
-            return;
-        m_resourceManager.DrainBufferUploads();
-        if (m_resourceManager.GetPendingGpuTransferCount())
-            throw std::runtime_error("Scene uploads did not finish");
-    }
-}
-
-void InxVkCoreModular::PumpPendingMeshUploads()
-{
-    if (m_pendingSharedMeshBuffers.empty())
-        return;
-    // Pending uploads own CPU source storage until their accepted copies
-    // finish. Count those internal owners separately from actual draw/world
-    // publications; two asset views can share one immutable geometry owner.
-    std::unordered_map<const void *, long> pendingOwners;
-    for (const auto &[key, upload] : m_pendingSharedMeshBuffers)
-        ++pendingOwners[upload.source.get()];
-    auto &registry = AssetRegistry::Instance();
-    for (auto pending = m_pendingSharedMeshBuffers.begin(); pending != m_pendingSharedMeshBuffers.end();) {
-        const auto &key = pending->first;
-        const auto &source = pending->second.source;
-        auto &internalOwners = pendingOwners.at(source.get());
-        if (key.IsRegistryAsset() && key.runtimeVersion != registry.GetAssetVersion(key.assetGuid) &&
-            source.use_count() == internalOwners) {
-            --internalOwners;
-            m_assetMeshViewKeys.erase({key.assetGuid, key.runtimeVersion, key.geometryView});
-            // Accepted copies remain owned by VkResourceManager until their
-            // fences retire. Unsubmitted blocks no longer have a consumer.
-            pending = m_pendingSharedMeshBuffers.erase(pending);
-        } else {
-            ++pending;
-        }
-    }
-    m_resourceManager.PollGpuUploads();
-    bool publishedRuntimeMesh = false;
-    for (auto pending = m_pendingSharedMeshBuffers.begin(); pending != m_pendingSharedMeshBuffers.end();) {
-        const auto &key = pending->first;
-        const bool vertexReady = m_resourceManager.TryPublishBufferUpload(pending->second.vertexUpload);
-        const bool indexReady = m_resourceManager.TryPublishBufferUpload(pending->second.indexUpload);
-        if (!vertexReady || !indexReady) {
-            ++pending;
-            continue;
-        }
-
-        SharedMeshBuffers buffers;
-        buffers.vertexBuffer = pending->second.vertexUpload->GetBuffer();
-        buffers.indexBuffer = pending->second.indexUpload->GetBuffer();
-        buffers.vertexCount = key.vertexCount;
-        buffers.indexCount = key.indexCount;
-        buffers.indexFormat = key.indexFormat;
-        PublishSharedMeshBuffers(key, std::move(buffers));
-        publishedRuntimeMesh |= key.dynamicObjectId != 0;
-        pending = m_pendingSharedMeshBuffers.erase(pending);
-        ++m_completedMeshUploadCount;
-    }
-    // A runtime upload can arrive after its last view stopped using it.
-    // Recheck the bindings and retire unclaimed generations after preparation.
-    if (publishedRuntimeMesh)
-        ++m_objectBufferRevision;
-}
-
-bool InxVkCoreModular::QueueSharedMeshUpload(const SharedMeshKey &key, const std::vector<Vertex> &vertices,
-                                             const std::vector<uint32_t> &indices, std::shared_ptr<const void> source)
-{
-    if (const auto pending = m_pendingSharedMeshBuffers.find(key); pending != m_pendingSharedMeshBuffers.end()) {
-        pending->second.requestedFrame = m_ensureFrameCounter;
-        return true;
-    }
-    if (key.IsRegistryAsset() && !source)
-        throw std::logic_error("Asset mesh upload requires its immutable geometry generation");
-    PendingSharedMeshBuffers upload;
-    upload.vertices = &vertices;
-    upload.indices = &indices;
-    upload.source = std::move(source);
-    if (key.assetGuid.empty()) {
-        const auto bytes = (upload.source ? vertices.capacity() : vertices.size()) * sizeof(Vertex) +
-                           (upload.source ? indices.capacity() : indices.size()) * sizeof(uint32_t);
-        upload.sourceStorage = m_frameWorkOwner->TryReserveCpuStorage(bytes);
-        if (!upload.sourceStorage)
-            return false;
-    }
-    if (!upload.source && key.assetGuid.empty()) {
-        // Editor tools borrow mutable arrays for the current render only.
-        auto snapshot = std::make_shared<MeshGeometry>();
-        snapshot->vertices = vertices;
-        snapshot->indices = indices;
-        upload.vertices = &snapshot->vertices;
-        upload.indices = &snapshot->indices;
-        upload.source = std::move(snapshot);
-    }
-    upload.vertexUpload =
-        m_resourceManager.CreateBufferUpload(vertices.size() * sizeof(Vertex), rhi::BufferUsageFlags::Vertex);
-    upload.indexUpload =
-        m_resourceManager.CreateBufferUpload(indices.size() * key.IndexBytes(), rhi::BufferUsageFlags::Index);
-    if (!key.assetGuid.empty()) {
-        const AssetMeshViewIdentity identity{key.assetGuid, key.runtimeVersion, key.geometryView};
-        const auto [published, inserted] = m_assetMeshViewKeys.emplace(identity, key);
-        if (!inserted && !(published->second == key))
-            throw std::logic_error("Asset mesh view identity changed inside one runtime generation");
-    }
-    upload.token = ++m_meshWorkToken;
-    upload.requestedFrame = m_ensureFrameCounter;
-    m_pendingSharedMeshBuffers.emplace(key, std::move(upload));
-    m_frameWorkOwner->Wake(m_meshWorkSource);
-    return true;
-}
-
-void InxVkCoreModular::QueueHierarchyCompanionView(const std::string &assetGuid, uint64_t runtimeVersion,
-                                                   MeshGeometryView currentView)
-{
-    if (assetGuid.empty())
-        return;
-    const MeshGeometryView companionView = currentView == MeshGeometryView::MergedModelSpace
-                                               ? MeshGeometryView::NodeLocal
-                                               : MeshGeometryView::MergedModelSpace;
-    const AssetMeshViewIdentity identity{assetGuid, runtimeVersion, companionView};
-    if (const auto known = m_assetMeshViewKeys.find(identity); known != m_assetMeshViewKeys.end()) {
-        if (m_sharedMeshBuffers.find(known->second) != m_sharedMeshBuffers.end() ||
-            m_pendingSharedMeshBuffers.find(known->second) != m_pendingSharedMeshBuffers.end())
-            return;
-        m_assetMeshViewKeys.erase(known);
-    }
-    auto &registry = AssetRegistry::Instance();
-    if (!registry.IsLoaded(assetGuid) || registry.GetAssetVersion(assetGuid) != runtimeVersion)
-        return;
-    const uint8_t companionBit = companionView == MeshGeometryView::MergedModelSpace ? uint8_t{1} : uint8_t{2};
-    if ((registry.GetMeshGpuViewResidencyMask(assetGuid, runtimeVersion) & companionBit) != 0)
-        return;
-    const auto mesh = registry.GetAsset<InxMesh>(assetGuid);
-    if (!mesh)
-        return;
-    const auto source = mesh->GetModelSourceGeometry();
-    if (!source)
-        return;
-    const auto geometry = companionView == MeshGeometryView::NodeLocal ? source : mesh->GetGeometrySnapshot();
-    if (!geometry || geometry->vertices.empty() || geometry->indices.empty())
-        throw std::logic_error("Hierarchical model CPU geometry was released before both GPU views became resident");
-    const MeshIndexFormat format =
-        ResolveMeshIndexFormat(mesh->GetIndexFormat(), geometry->vertices.size(), geometry->indices);
-    const SharedMeshKey key{
-        assetGuid, 0, runtimeVersion, geometry->vertices.size(), geometry->indices.size(), format, companionView};
-    (void)QueueSharedMeshUpload(key, geometry->vertices, geometry->indices, geometry);
-}
-
-InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(const DrawCall &draw)
-{
-    const auto &vertices = *draw.meshVertices;
-    const auto &indices = *draw.meshIndices;
-    const auto &assetGuid = draw.meshAssetGuid;
-    const auto geometryView = draw.meshGeometryView;
-    const auto objectId = draw.objectId;
-    const auto runtimeVersion = IsBuiltinMeshGuid(assetGuid) ? uint64_t{1} : draw.meshRuntimeVersion;
-    // Small engine-owned overlays need to draw in the same frame as their
-    // input. Each geometry revision gets an immutable, host-visible pair;
-    // the regular mesh cache keeps prior pairs alive through GPU completion.
-    const auto domain = draw.identity.domain;
-    const bool smallComponentGizmo =
-        domain == RenderDomain::ComponentGizmo &&
-        vertices.size() * sizeof(Vertex) + indices.size() * sizeof(uint32_t) <= rhi::InlineBufferUpdateBytes;
-    const bool editorOverlay =
-        domain == RenderDomain::EditorTool || domain == RenderDomain::EditorGizmo || smallComponentGizmo;
-    const auto requestedIndexFormat = editorOverlay ? MeshIndexFormat::UInt32 : draw.meshIndexFormat;
-    const bool cpuGeometryReleased = vertices.empty() || indices.empty();
-    if (!assetGuid.empty() && runtimeVersion == 0)
-        throw std::invalid_argument("Mesh GPU identity requires GUID and runtime version together");
-    auto objectIt = m_perObjectBuffers.find(objectId);
-    if (objectIt != m_perObjectBuffers.end()) {
-        auto &binding = objectIt->second;
-        // All views of this object use the same captured draw source. A stamp
-        // can represent a deferred replacement that kept the old binding alive.
-        if (binding.ensuredOnFrame == m_ensureFrameCounter)
-            return binding.requestedGeometryReady ? &binding : nullptr;
-        const bool generationMatches = (runtimeVersion == 0 || binding.sharedKey.runtimeVersion == runtimeVersion) &&
-                                       binding.sharedKey.assetGuid == assetGuid &&
-                                       binding.sharedKey.geometryView == geometryView;
-        const bool sourceMatches =
-            !draw.forceBufferUpdate && binding.lastVertexPtr == vertices.data() &&
-            binding.lastIndexPtr == indices.data() && binding.vertexCount == vertices.size() &&
-            binding.indexCount == indices.size() &&
-            (requestedIndexFormat == MeshIndexFormat::Auto || binding.indexFormat == requestedIndexFormat);
-        if (generationMatches && (cpuGeometryReleased || sourceMatches)) {
-            binding.ensuredOnFrame = m_ensureFrameCounter;
-            binding.requestedGeometryReady = true;
-            if (cpuGeometryReleased) {
-                if (const auto shared = m_sharedMeshBuffers.find(binding.sharedKey);
-                    shared != m_sharedMeshBuffers.end())
-                    shared->second.lastUsedFrame = m_ensureFrameCounter;
-            }
-            return &binding;
-        }
-    }
-
-    SharedMeshKey sharedKey;
-    if (!assetGuid.empty()) {
-        const AssetMeshViewIdentity identity{assetGuid, runtimeVersion, geometryView};
-        const auto known = m_assetMeshViewKeys.find(identity);
-        if (known != m_assetMeshViewKeys.end()) {
-            sharedKey = known->second;
-            if (!cpuGeometryReleased &&
-                (sharedKey.vertexCount != vertices.size() || sharedKey.indexCount != indices.size()))
-                throw std::logic_error("Asset mesh geometry changed without publishing a new runtime generation");
-            if (requestedIndexFormat != MeshIndexFormat::Auto && requestedIndexFormat != sharedKey.indexFormat)
-                throw std::logic_error("Asset mesh index format changed without publishing a new runtime generation");
-        } else {
-            if (cpuGeometryReleased)
-                throw std::runtime_error("Mesh GPU generation has no published geometry view identity");
-            sharedKey = {assetGuid,      0,
-                         runtimeVersion, vertices.size(),
-                         indices.size(), ResolveMeshIndexFormat(requestedIndexFormat, vertices.size(), indices),
-                         geometryView};
-        }
-    } else {
-        // Mutable draw producers supply a revision. Unversioned runtime
-        // geometry has fixed topology and storage for this draw identity.
-        sharedKey = {{},
-                     draw.meshUsesDetachedStorage ? 0 : objectId,
-                     runtimeVersion,
-                     vertices.size(),
-                     indices.size(),
-                     ResolveMeshIndexFormat(requestedIndexFormat, vertices.size(), indices),
-                     geometryView};
-    }
-
-    auto sharedIt = m_sharedMeshBuffers.find(sharedKey);
-    if (editorOverlay) {
-        if (sharedIt == m_sharedMeshBuffers.end()) {
-            SharedMeshBuffers buffers;
-            buffers.vertexBuffer = m_resourceManager.CreateHostDrawBuffer(
-                vertices.data(), vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-            buffers.indexBuffer = m_resourceManager.CreateHostDrawBuffer(
-                indices.data(), indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-            buffers.vertexCount = vertices.size();
-            buffers.indexCount = indices.size();
-            PublishSharedMeshBuffers(sharedKey, std::move(buffers));
-            sharedIt = m_sharedMeshBuffers.find(sharedKey);
-        }
-    } else if (sharedKey.dynamicObjectId) {
-        // Finish one captured revision per object. Continually changing
-        // procedural geometry can publish intermediate complete revisions.
-        auto active = m_runtimeMeshUploads.find(objectId);
-        if (active != m_runtimeMeshUploads.end() && !(active->second.key == sharedKey)) {
-            const auto pending = m_pendingSharedMeshBuffers.find(active->second.key);
-            if (pending != m_pendingSharedMeshBuffers.end() && pending->second.vertexUpload->GetSubmittedBytes() == 0) {
-                m_pendingSharedMeshBuffers.erase(pending);
-                m_runtimeMeshUploads.erase(active);
-                active = m_runtimeMeshUploads.end();
-            }
-        }
-        if (active != m_runtimeMeshUploads.end()) {
-            active->second.requestedFrame = m_ensureFrameCounter;
-            if (auto pending = m_pendingSharedMeshBuffers.find(active->second.key);
-                pending != m_pendingSharedMeshBuffers.end())
-                pending->second.requiredFrame = m_ensureFrameCounter;
-            if (auto completed = m_sharedMeshBuffers.find(active->second.key); completed != m_sharedMeshBuffers.end()) {
-                if (sharedIt == m_sharedMeshBuffers.end())
-                    sharedIt = completed;
-                m_runtimeMeshUploads.erase(active);
-                active = m_runtimeMeshUploads.end();
-            }
-        }
-        const bool requestedReady = sharedIt != m_sharedMeshBuffers.end() && sharedIt->first == sharedKey;
-        if (!requestedReady && active == m_runtimeMeshUploads.end() &&
-            QueueSharedMeshUpload(sharedKey, vertices, indices, draw.meshDataOwner))
-            m_runtimeMeshUploads.emplace(objectId, RuntimeMeshUpload{sharedKey, m_ensureFrameCounter});
-    } else if (!cpuGeometryReleased) {
-        if (sharedIt == m_sharedMeshBuffers.end())
-            (void)QueueSharedMeshUpload(sharedKey, vertices, indices, draw.meshDataOwner);
-        if (sharedKey.IsRegistryAsset())
-            QueueHierarchyCompanionView(assetGuid, runtimeVersion, geometryView);
-    }
-    if (auto pending = m_pendingSharedMeshBuffers.find(sharedKey); pending != m_pendingSharedMeshBuffers.end())
-        pending->second.requiredFrame = m_ensureFrameCounter;
-    if (sharedIt == m_sharedMeshBuffers.end()) {
-        // Read/Write-disabled Player assets rebind the resident generation.
-        if (cpuGeometryReleased)
-            throw std::runtime_error("Mesh CPU geometry was released before its GPU generation became resident");
-        // Render with the last complete pair while the requested revision is
-        // private. A view with deferred geometry cannot reuse its bindings.
-        if (objectIt != m_perObjectBuffers.end()) {
-            objectIt->second.ensuredOnFrame = m_ensureFrameCounter;
-            objectIt->second.requestedGeometryReady = false;
-        }
-        return nullptr;
-    }
-
-    const bool requestedReady = sharedIt->first == sharedKey;
-    PerObjectBuffers objectBuffers;
-    objectBuffers.vertexBuffer = sharedIt->second.vertexBuffer;
-    objectBuffers.indexBuffer = sharedIt->second.indexBuffer;
-    objectBuffers.vertexCount = sharedIt->second.vertexCount;
-    objectBuffers.indexCount = sharedIt->second.indexCount;
-    objectBuffers.indexFormat = sharedIt->second.indexFormat;
-    objectBuffers.sharedKey = sharedIt->first;
-    objectBuffers.lastVertexPtr = requestedReady ? vertices.data() : nullptr;
-    objectBuffers.lastIndexPtr = requestedReady ? indices.data() : nullptr;
-    objectBuffers.ensuredOnFrame = m_ensureFrameCounter;
-    objectBuffers.requestedGeometryReady = requestedReady;
-
-    m_residentVertexObjects.erase(objectId);
-    auto binding = m_perObjectBuffers.insert_or_assign(objectId, std::move(objectBuffers)).first;
-    ++m_objectBufferRevision;
-    sharedIt->second.lastUsedFrame = m_ensureFrameCounter;
-    (void)TrimMeshGpuBudget();
-    return requestedReady ? &binding->second : nullptr;
-}
-
-bool InxVkCoreModular::PrepareObjectBuffers(const DrawCall &draw)
-{
-    if (draw.meshAssetGuid.empty() && (draw.meshVertices->empty() || draw.meshIndices->empty()))
-        return true;
-    auto *binding = PrepareObjectGeometry(draw);
-    if (!binding)
-        return false;
-    const auto &buffer = draw.meshVertexBuffer;
-    if (binding->residentVertexBuffer == buffer)
-        return true;
-    if (buffer) {
-        if (buffer->GetHost().device.GetDeviceId() != m_backend.Device().GetDeviceId())
-            throw std::invalid_argument("Resident mesh vertex buffer belongs to another rendering device");
-        const uint64_t requiredBytes = static_cast<uint64_t>(binding->vertexCount) * sizeof(Vertex);
-        const auto &desc = buffer->GetDesc();
-        if (desc.scalarType != rhi::ComputeScalarType::Float32 || desc.lanes != 1 ||
-            buffer->GetByteSize() < requiredBytes || buffer->GetByteSize() % sizeof(Vertex) != 0)
-            throw std::invalid_argument(
-                "Resident mesh vertex buffer must use canonical Vertex storage with capacity >= vertex_count");
-        m_residentVertexObjects.insert(draw.objectId);
-    } else {
-        m_residentVertexObjects.erase(draw.objectId);
-    }
-    binding->residentVertexBuffer = buffer;
-    binding->residentVertexHandle = VK_NULL_HANDLE;
-    ++m_objectBufferRevision;
-    InvalidateDrawBufferCaches();
-    return true;
-}
-
-void InxVkCoreModular::CaptureResidentGeometryReads(const std::vector<DrawCall> &draws,
-                                                    const std::vector<DrawCall> &shadowDraws)
-{
-    auto &device = m_backend.Device().GetRhiDevice();
-    bool changed = false;
-    const auto capture = [&](const auto &list) {
-        uint64_t previous = 0;
-        for (const auto &draw : list) {
-            if (draw.devicePose.value)
-                CapturePoseRead(draw.devicePose.value);
-            if (draw.objectId == previous)
-                continue;
-            previous = draw.objectId;
-            if (m_residentVertexObjects.find(draw.objectId) == m_residentVertexObjects.end())
-                continue;
-            auto &buffers = m_perObjectBuffers.at(draw.objectId);
-            const auto &buffer = buffers.residentVertexBuffer;
-            const auto allocation = buffer->GetAllocation();
-            const auto native = device.Resolve(allocation->GetBuffer());
-            if (native == VK_NULL_HANDLE)
-                throw std::runtime_error("Resident mesh vertex buffer has no Vulkan allocation");
-            changed |= buffers.residentVertexHandle != native;
-            buffers.residentVertexHandle = native;
-            if (m_frameResidentVertexReads.insert(allocation.get()).second) {
-                RegisterFrameBufferReadDependency(allocation->GetLastWriteSubmission(),
-                                                  rhi::PipelineStage::VertexInput);
-                m_frameSubmission.Retain(
-                    std::make_shared<rhi::ComputeBufferState>(buffer->GetDesc(), allocation, true));
-            }
-        }
-    };
-    capture(draws);
-    if (&shadowDraws != &draws)
-        capture(shadowDraws);
-    if (changed) {
-        // The authored draw lists still refer to the same object bindings.
-        // Only their resolved vertex handles and derived draw caches changed.
-        m_drawListBufferRevision = 0;
-        m_shadowListBufferRevision = 0;
-        InvalidateDrawBufferCaches();
-    }
-}
-
-void InxVkCoreModular::KeepObjectBuffers(const std::vector<DrawCall> &drawCalls)
-{
-    uint64_t previous = 0;
-    for (const auto &draw : drawCalls) {
-        if (draw.objectId == previous)
-            continue;
-        previous = draw.objectId;
-        const auto binding = m_perObjectBuffers.find(draw.objectId);
-        if (binding != m_perObjectBuffers.end())
-            binding->second.ensuredOnFrame = m_ensureFrameCounter;
-        const auto upload = m_runtimeMeshUploads.find(draw.objectId);
-        if (upload != m_runtimeMeshUploads.end())
-            upload->second.requestedFrame = m_ensureFrameCounter;
-    }
-}
-
-size_t InxVkCoreModular::CleanupUnusedBuffersByFrameStamp()
-{
-    bool anyRemoved = false;
-    for (auto it = m_perObjectBuffers.begin(); it != m_perObjectBuffers.end();) {
-        if (it->second.ensuredOnFrame != m_ensureFrameCounter) {
-            m_residentVertexObjects.erase(it->first);
-            auto shared = m_sharedMeshBuffers.find(it->second.sharedKey);
-            if (shared != m_sharedMeshBuffers.end())
-                shared->second.lastUsedFrame = m_ensureFrameCounter;
-            it = m_perObjectBuffers.erase(it);
-            anyRemoved = true;
-        } else {
-            ++it;
-        }
-    }
-
-    if (anyRemoved)
-        ++m_objectBufferRevision;
-
-    RetireUnusedRuntimeMeshBuffers();
-    if (anyRemoved)
-        (void)TrimMeshGpuBudget();
-
-    return m_perObjectBuffers.size();
-}
-
-void InxVkCoreModular::RetireUnusedRuntimeMeshBuffers()
-{
-    for (auto active = m_runtimeMeshUploads.begin(); active != m_runtimeMeshUploads.end();) {
-        if (active->second.requestedFrame == m_ensureFrameCounter) {
-            ++active;
-            continue;
-        }
-        m_pendingSharedMeshBuffers.erase(active->second.key);
-        active = m_runtimeMeshUploads.erase(active);
-    }
-    for (auto pending = m_pendingSharedMeshBuffers.begin(); pending != m_pendingSharedMeshBuffers.end();) {
-        const auto &key = pending->first;
-        if (key.assetGuid.empty() && !key.dynamicObjectId && pending->second.requestedFrame != m_ensureFrameCounter &&
-            pending->second.source.use_count() == 1)
-            pending = m_pendingSharedMeshBuffers.erase(pending);
-        else
-            ++pending;
-    }
-    // Runtime geometry belongs to exactly one object binding. Accepted GPU
-    // work keeps its own lifetime after the logical cache entry is retired.
-    for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end();) {
-        const auto &key = entry->first;
-        if (key.dynamicObjectId == 0) {
-            ++entry;
-            continue;
-        }
-        const auto object = m_perObjectBuffers.find(key.dynamicObjectId);
-        if (object != m_perObjectBuffers.end() && object->second.sharedKey == key) {
-            ++entry;
-            continue;
-        }
-        const auto pending = m_runtimeMeshUploads.find(key.dynamicObjectId);
-        if (pending != m_runtimeMeshUploads.end() && pending->second.key == key) {
-            ++entry;
-            continue;
-        }
-        SharedMeshBuffers retired = std::move(entry->second);
-        entry = m_sharedMeshBuffers.erase(entry);
-        RetireSharedMeshBuffers(std::move(retired), false);
-    }
-}
-
-void InxVkCoreModular::InvalidateMeshCache(const std::string &meshGuid)
-{
-    if (meshGuid.empty())
-        throw std::invalid_argument("Mesh GPU invalidation requires an asset identity");
-    for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end();) {
-        if (entry->first.assetGuid != meshGuid) {
-            ++entry;
-            continue;
-        }
-        SharedMeshBuffers retired = std::move(entry->second);
-        entry = m_sharedMeshBuffers.erase(entry);
-        RetireSharedMeshBuffers(std::move(retired), false);
-    }
-    for (auto entry = m_pendingSharedMeshBuffers.begin(); entry != m_pendingSharedMeshBuffers.end();) {
-        if (entry->first.assetGuid == meshGuid)
-            entry = m_pendingSharedMeshBuffers.erase(entry);
-        else
-            ++entry;
-    }
-    for (auto entry = m_assetMeshViewKeys.begin(); entry != m_assetMeshViewKeys.end();) {
-        if (entry->first.assetGuid == meshGuid)
-            entry = m_assetMeshViewKeys.erase(entry);
-        else
-            ++entry;
-    }
-    ++m_objectBufferRevision;
-}
-
-void InxVkCoreModular::PublishSharedMeshBuffers(const SharedMeshKey &key, SharedMeshBuffers buffers)
-{
-    if (!buffers.vertexBuffer || !buffers.indexBuffer || !buffers.vertexBuffer->IsValid() ||
-        !buffers.indexBuffer->IsValid())
-        throw std::invalid_argument("Cannot publish invalid shared mesh buffers");
-    const uint64_t vertexBytes = buffers.vertexBuffer->GetSize();
-    const uint64_t indexBytes = buffers.indexBuffer->GetSize();
-    if (vertexBytes == 0 || indexBytes == 0 || indexBytes > std::numeric_limits<uint64_t>::max() - vertexBytes)
-        throw std::overflow_error("Invalid shared mesh GPU byte size");
-    buffers.residentBytes = vertexBytes + indexBytes;
-    buffers.lastUsedFrame = m_ensureFrameCounter;
-
-    auto existing = m_sharedMeshBuffers.find(key);
-    if (existing != m_sharedMeshBuffers.end()) {
-        SharedMeshBuffers retired = std::move(existing->second);
-        m_sharedMeshBuffers.erase(existing);
-        RetireSharedMeshBuffers(std::move(retired), false);
-    }
-    if (buffers.residentBytes > std::numeric_limits<uint64_t>::max() - m_meshGpuResidentBytes)
-        throw std::overflow_error("Mesh GPU residency byte counter overflow");
-    m_meshGpuResidentBytes += buffers.residentBytes;
-    const auto [inserted, didInsert] = m_sharedMeshBuffers.emplace(key, std::move(buffers));
-    (void)inserted;
-    if (!didInsert)
-        throw std::logic_error("Shared mesh cache rejected a unique key");
-    if (key.IsRegistryAsset()) {
-        auto &registry = AssetRegistry::Instance();
-        registry.MarkMeshGpuViewResident(key.assetGuid, key.runtimeVersion, key.geometryView);
-        // A packaged Player retains immutable GPU storage as the authoritative
-        // render copy. Hierarchical assets release only after both merged and
-        // node-local view identities have been published for this generation.
-        if (IsPackagedPlayerRuntime())
-            (void)registry.ReleaseMeshCpuGeometry(key.assetGuid, key.runtimeVersion);
-    }
-    // Published asset generations are not reusable content-cache entries.
-    // Existing draws retain their leases; retire superseded cache ownership
-    // through the same GPU completion queue used by ordinary eviction.
-    if (!key.assetGuid.empty()) {
-        for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end();) {
-            if (entry->first.assetGuid == key.assetGuid && entry->first.runtimeVersion < key.runtimeVersion) {
-                SharedMeshBuffers retired = std::move(entry->second);
-                entry = m_sharedMeshBuffers.erase(entry);
-                RetireSharedMeshBuffers(std::move(retired), false);
-            } else {
-                ++entry;
-            }
-        }
-        for (auto entry = m_assetMeshViewKeys.begin(); entry != m_assetMeshViewKeys.end();) {
-            if (entry->first.assetGuid == key.assetGuid && entry->first.runtimeVersion < key.runtimeVersion)
-                entry = m_assetMeshViewKeys.erase(entry);
-            else
-                ++entry;
-        }
-    }
-}
-
-void InxVkCoreModular::RetireSharedMeshBuffers(SharedMeshBuffers buffers, bool eviction)
-{
-    if (!buffers.vertexBuffer || !buffers.indexBuffer || buffers.residentBytes == 0)
-        throw std::logic_error("Cannot retire invalid shared mesh residency");
-    m_retiredMeshLeases.push_back({buffers.vertexBuffer, buffers.indexBuffer, buffers.residentBytes});
-    auto retired = std::make_shared<SharedMeshBuffers>(std::move(buffers));
-    m_deletionQueue.Retire([retired = std::move(retired)]() mutable {
-        retired->vertexBuffer.reset();
-        retired->indexBuffer.reset();
-    });
-    if (eviction)
-        ++m_meshGpuEvictionCount;
-}
-
-void InxVkCoreModular::SweepRetiredMeshLeases() const
-{
-    size_t writeIndex = 0;
-    for (size_t index = 0; index < m_retiredMeshLeases.size(); ++index) {
-        const auto &lease = m_retiredMeshLeases[index];
-        if (lease.vertexBuffer.expired() && lease.indexBuffer.expired()) {
-            if (lease.residentBytes > m_meshGpuResidentBytes)
-                throw std::logic_error("Mesh GPU residency byte counter underflow");
-            m_meshGpuResidentBytes -= lease.residentBytes;
-            continue;
-        }
-        if (writeIndex != index)
-            m_retiredMeshLeases[writeIndex] = std::move(m_retiredMeshLeases[index]);
-        ++writeIndex;
-    }
-    m_retiredMeshLeases.resize(writeIndex);
-}
-
-uint64_t InxVkCoreModular::GetMeshGpuResidentBytes() const
-{
-    SweepRetiredMeshLeases();
-    return m_meshGpuResidentBytes;
-}
-
-size_t InxVkCoreModular::GetRetiredMeshGpuLeaseCount() const
-{
-    SweepRetiredMeshLeases();
-    return m_retiredMeshLeases.size();
-}
-
-std::vector<GpuAssetResidencyRecord> InxVkCoreModular::GetAssetMeshGpuResidency() const
-{
-    std::vector<GpuAssetResidencyRecord> records;
-    records.reserve(m_sharedMeshBuffers.size() + m_pendingSharedMeshBuffers.size());
-    for (const auto &[key, buffers] : m_sharedMeshBuffers) {
-        if (key.assetGuid.empty())
-            continue;
-        const bool pinned = (buffers.vertexBuffer && buffers.vertexBuffer.use_count() != 1) ||
-                            (buffers.indexBuffer && buffers.indexBuffer.use_count() != 1);
-        records.push_back({key.assetGuid, key.runtimeVersion, GpuAssetDomain::Mesh, buffers.residentBytes,
-                           buffers.lastUsedFrame, false, pinned});
-    }
-    for (const auto &[key, uploads] : m_pendingSharedMeshBuffers) {
-        if (key.assetGuid.empty())
-            continue;
-        const uint64_t bytes = uploads.vertexUpload->GetDestinationBytes() + uploads.indexUpload->GetDestinationBytes();
-        records.push_back(
-            {key.assetGuid, key.runtimeVersion, GpuAssetDomain::Mesh, bytes, m_ensureFrameCounter, true, true});
-    }
-    return records;
-}
-
-std::vector<GpuAssetResidencyRecord> InxVkCoreModular::GetAssetGpuResidency() const
-{
-    auto records = GetAssetMeshGpuResidency();
-    auto textures = GetAssetTextureGpuResidency();
-    records.insert(records.end(), textures.begin(), textures.end());
-    return records;
-}
-
-size_t InxVkCoreModular::GetRuntimeMeshGpuEntryCount() const
-{
-    return static_cast<size_t>(std::count_if(m_sharedMeshBuffers.begin(), m_sharedMeshBuffers.end(),
-                                             [](const auto &entry) { return entry.first.assetGuid.empty(); }));
-}
-
-uint64_t InxVkCoreModular::GetRuntimeMeshGpuResidentBytes() const
-{
-    uint64_t bytes = 0;
-    for (const auto &[key, buffers] : m_sharedMeshBuffers) {
-        if (key.assetGuid.empty())
-            bytes += buffers.residentBytes;
-    }
-    return bytes;
-}
-
-uint64_t InxVkCoreModular::GetRetiredMeshGpuLeaseBytes() const
-{
-    SweepRetiredMeshLeases();
-    uint64_t bytes = 0;
-    for (const auto &lease : m_retiredMeshLeases)
-        bytes += lease.residentBytes;
-    return bytes;
-}
-
-GpuEvictionCandidate InxVkCoreModular::PeekOldestMeshGpuEvictable() const
-{
-    auto candidate = m_sharedMeshBuffers.end();
-    for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end(); ++entry) {
-        if (!entry->first.assetGuid.empty() &&
-            AssetRegistry::Instance().IsMeshGpuResidencyRequired(entry->first.assetGuid, entry->first.runtimeVersion))
-            continue;
-        if (!entry->second.vertexBuffer || !entry->second.indexBuffer || entry->second.vertexBuffer.use_count() != 1 ||
-            entry->second.indexBuffer.use_count() != 1 || entry->second.lastUsedFrame >= m_ensureFrameCounter)
-            continue;
-        if (candidate == m_sharedMeshBuffers.end() || entry->second.lastUsedFrame < candidate->second.lastUsedFrame)
-            candidate = entry;
-    }
-    if (candidate == m_sharedMeshBuffers.end())
-        return {};
-    return {candidate->second.lastUsedFrame, candidate->second.residentBytes, true};
-}
-
-uint64_t InxVkCoreModular::EvictOldestMeshGpu()
-{
-    auto candidate = m_sharedMeshBuffers.end();
-    for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end(); ++entry) {
-        if (!entry->first.assetGuid.empty() &&
-            AssetRegistry::Instance().IsMeshGpuResidencyRequired(entry->first.assetGuid, entry->first.runtimeVersion))
-            continue;
-        if (!entry->second.vertexBuffer || !entry->second.indexBuffer || entry->second.vertexBuffer.use_count() != 1 ||
-            entry->second.indexBuffer.use_count() != 1 || entry->second.lastUsedFrame >= m_ensureFrameCounter)
-            continue;
-        if (candidate == m_sharedMeshBuffers.end() || entry->second.lastUsedFrame < candidate->second.lastUsedFrame)
-            candidate = entry;
-    }
-    if (candidate == m_sharedMeshBuffers.end())
-        return 0;
-    SharedMeshBuffers retired = std::move(candidate->second);
-    const uint64_t bytes = retired.residentBytes;
-    m_sharedMeshBuffers.erase(candidate);
-    RetireSharedMeshBuffers(std::move(retired), true);
-    return bytes;
-}
-
-void InxVkCoreModular::SetMeshGpuBudgetBytes(uint64_t bytes)
-{
-    if (bytes == 0)
-        throw std::invalid_argument("GPU mesh budget must be greater than zero");
-    m_meshGpuBudgetBytes = bytes;
-    (void)TrimMeshGpuBudget();
-}
-
-size_t InxVkCoreModular::TrimMeshGpuBudget()
-{
-    SweepRetiredMeshLeases();
-    size_t evicted = 0;
-    while (m_meshGpuResidentBytes > m_meshGpuBudgetBytes) {
-        auto candidate = m_sharedMeshBuffers.end();
-        for (auto entry = m_sharedMeshBuffers.begin(); entry != m_sharedMeshBuffers.end(); ++entry) {
-            if (!entry->first.assetGuid.empty() && AssetRegistry::Instance().IsMeshGpuResidencyRequired(
-                                                       entry->first.assetGuid, entry->first.runtimeVersion))
-                continue;
-            if (!entry->second.vertexBuffer || !entry->second.indexBuffer ||
-                entry->second.vertexBuffer.use_count() != 1 || entry->second.indexBuffer.use_count() != 1 ||
-                entry->second.lastUsedFrame >= m_ensureFrameCounter)
-                continue;
-            if (candidate == m_sharedMeshBuffers.end() || entry->second.lastUsedFrame < candidate->second.lastUsedFrame)
-                candidate = entry;
-        }
-        if (candidate == m_sharedMeshBuffers.end())
-            break;
-        SharedMeshBuffers retired = std::move(candidate->second);
-        m_sharedMeshBuffers.erase(candidate);
-        RetireSharedMeshBuffers(std::move(retired), true);
-        ++evicted;
-    }
-    return evicted;
-}
-
 // ============================================================================
 // Per-View Descriptor Set (set 1) — multi-camera shadow isolation
 // ============================================================================
@@ -3710,7 +1657,7 @@ bool InxVkCoreModular::CreatePerViewDescriptorResources()
     // Canonical per-view ABI. Geometry uses binding 0 plus the tiled buffers;
     // particles also consume binding 4 because their set 0 remains dedicated
     // to simulation instances and material resources.
-    std::array<VkDescriptorSetLayoutBinding, kTransparentLayerViewBinding + 1> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 9> bindings{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[0].descriptorCount = 1;
@@ -3734,8 +1681,7 @@ bool InxVkCoreModular::CreatePerViewDescriptorResources()
     bindings[6].descriptorCount = 1;
     bindings[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     bindings[7] = {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
-    bindings[kTransparentLayerViewBinding] = {kTransparentLayerViewBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
-                                              VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    bindings[8] = {8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -3781,20 +1727,9 @@ vk::DescriptorLease InxVkCoreModular::AllocatePerViewDescriptorLease()
 
     // Initialize with default (white) texture so shaders don't sample garbage
     ClearPerViewShadowMap(lease.set);
+    UpdatePerViewSunShadowMask(lease.set, VK_NULL_HANDLE);
 
     return lease;
-}
-
-void InxVkCoreModular::UpdatePerViewTransparentLayer(VkDescriptorSet perViewDescSet, VkImageView layer)
-{
-    const VkDescriptorImageInfo image{VK_NULL_HANDLE, layer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = perViewDescSet;
-    write.dstBinding = kTransparentLayerViewBinding;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    write.pImageInfo = &image;
-    vkUpdateDescriptorSets(GetDevice(), 1, &write, 0, nullptr);
 }
 
 void InxVkCoreModular::UpdatePerViewShadowMap(VkDescriptorSet perViewDescSet, VkImageView shadowView,
@@ -3837,6 +1772,27 @@ void InxVkCoreModular::ClearPerViewShadowMap(VkDescriptorSet perViewDescSet)
     }
 
     UpdatePerViewShadowMap(perViewDescSet, defaultView, defaultSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void InxVkCoreModular::UpdatePerViewSunShadowMask(VkDescriptorSet perViewDescSet, VkImageView maskView)
+{
+    if (perViewDescSet == VK_NULL_HANDLE)
+        return;
+    if (maskView == VK_NULL_HANDLE)
+        maskView = m_materialPipelineManager.GetDescriptorManager().GetDefaultImageView();
+    if (maskView == VK_NULL_HANDLE)
+        return;
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.imageView = maskView;
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = perViewDescSet;
+    write.dstBinding = 8;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    write.pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(GetDevice(), 1, &write, 0, nullptr);
 }
 
 void InxVkCoreModular::UpdatePerViewForwardPlusBuffers(VkDescriptorSet perViewDescSet,

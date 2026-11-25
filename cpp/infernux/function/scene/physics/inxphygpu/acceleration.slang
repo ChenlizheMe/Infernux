@@ -59,42 +59,21 @@ void damp_scene_free_motion(uint3 id : SV_DispatchThreadID)
     if (body.dofs.y == 0)
         return;
 
-    const SceneRigidMotion motion = sceneMotion[id.x];
-    const float dt = sceneTimestep[id.y];
     const uint dof = id.y * size.state.y + body.dofs.x;
-    const float4 orientation = scenePoses[id.y * size.state.z + id.x].rotation;
-    const float4 inverse = float4(orientation.x, -orientation.yzw);
-    const float3 offset = rotateVector(body.inertialPosition.xyz, orientation);
-    float before[6];
-    for (uint i = 0; i < 6; ++i)
-        before[i] = sceneVelocity[dof + i] + dt * sceneAcceleration[dof + i];
-    const float3 originVelocity = float3(before[0], before[1], before[2]);
-    const float3 spin = float3(before[3], before[4], before[5]);
-    const float3 previousSpin =
-        rotateVector(float3(sceneVelocity[dof + 3], sceneVelocity[dof + 4], sceneVelocity[dof + 5]), orientation);
-    const float3 linear =
-        originVelocity + cross(rotateVector(spin, orientation), offset) + dt * centerTransport(previousSpin, offset);
-    const float2 damping = max(float2(0.0), 1.0 - dt * motion.damping);
-    const float3 linearDelta = clampSceneSpeed(projectSceneAxes(linear * damping.x, body.subtree.w),
-                                               motion.velocityLimit.x) - linear;
-    const float3 spinDelta = clampSceneSpeed(projectSceneSpin(spin * damping.y, orientation, body.subtree.w >> 3u),
-                                             motion.velocityLimit.y) - spin;
-    if (all(linearDelta == 0.0) && all(spinDelta == 0.0))
+    SceneDampingDelta delta;
+    if (!sceneDampingDelta(body, sceneMotion[id.x], scenePoses[id.y * size.state.z + id.x].rotation, sceneTimestep[id.y],
+            float3(sceneVelocity[dof], sceneVelocity[dof + 1], sceneVelocity[dof + 2]),
+            float3(sceneVelocity[dof + 3], sceneVelocity[dof + 4], sceneVelocity[dof + 5]),
+            float3(sceneAcceleration[dof], sceneAcceleration[dof + 1], sceneAcceleration[dof + 2]),
+            float3(sceneAcceleration[dof + 3], sceneAcceleration[dof + 4], sceneAcceleration[dof + 5]), delta))
         return;
 
-    const float3 originAccel = (linearDelta - cross(rotateVector(spinDelta, orientation), offset)) / dt;
-    const float3 spinAccel = spinDelta / dt;
-    const float3 forceDelta = (body.inertiaMass.w / dt) * linearDelta;
-    const float4 inertia = body.inertialRotation;
-    const float3 principalAccel = rotateVector(spinAccel, float4(inertia.x, -inertia.yzw));
-    const float3 torqueDelta = rotateVector(principalAccel * body.inertiaMass.xyz, inertia) +
-        rotateVector(cross(offset, forceDelta), inverse);
     for (uint axis = 0; axis < 3; ++axis)
     {
-        sceneAcceleration[dof + axis] += originAccel[axis];
-        sceneAcceleration[dof + 3 + axis] += spinAccel[axis];
+        sceneAcceleration[dof + axis] += delta.originAcceleration[axis];
+        sceneAcceleration[dof + 3 + axis] += delta.spinAcceleration[axis];
         // Keep M * qacc_smooth and qfrc_smooth consistent for the contact solve.
-        qfrcSmooth[dof + axis] += forceDelta[axis];
-        qfrcSmooth[dof + 3 + axis] += torqueDelta[axis];
+        qfrcSmooth[dof + axis] += delta.force[axis];
+        qfrcSmooth[dof + 3 + axis] += delta.torque[axis];
     }
 }

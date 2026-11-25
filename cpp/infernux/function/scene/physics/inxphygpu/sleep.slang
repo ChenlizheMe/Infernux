@@ -437,6 +437,13 @@ void linkScenePair<let CountContacts : bool>(uint world, uint2 bodies)
     }
 }
 
+void linkSceneContact(uint world, uint index, uint capacity)
+{
+    const Contact contact = contacts[world * capacity + index];
+    if ((contact.geometry.w & ContactConstraint) != 0)
+        linkScenePair<true>(world, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x));
+}
+
 [shader("compute")]
 [numthreads(ContactWorkGroupSize, 1, 1)]
 void link_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
@@ -448,9 +455,7 @@ void link_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupInde
     const uint index = tile.y + lane;
     if (index >= min(contactCounts[tile.x].load(), capacity))
         return;
-    const Contact contact = contacts[tile.x * capacity + index];
-    if ((contact.geometry.w & ContactConstraint) != 0)
-        linkScenePair<true>(tile.x, uint2(colliderTopology[contact.geometry.x].x, colliderTopology[contact.geometry.y].x));
+    linkSceneContact(tile.x, index, capacity);
 }
 
 [shader("compute")]
@@ -530,41 +535,62 @@ void syncSceneActivityStorage()
     }
 }
 
-void propagateCompactSceneWakes<let HasJoints : bool>(uint3 group, uint lane)
+void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool>(uint3 group, uint lane)
 {
     const uint world = solverDispatchId(group).y;
     const ModelDimensions size = sceneDimensions[0];
-    const uint3 id = uint3(lane, world, 0);
     const bool enabled = fixedDispatchWorldEnabled(world);
-    const bool body = enabled && lane < size.state.z;
-    if (body)
-        beginSceneWake(id, size);
+    const uint bodies = enabled ? size.state.z : 0;
+    for (uint body = lane; body < bodies; body += ContactWorkGroupSize)
+        beginSceneWake(uint3(body, world, 0), size);
     syncSceneActivityStorage();
+    if (HasContacts && enabled)
+    {
+        const uint capacity = constraintSettings[0].y;
+        const uint count = min(contactCounts[world].load(), capacity);
+        for (uint index = lane; index < count; index += ContactWorkGroupSize)
+            linkSceneContact(world, index, capacity);
+    }
     if (HasJoints)
     {
         if (enabled && lane < sceneJointModels[0].x)
             linkScenePair<false>(world, sceneJointModels[1 + SceneJointWords * lane].yz);
-        syncSceneActivityStorage();
     }
-    if (body)
-        collectSceneWake(id, size);
+    if (HasJoints || HasContacts)
+        syncSceneActivityStorage();
+    for (uint body = lane; body < bodies; body += ContactWorkGroupSize)
+        collectSceneWake(uint3(body, world, 0), size);
     syncSceneActivityStorage();
-    if (body)
-        resolveSceneWake(id, size);
+    for (uint body = lane; body < bodies; body += ContactWorkGroupSize)
+        resolveSceneWake(uint3(body, world, 0), size);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void propagate_compact_scene_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<false>(group, lane);
+    propagateCompactSceneWakes<false, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void propagate_compact_scene_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<true>(group, lane);
+    propagateCompactSceneWakes<true, false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void propagate_compact_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    propagateCompactSceneWakes<false, true>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void propagate_compact_scene_contact_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    propagateCompactSceneWakes<true, true>(group, lane);
 }
 
 void measureSceneQuiet(uint3 id)

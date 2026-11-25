@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <function/editor/EditorTheme.h>
+#include <function/editor/EditorThemeDrawing.h>
 #include <function/editor/EditorThemeRegistry.h>
 #include <imgui_internal.h>
 #include <limits>
@@ -349,7 +350,7 @@ bool DrawInspectorSliderScalar(const char *id, ImGuiDataType dataType, void *dat
     const ImVec2 cursor = window->DC.CursorPos;
     const ImRect frame(cursor, ImVec2(cursor.x + width, cursor.y + height));
 
-    ImGui::ItemSize(frame, 0.0f);
+    ImGui::ItemSize(frame, g.Style.FramePadding.y);
     if (!ImGui::ItemAdd(frame, widgetId, &frame, ImGuiItemFlags_Inputable))
         return false;
 
@@ -379,9 +380,10 @@ bool DrawInspectorSliderScalar(const char *id, ImGuiDataType dataType, void *dat
     ImDrawList *drawList = window->DrawList;
     const bool active = g.ActiveId == widgetId;
     const float centerY = std::floor((frame.Min.y + frame.Max.y) * 0.5f);
-    const float halfTrack = EditorTheme::INSPECTOR_SLIDER_TRACK_HEIGHT * dpi * 0.5f;
-    const float trackLeft = frame.Min.x + EditorTheme::INSPECTOR_SLIDER_LINE_PAD * dpi;
-    const float trackRight = frame.Max.x - EditorTheme::INSPECTOR_SLIDER_LINE_PAD * dpi;
+    const float halfTrack = EditorThemeRegistry::Float("INSPECTOR_SLIDER_TRACK_HEIGHT") * dpi * 0.5f;
+    const float linePad = EditorThemeRegistry::Float("INSPECTOR_SLIDER_LINE_PAD") * dpi;
+    const float trackLeft = frame.Min.x + linePad;
+    const float trackRight = frame.Max.x - linePad;
     const ImVec4 border = ImGui::GetStyleColorVec4(ImGuiCol_Border);
     const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
     const float trackLift = hovered || active ? 0.20f : 0.10f;
@@ -394,8 +396,9 @@ bool DrawInspectorSliderScalar(const char *id, ImGuiDataType dataType, void *dat
         const float grabX = std::clamp(std::floor((grab.Min.x + grab.Max.x) * 0.5f), trackLeft, trackRight);
         drawList->AddRectFilled(ImVec2(trackLeft, centerY - halfTrack), ImVec2(grabX, centerY + halfTrack),
                                 ImGui::GetColorU32(EditorThemeRegistry::Color("ROLE_ACCENT")));
-        const float halfGrabW = EditorTheme::INSPECTOR_SLIDER_GRAB_W * dpi * 0.5f;
-        const float halfGrabH = std::min(EditorTheme::INSPECTOR_SLIDER_GRAB_H * dpi, frame.GetHeight()) * 0.5f;
+        const float halfGrabW = EditorThemeRegistry::Float("INSPECTOR_SLIDER_GRAB_W") * dpi * 0.5f;
+        const float halfGrabH =
+            std::min(EditorThemeRegistry::Float("INSPECTOR_SLIDER_GRAB_H") * dpi, frame.GetHeight()) * 0.5f;
         drawList->AddRectFilled(ImVec2(grabX - halfGrabW, centerY - halfGrabH),
                                 ImVec2(grabX + halfGrabW, centerY + halfGrabH),
                                 ImGui::GetColorU32(active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab));
@@ -412,7 +415,7 @@ bool DrawUnityRangedFloat(const char *baseId, float *value, float min, float max
     const ImGuiStyle &style = ImGui::GetStyle();
     const float spacing = style.ItemInnerSpacing.x;
     const float totalW = ImGui::CalcItemWidth();
-    const float inputW = EditorTheme::INSPECTOR_RANGED_INPUT_WIDTH * dpi;
+    const float inputW = EditorThemeRegistry::Float("INSPECTOR_RANGED_INPUT_WIDTH") * dpi;
     const float sliderW = std::max(24.0f * dpi, totalW - inputW - spacing);
 
     ImGui::BeginGroup();
@@ -436,7 +439,7 @@ bool DrawUnityRangedInt(const char *baseId, Integer *value, Integer min, Integer
     const ImGuiStyle &style = ImGui::GetStyle();
     const float spacing = style.ItemInnerSpacing.x;
     const float totalW = ImGui::CalcItemWidth();
-    const float inputW = EditorTheme::INSPECTOR_RANGED_INPUT_WIDTH * dpi;
+    const float inputW = EditorThemeRegistry::Float("INSPECTOR_RANGED_INPUT_WIDTH") * dpi;
     const float sliderW = std::max(24.0f * dpi, totalW - inputW - spacing);
 
     ImGui::BeginGroup();
@@ -1366,14 +1369,37 @@ std::vector<PopupContentStyle> s_popupContentStyleStack;
 
 // Floating layers get a 1 px edge lifted above the panel hairline so a popup
 // reads as raised over the surface it covers. Begin latches it for the frame.
-void PushPopupEdgeColor()
+ImVec4 PopupEdgeColor()
 {
     const ImVec4 border = ImGui::GetStyleColorVec4(ImGuiCol_Border);
     const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
     constexpr float lift = 0.12f;
-    ImGui::PushStyleColor(ImGuiCol_Border,
-                          ImVec4(border.x + (text.x - border.x) * lift, border.y + (text.y - border.y) * lift,
-                                 border.z + (text.z - border.z) * lift, 1.0f));
+    return ImVec4(border.x + (text.x - border.x) * lift, border.y + (text.y - border.y) * lift,
+                  border.z + (text.z - border.z) * lift, 1.0f);
+}
+
+void PushPopupEdgeColor()
+{
+    ImGui::PushStyleColor(ImGuiCol_Border, PopupEdgeColor());
+}
+
+// Every floating layer (popup, menu, combo list, modal) carries the 45°
+// top-right chamfer. Drawn right after Begin, under all of the window's items.
+void DrawFloatingSurface(const ImVec4 &backdrop)
+{
+    ImGuiWindow *window = ImGui::GetCurrentWindow();
+    ImDrawList *draw = window->DrawList;
+    const ImRect rect = window->Rect();
+    draw->PushClipRect(rect.Min, rect.Max, false);
+    theme_drawing::CutTopRightCorner(draw, rect.Min, rect.Max,
+                                     EditorThemeRegistry::Float("CHAMFER_POPUP") * InxGUIContext::s_dpiScale,
+                                     ImGui::GetColorU32(backdrop), ImGui::GetColorU32(PopupEdgeColor()));
+    draw->PopClipRect();
+}
+
+void DrawFloatingSurface()
+{
+    DrawFloatingSurface(EditorThemeRegistry::Color("WINDOW_BG"));
 }
 
 // Pushed *before* Begin so the popup window latches padding and edge colour.
@@ -1397,13 +1423,17 @@ void PopPopupWindowChrome()
 // Pushed when the popup is open; popped in the matching End call.
 // Mission Control menu recipe: dense rows, neutral hover, 16% accent press —
 // never the full accent plate (that belongs to selected list rows / play).
+// Rows are MENU_ITEM_HEIGHT tall. ImGui sizes a vertical menu row (and a
+// popup Selectable) as font height + ItemSpacing.y, so the spacing carries it.
 void PushPopupContentStyle()
 {
     PopupContentStyle entry;
     const float dpi = InxGUIContext::s_dpiScale;
     const ImVec2 itemSpc = EditorThemeRegistry::Vec2("MENU_ITEM_SPC");
     const ImVec2 framePad = EditorThemeRegistry::Vec2("MENU_FRAME_PAD");
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpc.x * dpi, itemSpc.y * dpi));
+    const float rowSpacing =
+        (std::max)(itemSpc.y * dpi, EditorThemeRegistry::Float("MENU_ITEM_HEIGHT") * dpi - ImGui::GetFontSize());
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemSpc.x * dpi, rowSpacing));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(framePad.x * dpi, framePad.y * dpi));
     entry.styleVars = 2;
 
@@ -1412,6 +1442,7 @@ void PushPopupContentStyle()
     entry.styleColors = 2;
 
     s_popupContentStyleStack.push_back(entry);
+    DrawFloatingSurface();
 }
 
 void PopPopupContentStyle()
@@ -1665,6 +1696,11 @@ bool InxGUIContext::BeginPopupModal(const std::string &title, int flags)
         entry.styleColors = 2;
         s_popupContentStyleStack.push_back(entry);
         ImGuiWindow *window = ImGui::GetCurrentWindow();
+        // The modal sits over the dimmed editor; cut its corner to that tone.
+        const ImVec4 dim = ImGui::GetStyleColorVec4(ImGuiCol_ModalWindowDimBg);
+        const ImVec4 bg = EditorThemeRegistry::Color("WINDOW_BG");
+        DrawFloatingSurface(ImVec4(bg.x + (dim.x - bg.x) * dim.w, bg.y + (dim.y - bg.y) * dim.w,
+                                   bg.z + (dim.z - bg.z) * dim.w, 1.0f));
         // Docking preserves the display order of undocked windows even when
         // they are submitted before this popup. A modal must remain above
         // every floating editor window for its entire lifetime.
@@ -2497,7 +2533,9 @@ void InxGUIContext::CaptureKeyboardFromApp(bool capture)
 
 void InxGUIContext::WarpMouseGlobal(float x, float y)
 {
-    SDL_WarpMouseGlobal(x, y);
+    SDL_Window *window = SDL_GetKeyboardFocus();
+    if (window && !SDL_GetWindowRelativeMouseMode(window) && !SDL_GetWindowMouseGrab(window))
+        SDL_WarpMouseGlobal(x, y);
 }
 
 float InxGUIContext::GetGlobalMousePosX()
@@ -2581,57 +2619,30 @@ void InxGUIContext::GetDisplayBounds(float *x, float *y, float *w, float *h)
 
 void InxGUIContext::HandleDragCapture()
 {
-    const bool active = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+    if (!ImGui::IsItemActive() || !ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+        return;
+    SDL_Window *window = SDL_GetKeyboardFocus();
+    if (!window || SDL_GetWindowRelativeMouseMode(window) || SDL_GetWindowMouseGrab(window))
+        return;
+    float mx = 0.0f, my = 0.0f;
+    if (!(SDL_GetGlobalMouseState(&mx, &my) & SDL_BUTTON_LMASK))
+        return;
 
-    if (active && !m_dragCaptured) {
-        // Just started dragging
-        m_dragCaptured = true;
-    }
+    const SDL_Point point{static_cast<int>(mx), static_cast<int>(my)};
+    SDL_Rect bounds{};
+    if (!SDL_GetDisplayBounds(SDL_GetDisplayForPoint(&point), &bounds))
+        return;
 
-    if (active) {
-        // Warp cursor to opposite edge when hitting screen boundary
-        float mx, my;
-        SDL_GetGlobalMouseState(&mx, &my);
-
-        SDL_DisplayID did = SDL_GetPrimaryDisplay();
-        SDL_Rect bounds;
-        if (SDL_GetDisplayBounds(did, &bounds)) {
-            const float margin = 2.0f;
-            const float left = static_cast<float>(bounds.x) + margin;
-            const float right = static_cast<float>(bounds.x + bounds.w) - margin;
-            const float top = static_cast<float>(bounds.y) + margin;
-            const float bottom = static_cast<float>(bounds.y + bounds.h) - margin;
-
-            float newMx = mx, newMy = my;
-            bool warped = false;
-            if (mx <= left) {
-                newMx = right - margin;
-                warped = true;
-            } else if (mx >= right) {
-                newMx = left + margin;
-                warped = true;
-            }
-            if (my <= top) {
-                newMy = bottom - margin;
-                warped = true;
-            } else if (my >= bottom) {
-                newMy = top + margin;
-                warped = true;
-            }
-
-            if (warped) {
-                SDL_WarpMouseGlobal(newMx, newMy);
-                // Ignore two frames of mouse delta after warp to prevent
-                // artificial value jumps in DragFloat / DragInt.
-                // (Some backends report the warp jump on the next frame,
-                // others one frame later.)
-                m_ignoreMouseDeltaFrames = 2;
-            }
-        }
-    } else if (m_dragCaptured) {
-        // Drag ended — do NOT snap cursor back to start position.
-        // Snap-back causes visible stutter and introduces artificial deltas.
-        m_dragCaptured = false;
+    constexpr float margin = 2.0f;
+    const float left = static_cast<float>(bounds.x) + margin;
+    const float right = static_cast<float>(bounds.x + bounds.w) - margin;
+    const float top = static_cast<float>(bounds.y) + margin;
+    const float bottom = static_cast<float>(bounds.y + bounds.h) - margin;
+    const float newMx = mx <= left ? right - margin : mx >= right ? left + margin : mx;
+    const float newMy = my <= top ? bottom - margin : my >= bottom ? top + margin : my;
+    if ((newMx != mx || newMy != my) && SDL_WarpMouseGlobal(newMx, newMy)) {
+        // Backends report the warp jump on the next frame or one frame later.
+        m_ignoreMouseDeltaUntilFrame = ImGui::GetFrameCount() + 2;
     }
 }
 
@@ -2639,10 +2650,9 @@ void InxGUIContext::CompensateWarp()
 {
     ImGuiIO &io = ImGui::GetIO();
 
-    if (m_ignoreMouseDeltaFrames > 0) {
+    if (ImGui::GetFrameCount() <= m_ignoreMouseDeltaUntilFrame) {
         // Drop delta right after warp (teleport artifact).
         io.MouseDelta = ImVec2(0.0f, 0.0f);
-        --m_ignoreMouseDeltaFrames;
         return;
     }
 

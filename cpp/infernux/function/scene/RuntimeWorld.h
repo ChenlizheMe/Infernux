@@ -83,134 +83,21 @@ class RuntimeWorld final
         Publish
     };
 
-    struct TimedInputSpan
-    {
-        float unscaledDeltaTime = 0, deltaTime = 0;
-        InputFrameLease input;
-        std::optional<double> sampleOffset;
-    };
-
     struct FrameAdmission
     {
         float unscaledDeltaTime = 0.0f;
         float deltaTime = 0.0f;
         InputFrameLease input;
         bool automaticHost = false;
-        float sampledTimeScale = 1.0f;
-        float sampledMaximumDeltaTime = 0.0f;
-        float sampledFixedTimeStep = 0.0f;
-        // Each unadmitted automatic record is one continuous input-state
-        // segment. A real boundary seals its previous clock debt.
-        double automaticUnscaledDebt = 0.0;
-        double automaticScaledDebt = 0.0;
-        bool automaticInputPending = false;
-        bool coalescedHostTime = false;
-        std::vector<TimedInputSpan> inputSpans;
-        double automaticSampleDelay = 0;
-        bool automaticSamplePending = true;
         size_t explicitFrames = 1;
 
-        void InitializeAutomatic(bool inputBoundary)
+        bool AppendIdenticalExplicit(const FrameAdmission &next)
         {
-            automaticUnscaledDebt = unscaledDeltaTime;
-            automaticScaledDebt = deltaTime;
-            automaticInputPending = inputBoundary;
-            automaticSampleDelay = deltaTime;
-        }
-
-        [[nodiscard]] bool HasAutomaticDemand() const noexcept
-        {
-            return automaticUnscaledDebt > 0.0 || automaticScaledDebt > 0.0 || automaticInputPending;
-        }
-
-        // Group queued Host arrivals by the amount of Fixed work that recently
-        // fit in a frame. A single original Host sample keeps its own delta.
-        [[nodiscard]] double ScaledCatchUpLimit(double fixedWaitSeconds) const noexcept
-        {
-            if (fixedWaitSeconds <= 0.0 || sampledTimeScale <= 0.0f)
-                return sampledMaximumDeltaTime;
-            const double fixed = sampledFixedTimeStep;
-            const double interval = (std::max)(double(unscaledDeltaTime), fixed / sampledTimeScale);
-            const double steps = (std::max)(1.0, std::floor(interval / fixedWaitSeconds));
-            return (std::min)(double(sampledMaximumDeltaTime), steps * fixed);
-        }
-
-        FrameAdmission TakeNextAutomatic(double unscaledLimit = std::numeric_limits<double>::infinity(),
-                                         double scaledLimit = std::numeric_limits<double>::infinity())
-        {
-            // Keep an individual Host sample intact and distribute queued time
-            // across the budgets supplied by the world.
-            const double frameLimit = sampledMaximumDeltaTime;
-            const double unscaledQuantum =
-                (std::min)(unscaledLimit, (std::max)(static_cast<double>(unscaledDeltaTime), frameLimit));
-            const double scaledQuantum =
-                (std::min)(scaledLimit, (std::max)(static_cast<double>(deltaTime), frameLimit));
-            double fraction = 1.0;
-            if (automaticUnscaledDebt > 0.0)
-                fraction = (std::min)(fraction, unscaledQuantum / automaticUnscaledDebt);
-            if (automaticScaledDebt > 0.0)
-                fraction = (std::min)(fraction, scaledQuantum / automaticScaledDebt);
-            // Subtract the exact published float duration, keeping any smaller
-            // residual in double debt. Never throw away accumulated Host time.
-            const auto take = [fraction](double &debt) {
-                float amount = static_cast<float>(debt * fraction);
-                if (static_cast<double>(amount) > debt)
-                    amount = std::nextafter(amount, 0.0f);
-                debt -= static_cast<double>(amount);
-                return amount;
-            };
-            FrameAdmission admitted;
-            admitted.unscaledDeltaTime = take(automaticUnscaledDebt);
-            admitted.deltaTime = take(automaticScaledDebt);
-            admitted.input = input;
-            admitted.automaticHost = true;
-            admitted.sampledTimeScale = sampledTimeScale;
-            admitted.sampledMaximumDeltaTime = sampledMaximumDeltaTime;
-            admitted.sampledFixedTimeStep = sampledFixedTimeStep;
-            admitted.automaticUnscaledDebt = admitted.unscaledDeltaTime;
-            admitted.automaticScaledDebt = admitted.deltaTime;
-            std::optional<double> sampleOffset;
-            if (automaticSamplePending && automaticSampleDelay <= admitted.deltaTime) {
-                sampleOffset = automaticSampleDelay;
-                automaticSamplePending = false;
-            } else if (automaticSamplePending) {
-                automaticSampleDelay -= admitted.deltaTime;
-            }
-            admitted.inputSpans.push_back({admitted.unscaledDeltaTime, admitted.deltaTime, input, sampleOffset});
-            automaticInputPending = false;
-            return admitted;
-        }
-
-        bool TryAppend(const FrameAdmission &next)
-        {
-            if (automaticHost != next.automaticHost || sampledTimeScale != next.sampledTimeScale ||
-                sampledMaximumDeltaTime != next.sampledMaximumDeltaTime ||
-                sampledFixedTimeStep != next.sampledFixedTimeStep)
+            if (automaticHost || next.automaticHost || unscaledDeltaTime != next.unscaledDeltaTime ||
+                deltaTime != next.deltaTime || input->sampleIdentity != next.input->sampleIdentity ||
+                (input != next.input && !InputManager::CanCoalesceFrames(*input, *next.input)))
                 return false;
-            if (!automaticHost) {
-                // Retain every explicit Tick. Repeated requests on one sealed input
-                // sample need only one copy of the request and its World projection.
-                if (unscaledDeltaTime != next.unscaledDeltaTime || deltaTime != next.deltaTime ||
-                    input->sampleIdentity != next.input->sampleIdentity ||
-                    (input != next.input && !InputManager::CanCoalesceFrames(*input, *next.input)))
-                    return false;
-                ++explicitFrames;
-                return true;
-            }
-            if (input->sampleIdentity != next.input->sampleIdentity &&
-                !InputManager::CanCoalesceFrames(*input, *next.input))
-                return false;
-            automaticUnscaledDebt += next.automaticUnscaledDebt;
-            automaticScaledDebt += next.automaticScaledDebt;
-            coalescedHostTime = true;
-            // Preserve a single large arrival. Coalesced debt is admitted in
-            // quanta bounded by the existing maximum frame delta or a larger
-            // real single arrival, never as one giant Fixed catch-up frame.
-            unscaledDeltaTime = (std::max)(unscaledDeltaTime, next.unscaledDeltaTime);
-            deltaTime = (std::max)(deltaTime, next.deltaTime);
-            automaticInputPending = automaticInputPending || next.automaticInputPending;
-            // Keep the first equivalent source and its original arrival time.
-            // Empty observations do not create later occurrences of its edges.
+            ++explicitFrames;
             return true;
         }
     };
@@ -312,6 +199,7 @@ class RuntimeWorld final
     {
         uint64_t renderTransformRevision = 1;
         uint64_t renderContentRevision = 1;
+        bool initialPhysicsPosesReady = false;
 
         // MeshRenderer component registry — populated by MeshRenderer OnEnable/OnDisable.
         // Avoids per-frame GetAllObjects() + dynamic_cast in CollectRenderables.
@@ -332,6 +220,11 @@ class RuntimeWorld final
     static std::shared_ptr<RuntimeWorldHandle> ReserveHandle();
     explicit RuntimeWorld(std::shared_ptr<RuntimeWorldHandle> handle = nullptr);
     ~RuntimeWorld();
+    void ClearPendingFrames()
+    {
+        frame.pending.clear();
+        queuedAutomaticSeconds = 0.0;
+    }
     [[nodiscard]] PhysicsBackend GetPhysicsBackend() const noexcept;
     RuntimeWorld(const RuntimeWorld &) = delete;
     RuntimeWorld &operator=(const RuntimeWorld &) = delete;
@@ -362,13 +255,13 @@ class RuntimeWorld final
         };
         std::deque<Point> points;
         double acceptedTime = 0, fixedTime = 0;
-        double currentFixedWaitSeconds = 0, recentFixedWaitSeconds = 0;
         uint64_t lastInitialSource = 0, lastUpdateSource = 0, lastFixedSource = 0;
         InputFrameLease held, latest, fixedInput, updateInput;
         bool zeroScaledFrame = false;
         bool automaticFrame = false;
     };
     std::unique_ptr<InputTimeline> inputTimeline;
+    double queuedAutomaticSeconds = 0.0;
 };
 
 /// A NoView UI query may suppress implicit authoring/primary selection.

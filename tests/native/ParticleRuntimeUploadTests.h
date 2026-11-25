@@ -6,7 +6,7 @@ bool VerifyParticleRuntimeInputSnapshots(TestResources &resources,
     constexpr uint32_t wordCount = 64 + 32 + boneCount * 16;
     constexpr uint64_t bytes = wordCount * 4;
     auto &device = resources.context.GetRhiDevice();
-    const auto code = CompileTestCompute(R"slang(
+    const auto code = CompileTestComputeTarget(R"slang(
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint> result;
 struct Transforms {  uint4 matrices[16];  };
@@ -22,7 +22,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 }
 )slang",
                                          "Tests/ParticleRuntimeInputs.comp.slang");
-    if (!Require(!code.empty(), "Runtime input shader failed"))
+    if (!Require(!code.entries.empty(), "Runtime input shader failed"))
         return false;
     struct Owner
     {
@@ -76,9 +76,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     particle::GpuEmitterDesc desc;
     desc.capacity = 32768;
     desc.stateStride = 16;
-    for (auto &kernel : desc.kernels)
-        kernel = {code.data(), code.size()};
-    desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    particle::ParticleSimulationTargets targets;
+    targets.fill(code);
+    desc.shaderTargets = &targets;
     particle::GpuMeshInterfaceDesc mesh;
     mesh.stableId = "large-skinned-source";
     mesh.vertexBinding = 1;

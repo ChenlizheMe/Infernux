@@ -402,6 +402,16 @@ std::vector<RaycastHit> InxPhyGpuSceneRayBatch::ReadHostHits(uint32_t *total) co
     return hits;
 }
 
+RaycastHit InxPhyGpuSceneRayBatch::ReadHostHit() const
+{
+    InxPhyGpuRayHit record;
+    query.packet->Readback(0)->ReadInto(&record, sizeof(record));
+    auto hit = m_layout->ResolveHit(m_world, record);
+    if (hit.bodyId != UINT32_MAX)
+        hit.point = m_lines.front().origin + m_lines.front().direction * hit.distance;
+    return hit;
+}
+
 std::vector<Collider *> InxPhyGpuSceneVolumeRead::ReadOverlaps() const
 {
     std::vector<Collider *> colliders;
@@ -1212,6 +1222,8 @@ struct InxPhyGpuSceneRuntime::FixedMotionPlan
     std::vector<rhi::ComputeBufferRead> reads;
     PhysicsGpuMotionRead motion;
     PhysicsStateFields fields = PhysicsStateFields::None;
+    // Only the active fixed operation borrows these words. Publications own their decoded rows.
+    mutable std::vector<PhysicsGpuMotionRead::Word> readbackScratch;
 };
 
 void InxPhyGpuSceneRuntime::AppendFixedMotion(FixedOutput &output, const InxPhyGpuBodyPoseRows &poses,
@@ -1247,7 +1259,8 @@ void InxPhyGpuSceneRuntime::AppendFixedMotion(FixedOutput &output, const InxPhyG
         if (!selected.empty()) {
             plan->fields = static_cast<PhysicsStateFields>(mask);
             plan->motion = PhysicsGpuMotionRead::Append(poses.source, std::move(selected), plan->fields, false, &program,
-                                                         plan->uploads, plan->dispatches, plan->reads);
+                                                         plan->uploads, plan->dispatches, plan->reads,
+                                                         m_step->FixedStatus());
         }
         m_fixedMotionPlan = std::move(plan);
     }
@@ -1261,14 +1274,7 @@ void InxPhyGpuSceneRuntime::AppendFixedMotion(FixedOutput &output, const InxPhyG
             output.uploads.push_back(upload);
     output.dispatches.insert(output.dispatches.end(), plan->dispatches.begin(), plan->dispatches.end());
     output.reads.insert(output.reads.end(), plan->reads.begin(), plan->reads.end());
-    output.accept = [plan](InxPhyGpuFixedPublication &publication, const rhi::PreparedComputeBatch &packet) {
-        publication.observedFields = plan->fields;
-        publication.m_observedMotion = plan->motion.ReadFrom(&packet);
-        publication.m_observedMotionRanges.resize(publication.worlds.size());
-        for (const auto &range : plan->ranges)
-            if (publication.worlds[range.world].status == 0)
-                publication.m_observedMotionRanges[range.world] = {range.first, range.count};
-    };
+    output.motion = plan;
 }
 
 std::optional<InxPhyGpuHostBody> InxPhyGpuSceneRuntime::ReadHostBody(const InxPhyGpuFixedPublication &publication,
@@ -1576,7 +1582,8 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
         if (auto prepare = std::exchange(m_operation->prepareFixedOutput, {}))
             outputWork = prepare(MakeRenderPoseRows(m_step->BodyStates(), m_layout, m_bodyCount));
         m_operation->fixedOutputReadCount = outputWork.reads.size();
-        m_operation->acceptFixedOutput = std::move(outputWork.accept);
+        m_operation->fixedMotion = std::move(outputWork.motion);
+        const bool packedStatus = m_operation->fixedMotion && m_operation->fixedMotion->motion.PacksFixedStatus();
         m_packet = m_step->PrepareControlled(std::move(m_operation->commands), output, std::move(outputWork.uploads),
                                              m_operation->captureContacts,
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
@@ -1584,7 +1591,7 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
                                              m_operation->fixedTicks, std::move(outputWork.reads),
                                              m_operation->enabledWorlds == m_enabledWorlds
                                                  ? std::vector<uint32_t>{} : m_operation->enabledWorlds,
-                                             m_operation->activeWorlds);
+                                             m_operation->activeWorlds, packedStatus);
         m_operation->sealFixedOutput = std::move(outputWork.seal);
         m_packetKind = Packet::Fixed;
     } else if (m_operation->commands.empty() && m_operation->jointUpdates.empty()) {
@@ -1604,10 +1611,9 @@ bool InxPhyGpuSceneRuntime::Submit()
     const auto &packet = m_preservation ? m_preservation : m_packet;
     const auto kind = m_preservation ? Packet::Preserve : m_packetKind;
     const auto bytes = packet->GetTransferBytes();
-    const auto dispatches = packet->GetExecutionSignature().front();
     const auto prediction = kind == Packet::Fixed && m_fixedGpuNanoseconds != 0
                                 ? m_fixedGpuNanoseconds * m_operation->fixedTicks
-                                : 4'000 * std::max(uint64_t{1}, dispatches);
+                                : 4'000 * std::max(uint64_t{1}, packet->GetDispatchCount());
     if (!m_work.CanAdmitResource(FrameWorkResource::Gpu, prediction, true) ||
         (bytes != 0 && !m_work.CanAdmitResource(FrameWorkResource::Transfer, bytes, true)) || !packet->TrySubmit())
         return false;
@@ -1713,14 +1719,14 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
 {
     auto result = CapturePublication(packet->GetSubmission());
     result.m_integrated = true;
-    if (!m_operation->host && !m_step->CanRejectFixed()) {
+    if (!m_operation->host && !m_step->FixedStatus()) {
         FinishAcceptedFixed(std::move(result), nullptr, *packet);
         return;
     }
-    auto readback = packet->Readback(m_operation->fixedOutputReadCount);
-    (void)readback->IsComplete(); // The enclosing packet receipt is already complete.
-    const auto data = readback->GetData();
     if (m_operation->host) {
+        const auto readback = packet->Readback(m_operation->fixedOutputReadCount);
+        (void)readback->IsComplete();
+        const auto data = readback->GetData();
         result.hostBodies.resize(uint64_t{m_bodyCount} * m_layout->worlds.size());
         const auto bytes = result.hostBodies.size() * sizeof(InxPhyGpuBodyState);
         std::memcpy(result.hostBodies.data(), data.data(), bytes);
@@ -1728,7 +1734,17 @@ void InxPhyGpuSceneRuntime::FinishFixed(const std::shared_ptr<rhi::PreparedCompu
         return;
     }
     uint32_t status;
-    std::memcpy(&status, data.data(), sizeof(status));
+    const auto &motion = m_operation->fixedMotion;
+    if (motion && motion->motion.PacksFixedStatus()) {
+        auto &words = m_operation->fixedMotionWords;
+        words.swap(motion->readbackScratch);
+        motion->motion.ReadWords(packet.get(), words);
+        std::memcpy(&status, words.back().data(), sizeof(status));
+    } else {
+        const auto readback = packet->Readback(m_operation->fixedOutputReadCount);
+        (void)readback->IsComplete();
+        readback->ReadInto(&status, sizeof(status));
+    }
     if (status == 0) {
         FinishAcceptedFixed(std::move(result), nullptr, *packet);
         return;
@@ -1786,12 +1802,26 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
     if (auto seal = std::exchange(m_operation->sealFixedOutput, {});
         seal && std::any_of(result.worlds.begin(), result.worlds.end(), [](const auto &world) { return world.status == 0; }))
         seal();
-    if (auto accept = std::exchange(m_operation->acceptFixedOutput, {}))
-        accept(result, packet);
+    const auto &motion = m_operation->fixedMotion;
+    if (motion) {
+        auto &words = m_operation->fixedMotionWords;
+        if (words.empty()) {
+            words.swap(motion->readbackScratch);
+            motion->motion.ReadWords(&packet, words);
+        }
+        result.observedFields = motion->fields;
+        result.m_observedMotion = motion->motion.Decode(words);
+        words.swap(motion->readbackScratch);
+        result.m_observedMotionRanges.resize(result.worlds.size());
+        for (const auto &range : motion->ranges)
+            if (result.worlds[range.world].status == 0)
+                result.m_observedMotionRanges[range.world] = {range.first, range.count};
+    }
     if (m_operation->captureContacts) {
         result.contacts.resize(worldCount * result.substeps);
         if (m_step->HasContactReports()) {
-            const auto statusReads = m_operation->host || m_step->CanRejectFixed() ? 1u : 0u;
+            const bool packedStatus = motion && motion->motion.PacksFixedStatus();
+            const auto statusReads = m_operation->host || (m_step->FixedStatus() && !packedStatus) ? 1u : 0u;
             auto receipt = packet.Readback(m_operation->fixedOutputReadCount + statusReads);
             (void)receipt->IsComplete();
             const auto counts = receipt->GetData();
@@ -1903,15 +1933,20 @@ void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publicati
     m_publication.emplace(std::move(publication));
 }
 
+FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForSubmittedReceipt(uint64_t nanoseconds)
+{
+    if (!m_receipt)
+        return FrameWorkWaitResult::Blocked;
+    if (m_receipt->ready)
+        return FrameWorkWaitResult::Progress;
+    return m_host.Queue().WaitFor(m_receipt->completion.GetSubmission(), nanoseconds) ? FrameWorkWaitResult::Progress
+                                                                                   : FrameWorkWaitResult::Waiting;
+}
+
 FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForProgress(uint64_t nanoseconds)
 {
-    if (m_receipt) {
-        if (m_receipt->ready)
-            return FrameWorkWaitResult::Progress;
-        return m_host.Queue().WaitFor(m_receipt->completion.GetSubmission(), nanoseconds)
-                   ? FrameWorkWaitResult::Progress
-                   : FrameWorkWaitResult::Waiting;
-    }
+    if (m_receipt)
+        return WaitForSubmittedReceipt(nanoseconds);
     if (m_packet && m_packet->RequiresPreparation())
         if (const auto moved = m_packet->WaitForPreparation(nanoseconds))
             return *moved ? FrameWorkWaitResult::Progress : FrameWorkWaitResult::Waiting;

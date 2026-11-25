@@ -593,6 +593,14 @@ class PluginManager:
 
         return self._content_asset_reads.get((reference, installed, archive, page_path, source), prepare)
 
+    @staticmethod
+    def require_edit_mode() -> None:
+        from infernux.engine.play_mode import PlayModeManager
+
+        play = PlayModeManager.instance()
+        if play is not None and (not play.is_edit_mode or play.is_entering):
+            raise RuntimeError("Stop Play before installing, updating or removing plugins.")
+
     def install_package(
         self,
         package_path: str,
@@ -605,6 +613,7 @@ class PluginManager:
         expected_reference: str = "",
         expected_version: str = "",
     ) -> PluginState:
+        self.require_edit_mode()
         if self.pending_install is not None and not self.installation_only:
             raise RuntimeError("Complete or cancel the pending dependency installation first.")
         _report_progress(progress, "inspect_package", 0.36)
@@ -1033,6 +1042,7 @@ class PluginManager:
         install_dependencies: bool = True,
         progress: _InstallProgress | None = None,
     ) -> PluginState:
+        self.require_edit_mode()
         current = self.registry.installed_record(reference)
         record = self.registry.find(reference)
         if current is not None:
@@ -1145,6 +1155,7 @@ class PluginManager:
         self, reference: str, release_tag: str, *,
         progress: _InstallProgress | None = None,
     ) -> PluginState:
+        self.require_edit_mode()
         release = self.download_update(reference, release_tag, progress=progress)
         return self.install_package(
             str(release["path"]), source=release["source"], update=True,
@@ -1285,6 +1296,7 @@ class PluginManager:
         expected_reference: str = "",
         expected_version: str = "",
     ) -> PluginState:
+        self.require_edit_mode()
         _report_progress(progress, "resolve_source", 0.04)
         descriptor = self._source_descriptor(source)
         descriptor.update(dict(source) if isinstance(source, Mapping) else {})
@@ -1310,6 +1322,7 @@ class PluginManager:
         *,
         progress: _InstallProgress | None = None,
     ) -> dict[str, object]:
+        self.require_edit_mode()
         if self.pending_install is not None:
             raise RuntimeError("Complete or cancel the pending dependency installation first.")
         _report_progress(progress, "parse_pip", 0.08)
@@ -1656,7 +1669,7 @@ class PluginManager:
             if (version and constraints and not any(Requirement(spec).url for spec in constraints)
                     and _requirements_satisfied(constraints, {name: version})):
                 requirements.append(f"{name}=={version}")
-        before = self._python_environment_snapshot()
+        before = self._python_environment_snapshot(names={item["name"] for item in targets})
         if _requirements_satisfied(requirements, before, check_sources=True):
             return None
         with self._pip_requirement_file(requirements) as path:
@@ -1670,7 +1683,8 @@ class PluginManager:
     def _reconcile_python_requirements_for_startup(self) -> tuple[str, ...]:
         """Launch preparation owns installation; the live host only checks its result."""
         requirements = [spec for values in self._startup_python_requirements().values() for spec in values]
-        before = self._python_environment_snapshot() if requirements else {}
+        names = {item["name"] for item in _pip_requirement_targets(requirements)}
+        before = self._python_environment_snapshot(names=names) if requirements else {}
         missing = [spec for spec in requirements if not _requirements_satisfied((spec,), before, check_sources=True)]
         self.python_requirement_error = (
             "Open this project from Hub or 'python -m infernux_editor <project>' to prepare: " + ", ".join(missing)
@@ -1789,7 +1803,7 @@ class PluginManager:
             publish()
 
     def _python_environment_snapshot(
-        self, executable: str | None = None
+        self, executable: str | None = None, *, names: set[str] | None = None,
     ) -> dict[str, str]:
         python = executable or self._project_python_executable()
         # When the project environment is the interpreter we are already
@@ -1800,11 +1814,16 @@ class PluginManager:
         if same_interpreter:
             import importlib.metadata
 
+            distributions = importlib.metadata.distributions
+            candidates = distributions() if names is None else (
+                distribution for name in sorted(names) for distribution in distributions(name=name)
+            )
             snapshot: dict[str, str] = {}
-            for distribution in importlib.metadata.distributions():
+            for distribution in candidates:
                 try:
-                    name = canonicalize_name(str(distribution.metadata["Name"] or ""))
-                    version = str(distribution.version or "")
+                    metadata = distribution.metadata
+                    name = canonicalize_name(str(metadata["Name"] or ""))
+                    version = str(metadata["Version"] or "")
                 except (OSError, ValueError) as exc:
                     Debug.log_suppressed("PluginManager.distribution_metadata", exc)
                     continue
@@ -1957,6 +1976,7 @@ class PluginManager:
             yield str(path)
 
     def set_enabled(self, reference: str, enabled: bool) -> PluginState:
+        self.require_edit_mode()
         reference = validate_reference(reference)
         record = self.registry.installed_record(reference)
         if record is None:
@@ -2000,6 +2020,7 @@ class PluginManager:
         return self.reload(reference)
 
     def uninstall(self, reference: str) -> dict[str, object]:
+        self.require_edit_mode()
         if self.pending_install is not None and not self.installation_only:
             raise RuntimeError("Complete or cancel the pending dependency installation first.")
         reference = validate_reference(reference)

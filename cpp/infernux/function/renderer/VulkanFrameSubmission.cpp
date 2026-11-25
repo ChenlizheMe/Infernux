@@ -1,9 +1,11 @@
 #include "VulkanFrameSubmission.h"
+#include "vk/RenderStatisticsScope.h"
 
 #include "vk/RenderGraph.h"
 #include "vk/RhiVulkanTypes.h"
 
 #include <core/error/InxError.h>
+#include <chrono>
 #include <stdexcept>
 
 namespace infernux::vk
@@ -103,21 +105,28 @@ uint32_t VulkanFrameSubmission::AddWork(rhi::DeviceId device, rhi::QueueRole que
 
 rhi::ComposedSubmissionRange VulkanFrameSubmission::AppendRenderGraph(RenderGraph &graph,
                                                                       const std::vector<uint32_t> &externalDependencies,
-                                                                      BatchHook beforeBatch, GraphHook afterGraph)
+                                                                      BatchHook beforeBatch, GraphHook afterGraph,
+                                                                      std::shared_ptr<rhi::RenderStatistics> statistics)
 {
     const auto &source = graph.GetSubmissionPlan();
     rhi::ComposedSubmissionRange range = m_composer.Append(source, externalDependencies);
     for (size_t batchIndex = 0; batchIndex < range.workItems.size(); ++batchIndex) {
         const uint32_t workItem = range.workItems[batchIndex];
         m_recorders.emplace(workItem, [&graph, batchIndex, batchCount = range.workItems.size(), beforeBatch,
-                                       afterGraph](VkCommandBuffer cmd) {
+                                       afterGraph, statistics](VkCommandBuffer cmd) {
+            using Clock = std::chrono::steady_clock;
+            const auto start = statistics ? Clock::now() : Clock::time_point{};
             if (beforeBatch && !beforeBatch(static_cast<uint32_t>(batchIndex), cmd))
                 return false;
             if (batchIndex == 0)
                 graph.BeginExecution();
+            const RenderStatisticsScope scope(cmd, statistics.get());
             if (!graph.RecordSubmissionBatch(static_cast<uint32_t>(batchIndex), cmd))
                 return false;
-            return batchIndex + 1 != batchCount || !afterGraph || afterGraph(cmd);
+            const bool completed = batchIndex + 1 != batchCount || !afterGraph || afterGraph(cmd);
+            if (statistics)
+                statistics->commandRecordingMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            return completed;
         });
         const auto queue = source.batches[batchIndex].queue;
         if (queue != rhi::QueueRole::Count)

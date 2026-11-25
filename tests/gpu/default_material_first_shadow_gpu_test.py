@@ -1,6 +1,7 @@
 """A fresh primitive's implicit DefaultLit must cast on its first color draw."""
 from pathlib import Path
 import tempfile
+from time import monotonic
 
 from infernux import Engine, Shader
 from infernux.lib import ConsolePanel, LightShadows, PrimitiveType, SceneManager, Vector3
@@ -17,7 +18,6 @@ def main() -> None:
         console = ConsolePanel()
         failures = []
         completed = False
-        callbacks = 0
         try:
             frontend.init_renderer(64, 64, str(project))
             engine.resize_scene_render_target(64, 64)
@@ -44,11 +44,11 @@ def main() -> None:
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)
             engine.set_game_camera_enabled(True)
+            deadline = monotonic() + 10
 
             def after_draw():
-                nonlocal callbacks, completed
+                nonlocal completed
                 try:
-                    callbacks += 1
                     frame = engine.renderer_frame_snapshot
                     if frame["game_render_graph_current_executed"] and frame["game_draw_call_count"] > 0:
                         assert frame["game_render_graph_execution_count"] == 1, frame
@@ -59,7 +59,7 @@ def main() -> None:
                         completed = True
                         print("DefaultLit Cube casts shadows on its first color draw", flush=True)
                         engine.exit()
-                    elif callbacks > 30:
+                    elif monotonic() > deadline:
                         raise AssertionError("Fresh Cube never produced a color draw")
                 except BaseException as error:
                     failures.append(error)

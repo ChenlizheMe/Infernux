@@ -9,6 +9,7 @@
 #include <core/types/ShaderProgramArtifact.h>
 #include <core/types/ShaderTypes.h>
 #include <cstdint>
+#include <functional>
 #include <glm/glm.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -438,6 +439,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return "material-textures:" + std::to_string(m_runtimeId);
     }
     void PublishTextureAssets(std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures);
+    std::unordered_set<std::string> ResolveRenderTextureAssets(
+        const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load);
     void InvalidateTextureAssets(const std::string &guid, bool deleted);
 
     /// Validate a Texture/RenderTexture asset GUID or builtin white/black/normal token.

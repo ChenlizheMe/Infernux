@@ -1,4 +1,5 @@
 #include "InxVkCoreModular.h"
+#include "SceneMeshVisibility.h"
 
 namespace infernux
 {
@@ -25,58 +26,70 @@ void InxVkCoreModular::RetirePoseBindings()
 }
 
 VkDescriptorSet InxVkCoreModular::ResolvePoseGlobalsBinding(VkDescriptorSet base, const RenderPoseBinding &current,
-                                                            const RenderPoseBinding &previous)
+                                                            const RenderPoseBinding &previous,
+                                                            const SceneMeshVisibilityFrame *instances)
 {
-    if (!current.value)
+    if (!current.value && !instances)
         return base;
     const auto &history = previous.value ? previous : current;
+    const auto pose = PoseAllocations(current, history);
     for (const auto &entry : m_poseGlobalsBindings)
-        if (entry.base == base && entry.current == current.value.get() && entry.previous == history.value.get())
+        if (entry.base == base && entry.pose == pose && entry.instances == instances)
             return entry.lease.set;
 
-    CapturePoseRead(current.value);
-    CapturePoseRead(history.value);
     auto &device = m_backend.Device().GetRhiDevice();
     auto &descriptors = device.GetDescriptorManager();
     const auto lease = descriptors.Allocate(m_globalsDescSetLayout, vk::DescriptorArena::FrameTransient);
     if (!lease.IsValid())
         throw std::runtime_error("Failed to allocate resident geometry binding");
 
-    // Keep camera time, skinning and per-draw identity from the pass's existing
-    // stream. Models/bounds use whole allocations plus shader-side indices, so
-    // a record offset need not satisfy a device's descriptor offset alignment.
-    std::array<VkCopyDescriptorSet, 4> copies{};
-    constexpr std::array<uint32_t, 4> retainedBindings{0, 2, 3, 4};
-    for (size_t index = 0; index < copies.size(); ++index) {
-        auto &copy = copies[index];
-        copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
-        copy.srcSet = base;
-        copy.srcBinding = retainedBindings[index];
-        copy.dstSet = lease.set;
-        copy.dstBinding = retainedBindings[index];
-        copy.descriptorCount = 1;
+    std::array<rhi::BufferHandle, 7> buffers{};
+    if (instances) {
+        buffers[1] = instances->GetBuffer(visibility::InstanceModels);
+        buffers[2] = instances->GetBuffer(visibility::InstanceSkins);
+        buffers[4] = instances->GetBuffer(visibility::InstanceAux);
     }
-    const std::array<std::shared_ptr<rhi::ComputeBuffer>, 3> buffers{current.value->models, history.value->models,
-                                                                     current.value->bounds};
-    constexpr std::array<uint32_t, 3> bindings{1, 5, 6};
-    std::array<VkDescriptorBufferInfo, 3> infos{};
-    std::array<VkWriteDescriptorSet, 3> writes{};
     vk::SubmissionReads reads;
-    for (size_t index = 0; index < buffers.size(); ++index) {
-        infos[index] = {device.Resolve(buffers[index]->GetBuffer()), 0, VK_WHOLE_SIZE};
-        auto &write = writes[index];
+    if (current.value) {
+        CapturePoseRead(current.value);
+        CapturePoseRead(history.value);
+        const auto bindPose = [&](uint32_t binding, const rhi::ComputeBuffer &buffer) {
+            buffers[binding] = buffer.GetBuffer();
+            reads.Add(buffer.GetLastWriteSubmission(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+        };
+        bindPose(1, *current.value->models);
+        bindPose(5, *history.value->models);
+        bindPose(6, *current.value->bounds);
+    }
+
+    std::array<VkCopyDescriptorSet, 7> copies{};
+    std::array<VkDescriptorBufferInfo, 7> infos{};
+    std::array<VkWriteDescriptorSet, 7> writes{};
+    uint32_t copyCount = 0;
+    uint32_t writeCount = 0;
+    for (uint32_t binding = 0; binding < buffers.size(); ++binding) {
+        if (!buffers[binding].IsValid()) {
+            auto &copy = copies[copyCount++];
+            copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+            copy.srcSet = base;
+            copy.srcBinding = binding;
+            copy.dstSet = lease.set;
+            copy.dstBinding = binding;
+            copy.descriptorCount = 1;
+            continue;
+        }
+        infos[binding] = {device.Resolve(buffers[binding]), 0, VK_WHOLE_SIZE};
+        auto &write = writes[writeCount++];
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = lease.set;
-        write.dstBinding = bindings[index];
+        write.dstBinding = binding;
         write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         write.descriptorCount = 1;
-        write.pBufferInfo = &infos[index];
-        reads.Add(buffers[index]->GetLastWriteSubmission(), VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+        write.pBufferInfo = &infos[binding];
     }
-    vkUpdateDescriptorSets(GetDevice(), static_cast<uint32_t>(writes.size()), writes.data(),
-                           static_cast<uint32_t>(copies.size()), copies.data());
+    vkUpdateDescriptorSets(GetDevice(), writeCount, writes.data(), copyCount, copies.data());
     descriptors.SetUploadSources(lease, reads);
-    m_poseGlobalsBindings.push_back({base, current.value.get(), history.value.get(), lease});
+    m_poseGlobalsBindings.push_back({base, pose, instances, lease});
     return lease.set;
 }
 

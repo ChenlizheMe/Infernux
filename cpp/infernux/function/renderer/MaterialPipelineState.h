@@ -21,8 +21,6 @@ inline RenderState ResolveMaterialPassState(const RenderState &authored, const M
     }
     if (pass.depthReadOnly)
         state.depthWriteEnable = false;
-    if (pass.target == ShaderCompileTarget::ThinSurface)
-        state.depthCompareOp = MaterialCompareOp::Less;
     if (pass.target == ShaderCompileTarget::Motion || pass.target == ShaderCompileTarget::Normal ||
         pass.target == ShaderCompileTarget::BaseColor)
         state.depthCompareOp = MaterialCompareOp::LessOrEqual;

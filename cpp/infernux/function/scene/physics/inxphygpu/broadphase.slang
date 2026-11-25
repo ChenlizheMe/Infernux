@@ -15,6 +15,7 @@ static const uint FilterAabb = 4;
 static const uint FilterObb = 8;
 static const uint FilterParent = 16;
 static const uint SweepTileSize = 64;
+static const float3 SweepAxis = normalize(float3(0.5935, 0.7790, 0.1235));
 
 struct SortKey
 {
@@ -44,7 +45,6 @@ struct SortKey
 
 groupshared float projectedLowers[SweepTileSize];
 groupshared uint rangeSums[2][SweepTileSize];
-groupshared SortKey sortedTile[SweepTileSize];
 groupshared ProjectedBound tileBounds[SweepTileSize];
 groupshared Atomic<uint> tileCandidateCount;
 
@@ -68,10 +68,23 @@ ProjectedBound projectBound(uint world, uint geometry, ModelDimensions size, out
     const float3 halfExtent = abs(x) * h.x + abs(y) * h.y + abs(z) * h.z;
     const float radius = shape.radii.x == 0.0 ? UnboundedRadius : shape.radii.x;
     const float margin = shape.radii.y;
-    const float projectedRadius = radius + max(margin, shape.radii.z);
-    const float projection = dot(normalize(float3(0.5935, 0.7790, 0.1235)), frame.position.xyz);
+    const float inflation = max(margin, shape.radii.z);
+    const float projectedRadius = radius + inflation;
+    const float projection = dot(SweepAxis, frame.position.xyz);
     lower = isnan(projection) ? UnboundedRadius : projection - projectedRadius;
-    const float upper = isnan(projection) ? UnboundedRadius : projection + projectedRadius;
+    float upper = isnan(projection) ? UnboundedRadius : projection + projectedRadius;
+    // Tighten the sphere interval with the support of the oriented bounds.
+    // Distance sensors use the original interval even for separated shapes.
+    if (shape.radii.x != 0.0 && shape.radii.w == 0.0)
+    {
+        const float midpoint = dot(SweepAxis, center);
+        const float support = dot(abs(float3(dot(SweepAxis, x), dot(SweepAxis, y), dot(SweepAxis, z))), h);
+        // Keep the projection conservative at touching endpoints in FP32.
+        const float padding = 0.000001 * dot(abs(SweepAxis), abs(frame.position.xyz) + abs(center) + halfExtent);
+        const float extent = support + inflation + padding;
+        lower = max(lower, midpoint - extent);
+        upper = min(upper, midpoint + extent);
+    }
     ProjectedBound bound;
     bound.originRadius = float4(frame.position.xyz, shape.radii.x);
     bound.centerUpper = float4(center, upper);
@@ -217,11 +230,18 @@ void sap_scan_tiles(uint3 id : SV_DispatchThreadID)
     scanOutput[index] = scanInput[index] + prefix;
 }
 
-uint sweepRangeEnd(uint base, uint tileBase, uint index)
+[shader("compute")]
+[numthreads(SweepTileSize, 1, 1)]
+void sap_scan_world_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    const uint tile = index / SweepTileSize;
-    // The local scan is inclusive; add the total of all preceding tiles.
-    return scanInput[base + index] + (tile == 0 ? 0 : tilePrefix[tileBase + tile - 1]);
+    const uint tiles = (model[0].layout.x - 1) / SweepTileSize + 1;
+    const uint base = solverDispatchId(group).y * tiles;
+    uint count = 0;
+    if (lane < tiles)
+        count = scanInput[base + lane];
+    const uint bank = scanTileRanges(lane, count);
+    if (lane < tiles)
+        scanOutput[base + lane] = rangeSums[bank][lane];
 }
 
 float obbRadius(ProjectedBound shape, float3 axis)
@@ -281,20 +301,9 @@ bool makeCandidate(uint first, uint second, ProjectedBound one, ProjectedBound t
     return true;
 }
 
-uint tileWorkOwner(uint work, uint bank)
-{
-    uint owner = 0u;
-    // The padded tail contains the total count. Search the full tile without
-    // a lane-dependent loop or out-of-range access to the live geometry rows.
-    [ForceUnroll]
-    for (uint stride = SweepTileSize / 2; stride != 0; stride /= 2)
-        owner += work >= rangeSums[bank][owner + stride - 1u] ? stride : 0u;
-    return owner;
-}
-
 [shader("compute")]
 [numthreads(SweepTileSize, 1, 1)]
-void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void collide_candidate_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const ModelDimensions size = model[0];
     const uint count = size.layout.x;
@@ -312,40 +321,23 @@ void sap_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 
     if (lane < count)
     {
-        const SortKey key = {projectedLowers[lane], lane};
-        sortedTile[tileSortRank(lane, count)] = key;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint range = 0;
-    if (lane < count)
-    {
-        const float upper = tileBounds[sortedTile[lane].geometry].centerUpper.w;
-        uint lo = lane + 1;
-        uint hi = count;
-        while (lo < hi)
+        const float lower = projectedLowers[lane];
+        const float upper = tileBounds[lane].centerUpper.w;
+        // Visit each pair once by walking half the tile cyclically. When
+        // the tile is even, only one endpoint owns a diametrically opposite pair.
+        const uint opposite = count / 2;
+        for (uint offset = 1; offset <= opposite; ++offset)
         {
-            const uint split = (lo + hi) / 2;
-            if (sortedTile[split].lower > upper)
-                hi = split;
-            else
-                lo = split + 1;
-        }
-        range = min(count - 1, lo) - lane;
-    }
-    const uint bank = scanTileRanges(lane, range);
-
-    const uint workCount = rangeSums[bank][SweepTileSize - 1u];
-    if (lane < count)
-    {
-        uint owner = 0u;
-        for (uint work = lane; work < workCount; work += count)
-        {
-            if (work >= rangeSums[bank][owner])
-                owner = tileWorkOwner(work, bank);
-            const uint previous = owner == 0 ? 0 : rangeSums[bank][owner - 1];
-            const uint first = sortedTile[owner].geometry;
-            const uint second = sortedTile[owner + work - previous + 1].geometry;
+            const uint next = lane + offset;
+            const uint other = next < count ? next : next - count;
+            if (offset * 2 == count && lane > other)
+                continue;
+            const float otherLower = projectedLowers[other];
+            const bool ordered = lower < otherLower || (lower == otherLower && lane < other);
+            if (ordered ? otherLower > upper : lower > tileBounds[other].centerUpper.w)
+                continue;
+            const uint first = ordered ? lane : other;
+            const uint second = ordered ? other : lane;
             uint4 candidate;
             if (!makeCandidate(first, second, tileBounds[first], tileBounds[second], settings.z, candidate))
                 continue;
@@ -374,19 +366,33 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
         return;
     for (uint work = id.x; work < workCount; work += settings.w)
     {
-        uint lo = 0;
-        uint hi = count;
+        // Locate the scan tile once, then search its compact local prefix.
+        // Work items close in the queue share the same tile totals.
+        uint firstTile = 0;
+        uint lastTile = tiles;
+        while (firstTile < lastTile)
+        {
+            const uint split = (firstTile + lastTile) / 2;
+            if (tilePrefix[tileBase + split] > work)
+                lastTile = split;
+            else
+                firstTile = split + 1;
+        }
+        const uint tileStart = firstTile * SweepTileSize;
+        const uint tileWork = work - (firstTile == 0 ? 0 : tilePrefix[tileBase + firstTile - 1]);
+        uint lo = tileStart;
+        uint hi = min(tileStart + SweepTileSize, count);
         while (lo < hi)
         {
             const uint split = (lo + hi) / 2;
-            if (sweepRangeEnd(base, tileBase, split) > work)
+            if (scanInput[base + split] > tileWork)
                 hi = split;
             else
                 lo = split + 1;
         }
-        const uint previous = lo == 0 ? 0 : sweepRangeEnd(base, tileBase, lo - 1);
+        const uint previous = lo == tileStart ? 0 : scanInput[base + lo - 1];
         const uint first = sortInput[base + lo].geometry;
-        const uint second = sortInput[base + lo + work - previous + 1].geometry;
+        const uint second = sortInput[base + lo + tileWork - previous + 1].geometry;
         uint4 candidate;
         if (!makeCandidate(first, second, worldBounds[base + first], worldBounds[base + second],
                            settings.z, candidate))

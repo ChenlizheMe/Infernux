@@ -2,6 +2,7 @@
 #include "MaterialPassPipeline.h"
 #include "MsaaPolicy.h"
 #include "RenderGraphDescription.h"
+#include "RenderGraphTransfer.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiComputeBuffer.h"
@@ -35,11 +36,6 @@ bool TextureExtentsMatch(const GraphTextureDesc &a, const GraphTextureDesc &b, u
 }
 
 using Intervals = intervals::Set;
-
-bool IsRayTailOutput(GraphFrameBuffer source)
-{
-    return source == GraphFrameBuffer::WorldRayTailWrite || source == GraphFrameBuffer::WorldRayTailRequests;
-}
 
 Intervals RectangleIntervals(uint32_t stride, uint32_t width, uint32_t height)
 {
@@ -115,7 +111,7 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
     for (const auto &buffer : graph.buffers) {
         if (!buffer.workBinding.empty())
             continue;
-        const bool readOnlyFrame = buffer.HasFrameBuffer() && !IsRayTailOutput(buffer.frameBuffer);
+        const bool readOnlyFrame = buffer.HasFrameBuffer();
         auto identity = buffer.computeBuffer ? importedIdentity(buffer.computeBuffer)
                                              : Identity{nextIdentity++, readOnlyFrame, false};
         identity.work = buffer.exportLayout.has_value();
@@ -264,21 +260,20 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
         } else if (command && command->type == GraphCommandType::CopyBuffer) {
             const auto &source = *buffers.at(command->sourceResource);
             const auto &destination = *buffers.at(command->destinationResource);
-            const auto count =
-                command->copyBytes ? command->copyBytes : std::min(source.byteSize, destination.byteSize);
+            const auto [sourceOffset, destinationOffset, count] = GraphBufferCopyRegion(*command, source, destination);
             writable(destination);
             require(identities.at(source.name).allocation != identities.at(destination.name).allocation ||
-                        source.byteOffset + count <= destination.byteOffset ||
-                        destination.byteOffset + count <= source.byteOffset,
+                        sourceOffset + count <= destinationOffset ||
+                        destinationOffset + count <= sourceOffset,
                     "CopyBuffer source and destination ranges overlap in one allocation");
             const auto known = intervals::Intersect(initialized[identities.at(source.name).allocation],
-                                                    {{source.byteOffset, source.byteOffset + count}});
+                                                    {{sourceOffset, sourceOffset + count}});
             auto &target = initialized[identities.at(destination.name).allocation];
-            intervals::Remove(target, {{destination.byteOffset, destination.byteOffset + count}});
+            intervals::Remove(target, {{destinationOffset, destinationOffset + count}});
             Intervals mapped;
             for (const auto &range : known)
-                mapped.emplace_back(destination.byteOffset + range.first - source.byteOffset,
-                                    destination.byteOffset + range.second - source.byteOffset);
+                mapped.emplace_back(destinationOffset + range.first - sourceOffset,
+                                    destinationOffset + range.second - sourceOffset);
             intervals::Add(target, mapped);
         } else if (command && command->type == GraphCommandType::CopyTextureToBuffer) {
             const auto &destination = *buffers.at(command->destinationResource);
@@ -317,8 +312,7 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
                 intervals::Add(initialized[target.identity.allocation],
                                RectangleIntervals(target.width, extent.first, extent.second));
         };
-        const bool coversColor = pass.clearColor || (command && command->type == GraphCommandType::FullscreenQuad &&
-                                                     !command->alphaBlend && !command->depthTest);
+        const bool coversColor = pass.clearColor || GraphFullscreenReplacesColor(command);
         for (const auto &[slot, name] : pass.writeColors)
             coverAttachment(name, coversColor);
         if (!pass.writeDepth.empty()) {
@@ -643,7 +637,6 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
     passNames.reserve(desc.passes.size());
     std::unordered_set<std::string> parameterBlockIds;
     std::unordered_set<std::string> producedTextures;
-    std::string_view transparentLayer;
     for (const auto &pass : desc.passes) {
         if (pass.name.empty()) {
             INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass name cannot be empty");
@@ -737,9 +730,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                         command->type == GraphCommandType::CopyTextureToBuffer);
         if ((pass.type == GraphPassType::Raster && command && !rasterCommand) ||
             (pass.type == GraphPassType::Copy && !copyCommand) ||
-            (pass.type == GraphPassType::Compute && (!command || (command->type != GraphCommandType::ComputeWork &&
-                                                                  command->type != GraphCommandType::RayTailPrepare &&
-                                                                  command->type != GraphCommandType::RayTailMerge))) ||
+            (pass.type == GraphPassType::Compute && (!command || command->type != GraphCommandType::ComputeWork)) ||
             (pass.type == GraphPassType::Present && (!command || command->type != GraphCommandType::Present))) {
             INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name,
                          "' command does not match its execution domain");
@@ -782,11 +773,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              "' does not declare the required usage");
                 return false;
             }
-            const bool tailWrite =
-                access.type == GraphBufferAccessType::StorageWrite && IsRayTailOutput(buffer->second->frameBuffer) &&
-                pass.rayTailBatch == 1 && command &&
-                (command->type == GraphCommandType::RayTailPrepare || command->type == GraphCommandType::RayTailMerge);
-            if (buffer->second->HasFrameBuffer() && access.type != GraphBufferAccessType::StorageRead && !tailWrite) {
+            if (buffer->second->HasFrameBuffer() && access.type != GraphBufferAccessType::StorageRead) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: frame buffer '", access.resource, "' is read-only");
                 return false;
             }
@@ -834,9 +821,8 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                              "' cannot be a copy destination");
                 return false;
             }
-            const auto count = command->copyBytes ? command->copyBytes
-                                                  : std::min(source->second->byteSize, destination->second->byteSize);
-            if (source->second->byteOffset % 4 || destination->second->byteOffset % 4 || count % 4) {
+            const auto region = GraphBufferCopyRegion(*command, *source->second, *destination->second);
+            if (region.sourceOffset % 4 || region.destinationOffset % 4 || region.byteSize % 4) {
                 INXLOG_ERROR("Buffer copy offsets and size must be four-byte aligned");
                 return false;
             }
@@ -853,12 +839,7 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             const auto &range = *buffer->second;
             const auto [width, height] = texture.ResolveExtent(view.width, view.height);
             const auto format = texture.EffectiveFormat(view);
-            const rhi::TextureBufferCopyRegion region{rhi::TextureBufferCopyRegion::AspectFor(format),
-                                                      0,
-                                                      0,
-                                                      toBuffer ? command->copyWidth : width,
-                                                      toBuffer ? command->copyHeight : height,
-                                                      range.byteOffset + command->copyBufferOffset};
+            const auto region = GraphTextureBufferCopyRegion(*command, texture, range, view);
             const auto usage = toBuffer ? GraphBufferUsage::TransferDestination : GraphBufferUsage::TransferSource;
             if (texture.IsViewColor() || texture.isVolume || texture.IsSampledImport() ||
                 texture.EffectiveSamples(frameSamples) != 1 ||
@@ -1067,42 +1048,6 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                          "' requires one 1x RGBA32UInt color and writable D32SFloat depth");
             return false;
         }
-        if (!transparentLayer.empty() && pass.WritesTexture(std::string(transparentLayer))) {
-            INXLOG_ERROR("Transparent layer must remain unchanged between renderer partitions: ", pass.name);
-            return false;
-        }
-        if (command && command->shaderTarget == ShaderCompileTarget::ThinSurface) {
-            const auto depth = textures.find(pass.writeDepth);
-            const auto contract = ResolveMaterialPass(desc, pass, view);
-            if (command->type != GraphCommandType::DrawRenderers ||
-                command->materialFilter != GraphMaterialFilter::ThinSheet || !contract.IsValid() ||
-                depth == textures.end() || depth->second->role != GraphTextureRole::Transient ||
-                producedTextures.find(pass.writeDepth) == producedTextures.end() || pass.clearDepth) {
-                INXLOG_ERROR("Thin surface capture '", pass.name,
-                             "' requires two 1x RGBA32UInt outputs, a previously seeded private D32SFloat depth "
-                             "and the thin_sheet renderer filter");
-                return false;
-            }
-        }
-        if (command && IsTransparentPartition(command->shaderTarget)) {
-            const auto resource = command->TransparentLayer();
-            const auto input = textures.find(std::string(resource));
-            const auto extent = ResolveGraphPassExtent(desc, pass, view.width, view.height);
-            if (input == textures.end() || input->second->role != GraphTextureRole::Transient ||
-                input->second->EffectiveFormat(view) != rhi::PixelFormat::RGBA32UInt ||
-                input->second->EffectiveSamples(frameSamples) != 1 ||
-                input->second->ResolveExtent(view.width, view.height) != extent ||
-                producedTextures.find(input->first) == producedTextures.end() || pass.WritesTexture(input->first) ||
-                (!transparentLayer.empty() && transparentLayer != resource) || attachmentSamples != 1 ||
-                pass.writeColors.size() != 1 || readOnlyDepthAttachmentCount != 1) {
-                INXLOG_ERROR("Transparent partition '", pass.name,
-                             "' requires the view's produced 1x RGBA32UInt transparent_layer, "
-                             "one color output and read-only depth at the same extent");
-                return false;
-            }
-            transparentLayer = resource;
-        }
-
         if (!pass.resolveColor.empty()) {
             const auto resolve = textures.find(pass.resolveColor);
             const auto source = pass.writeColors.size() == 1 && pass.writeColors.front().first == 0

@@ -433,11 +433,6 @@ bool InxVkCoreModular::PublishGlobalsDescriptorRevision(uint32_t frameIndex)
     return true;
 }
 
-void InxVkCoreModular::UpdateSkinBufferDescriptors(uint32_t frameIndex)
-{
-    (void)PublishGlobalsDescriptorRevision(frameIndex);
-}
-
 void InxVkCoreModular::UpdateInstanceAuxBufferDescriptor(uint32_t frameIndex)
 {
     (void)PublishGlobalsDescriptorRevision(frameIndex);

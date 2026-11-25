@@ -83,6 +83,7 @@ class VkSwapchainManager
         PFN_vkDestroySwapchainKHR destroySwapchain;
         PFN_vkDestroyImageView destroyImageView;
         PFN_vkDestroySemaphore destroySemaphore;
+        PFN_vkWaitForPresentKHR waitForPresent = nullptr;
     };
 
     VkSwapchainManager() = default;
@@ -149,6 +150,16 @@ class VkSwapchainManager
         return m_preferredPresentMode;
     }
 
+    [[nodiscard]] VkPresentModeKHR GetActivePresentMode() const noexcept
+    {
+        return m_generation.presentMode;
+    }
+
+    [[nodiscard]] bool HasDisplayCompletionFeedback() const noexcept
+    {
+        return m_dispatch.waitForPresent != nullptr;
+    }
+
     // ========================================================================
     // Frame Operations
     // ========================================================================
@@ -167,7 +178,10 @@ class VkSwapchainManager
      * @param imageIndex Index of the image to present
      * @return SwapchainResult indicating success or need for recreation
      */
-    INFERNUX_VULKAN_BACKEND_API SwapchainResult Present(VulkanQueueManager &queues, uint32_t imageIndex);
+    INFERNUX_VULKAN_BACKEND_API SwapchainResult Present(VulkanQueueManager &queues, uint32_t imageIndex, bool paceDisplay);
+
+    /// Wait for the last paced FIFO image to leave the display queue.
+    INFERNUX_VULKAN_BACKEND_API SwapchainResult WaitForDisplaySlot(uint64_t timeoutNanoseconds);
 
     // ========================================================================
     // Accessors
@@ -250,6 +264,9 @@ class VkSwapchainManager
         VkFormat imageFormat = VK_FORMAT_UNDEFINED;
         VkExtent2D extent{};
         VkImageUsageFlags imageUsage = 0;
+        VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        uint64_t presentId = 0;
+        bool awaitingDisplay = false;
         bool retired = false;
     };
 

@@ -41,4 +41,17 @@ class GTAOUpsample(shader.fullscreen):
                 weight = spatial * normal_weight * shader.exp2(-200.0 * shader.abs(1.0 - depth / other_depth))
                 sum_ao += weight * shader.load(self.visibility, at, 0).x
                 total += weight
-        return shader.vec4(sum_ao / total if total > 1e-6 else 1.0)
+        if total <= 1e-6:
+            # A strip narrower than the half-resolution grid has no matching sample.
+            # Borrow the nearest depths instead of leaving it unoccluded, which would
+            # outline every thin edge against its occluded surroundings.
+            for tap in range(9):
+                at = cell + shader.ivec2(tap % 3 - 1, int(tap / 3) - 1)
+                if shader.any(at < shader.ivec2(0)) or shader.any(at >= size):
+                    continue
+                other_depth = shader.as_float(shader.load(self.guide, at, 0).x)
+                if other_depth > 0.0:
+                    weight = shader.exp2(-shader.min(30.0, 200.0 * shader.abs(1.0 - depth / other_depth))) + 1e-6
+                    sum_ao += weight * shader.load(self.visibility, at, 0).x
+                    total += weight
+        return shader.vec4(sum_ao / total if total > 0.0 else 1.0)

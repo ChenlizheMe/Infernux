@@ -50,6 +50,54 @@ particle::CompiledParticleShader CompileParticleFixture(std::string_view source,
         CompileSlangNativeModule({"particle_fixture", "particle_fixture.slang", std::string(source)}, target));
 }
 
+particle::ParticleSimulationTargets EmitterFixture(uint32_t extraSet)
+{
+    const std::string source = "[[vk::binding(0, " + std::to_string(extraSet) +
+                               ")]] StructuredBuffer<uint> input;" + R"(
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> output;
+struct Constants { uint4 words[3]; };
+[[vk::push_constant]] ConstantBuffer<Constants> parameters;
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    output[id.x] = parameters.words[2].w + input[id.x];
+}
+)";
+    particle::ParticleSimulationTargets targets;
+    targets.fill(*CompileParticleFixture(source));
+    targets[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    return targets;
+}
+
+const particle::ParticleSimulationTargets &DefaultEmitterFixture()
+{
+    static const auto targets = EmitterFixture(3);
+    return targets;
+}
+
+const particle::GpuParticleContinuationProgram &ContinuationFixture()
+{
+    const auto compile = [](const char *bindings, const char *expression) {
+        const std::string constants = R"(
+struct Constants { uint4 words[4]; };
+[[vk::push_constant]] ConstantBuffer<Constants> parameters;
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    output[id.x] = parameters.words[3].w + )";
+        return CompileParticleFixture(bindings + constants + expression + ";\n}");
+    };
+    static const particle::GpuParticleContinuationProgram program{
+        compile("[[vk::binding(5, 0)]] RWStructuredBuffer<uint> output;", "id.x"),
+        compile("[[vk::binding(1, 0)]] StructuredBuffer<uint> input;\n"
+                "[[vk::binding(7, 0)]] RWStructuredBuffer<uint> output;", "input[id.x]"),
+        compile("[[vk::binding(5, 5)]] RWStructuredBuffer<uint> output;", "id.x"),
+    };
+    return program;
+}
+
 bool CanRecordCompute(void *, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group)
 {
     return pipeline.IsValid() && group.IsValid();
@@ -950,15 +998,6 @@ int main()
     }
     {
         FakeDevice continuationDevice;
-        const auto ownerLayout = continuationDevice.CreateBindingLayout({});
-        rhi::BindGroupDesc ownerGroupDesc;
-        ownerGroupDesc.layout = ownerLayout;
-        const auto ownerGroup = continuationDevice.CreateBindGroup(ownerGroupDesc);
-        const auto emptyLayout = continuationDevice.CreateBindingLayout({});
-        rhi::BindGroupDesc emptyGroupDesc;
-        emptyGroupDesc.layout = emptyLayout;
-        const auto emptyGroup = continuationDevice.CreateBindGroup(emptyGroupDesc);
-        std::array<uint32_t, 5> continuationShader = {0x07230203u, 0u, 0u, 0u, 0u};
         particle::GpuParticleContinuationDesc continuationDesc;
         continuationDesc.capacity = 513;
         continuationDesc.particleCapacity = 257;
@@ -966,24 +1005,8 @@ int main()
         continuationDesc.laneCount = 5;
         continuationDesc.joinCount = 2;
         continuationDesc.initialProgramGeneration = 41;
-        continuationDesc.ownerLayout = ownerLayout;
-        continuationDesc.ownerGroup = ownerGroup;
-        continuationDesc.dataInterfaceLayout = emptyLayout;
-        continuationDesc.dataInterfaceGroup = emptyGroup;
-        continuationDesc.vectorFieldLayout = emptyLayout;
-        continuationDesc.vectorFieldGroup = emptyGroup;
         continuationDesc.graphSpawnLayout = {0xffe0u, 1};
-        continuationDesc.emptyLayout = emptyLayout;
-        continuationDesc.emptyGroup = emptyGroup;
-        continuationDesc.collisionSceneLayout = emptyLayout;
-        continuationDesc.collisionSceneGroup = emptyGroup;
-        continuationDesc.contactLayout = emptyLayout;
-        continuationDesc.contactGroup = emptyGroup;
-        continuationDesc.program = {
-            {continuationShader.data(), continuationShader.size()},
-            {continuationShader.data(), continuationShader.size()},
-            {continuationShader.data(), continuationShader.size()},
-        };
+        continuationDesc.program = ContinuationFixture();
 
         auto current = std::make_shared<particle::ParticleGpuContinuationRuntime>();
         assert(current->Create(continuationDevice, continuationDesc));
@@ -1018,13 +1041,19 @@ int main()
         assert(rhi::HasBufferUsage(continuationDevice.buffers[5].usage, rhi::BufferUsageFlags::TransferSource));
         assert(rhi::HasBufferUsage(continuationDevice.buffers[6].usage, rhi::BufferUsageFlags::Indirect) &&
                rhi::HasBufferUsage(continuationDevice.buffers[7].usage, rhi::BufferUsageFlags::Indirect));
-        assert(continuationDevice.layouts.back().entryCount == 10);
-        assert(continuationDevice.bindGroups.back().bufferCount == 10);
+        assert(continuationDevice.layouts[0].entryCount == 10 && continuationDevice.bindGroups[0].bufferCount == 10);
+        assert(continuationDevice.layouts[1].entryCount == 1 && continuationDevice.bindGroups[1].bufferCount == 1);
+        const auto &classifyLayout = continuationDevice.layouts[2];
+        assert(classifyLayout.entryCount == 2 && classifyLayout.entries[0].binding == 1 &&
+               classifyLayout.entries[0].readOnlyStorage && classifyLayout.entries[1].binding == 7 &&
+               !classifyLayout.entries[1].readOnlyStorage && continuationDevice.bindGroups[2].bufferCount == 2);
         assert(continuationDevice.pipelineCreates == 3);
         assert(continuationDevice.computePipelineDescs.size() == 3);
         assert(continuationDevice.computePipelineDescs[0].bindingLayoutCount == 1);
         assert(continuationDevice.computePipelineDescs[1].bindingLayoutCount == 1);
-        assert(continuationDevice.computePipelineDescs[2].bindingLayoutCount == 8);
+        assert(continuationDevice.computePipelineDescs[2].bindingLayoutCount == 6 &&
+               continuationDevice.computePipelineDescs[2].bindingLayouts[3] == continuationDesc.graphSpawnLayout &&
+               continuationDevice.computePipelineDescs[2].bindingLayouts[5].IsValid());
 
         ContinuationTrace continuationTrace;
         const rhi::ComputeCommandEncoder::DispatchTable continuationDispatch = {
@@ -1045,7 +1074,7 @@ int main()
         assert(!current->RecordDispatch(continuationEncoder, 17, Clock, 99, 0.125f, continuationSpawnGroup));
         const std::vector<std::array<uint32_t, 3>> expectedContinuationDispatches = {{{6, 1, 1}}};
         assert(continuationTrace.pipelines.size() == 3 &&
-               continuationTrace.groupSets == std::vector<uint32_t>({0, 0, 0, 1, 2, 3, 4, 5, 6, 7}) &&
+               continuationTrace.groupSets == std::vector<uint32_t>({0, 0, 0, 1, 2, 3, 4, 5}) &&
                continuationTrace.dispatches == expectedContinuationDispatches);
         assert(continuationTrace.indirectBuffers ==
                std::vector<rhi::BufferHandle>(
@@ -1092,18 +1121,10 @@ int main()
                continuationDevice.pipelineReleases == pipelineReleasesBeforeRetire + 3);
         replacement->Destroy();
         assert(continuationDevice.bufferReleases == 10 && continuationDevice.pipelineReleases == 6 &&
-               continuationDevice.groupReleases == 2 && continuationDevice.layoutReleases == 2);
-        continuationDevice.Release(ownerGroup);
-        continuationDevice.Release(ownerLayout);
-        continuationDevice.Release(emptyGroup);
-        continuationDevice.Release(emptyLayout);
+               continuationDevice.groupReleases == continuationDevice.groupCreates &&
+               continuationDevice.layoutReleases == continuationDevice.layoutCreates);
 
         FakeDevice invalidDevice;
-        const auto invalidOwnerLayout = invalidDevice.CreateBindingLayout({});
-        rhi::BindGroupDesc invalidOwnerGroupDesc;
-        invalidOwnerGroupDesc.layout = invalidOwnerLayout;
-        continuationDesc.ownerLayout = invalidOwnerLayout;
-        continuationDesc.ownerGroup = invalidDevice.CreateBindGroup(invalidOwnerGroupDesc);
         continuationDesc.capacity = particle::ParticleGpuContinuationRuntime::MaximumCapacity + 1;
         particle::ParticleGpuContinuationRuntime invalid;
         assert(!invalid.Create(invalidDevice, continuationDesc) && invalidDevice.buffers.empty());
@@ -1111,14 +1132,11 @@ int main()
 
     {
         FakeDevice runtimeDevice;
-        std::array<uint32_t, 5> shader = {0x07230203u, 0u, 0u, 0u, 0u};
         particle::GpuEmitterDesc runtimeDesc;
         runtimeDesc.capacity = 64;
         runtimeDesc.stateStride = 16;
         runtimeDesc.eventTypeCount = 5;
-        for (auto &kernel : runtimeDesc.kernels)
-            kernel = {shader.data(), shader.size()};
-        runtimeDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+        runtimeDesc.shaderTargets = &DefaultEmitterFixture();
         runtimeDesc.collisionSceneHeader = {901, 1};
         runtimeDesc.collisionSceneColliders = {902, 1};
         runtimeDesc.collisionSceneGridOffsets = {903, 1};
@@ -1130,11 +1148,7 @@ int main()
         runtimeDesc.continuation.laneCount = 3;
         runtimeDesc.continuation.joinCount = 1;
         runtimeDesc.continuation.initialProgramGeneration = 7;
-        runtimeDesc.continuation.program = {
-            {shader.data(), shader.size()},
-            {shader.data(), shader.size()},
-            {shader.data(), shader.size()},
-        };
+        runtimeDesc.continuation.program = ContinuationFixture();
 
         particle::ParticleGpuRuntime current;
         particle::ParticleGpuRuntime replacement;
@@ -1590,7 +1604,6 @@ int main()
 
     {
         FakeDevice sharingDevice;
-        std::array<std::array<uint32_t, 5>, static_cast<size_t>(particle::GpuKernelStage::Count)> sharingWords{};
         particle::GpuEmitterDesc sharingDesc;
         sharingDesc.capacity = 128;
         sharingDesc.stateStride = 32;
@@ -1602,11 +1615,7 @@ int main()
         sharingDesc.collisionSceneMeshVertices = {0xfff4u, 1};
         sharingDesc.collisionSceneMeshIndices = {0xfff5u, 1};
         sharingDesc.collisionSceneMeshBvhNodes = {0xfff6u, 1};
-        for (size_t index = 0; index < sharingWords.size(); ++index) {
-            sharingWords[index][0] = 0x07230203;
-            sharingDesc.kernels[index] = {sharingWords[index].data(), sharingWords[index].size()};
-        }
-        sharingDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+        sharingDesc.shaderTargets = &DefaultEmitterFixture();
 
         particle::ParticleGpuRuntime previous;
         particle::ParticleGpuRuntime compatible;
@@ -1640,13 +1649,15 @@ int main()
         assert(compatible.IsValid() && sharingDevice.bufferReleases == 0);
         compatible.Destroy();
         assert(sharingDevice.bufferReleases == 13 &&
-               sharingDevice.pipelineReleases == 2u * RequiredGpuKernelStageCount && sharingDevice.groupReleases == 4 &&
-               sharingDevice.layoutReleases == 6);
+               sharingDevice.pipelineReleases == 2u * RequiredGpuKernelStageCount &&
+               sharingDevice.groupReleases == sharingDevice.groupCreates &&
+               sharingDevice.layoutReleases == sharingDevice.layoutCreates &&
+               sharingDevice.shaderReleases == sharingDevice.shaderCreates);
     }
 
     {
         FakeDevice collisionRuntimeDevice;
-        std::array<std::array<uint32_t, 5>, static_cast<size_t>(particle::GpuKernelStage::Count)> collisionWords{};
+        const auto collisionTargets = EmitterFixture(7);
         particle::GpuEmitterDesc collisionDesc;
         collisionDesc.capacity = 32;
         collisionDesc.stateStride = 32;
@@ -1658,11 +1669,7 @@ int main()
         collisionDesc.collisionSceneMeshVertices = {0xffd4u, 1};
         collisionDesc.collisionSceneMeshIndices = {0xffd5u, 1};
         collisionDesc.collisionSceneMeshBvhNodes = {0xffd6u, 1};
-        for (size_t index = 0; index < collisionWords.size(); ++index) {
-            collisionWords[index][0] = 0x07230203u;
-            collisionDesc.kernels[index] = {collisionWords[index].data(), collisionWords[index].size()};
-        }
-        collisionDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+        collisionDesc.shaderTargets = &collisionTargets;
 
         particle::ParticleGpuRuntime collisionRuntime;
         assert(collisionRuntime.Create(collisionRuntimeDevice, collisionDesc));
@@ -1677,8 +1684,12 @@ int main()
                contactTelemetry.hashBytes == 2u * 512u * sizeof(particle::GpuParticleContactHashSlot) &&
                contactTelemetry.workItemBytes == 512u * sizeof(particle::GpuParticleContactWorkItem) &&
                contactTelemetry.continuationJoinBytes == 2u * sizeof(particle::GpuParticleContactJoinState));
-        assert(collisionRuntimeDevice.layoutEntryCounts == std::vector<uint32_t>({13, 0, 6, 7, 9}));
-        assert(collisionRuntimeDevice.groupBufferCounts == std::vector<uint32_t>({13, 0, 7, 9}));
+        const std::array collisionLayouts{6u, 7u, 9u};
+        const std::array collisionGroups{7u, 9u, 1u};
+        assert(std::equal(collisionLayouts.begin(), collisionLayouts.end(),
+                          collisionRuntimeDevice.layoutEntryCounts.begin()));
+        assert(std::equal(collisionGroups.begin(), collisionGroups.end(),
+                          collisionRuntimeDevice.groupBufferCounts.begin()));
         assert(collisionRuntimeDevice.computePipelineDescs.size() == RequiredGpuKernelStageCount);
         for (const auto &pipeline : collisionRuntimeDevice.computePipelineDescs)
             assert(pipeline.bindingLayoutCount == 8);
@@ -1734,13 +1745,11 @@ int main()
 
     {
         FakeDevice meshInterfaceDevice;
-        std::array<uint32_t, 5> shader = {0x07230203u, 0u, 0u, 0u, 0u};
+        const auto meshTargets = EmitterFixture(1);
         particle::GpuEmitterDesc meshInterfaceDesc;
         meshInterfaceDesc.capacity = 64;
         meshInterfaceDesc.stateStride = 16;
-        for (auto &kernel : meshInterfaceDesc.kernels)
-            kernel = {shader.data(), shader.size()};
-        meshInterfaceDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+        meshInterfaceDesc.shaderTargets = &meshTargets;
 
         const auto meshLease = std::make_shared<uint32_t>(1u);
         particle::GpuMeshInterfaceDesc firstMesh;
@@ -1802,10 +1811,10 @@ int main()
             assert(!rejected.Create(meshInterfaceDevice, invalidDesc));
             assert(rejected.MeshBufferBindings().empty() && !rejected.HasPendingUploads());
         }
-        assert(std::find(meshInterfaceDevice.layoutEntryCounts.begin(), meshInterfaceDevice.layoutEntryCounts.end(),
-                         9u) != meshInterfaceDevice.layoutEntryCounts.end());
-        assert(std::find(meshInterfaceDevice.groupBufferCounts.begin(), meshInterfaceDevice.groupBufferCounts.end(),
-                         9u) != meshInterfaceDevice.groupBufferCounts.end());
+        assert(meshInterfaceDevice.computePipelineDescs.front().bindingLayoutCount == 2);
+        const auto &meshGroup = meshInterfaceDevice.bindGroups[1];
+        assert(meshGroup.bufferCount == 1 && meshGroup.buffers[0].binding == 0 &&
+               meshGroup.buffers[0].buffer == meshInterfaceRuntime.MeshBufferBindings().front().buffer);
 
         EventTransferTrace uploadTrace;
         const rhi::TransferCommandEncoder::DispatchTable uploadDispatch{
@@ -1943,7 +1952,6 @@ int main()
     FakeDevice device;
     GpuRetirementQueue deletionQueue;
     deletionQueue.BindSerialSource([] { return rhi::SubmissionSerial{1}; });
-    std::array<std::array<uint32_t, 5>, static_cast<size_t>(particle::GpuKernelStage::Count)> words{};
     particle::GpuEmitterDesc desc;
     desc.capacity = 1000;
     desc.stateStride = 64;
@@ -1955,11 +1963,7 @@ int main()
     desc.collisionSceneMeshVertices = {0xfff6u, 1};
     desc.collisionSceneMeshIndices = {0xfff7u, 1};
     desc.collisionSceneMeshBvhNodes = {0xfff8u, 1};
-    for (size_t index = 0; index < words.size(); ++index) {
-        words[index][0] = 0x07230203;
-        desc.kernels[index] = {words[index].data(), words[index].size()};
-    }
-    desc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
+    desc.shaderTargets = &DefaultEmitterFixture();
 
     particle::ParticleGpuRuntime runtime;
     device.maxBindingLayouts = 4;
@@ -2000,11 +2004,10 @@ int main()
     assert(runtime.AliveIndexBuffer(0).IsValid() && runtime.AliveIndexBuffer(1).IsValid() &&
            runtime.AliveIndexBuffer(0) != runtime.AliveIndexBuffer(1) && runtime.AliveDispatchBuffer().IsValid() &&
            runtime.AliveControlBuffer().IsValid() && !runtime.IsAliveListReady());
-    assert(device.shaderCreates == RequiredGpuKernelStageCount && device.shaderReleases == RequiredGpuKernelStageCount);
-    assert(device.layoutCreates == 3 && device.groupCreates == 2 &&
-           device.pipelineCreates == RequiredGpuKernelStageCount && device.layouts.size() == 3 &&
-           device.layouts[0].entryCount == 13 && device.bindGroups.size() == 2 &&
-           device.bindGroups[0].bufferCount == 13);
+    assert(device.shaderCreates == RequiredGpuKernelStageCount && device.shaderReleases == 0);
+    assert(device.pipelineCreates == RequiredGpuKernelStageCount && device.layouts[0].entryCount == 6 &&
+           device.layouts[1].entryCount == 1 && device.bindGroups[0].bufferCount == 1 &&
+           device.bindGroups[1].bufferCount == 0 && device.bindGroups[2].bufferCount == 0);
 
     particle::GpuParticleTransforms transforms;
     assert(runtime.UpdateTransforms(transforms));
@@ -2118,13 +2121,12 @@ int main()
 
     auto fusedDesc = desc;
     fusedDesc.supportsFusedUpdateRendering = true;
-    fusedDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {
-        words[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)].data(),
-        words[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)].size()};
     particle::ParticleGpuRuntime missingFusedRuntime;
-    auto missingFusedDesc = fusedDesc;
-    missingFusedDesc.kernels[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] = {};
-    assert(!missingFusedRuntime.CreateCompatible(device, missingFusedDesc, runtime));
+    assert(!missingFusedRuntime.CreateCompatible(device, fusedDesc, runtime));
+    auto fusedTargets = DefaultEmitterFixture();
+    fusedTargets[static_cast<size_t>(particle::GpuKernelStage::UpdateRenderingFused)] =
+        fusedTargets[static_cast<size_t>(particle::GpuKernelStage::Update)];
+    fusedDesc.shaderTargets = &fusedTargets;
     particle::ParticleGpuRuntime fusedRuntime;
     assert(fusedRuntime.CreateCompatible(device, fusedDesc, runtime));
     assert(fusedRuntime.SupportsFusedUpdateRendering());
@@ -2526,10 +2528,10 @@ int main()
     runtime.Destroy();
     assert(!runtime.IsValid() && runtime.StateStride() == 0);
     assert(device.pipelineReleases == pipelineReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount);
-    assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 2u);
-    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 3u);
+    assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 3u * FusedGpuKernelStageCount);
+    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 1u + 3u * FusedGpuKernelStageCount);
     assert(device.bufferReleases == bufferReleasesBeforeRuntimeDestroy);
-    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy);
+    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount);
     assert(device.textureReleases == textureReleasesBeforeRuntimeDestroy);
     assert(device.samplerReleases == samplerReleasesBeforeRuntimeDestroy);
 
@@ -2610,10 +2612,11 @@ int main()
     assert(!fusedRuntime.IsValid() && fusedRuntime.StateStride() == 0);
     assert(device.pipelineReleases ==
            pipelineReleasesBeforeRuntimeDestroy + FusedGpuKernelStageCount + RequiredGpuKernelStageCount);
-    assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 4u);
-    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 6u);
+    const auto totalStages = FusedGpuKernelStageCount + RequiredGpuKernelStageCount;
+    assert(device.groupReleases == groupReleasesBeforeRuntimeDestroy + 3u * totalStages);
+    assert(device.layoutReleases == layoutReleasesBeforeRuntimeDestroy + 2u + 3u * totalStages);
     assert(device.bufferReleases == bufferReleasesBeforeRuntimeDestroy + 13u);
-    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy);
+    assert(device.shaderReleases == shaderReleasesBeforeRuntimeDestroy + totalStages);
     assert(device.textureReleases == textureReleasesBeforeRuntimeDestroy);
     assert(device.samplerReleases == samplerReleasesBeforeRuntimeDestroy);
     return 0;

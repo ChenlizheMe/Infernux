@@ -484,10 +484,15 @@ struct RigidbodyStateArrayWriter
 
     py::dict Write(const std::vector<PhysicsBodyMotionState> &states)
     {
-        if (states.size() != static_cast<size_t>(count))
+        return WriteRows(states.size(), [&](size_t row) -> const auto & { return states[row]; });
+    }
+
+    template <class StateAt> py::dict WriteRows(size_t size, StateAt stateAt)
+    {
+        if (size != static_cast<size_t>(count))
             throw std::logic_error("Rigidbody state batch does not match its requested row count");
         for (py::ssize_t row = 0; row < count; ++row) {
-            const auto &state = states[static_cast<size_t>(row)];
+            const auto &state = stateAt(static_cast<size_t>(row));
             for (const auto &writer : writers) {
                 const auto field = writer.field->field;
                 if (field == PhysicsStateFields::BodyId) {
@@ -561,8 +566,10 @@ struct PreparedRigidbodyStateRead
     {
         RigidbodyStateArrayWriter writer(static_cast<py::ssize_t>(sources.size()), output, fields, explicitFields);
         auto &physics = PhysicsWorld::Instance();
+        // Array validation has already run. Writing uses only native pointers
+        // and cannot replace the owner-thread publication behind the rows.
         if (auto states = physics.ReadPreparedRigidbodyStates(selection))
-            return writer.Write(*states);
+            return writer.WriteRows(states->size(), [&](size_t row) -> const auto & { return *(*states)[row]; });
         const auto batch = physics.GatherRigidbodyStates(
             ResolveRigidbodyStateSources(sources), selection.fields, false, true);
         return writer.Write(batch.states);
@@ -1990,6 +1997,14 @@ void RegisterPhysicsBindings(py::module_ &m)
             },
             "origin"_a, "direction"_a, "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(),
             "query_triggers"_a = true, "Cast a ray. Returns RaycastHit or None.")
+        .def_static(
+            "_sample_pointer_hover",
+            [](const glm::vec3 &origin, const glm::vec3 &direction, uint32_t layers) {
+                RaycastHit hit;
+                const bool ready = PhysicsWorld::Instance().SamplePointerHover(origin, direction, layers, hit);
+                return py::make_tuple(ready, ready && hit.bodyId != UINT32_MAX ? py::cast(hit) : py::none());
+            })
+        .def_static("_cancel_pointer_hover", [] { PhysicsWorld::Instance().CancelPointerHover(); })
         .def_static("raycast_into", &RaycastInto, "origins"_a.noconvert(), "directions"_a.noconvert(), "output"_a,
                     "max_distance"_a = 1000.0f, "layer_mask"_a = py::none(), "query_triggers"_a = true)
         .def_static("raycast_into", &RaycastFromDevice, "origins"_a.noconvert(), "directions"_a.noconvert(),

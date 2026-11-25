@@ -132,7 +132,7 @@ class JoltCpuScene final : private JPH::ContactListener,
         bool sleeping;
     };
     /// Consume the dirty poses at a completed owner publication boundary.
-    [[nodiscard]] std::vector<PoseUpdate> TakePoseUpdates();
+    void TakePoseUpdates(std::vector<PoseUpdate> &updates);
 
     /// Immutable, sorted canonical pairs from the common world policy.
     bool SetIgnoredPairs(std::shared_ptr<const PhysicsColliderPairs> pairs);
@@ -229,7 +229,13 @@ class JoltCpuScene final : private JPH::ContactListener,
     JPH::PhysicsSystem m_system;
     mutable std::shared_mutex m_queryMutex;
     std::unordered_map<uint32_t, BodyRecord> m_bodies;
-    std::vector<uint32_t> m_poseUpdates;
+    struct PendingPoseUpdate
+    {
+        uint32_t bodyId;
+        BodyRecord *record;
+    };
+    // The owner removes pending rows before erasing their body records.
+    std::vector<PendingPoseUpdate> m_poseUpdates;
     struct DeactivatedPose
     {
         uint32_t bodyId;

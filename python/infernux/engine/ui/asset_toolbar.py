@@ -63,6 +63,7 @@ def render_asset_toolbar(ctx, owner, *, icon, name, path, dirty, on_save,
         try:
             if ctx.button(t("asset_toolbar.save") + "##save", width=72 * dpi, height=28 * dpi):
                 selected = ("save", on_save)
+            Theme.chamfer_last_item(ctx, Theme.CHAMFER_BUTTON)
             ctx.record_semantic_item("button", t("asset_toolbar.save"), can_save, f"{semantic_prefix}.save")
         finally:
             ctx.end_disabled()

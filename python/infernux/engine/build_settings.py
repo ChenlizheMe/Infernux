@@ -26,6 +26,7 @@ BUILD_SETTINGS_DEFAULTS: dict[str, Any] = {
     "icon_guid": "",
     "platform_options": {},
     "render_output": {"width": 0, "height": 0, "filter": "linear"},
+    "frame_pacing": {"vsync": True, "max_fps": 0},
     "player_initial_world_count": 1,
     "debug_mode": False,
     "lto": True,
@@ -51,6 +52,16 @@ def normalize_render_output(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def normalize_frame_pacing(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"vsync", "max_fps"}:
+        raise ValueError("frame_pacing requires vsync and max_fps")
+    if type(value["vsync"]) is not bool or type(value["max_fps"]) is not int:
+        raise TypeError("frame_pacing requires a boolean vsync and an integer max_fps")
+    if value["max_fps"] < 0:
+        raise ValueError("frame_pacing max_fps cannot be negative")
+    return dict(value)
+
+
 def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) -> dict[str, Any]:
     """Validate the current BuildSettings schema.
 
@@ -65,6 +76,7 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
     result = copy.deepcopy(BUILD_SETTINGS_DEFAULTS)
     result.update(copy.deepcopy(value))
     result["render_output"] = normalize_render_output(result["render_output"])
+    result["frame_pacing"] = normalize_frame_pacing(result["frame_pacing"])
     if type(result['player_initial_world_count']) is not int or result['player_initial_world_count'] < 1:
         raise ValueError('player_initial_world_count must be a positive integer')
     if not isinstance(result["scene_guids"], list) or not all(

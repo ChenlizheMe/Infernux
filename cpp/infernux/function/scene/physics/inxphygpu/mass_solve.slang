@@ -6,6 +6,7 @@
 #include "model.slang"
 #include "small_mass.slang"
 #include "solver_worlds.slang"
+#include "scene_motion.slang"
 
 static const uint TileWidth = 64;
 
@@ -44,6 +45,12 @@ struct SparseMassRow
 [[vk::binding(20, 0)]] StructuredBuffer<SpatialMotion> referenceDofs;
 [[vk::binding(21, 0)]] StructuredBuffer<CartesianFrame> referenceInertiaFrames;
 [[vk::binding(22, 0)]] StructuredBuffer<float4> referenceSubtreeCom;
+[[vk::binding(23, 0)]] StructuredBuffer<BodyModel> sceneBodies;
+[[vk::binding(24, 0)]] StructuredBuffer<Pose> scenePoses;
+[[vk::binding(25, 0)]] StructuredBuffer<float> sceneVelocity;
+[[vk::binding(26, 0)]] StructuredBuffer<float> sceneTimestep;
+[[vk::binding(27, 0)]] StructuredBuffer<SceneRigidMotion> sceneMotion;
+[[vk::binding(28, 0)]] RWStructuredBuffer<float> sceneForce;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -256,6 +263,83 @@ void factor_and_solve_small_mass(uint3 id : SV_DispatchThreadID)
     }
     factorSmallDenseMass(block.dofCount, matrix, id.y * layout.x + block.factorOffset);
     solveDenseMass(block, id.y);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void factor_solve_and_damp_scene_mass(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    const uint4 layout = factorLayout[0];
+    if (id.x >= layout.z)
+        return;
+    // A scene block is one independent free body. Keep the factors and each
+    // substitution in the lane that consumes them, then publish for contacts.
+    const DenseMassBlock block = smallBlocks[id.x];
+    const ModelDimensions size = model[0];
+    const DofModel firstDof = dofs[block.firstDof];
+    const uint matrix = id.y * size.layout.w + firstDof.indices.z;
+    const uint factor = id.y * layout.x + block.factorOffset;
+    const uint row = id.y * size.state.y + block.firstDof;
+    float upper[21];
+    float solved[6];
+    [ForceUnroll]
+    for (uint i = 0; i < 6; ++i)
+    {
+        const uint diagonalIndex = tileEntry(i, i);
+        float diagonal = massMatrix[matrix + diagonalIndex];
+        for (uint k = 0; k < i; ++k)
+        {
+            const float value = upper[tileEntry(k, i)];
+            diagonal -= value * value;
+        }
+        const float root = sqrt(diagonal);
+        upper[diagonalIndex] = root;
+        factors[factor + i * 6 + i] = root;
+        const float reciprocal = 1.0 / root;
+        for (uint j = i + 1; j < 6; ++j)
+        {
+            const uint entry = tileEntry(i, j);
+            float value = massMatrix[matrix + entry];
+            for (uint k = 0; k < i; ++k)
+                value -= upper[tileEntry(k, i)] * upper[tileEntry(k, j)];
+            const float scaled = value * reciprocal;
+            upper[entry] = scaled;
+            factors[factor + i * 6 + j] = scaled;
+        }
+        float rhs = sceneForce[row + i];
+        for (uint k = 0; k < i; ++k)
+            rhs -= upper[tileEntry(k, i)] * solved[k];
+        solved[i] = rhs / root;
+    }
+    [ForceUnroll]
+    for (uint i = 6; i != 0; --i)
+    {
+        const uint column = i - 1;
+        float value = solved[column];
+        for (uint k = i; k < 6; ++k)
+            value -= upper[tileEntry(column, k)] * solved[k];
+        solved[column] = value / upper[tileEntry(column, column)];
+    }
+
+    const uint body = firstDof.indices.x;
+    SceneDampingDelta delta;
+    if (sceneDampingDelta(sceneBodies[body], sceneMotion[body], scenePoses[id.y * size.state.z + body].rotation,
+            sceneTimestep[id.y],
+            float3(sceneVelocity[row], sceneVelocity[row + 1], sceneVelocity[row + 2]),
+            float3(sceneVelocity[row + 3], sceneVelocity[row + 4], sceneVelocity[row + 5]),
+            float3(solved[0], solved[1], solved[2]), float3(solved[3], solved[4], solved[5]), delta))
+    {
+        for (uint axis = 0; axis < 3; ++axis)
+        {
+            solved[axis] += delta.originAcceleration[axis];
+            solved[3 + axis] += delta.spinAcceleration[axis];
+            sceneForce[row + axis] += delta.force[axis];
+            sceneForce[row + 3 + axis] += delta.torque[axis];
+        }
+    }
+    for (uint axis = 0; axis < 6; ++axis)
+        solution[row + axis] = solved[axis];
 }
 
 [shader("compute")]

@@ -599,7 +599,7 @@ void Infernux::Run()
             const auto now = std::chrono::steady_clock::now();
             const float deltaTime = std::chrono::duration<float>(now - previous).count();
             previous = now;
-            TickFrame(deltaTime);
+            TickFrame(deltaTime, /*explicitDelta=*/false);
 
             std::unique_lock<std::mutex> lock(m_runMutex);
             m_runCv.wait_for(lock, std::chrono::milliseconds(1),
@@ -654,10 +654,10 @@ void Infernux::Tick(float deltaTime)
         throw std::invalid_argument("delta_time must be finite and non-negative");
     }
     StartFrameDriver();
-    TickFrame(deltaTime);
+    TickFrame(deltaTime, /*explicitDelta=*/true);
 }
 
-void Infernux::TickFrame(float deltaTime)
+void Infernux::TickFrame(float deltaTime, bool explicitDelta)
 {
     ActiveFrameScope tickScope(m_tickActive);
     FrameOpportunityScope workFrame(m_frameWork);
@@ -677,7 +677,7 @@ void Infernux::TickFrame(float deltaTime)
 
     auto &sceneManager = SceneManager::Instance();
     BeginRuntimeFrame(deltaTime);
-    sceneManager.ServiceRuntimeFrames(m_frameWork, deltaTime, true);
+    sceneManager.ServiceRuntimeFrames(m_frameWork, deltaTime, explicitDelta);
     sceneManager.FinishStepPresentation(true);
     FinishFrame({true});
 }
@@ -699,23 +699,22 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         ++m_submittedRenderFrames;
         SceneManager::Instance().EmitRuntimeFrameBarrier(SceneManager::RuntimeFrameBarrier::RenderSubmitted);
     }
-    uint64_t hostIntervalNs = 0;
     if (result.presentationAcceptedNs) {
-        if (m_lastPresentation.acceptedNs && m_lastPresentation.hostOpportunity + 1 == m_frameWork.Opportunity())
-            hostIntervalNs = result.presentationAcceptedNs - m_lastPresentation.acceptedNs;
         m_lastPresentation = {m_lastPresentation.sequence + 1, m_frameWork.Opportunity(),
                               result.presentationAcceptedNs};
         SceneManager::Instance().EmitRuntimeFrameBarrier(SceneManager::RuntimeFrameBarrier::RenderPresented);
     }
     const bool foregroundReady = result.foregroundReady;
     const auto lateStart = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
+    auto &sceneManager = SceneManager::Instance();
+    sceneManager.ContinueRuntimeFrames(m_frameWork, m_renderer ? m_renderer->GetPlayFrameDeadline() : Clock::time_point{},
+                                       m_renderer && !result.submitted);
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });
     if (pending && m_renderer)
         m_renderer->RequestFullSpeedFrame();
     const double lateWorkMs =
         samplePerformanceFrame ? std::chrono::duration<double, std::milli>(Clock::now() - lateStart).count() : 0.0;
-    auto &sceneManager = SceneManager::Instance();
     if (sceneManager.NeedsPausedStepObservation()) {
         // Late compute may already have published the logical Step. Settle
         // it in this opportunity if its requested presentation is ready.
@@ -726,7 +725,7 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     }
     if (auto callback = m_endFrameCallback)
         callback(foregroundReady && !m_exitRequested.load(std::memory_order_acquire));
-    m_frameWork.EndOpportunity(hostIntervalNs, pending ? result.presentationHostWaitNs : 0);
+    m_frameWork.EndOpportunity();
     // Callbacks can reset the measurement window. Start that window on the next DrawFrame.
     if (samplePerformanceFrame && m_renderer->HasFramePerformanceSample())
         m_renderer->RecordFramePerformanceSample(result, drawEnd, lateWorkMs);
@@ -965,6 +964,8 @@ void Infernux::Cleanup()
     // renderer or headless path stops the engine-wide JobSystem.
     AssetRegistry::Instance().DrainPendingLoads();
 
+    if (m_renderer)
+        m_renderer->WaitForPresentation();
     if (m_gpuServices)
         m_gpuServices->BeginShutdown();
     m_renderer.reset();
@@ -3249,7 +3250,7 @@ void Infernux::InitializePhysics()
         auto lease = m_gpuServices->AcquireComputeHost();
         world.BindGpuServices(std::make_unique<rhi::ComputeHost>(*lease), &m_frameWork);
     }
-    world.Initialize();
+    world.Initialize(m_runtimeMode == RuntimeMode::Graphical);
 }
 
 void Infernux::InitHeadless(const std::string &projectPath, const std::string &builtinResourcePath,
