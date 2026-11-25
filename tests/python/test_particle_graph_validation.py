@@ -236,12 +236,20 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     source_path.unlink()
     ParticleArtifactRegistry.clear()
 
+    from infernux.particle.gpu_backend import GpuParticleLowerer
+
+    def unexpected_lowering(*args):
+        pytest.fail("Player must load the cooked GPU program without lowering it")
+
+    monkeypatch.setattr(GpuParticleLowerer, "lower", unexpected_lowering)
     restored = ParticleArtifactRegistry.load_runtime_reference(guid="smoke-guid")
 
     assert restored is not None
     assert restored.source_kind == "script"
     assert restored.behavior_hash == compiled.behavior_hash
     assert restored.artifact_path == compiled.artifact_path
+    assert ParticleArtifactRegistry.get(guid="smoke-guid") is restored
+    assert ParticleArtifactRegistry.decode_runtime_artifact(restored)[2]
 
 
 def test_particle_graph_rebuilds_deterministically_after_library_cleanup(tmp_path, monkeypatch):

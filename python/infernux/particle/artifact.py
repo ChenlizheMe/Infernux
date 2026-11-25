@@ -199,6 +199,16 @@ class ParticleArtifactRegistry:
 
         metadata = decode_particle_runtime_metadata(artifact.hir)
         kernel = ParticleKernelProgram.from_dict(artifact.kernel_ir)
+        if (
+            metadata.behavior_hash != artifact.behavior_hash
+            or kernel.source_behavior_hash != artifact.behavior_hash
+            or artifact.gpu_source.get("$schema") != "infernux.particle_gpu_slang"
+            or artifact.gpu_source.get("kernel_hash") != kernel.kernel_hash
+            or artifact.gpu_spirv.get("$schema") != "infernux.particle_slang_targets"
+            or artifact.gpu_spirv.get("target") != "vulkan1.2-spirv1.5"
+            or artifact.gpu_spirv.get("kernel_hash") != kernel.kernel_hash
+        ):
+            raise ParticleArtifactError("particle artifact metadata and GPU target disagree")
         decoded_emitters = tuple(
             decode_gpu_particle_spirv(artifact.gpu_spirv, index)
             for index in range(len(metadata.emitters))
@@ -576,25 +586,18 @@ class ParticleArtifactRegistry:
             artifact_root,
             particle_artifact_filename(wanted_guid),
         )
+        key = cls._source_key("", wanted_guid)
         try:
             payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
-            source_hash = payload["source_hash"]
-            source_kind = payload["source_kind"]
-        except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            artifact = cls._read_artifact_payload(artifact_path, key, payload)
+            # Cook already lowers the graph and verifies its generated sources.
+            # Player consumes those outputs directly and shares the decoded
+            # stages with all instances of the graph.
+            cls.decode_runtime_artifact(artifact)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ParticleArtifactError(
-                f"shipped particle artifact cannot be read: {artifact_path}"
+                f"shipped particle artifact cannot be loaded: {artifact_path}: {exc}"
             ) from exc
-        key = cls._source_key("", guid)
-        artifact = cls._load_persisted(
-            artifact_path,
-            key=key,
-            source_hash=source_hash,
-            source_kind=source_kind,
-        )
-        if artifact is None:
-            raise ParticleArtifactError(
-                f"shipped particle artifact is invalid: {artifact_path}"
-            )
         with cls._lock:
             cls._register_unlocked(artifact, key, key)
             cls._revision = max(cls._revision, artifact.revision)
@@ -1223,8 +1226,9 @@ class ParticleArtifactRegistry:
             particle_artifact_filename(token),
         )
 
-    @staticmethod
+    @classmethod
     def _load_persisted(
+        cls,
         artifact_path: str,
         *,
         key: str,
@@ -1233,51 +1237,50 @@ class ParticleArtifactRegistry:
     ) -> ParticleArtifact | None:
         try:
             payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+            artifact = cls._read_artifact_payload(artifact_path, key, payload)
             if (
-                type(payload) is not dict
-                or set(payload) != {
-                    "$schema", "source_key", "source_hash", "source_kind", "revision",
-                    "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_source", "gpu_spirv",
-                }
-                or payload.get("$schema") != PARTICLE_ARTIFACT_SCHEMA
-                or type(payload.get("source_key")) is not str
-                or payload.get("source_hash") != source_hash
-                or payload.get("source_kind") != source_kind
-                or type(payload.get("hir")) is not dict
-                or type(payload.get("kernel_ir")) is not dict
-                or type(payload.get("gpu_source")) is not dict
-                or type(payload.get("gpu_spirv")) is not dict
+                artifact.source_hash != source_hash
+                or artifact.source_kind != source_kind
             ):
                 return None
-            revision = payload.get("revision")
-            if type(revision) is not int or revision <= 0:
+            runtime_metadata = decode_particle_runtime_metadata(artifact.hir)
+            if runtime_metadata.behavior_hash != artifact.behavior_hash:
                 return None
-            runtime_metadata = decode_particle_runtime_metadata(payload["hir"])
-            if runtime_metadata.behavior_hash != payload["behavior_hash"]:
-                return None
-            kernel_program = ParticleKernelProgram.from_dict(payload["kernel_ir"])
-            if kernel_program.source_behavior_hash != payload["behavior_hash"]:
+            kernel_program = ParticleKernelProgram.from_dict(artifact.kernel_ir)
+            if kernel_program.source_behavior_hash != artifact.behavior_hash:
                 return None
             gpu_program = GpuParticleLowerer().lower(kernel_program)
-            gpu_source = gpu_program.to_dict()
-            if payload["gpu_source"] != gpu_source:
+            if artifact.gpu_source != gpu_program.to_dict():
                 return None
-            gpu_spirv = validate_gpu_particle_spirv(payload["gpu_spirv"], gpu_program)
-            return ParticleArtifact(
-                key,
-                source_hash,
-                source_kind,
-                revision,
-                str(payload["semantic_hash"]),
-                str(payload["behavior_hash"]),
-                artifact_path,
-                payload["hir"],
-                kernel_program.to_dict(),
-                gpu_source,
-                gpu_spirv,
-            )
-        except (OSError, TypeError, ValueError, json.JSONDecodeError, KeyError):
+            validate_gpu_particle_spirv(artifact.gpu_spirv, gpu_program)
+            return artifact
+        except (OSError, TypeError, ValueError, KeyError):
             return None
+
+    @staticmethod
+    def _read_artifact_payload(artifact_path: str, key: str, payload: Any) -> ParticleArtifact:
+        if (
+            type(payload) is not dict
+            or set(payload) != {
+                "$schema", "source_key", "source_hash", "source_kind", "revision",
+                "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_source", "gpu_spirv",
+            }
+            or payload["$schema"] != PARTICLE_ARTIFACT_SCHEMA
+            or any(type(payload[name]) is not str for name in (
+                "source_key", "source_hash", "source_kind", "semantic_hash", "behavior_hash",
+            ))
+            or any(type(payload[name]) is not dict for name in (
+                "hir", "kernel_ir", "gpu_source", "gpu_spirv",
+            ))
+            or type(payload["revision"]) is not int
+            or payload["revision"] <= 0
+        ):
+            raise ParticleArtifactError("particle artifact has an invalid header")
+        return ParticleArtifact(
+            key, payload["source_hash"], payload["source_kind"], payload["revision"],
+            payload["semantic_hash"], payload["behavior_hash"], artifact_path,
+            payload["hir"], payload["kernel_ir"], payload["gpu_source"], payload["gpu_spirv"],
+        )
 
 
 def _program_to_dict(program: ParticleProgramHIR) -> dict[str, Any]:
