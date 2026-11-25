@@ -917,6 +917,32 @@ int main(int argc, char **argv)
         cameraProjection = glm::perspectiveRH_ZO(glm::radians(90.f), 1.f, 10.f, .1f);
         camera = cameraProjection * cameraView;
         buildGraph();
+        const auto overlappingWorldUI = [&](bool nearFirst, const glm::mat4 &projection) {
+            renderer.BeginFrame(128, 128);
+            for (const bool nearer : {nearFirst, !nearFirst}) {
+                glm::mat4 pose(1.0f);
+                pose[3].z = nearer ? 2.0f : 4.0f;
+                std::array<float, 16> matrix{};
+                std::copy_n(glm::value_ptr(pose), 16, matrix.begin());
+                renderer.BeginWorldElement(matrix, 50, 50);
+                renderer.AddFilledRect(list, 0, 0, 100, 100, nearer ? 1.f : 0.f, 0.f, nearer ? 0.f : 1.f, .5f);
+                renderer.EndWorldElement();
+            }
+            const auto previousCamera = camera;
+            const auto previousProjection = cameraProjection;
+            cameraProjection = projection;
+            camera = projection * cameraView;
+            frame();
+            cameraProjection = previousProjection;
+            camera = previousCamera;
+            std::vector<uint8_t> image(128 * 128 * 4);
+            assert(device.ReadBuffer(output, 0, image.data(), image.size()));
+            // Both layers contribute, and the nearer red layer blends last.
+            assert(image[policySample + 2] > 0 && image[policySample] > image[policySample + 2]);
+            return image;
+        };
+        const auto perspectiveLH = glm::perspectiveLH_ZO(glm::radians(90.f), 1.f, 10.f, .1f);
+        assert(overlappingWorldUI(true, perspectiveLH) == overlappingWorldUI(false, perspectiveLH));
         const auto nearPixels = cameraPolicyBounds(2.f, true, true, true);
         const auto farPixels = cameraPolicyBounds(4.f, true, true, true);
         assert(nearPixels == farPixels && nearPixels[2] - nearPixels[0] >= 18);
@@ -941,6 +967,8 @@ int main(int argc, char **argv)
         cameraProjection = glm::orthoRH_ZO(-1.f, 1.f, -1.f, 1.f, 10.f, .1f);
         camera = cameraProjection * cameraView;
         buildGraph();
+        const auto orthoLH = glm::orthoLH_ZO(-1.f, 1.f, -1.f, 1.f, 10.f, .1f);
+        assert(overlappingWorldUI(true, orthoLH) == overlappingWorldUI(false, orthoLH));
         assert(cameraPolicyBounds(2.f, true, true, true) == cameraPolicyBounds(4.f, true, true, true));
         cameraProjection = camera = glm::mat4(1.f);
         buildGraph();
@@ -1561,6 +1589,9 @@ int main(int argc, char **argv)
         assert(pixels[right] == 0 && pixels[right + 1] == 255);
 
         list = ScreenUIList::World;
+        cameraProjection = orthoLH;
+        cameraView = glm::lookAtLH(glm::vec3(0, 0, -1), glm::vec3(0), glm::vec3(0, 1, 0));
+        camera = cameraProjection * cameraView;
         buildGraph();
         renderer.BeginFrame(128, 128);
         auto worldQuad = [&](float z, float red, float blue, float alpha, uint32_t layer) {
@@ -1579,8 +1610,8 @@ int main(int argc, char **argv)
         assert(pixels[center] >= 127 && pixels[center] <= 129 && pixels[center + 2] >= 126);
         const auto prepared = renderer.GetGeometryStats(list).preparations;
         // Reverse camera depth without changing the world geometry.
-        camera[2][2] = -1;
-        camera[3][2] = 1;
+        cameraView = glm::lookAtLH(glm::vec3(0, 0, 2), glm::vec3(0), glm::vec3(0, 1, 0));
+        camera = cameraProjection * cameraView;
         frame();
         assert(device.ReadBuffer(output, 0, pixels.data(), pixels.size()));
         assert(pixels[center] == 0 && pixels[center + 2] == 255);
@@ -1593,7 +1624,7 @@ int main(int argc, char **argv)
         frame();
         assert(device.ReadBuffer(output, 0, pixels.data(), pixels.size()));
         assert(pixels[center + 3] == 0 && renderer.GetLastSubmittedDrawCount(list) == 0);
-        camera = glm::mat4(1.f);
+        cameraProjection = cameraView = camera = glm::mat4(1.f);
         cullingMask = 0xffffffffu;
         renderer.BeginFrame(128, 128);
         renderer.PushClipRect(list, 0, 0, 50, 100);

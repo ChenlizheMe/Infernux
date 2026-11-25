@@ -370,7 +370,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     using WorldDepthRun = WorldUIOcclusionRun;
     [[nodiscard]] bool HasSelectiveWorldOcclusion(uint32_t cullingMask = 0xffffffffu,
                                                   const Snapshot &snapshot = {}) const;
-    [[nodiscard]] std::vector<WorldDepthRun> GetWorldDepthRuns(const glm::mat4 &viewProjection,
+    [[nodiscard]] std::vector<WorldDepthRun> GetWorldDepthRuns(const glm::mat4 &view,
                                                                uint32_t cullingMask = 0xffffffffu,
                                                                const Snapshot &snapshot = {}) const;
 

@@ -1681,7 +1681,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                 }
                 const auto &worldUIOpaqueSource = selectiveSource->second;
                 const auto worldUIDepthRuns = m_screenUIRenderer->GetWorldDepthRuns(
-                    m_cachedProj * m_drawView, cameraWorldUIMask & command->worldUILayerMask, m_worldUISnapshot);
+                    m_drawView, cameraWorldUIMask & command->worldUILayerMask, m_worldUISnapshot);
                 const auto opaqueCommand = worldUIOpaqueSource.draw;
                 auto replayPipeline = m_pythonMaterialPasses.at(worldUIOpaqueSource.passName);
                 const auto uiMaterialPass = m_pythonMaterialPasses.at(passDesc.name);

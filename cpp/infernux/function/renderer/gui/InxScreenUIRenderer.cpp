@@ -16,6 +16,7 @@
 #include "InxTextGeometry.h"
 #include "InxTextLayout.h"
 #include "UIMaterialValues.h"
+#include "WorldUIDrawOrder.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -48,6 +49,9 @@ constexpr float kPi = 3.14159265358979f;
 constexpr uint32_t kFontTextureBinding = 0;
 constexpr uint32_t kUIMaterialTextureCapacity = 12;
 constexpr float kWorldUILogicalPixelsPerUnit = 100.0f;
+constexpr auto kWorldUIPlacement = [](const auto &element) {
+    return WorldUIElementPlacement{glm::vec3(element.localToWorld[3]), element.layerMask, element.alwaysOnTop};
+};
 
 void WorldElementBoundaryCallback(const ImDrawList *, const ImDrawCmd *)
 {
@@ -2117,30 +2121,12 @@ bool InxScreenUIRenderer::HasSelectiveWorldOcclusion(uint32_t cullingMask, const
     });
 }
 
-std::vector<InxScreenUIRenderer::WorldDepthRun> InxScreenUIRenderer::GetWorldDepthRuns(const glm::mat4 &viewProjection,
+std::vector<InxScreenUIRenderer::WorldDepthRun> InxScreenUIRenderer::GetWorldDepthRuns(const glm::mat4 &view,
                                                                                        uint32_t cullingMask,
                                                                                        const Snapshot &snapshot) const
 {
     SnapshotScope selected(*const_cast<InxScreenUIRenderer *>(this), snapshot);
-    struct OrderedElement
-    {
-        size_t index;
-        float depth;
-    };
-    std::vector<OrderedElement> order;
-    order.reserve(m_worldElementSpans.size());
-    for (size_t index = 0; index < m_worldElementSpans.size(); ++index) {
-        const auto &element = m_worldElementSpans[index];
-        if ((element.layerMask & cullingMask) == 0)
-            continue;
-        const glm::vec4 clipCenter = viewProjection * element.localToWorld[3];
-        order.push_back({index, clipCenter.w > 0.0f ? clipCenter.z / clipCenter.w : -1.0f});
-    }
-    std::stable_sort(order.begin(), order.end(), [&](const OrderedElement &lhs, const OrderedElement &rhs) {
-        const bool lhsTop = m_worldElementSpans[lhs.index].alwaysOnTop;
-        const bool rhsTop = m_worldElementSpans[rhs.index].alwaysOnTop;
-        return lhsTop != rhsTop ? !lhsTop : lhs.depth > rhs.depth;
-    });
+    const auto order = OrderWorldUIElements(m_worldElementSpans, view, cullingMask, kWorldUIPlacement);
     std::vector<WorldUIOcclusionPolicy> policies;
     policies.reserve(order.size());
     for (const auto &entry : order) {
@@ -2174,22 +2160,13 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
     ImDrawList *drawList = m_worldDrawList;
     if (!drawList || drawList->VtxBuffer.Size == 0 || drawList->IdxBuffer.Size == 0)
         return;
-    struct ElementDepth
-    {
-        size_t index;
-        float depth;
-    };
-    std::vector<ElementDepth> elementOrder;
-    elementOrder.reserve(m_worldElementSpans.size());
-    for (size_t index = 0; index < m_worldElementSpans.size(); ++index) {
-        const auto &element = m_worldElementSpans[index];
-        if ((element.layerMask & cullingMask) != 0) {
-            const glm::vec4 clipCenter = viewProjection * element.localToWorld[3];
-            elementOrder.push_back({index, clipCenter.w > 0.0f ? clipCenter.z / clipCenter.w : -1.0f});
-        }
-    }
-    if (elementOrder.empty())
+    const auto order = OrderWorldUIElements(m_worldElementSpans, view, cullingMask, kWorldUIPlacement);
+    const size_t first = std::min<size_t>(firstOrdinal, order.size());
+    const size_t end = std::min<size_t>(endOrdinal, order.size());
+    if (first >= end)
         return;
+    const auto firstElement = order.begin() + first;
+    const auto endElement = order.begin() + end;
     if (!m_selectedSnapshot && !RefreshFontDescriptorSet(m_fontDescriptorSet))
         return;
     auto &vertices = m_worldVertices;
@@ -2256,9 +2233,8 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
 
     // Resolve both immutable pipeline variants before recording draw commands.
     const auto depthPipeline = GetWorldPipeline(target);
-    const bool hasTopElement = std::any_of(elementOrder.begin(), elementOrder.end(), [&](const ElementDepth &entry) {
-        return m_worldElementSpans[entry.index].alwaysOnTop;
-    });
+    const bool hasTopElement =
+        std::any_of(firstElement, endElement, [](const auto &entry) { return entry.alwaysOnTop; });
     const auto topPipeline = hasTopElement ? GetWorldPipeline(target, true) : rhi::GraphicsPipelineHandle{};
     vk::VulkanGraphicsCommandContext recording;
     const auto commands = m_rhiDevice->MakeGraphicsCommandEncoder(recording, cmdBuf);
@@ -2271,30 +2247,13 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
     uint32_t submittedDraws = 0;
     uint64_t submittedIndices = 0;
 
-    // Every camera owns its own spatial transparency order. The command list
-    // itself is camera-independent and may be replayed by several cameras, so
-    // sorting at Python submission time would be incorrect. Sort elements
-    // back-to-front in this camera's clip space, while preserving the authored
-    // draw order inside each element.
-    std::stable_sort(elementOrder.begin(), elementOrder.end(), [&](const ElementDepth &lhs, const ElementDepth &rhs) {
-        const bool lhsTop = m_worldElementSpans[lhs.index].alwaysOnTop;
-        const bool rhsTop = m_worldElementSpans[rhs.index].alwaysOnTop;
-        return lhsTop != rhsTop ? !lhsTop : lhs.depth > rhs.depth;
-    });
-
     // The camera matrix is shared by every draw, while authored material
     // values are command-local.  Push the complete block for each draw so
     // World UI consumes the same material contract as Screen UI.
-    const bool hasBillboard = std::any_of(elementOrder.begin(), elementOrder.end(), [&](const ElementDepth &entry) {
+    const bool hasBillboard = std::any_of(firstElement, endElement, [&](const auto &entry) {
         return m_worldElementSpans[entry.index].billboard;
     });
-    const size_t first = std::min<size_t>(firstOrdinal, elementOrder.size());
-    const size_t end = std::min<size_t>(endOrdinal, elementOrder.size());
-    if (first >= end)
-        return;
-    elementOrder.erase(elementOrder.begin() + end, elementOrder.end());
-    elementOrder.erase(elementOrder.begin(), elementOrder.begin() + first);
-    const bool hasConstantSize = std::any_of(elementOrder.begin(), elementOrder.end(), [&](const ElementDepth &entry) {
+    const bool hasConstantSize = std::any_of(firstElement, endElement, [&](const auto &entry) {
         return m_worldElementSpans[entry.index].constantScreenSize;
     });
     const glm::mat4 cameraToWorld = hasBillboard ? glm::inverse(billboardView) : glm::mat4(1.0f);
@@ -2356,8 +2315,8 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
     int pendingCommandIndex = -1;
     UIShaderMaterialBinding pendingBinding{};
     bool pendingAlwaysOnTop = false;
-    for (const auto &entry : elementOrder) {
-        const WorldElementSpan &element = m_worldElementSpans[entry.index];
+    for (auto entry = firstElement; entry != endElement; ++entry) {
+        const WorldElementSpan &element = m_worldElementSpans[entry->index];
         if (element.commandStart < 0 || element.commandEnd > drawList->CmdBuffer.Size)
             throw std::logic_error("World UI element command span is invalid");
         for (int commandIndex = element.commandStart; commandIndex < element.commandEnd; ++commandIndex) {

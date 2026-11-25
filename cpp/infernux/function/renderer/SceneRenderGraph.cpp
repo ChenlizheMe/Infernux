@@ -1478,7 +1478,7 @@ void SceneRenderGraph::EnsureGraphBuilt()
             const uint32_t mask = cameraMask & command->worldUILayerMask;
             if (!m_screenUIRenderer->HasSelectiveWorldOcclusion(mask, m_worldUISnapshot))
                 continue;
-            const auto runs = m_screenUIRenderer->GetWorldDepthRuns(m_cachedProj * m_drawView, mask, m_worldUISnapshot);
+            const auto runs = m_screenUIRenderer->GetWorldDepthRuns(m_drawView, mask, m_worldUISnapshot);
             if (!worldUIDepthSignature)
                 worldUIDepthSignature = 1469598103934665603ull;
             worldUIDepthSignature = (worldUIDepthSignature ^ passIndex) * 1099511628211ull;
