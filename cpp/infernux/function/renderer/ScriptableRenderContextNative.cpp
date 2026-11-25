@@ -5,6 +5,7 @@
 #include "GizmosDrawCallBuffer.h"
 #include "InxVkCoreModular.h"
 #include "SceneRenderGraph.h"
+#include "SceneSkyboxDraw.h"
 #include "ScriptableRenderContext.h"
 #include "vk/RhiVulkanTypes.h"
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -194,32 +195,12 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
 
     // Append skybox draw call only when ClearFlags == Skybox (or no camera set)
-    const bool drawSkybox = !m_cachedCameraView->valid || m_cachedCameraView->clearFlags == CameraClearFlags::Skybox;
-
-    if (drawSkybox) {
+    if (signatureSkyboxMaterial) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
 #endif
-        // Scene environment picks the skybox material (falls back to the
-        // builtin procedural sky when unset or unloadable).
-        std::shared_ptr<InxMaterial> skyboxMat;
-        if (m_renderWorldOwner && m_renderWorldOwner->Lighting())
-            skyboxMat = m_renderWorldOwner->Lighting()->skyboxMaterial;
-        if (skyboxMat) {
-            static constexpr uint64_t SKYBOX_OBJECT_ID = 0xFFFFFFFFFFFFFF00ULL;
-            DrawCall dc;
-            dc.indexStart = 0;
-            dc.indexCount = static_cast<uint32_t>(PrimitiveMeshes::GetSkyboxCubeIndices().size());
-            dc.worldMatrix = glm::mat4(1.0f);
-            dc.material = skyboxMat;
-            dc.objectId = SKYBOX_OBJECT_ID;
-            dc.identity = RenderProxyHandle::Synthetic(RenderDomain::Skybox, dc.objectId).MakeDrawIdentity();
-            dc.isStatic = true;
-            dc.meshVertices = &PrimitiveMeshes::GetSkyboxCubeVertices();
-            dc.meshIndices = &PrimitiveMeshes::GetSkyboxCubeIndices();
-            m_orderedDrawCalls.push_back(dc);
-            submittedDomains |= RenderDomainBit(RenderDomain::Skybox);
-        }
+        m_orderedDrawCalls.push_back(MakeSceneSkyboxDraw(signatureSkyboxMaterial));
+        submittedDomains |= RenderDomainBit(RenderDomain::Skybox);
 #if INFERNUX_FRAME_PROFILE
         g_srcProfileSnapshot.submitEditorAppendMs +=
             std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

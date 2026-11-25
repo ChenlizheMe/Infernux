@@ -6,6 +6,7 @@
 #include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
 #include "SceneShadowMeshDemand.h"
+#include "SceneSkyboxDraw.h"
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuSystemManager.h"
 
@@ -88,9 +89,15 @@ void InxRenderer::PrepareSceneAssets()
     // Scene readiness belongs to the loaded world, not the first camera's
     // frustum. Otherwise rotating into an unseen object schedules its first
     // upload on an interactive frame and prevents the view from being admitted.
-    required.reserve(world->DrawCalls().drawCalls.size());
-    for (const auto &draw : world->DrawCalls().drawCalls)
+    const auto &draws = world->DrawCalls().drawCalls;
+    required.reserve(draws.size() + 1);
+    for (const auto &draw : draws)
         required.push_back(&draw);
+    DrawCall skyboxDraw;
+    if (const auto &lighting = world->Lighting(); lighting && lighting->skyboxMaterial) {
+        skyboxDraw = MakeSceneSkyboxDraw(lighting->skyboxMaterial);
+        required.push_back(&skyboxDraw);
+    }
     m_vkCore->PrepareSceneAssets(required);
     SDL_PumpEvents();
 }
