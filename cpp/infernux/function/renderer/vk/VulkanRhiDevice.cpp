@@ -1963,6 +1963,12 @@ rhi::GraphicsPipelineHandle VulkanRhiDevice::RegisterGraphicsPipeline(VkPipeline
                                                        GraphicsPipelinePayload{pipeline, layout});
 }
 
+VkPipelineLayout VulkanRhiDevice::GetGraphicsPipelineLayout(rhi::GraphicsPipelineHandle pipeline) const noexcept
+{
+    const auto *payload = ResolvePipeline(pipeline);
+    return payload ? payload->layout : VK_NULL_HANDLE;
+}
+
 rhi::ComputePipelineHandle VulkanRhiDevice::RegisterComputePipeline(VkPipeline pipeline, VkPipelineLayout layout)
 {
     return pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE
@@ -2469,18 +2475,24 @@ void VulkanRhiDevice::Release(rhi::BindGroupHandle handle) noexcept
 }
 void VulkanRhiDevice::Release(rhi::GraphicsPipelineHandle handle) noexcept
 {
+    Release(handle, nullptr);
+}
+void VulkanRhiDevice::Release(rhi::GraphicsPipelineHandle handle, GpuRetirementQueue *completionDomain) noexcept
+{
     const auto *payload = ResolvePipeline(handle);
     if (payload && m_device != VK_NULL_HANDLE) {
         const VkDevice device = m_device;
         const VkPipeline pipeline = payload->ownsPipeline ? payload->pipeline : VK_NULL_HANDLE;
         const VkPipelineLayout layout = payload->ownsLayout ? payload->layout : VK_NULL_HANDLE;
         if (pipeline != VK_NULL_HANDLE || layout != VK_NULL_HANDLE) {
-            RetireNativeResource([device, pipeline, layout] {
-                if (pipeline != VK_NULL_HANDLE)
-                    vkDestroyPipeline(device, pipeline, nullptr);
-                if (layout != VK_NULL_HANDLE)
-                    vkDestroyPipelineLayout(device, layout, nullptr);
-            });
+            RetireNativeResource(
+                [device, pipeline, layout] {
+                    if (pipeline != VK_NULL_HANDLE)
+                        vkDestroyPipeline(device, pipeline, nullptr);
+                    if (layout != VK_NULL_HANDLE)
+                        vkDestroyPipelineLayout(device, layout, nullptr);
+                },
+                completionDomain);
         }
     }
     Release(m_graphicsPipelines, m_freeGraphicsPipeline, handle);

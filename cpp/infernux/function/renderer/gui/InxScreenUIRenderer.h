@@ -55,6 +55,7 @@ class VulkanRhiDevice;
 
 namespace infernux
 {
+class DeviceShaderProgram;
 namespace textlayout
 {
 class TextGeometry;
@@ -393,23 +394,19 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
         return list == ScreenUIList::Camera ? 0 : (list == ScreenUIList::Overlay ? 1 : 2);
     }
 
-    /**
-     * @brief Create Vulkan pipeline objects (shader modules, layouts, pipeline)
-     */
-    bool CreatePipeline();
-    bool CreateScreenPipeline(VkShaderModule vertex, VkShaderModule fragment, VkPipeline &pipeline,
-                              const rhi::GraphicsRenderingSignature *target = nullptr,
-                              const char *vertexEntry = "vertex_main", const char *fragmentEntry = "fragment_main");
-    VkPipeline GetScreenPipeline(const rhi::GraphicsRenderingSignature *target);
-    bool CreateWorldPipeline();
-    bool CreateWorldPipeline(const rhi::GraphicsRenderingSignature &target, VkPipeline &pipeline,
-                             bool alwaysOnTop = false, VkShaderModule vertex = VK_NULL_HANDLE,
-                             VkShaderModule fragment = VK_NULL_HANDLE, const char *vertexEntry = "vertex_main",
-                             const char *fragmentEntry = "fragment_main");
-    VkPipeline GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop = false);
-    VkPipeline GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                   const rhi::GraphicsRenderingSignature *target = nullptr, bool alwaysOnTop = false);
-    bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain, VkPipeline &pipeline,
+    bool CreatePipelines(const std::array<VkDescriptorSetLayout, 2> &viewLayouts);
+    rhi::GraphicsRenderingSignature DefaultTarget(bool world) const;
+    rhi::GraphicsPipelineHandle CreateRasterPipeline(const DeviceShaderProgram &program,
+                                                      const rhi::GraphicsRenderingSignature &target,
+                                                      bool world, bool alwaysOnTop = false);
+    rhi::GraphicsPipelineHandle GetScreenPipeline(const rhi::GraphicsRenderingSignature *target);
+    rhi::GraphicsPipelineHandle GetWorldPipeline(const rhi::GraphicsRenderingSignature &target,
+                                                bool alwaysOnTop = false);
+    rhi::GraphicsPipelineHandle GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                                                    const rhi::GraphicsRenderingSignature *target = nullptr,
+                                                    bool alwaysOnTop = false);
+    bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+                            rhi::GraphicsPipelineHandle &pipeline,
                             VkDescriptorSet &descriptor, const rhi::GraphicsRenderingSignature *target = nullptr,
                             bool alwaysOnTop = false);
     VkDescriptorSet GetMaterialDescriptor(const UIShaderMaterialBinding &binding,
@@ -422,13 +419,11 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     // immutable geometry within a frame; the next frame cannot overwrite it.
     struct ListBuffers
     {
-        VkBuffer vertexBuffer = VK_NULL_HANDLE;
-        VmaAllocation vertexAlloc = VK_NULL_HANDLE;
-        VkDeviceSize vertexBufferSize = 0;
+        rhi::BufferHandle vertexBuffer;
+        uint64_t vertexBufferSize = 0;
 
-        VkBuffer indexBuffer = VK_NULL_HANDLE;
-        VmaAllocation indexAlloc = VK_NULL_HANDLE;
-        VkDeviceSize indexBufferSize = 0;
+        rhi::BufferHandle indexBuffer;
+        uint64_t indexBufferSize = 0;
         uint64_t uploadedRevision = 0;
         // Union of pose changes not yet consumed by this GPU frame slot.
         // An empty range needs no upload; full geometry publication clears it.
@@ -439,7 +434,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     /**
      * @brief Ensure vertex/index buffers are large enough
      */
-    bool EnsureBuffers(ListBuffers &buf, VkDeviceSize vertexSize, VkDeviceSize indexSize);
+    bool EnsureBuffers(ListBuffers &buf, uint64_t vertexSize, uint64_t indexSize);
     bool UploadGeometry(ListBuffers &buf, ScreenUIList list, const void *vertices, size_t vertexBytes);
 
     /**
@@ -520,26 +515,19 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     VkSampleCountFlagBits m_msaaSamples = VK_SAMPLE_COUNT_1_BIT;
 
     // Pipeline objects
-    VkShaderModule m_vertShader = VK_NULL_HANDLE;
-    VkShaderModule m_fragShader = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_materialDescriptorSetLayout = VK_NULL_HANDLE;
-    std::array<VkDescriptorSetLayout, 2> m_viewLayouts{}; // Borrowed from the device/view owner.
-    VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_pipeline = VK_NULL_HANDLE;
-    VkShaderModule m_worldVertShader = VK_NULL_HANDLE;
-    VkShaderModule m_worldFragShader = VK_NULL_HANDLE;
-    VkPipelineLayout m_worldPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_worldPipeline = VK_NULL_HANDLE;
-    VkPipeline m_worldTopPipeline = VK_NULL_HANDLE;
-    struct WorldPipelineVariant
+    std::vector<rhi::BindingLayoutHandle> m_uiLayouts;
+    std::unique_ptr<DeviceShaderProgram> m_screenProgram, m_worldProgram;
+    rhi::GraphicsPipelineHandle m_pipeline, m_worldPipeline, m_worldTopPipeline;
+    struct PipelineVariant
     {
         rhi::GraphicsRenderingSignature target;
         bool alwaysOnTop = false;
-        VkPipeline pipeline = VK_NULL_HANDLE;
+        rhi::GraphicsPipelineHandle pipeline;
     };
-    std::vector<WorldPipelineVariant> m_worldPipelineVariants;
-    std::vector<WorldPipelineVariant> m_screenPipelineVariants;
+    std::vector<PipelineVariant> m_worldPipelineVariants;
+    std::vector<PipelineVariant> m_screenPipelineVariants;
     struct MaterialPipelineKey
     {
         ShaderProgramKey key;
@@ -556,7 +544,8 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     {
         size_t operator()(const MaterialPipelineKey &value) const noexcept;
     };
-    std::unordered_map<MaterialPipelineKey, VkPipeline, MaterialPipelineKeyHash> m_materialPipelineVariants;
+    std::unordered_map<MaterialPipelineKey, rhi::GraphicsPipelineHandle, MaterialPipelineKeyHash> m_materialPipelineVariants;
+    std::unordered_map<ShaderProgramKey, std::unique_ptr<DeviceShaderProgram>, ShaderProgramKeyHash> m_devicePrograms;
     struct ResolvedMaterialProgram
     {
         uint64_t generation = 0;

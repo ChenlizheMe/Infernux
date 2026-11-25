@@ -318,6 +318,8 @@ class VulkanRhiDevice final : public rhi::Device
                                                               size_t count) noexcept override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsPipelineHandle
     RegisterGraphicsPipeline(VkPipeline pipeline, VkPipelineLayout layout);
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkPipelineLayout
+    GetGraphicsPipelineLayout(rhi::GraphicsPipelineHandle pipeline) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     RegisterComputePipeline(VkPipeline pipeline, VkPipelineLayout layout);
     /// Create a compute pipeline from backend-neutral RHI handles. The
@@ -456,6 +458,8 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::BindingLayoutHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::BindGroupHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::GraphicsPipelineHandle handle) noexcept override;
+    INFERNUX_VULKAN_BACKEND_API void Release(rhi::GraphicsPipelineHandle handle,
+                                            GpuRetirementQueue *completionDomain) noexcept;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::ComputePipelineHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::RenderTargetLayoutHandle handle) noexcept;
 

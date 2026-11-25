@@ -23,7 +23,6 @@
 #include <cstring>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 #include <function/renderer/vk/DescriptorBindTrace.h>
-#include <function/renderer/vk/RenderStatisticsScope.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <function/renderer/vk/VkDescriptorManager.h>
 #include <function/renderer/vk/VkDeviceContext.h>
@@ -226,120 +225,8 @@ bool MakeClampedScissor(const ImDrawCmd &cmd, float frameWidth, float frameHeigh
     return true;
 }
 
-bool CreateShaderModule(VkDevice device, const uint32_t *code, size_t codeSize, VkShaderModule &outModule)
-{
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = codeSize;
-    createInfo.pCode = code;
-
-    outModule = VK_NULL_HANDLE;
-    return vkCreateShaderModule(device, &createInfo, nullptr, &outModule) == VK_SUCCESS;
-}
-
-bool CreatePipelineLayout(VkDevice device, VkDescriptorSetLayout descriptorSetLayout,
-                          VkDescriptorSetLayout materialDescriptorSetLayout,
-                          const std::array<VkDescriptorSetLayout, 2> &viewLayouts,
-                          const VkPushConstantRange &pushConstantRange, VkPipelineLayout &outLayout)
-{
-    const std::array<VkDescriptorSetLayout, 4> setLayouts{materialDescriptorSetLayout, viewLayouts[0], viewLayouts[1],
-                                                          descriptorSetLayout};
-    VkPipelineLayoutCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    createInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
-    createInfo.pSetLayouts = setLayouts.data();
-    createInfo.pushConstantRangeCount = 1;
-    createInfo.pPushConstantRanges = &pushConstantRange;
-
-    outLayout = VK_NULL_HANDLE;
-    return vkCreatePipelineLayout(device, &createInfo, nullptr, &outLayout) == VK_SUCCESS;
-}
-
-VkPushConstantRange MakeVertexPushConstantRange(uint32_t size)
-{
-    VkPushConstantRange pushConstantRange{};
-    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    pushConstantRange.size = size;
-    return pushConstantRange;
-}
-
-bool UploadAllocation(VmaAllocator allocator, VmaAllocation allocation, const void *data, size_t size)
-{
-    if (size == 0) {
-        return true;
-    }
-
-    void *mappedData = nullptr;
-    if (vmaMapMemory(allocator, allocation, &mappedData) != VK_SUCCESS || mappedData == nullptr) {
-        return false;
-    }
-
-    std::memcpy(mappedData, data, size);
-    const VkResult result = vmaFlushAllocation(allocator, allocation, 0, size);
-    vmaUnmapMemory(allocator, allocation);
-    return result == VK_SUCCESS;
-}
-
-VkDeviceSize GrowBufferSize(VkDeviceSize requiredSize)
-{
-    return requiredSize + (requiredSize >> 1);
-}
-
-void DestroyBufferWithQueue(VmaAllocator allocator, GpuRetirementQueue *deletionQueue, VkBuffer &buffer,
-                            VmaAllocation &allocation, VkDeviceSize &bufferSize)
-{
-    if (buffer == VK_NULL_HANDLE) {
-        allocation = VK_NULL_HANDLE;
-        bufferSize = 0;
-        return;
-    }
-
-    if (deletionQueue != nullptr) {
-        const VkBuffer oldBuffer = buffer;
-        const VmaAllocation oldAllocation = allocation;
-        deletionQueue->Retire(
-            [allocator, oldBuffer, oldAllocation]() { vmaDestroyBuffer(allocator, oldBuffer, oldAllocation); });
-    } else {
-        vmaDestroyBuffer(allocator, buffer, allocation);
-    }
-
-    buffer = VK_NULL_HANDLE;
-    allocation = VK_NULL_HANDLE;
-    bufferSize = 0;
-}
-
-bool EnsureHostVisibleBuffer(VmaAllocator allocator, GpuRetirementQueue *deletionQueue, VkBufferUsageFlags usage,
-                             VkBuffer &buffer, VmaAllocation &allocation, VkDeviceSize &bufferSize,
-                             VkDeviceSize requiredSize)
-{
-    if (requiredSize == 0) {
-        return true;
-    }
-    if (buffer != VK_NULL_HANDLE && bufferSize >= requiredSize) {
-        return true;
-    }
-
-    DestroyBufferWithQueue(allocator, deletionQueue, buffer, allocation, bufferSize);
-
-    VkBufferCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    createInfo.size = GrowBufferSize(requiredSize);
-    createInfo.usage = usage;
-
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-    allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-
-    if (vmaCreateBuffer(allocator, &createInfo, &allocInfo, &buffer, &allocation, nullptr) != VK_SUCCESS) {
-        buffer = VK_NULL_HANDLE;
-        allocation = VK_NULL_HANDLE;
-        bufferSize = 0;
-        return false;
-    }
-
-    bufferSize = createInfo.size;
-    return true;
-}
+constexpr auto kUIRootStages = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
+constexpr auto kUIIndexFormat = sizeof(ImDrawIdx) == 2 ? rhi::IndexFormat::Uint16 : rhi::IndexFormat::Uint32;
 } // namespace
 
 struct InxScreenUIRenderer::UIMaterialDescriptor
@@ -606,7 +493,7 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
 
 void InxScreenUIRenderer::AdoptCompletedSnapshots(InxScreenUIRenderer &previous)
 {
-    if (m_device != previous.m_device || m_allocator != previous.m_allocator ||
+    if (m_rhiDevice != previous.m_rhiDevice ||
         m_descriptorManager != previous.m_descriptorManager ||
         m_frameBuffers.size() != previous.m_frameBuffers.size() || m_selectedSnapshot || previous.m_selectedSnapshot)
         throw std::logic_error("UI snapshot adoption requires the same existing device and frame slots");
@@ -627,11 +514,9 @@ void InxScreenUIRenderer::RetireCompletedSnapshot(CompletedSnapshot::Data &data)
     // Destroy() drains this registry before device/descriptor-manager teardown;
     // retained CPU values can then outlive the original native renderer.
     for (auto &frame : data.frameBuffers) {
-        for (auto &buffer : frame) {
-            DestroyBufferWithQueue(m_allocator, m_deletionQueue, buffer.vertexBuffer, buffer.vertexAlloc,
-                                   buffer.vertexBufferSize);
-            DestroyBufferWithQueue(m_allocator, m_deletionQueue, buffer.indexBuffer, buffer.indexAlloc,
-                                   buffer.indexBufferSize);
+        for (const auto &buffer : frame) {
+            m_rhiDevice->Release(buffer.vertexBuffer, m_deletionQueue);
+            m_rhiDevice->Release(buffer.indexBuffer, m_deletionQueue);
         }
     }
     data.frameBuffers.clear();
@@ -901,12 +786,11 @@ bool InxScreenUIRenderer::Initialize(vk::VkDeviceContext &context, VkFormat colo
     m_allocator = context.GetVmaAllocator();
     m_rhiDevice = &context.GetRhiDevice();
     m_descriptorManager = &m_rhiDevice->GetDescriptorManager();
-    m_viewLayouts = viewLayouts;
     m_colorFormat = colorFormat;
     m_depthFormat = depthFormat;
     m_msaaSamples = msaaSamples;
     m_frameBuffers.resize(frameCount);
-    if (!CreatePipeline() || !CreateWorldPipeline()) {
+    if (!CreatePipelines(viewLayouts)) {
         INXLOG_ERROR("InxScreenUIRenderer: Failed to create screen/world pipeline");
         return false;
     }
@@ -970,46 +854,34 @@ void InxScreenUIRenderer::Destroy()
     m_materialDescriptors.clear();
 
     if (m_device != VK_NULL_HANDLE) {
-        for (auto &frame : m_frameBuffers) {
-            for (auto &buf : frame) {
-                if (buf.vertexBuffer)
-                    vmaDestroyBuffer(m_allocator, buf.vertexBuffer, buf.vertexAlloc);
-                if (buf.indexBuffer)
-                    vmaDestroyBuffer(m_allocator, buf.indexBuffer, buf.indexAlloc);
+        for (const auto &frame : m_frameBuffers) {
+            for (const auto &buf : frame) {
+                m_rhiDevice->Release(buf.vertexBuffer, m_deletionQueue);
+                m_rhiDevice->Release(buf.indexBuffer, m_deletionQueue);
             }
         }
-        if (m_pipeline)
-            vkDestroyPipeline(m_device, m_pipeline, nullptr);
+        m_rhiDevice->Release(m_pipeline);
         for (const auto &variant : m_materialPipelineVariants)
-            m_deletionQueue->Retire(
-                [device = m_device, pipeline = variant.second] { vkDestroyPipeline(device, pipeline, nullptr); });
+            m_rhiDevice->Release(variant.second, m_deletionQueue);
         m_materialPipelineVariants.clear();
         for (const auto &variant : m_worldPipelineVariants)
-            vkDestroyPipeline(m_device, variant.pipeline, nullptr);
+            m_rhiDevice->Release(variant.pipeline);
         m_worldPipelineVariants.clear();
         for (const auto &variant : m_screenPipelineVariants)
-            vkDestroyPipeline(m_device, variant.pipeline, nullptr);
+            m_rhiDevice->Release(variant.pipeline);
         m_screenPipelineVariants.clear();
-        if (m_worldPipeline)
-            vkDestroyPipeline(m_device, m_worldPipeline, nullptr);
-        if (m_worldTopPipeline)
-            vkDestroyPipeline(m_device, m_worldTopPipeline, nullptr);
-        if (m_pipelineLayout)
-            vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
-        if (m_worldPipelineLayout)
-            vkDestroyPipelineLayout(m_device, m_worldPipelineLayout, nullptr);
+        m_rhiDevice->Release(m_worldPipeline);
+        m_rhiDevice->Release(m_worldTopPipeline);
+        m_screenProgram.reset();
+        m_worldProgram.reset();
+        m_devicePrograms.clear();
+        for (auto layout : m_uiLayouts)
+            m_rhiDevice->Release(layout);
+        m_uiLayouts.clear();
         if (m_descriptorSetLayout)
             vkDestroyDescriptorSetLayout(m_device, m_descriptorSetLayout, nullptr);
         if (m_materialDescriptorSetLayout)
             vkDestroyDescriptorSetLayout(m_device, m_materialDescriptorSetLayout, nullptr);
-        if (m_vertShader)
-            vkDestroyShaderModule(m_device, m_vertShader, nullptr);
-        if (m_worldVertShader)
-            vkDestroyShaderModule(m_device, m_worldVertShader, nullptr);
-        if (m_worldFragShader)
-            vkDestroyShaderModule(m_device, m_worldFragShader, nullptr);
-        if (m_fragShader)
-            vkDestroyShaderModule(m_device, m_fragShader, nullptr);
     }
 
     m_frameBuffers.clear();
@@ -1019,18 +891,12 @@ void InxScreenUIRenderer::Destroy()
     m_worldVertices.clear();
     m_commandBindings = {};
     m_texturePublications.clear();
-    m_pipeline = VK_NULL_HANDLE;
-    m_worldPipeline = VK_NULL_HANDLE;
-    m_worldTopPipeline = VK_NULL_HANDLE;
-    m_pipelineLayout = VK_NULL_HANDLE;
-    m_worldPipelineLayout = VK_NULL_HANDLE;
+    m_pipeline = {};
+    m_worldPipeline = {};
+    m_worldTopPipeline = {};
     m_descriptorSetLayout = VK_NULL_HANDLE;
     m_materialDescriptorSetLayout = VK_NULL_HANDLE;
     m_fontDescriptorSet = VK_NULL_HANDLE;
-    m_vertShader = VK_NULL_HANDLE;
-    m_worldVertShader = VK_NULL_HANDLE;
-    m_worldFragShader = VK_NULL_HANDLE;
-    m_fragShader = VK_NULL_HANDLE;
     m_device = VK_NULL_HANDLE;
     m_rhiDevice = nullptr;
     m_allocator = VK_NULL_HANDLE;
@@ -1092,20 +958,6 @@ bool InxScreenUIRenderer::BeginFrameCached(uint32_t width, uint32_t height, uint
     m_cachedPacketEpoch = packetEpoch;
     m_commandCacheValid = true;
     return false;
-}
-
-bool UploadAllocationRange(VmaAllocator allocator, VmaAllocation allocation, size_t offset, const void *data,
-                           size_t size)
-{
-    if (size == 0)
-        return true;
-    void *mappedData = nullptr;
-    if (vmaMapMemory(allocator, allocation, &mappedData) != VK_SUCCESS || mappedData == nullptr)
-        return false;
-    std::memcpy(static_cast<std::byte *>(mappedData) + offset, data, size);
-    const VkResult result = vmaFlushAllocation(allocator, allocation, offset, size);
-    vmaUnmapMemory(allocator, allocation);
-    return result == VK_SUCCESS;
 }
 
 void InxScreenUIRenderer::PushClipRect(ScreenUIList list, float minX, float minY, float maxX, float maxY)
@@ -1519,8 +1371,8 @@ bool InxScreenUIRenderer::UploadGeometry(ListBuffers &buf, ScreenUIList list, co
     const auto &indices = GetDrawList(list)->IdxBuffer;
     const size_t indexBytes = static_cast<size_t>(indices.Size) * sizeof(ImDrawIdx);
     if (!EnsureBuffers(buf, vertexBytes, indexBytes) ||
-        !UploadAllocation(m_allocator, buf.vertexAlloc, vertices, vertexBytes) ||
-        !UploadAllocation(m_allocator, buf.indexAlloc, indices.Data, indexBytes)) {
+        !m_rhiDevice->WriteBuffer(buf.vertexBuffer, 0, vertices, vertexBytes) ||
+        !m_rhiDevice->WriteBuffer(buf.indexBuffer, 0, indices.Data, indexBytes)) {
         INXLOG_ERROR("InxScreenUIRenderer: Failed to upload UI geometry");
         return false;
     }
@@ -1542,7 +1394,7 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
     m_lastSubmittedDrawCounts[listIndex] = 0;
     m_lastSubmittedIndexCounts[listIndex] = 0;
     PruneUnusedMaterialPrograms();
-    if (!m_initialized || !m_pipeline || width == 0 || height == 0 || !m_enabled)
+    if (!m_initialized || !m_pipeline.IsValid() || width == 0 || height == 0 || !m_enabled)
         return;
     ++m_materialRenderSerial;
 
@@ -1638,8 +1490,8 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
     if (!geometryDirty && buf.pendingPoseEnd > buf.pendingPoseStart) {
         const size_t firstByte = static_cast<size_t>(buf.pendingPoseStart) * sizeof(GPUVertex);
         const size_t rangeBytes = static_cast<size_t>(buf.pendingPoseEnd - buf.pendingPoseStart) * sizeof(GPUVertex);
-        if (!UploadAllocationRange(m_allocator, buf.vertexAlloc, firstByte, gpuVertices.data() + buf.pendingPoseStart,
-                                   rangeBytes)) {
+        if (!m_rhiDevice->WriteBuffer(buf.vertexBuffer, firstByte, gpuVertices.data() + buf.pendingPoseStart,
+                                     rangeBytes)) {
             INXLOG_ERROR("InxScreenUIRenderer: Failed to upload screen UI pose range");
             return;
         }
@@ -1652,27 +1504,25 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
 
     // The program is selected per command because a retained packet may
     // interleave several authored materials and default text geometry.
-    VkPipeline lastPipeline = VK_NULL_HANDLE;
+    vk::VulkanGraphicsCommandContext recording;
+    const auto commands = m_rhiDevice->MakeGraphicsCommandEncoder(recording, cmdBuf);
+    rhi::GraphicsPipelineHandle lastPipeline;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
 
     // ---- Bind vertex/index buffers ----
-    const VkBuffer vertexBuffer = buf.vertexBuffer;
-    const VkDeviceSize vertexBufferOffset = 0;
-    vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vertexBuffer, &vertexBufferOffset);
-    vkCmdBindIndexBuffer(cmdBuf, buf.indexBuffer, 0,
-                         sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    commands.BindVertexBuffer(0, buf.vertexBuffer);
+    commands.BindIndexBuffer(buf.indexBuffer, kUIIndexFormat);
 
     const VkViewport viewport = MakeViewport(width, height);
     vkCmdSetViewport(cmdBuf, 0, 1, &viewport);
 
-    vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.View", cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                          m_pipelineLayout, 1, 2, viewSets.data(), 0, nullptr);
     const ScreenUIPushConstants projection = MakeOrthoPushConstants(width, height);
     VkDescriptorSet lastBoundDescSet = VK_NULL_HANDLE;
     VkDescriptorSet lastMaterialDescSet = VK_NULL_HANDLE;
     VkDescriptorSet checkedTexture = VK_NULL_HANDLE;
     const UIShaderMaterialBinding emptyBinding{};
     const UIShaderMaterialBinding *resolvedBinding = nullptr;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    rhi::GraphicsPipelineHandle pipeline;
     VkDescriptorSet materialDescSet = VK_NULL_HANDLE;
     float encodeSample = 0.0f;
     ScreenUIPushConstants lastConstants{};
@@ -1706,7 +1556,12 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             resolvedBinding = &binding;
         }
         if (pipeline != lastPipeline) {
-            vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
+            commands.BindPipeline(pipeline);
+            layout = m_rhiDevice->GetGraphicsPipelineLayout(pipeline);
+            if (!lastPipeline.IsValid())
+                vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.View", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2,
+                                                      viewSets.data(), 0, nullptr);
             lastPipeline = pipeline;
         }
 
@@ -1727,19 +1582,20 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
         }
         if (texDescSet != lastBoundDescSet) {
             vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.Set3Tex", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 3, 1, &texDescSet,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &texDescSet,
                                                   0, nullptr);
             lastBoundDescSet = texDescSet;
         }
         if (materialDescSet != VK_NULL_HANDLE && materialDescSet != lastMaterialDescSet) {
             vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.Render.Set0Material", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                                                   &materialDescSet, 0, nullptr);
             lastMaterialDescSet = materialDescSet;
         }
 
         if (!scissorSet || std::memcmp(&scissor, &lastScissor, sizeof(scissor)) != 0) {
-            vkCmdSetScissor(cmdBuf, 0, 1, &scissor);
+            commands.SetScissor(static_cast<uint32_t>(scissor.offset.x), static_cast<uint32_t>(scissor.offset.y),
+                                scissor.extent.width, scissor.extent.height);
             lastScissor = scissor;
             scissorSet = true;
         }
@@ -1753,14 +1609,12 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
             pushConstants.alphaClipEnabled != lastConstants.alphaClipEnabled ||
             pushConstants.alphaClipThreshold != lastConstants.alphaClipThreshold ||
             pushConstants.encodeSample != lastConstants.encodeSample) {
-            vkCmdPushConstants(cmdBuf, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                               sizeof(pushConstants), &pushConstants);
+            commands.PushConstants(pipeline, kUIRootStages, sizeof(pushConstants), &pushConstants);
             lastConstants = pushConstants;
             constantsSet = true;
         }
 
-        vkCmdDrawIndexed(cmdBuf, cmd.ElemCount, 1, cmd.IdxOffset, static_cast<int32_t>(cmd.VtxOffset), 0);
-        vk::RenderStatisticsScope::Draw(cmdBuf);
+        commands.DrawIndexed(cmd.ElemCount, 1, cmd.IdxOffset, static_cast<int32_t>(cmd.VtxOffset));
         ++submittedDraws;
         submittedIndices += cmd.ElemCount;
     }
@@ -1779,27 +1633,16 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
 // Pipeline Creation
 // ============================================================================
 
-bool InxScreenUIRenderer::CreatePipeline()
+bool InxScreenUIRenderer::CreatePipelines(const std::array<VkDescriptorSetLayout, 2> &viewLayouts)
 {
-    // ---- Shader modules ----
-    const auto compiled = LoadBuiltinUIProgram(BuiltinUIProgram::Screen);
-    const auto &vertex = compiled.entries[0].code;
-    const auto &fragment = compiled.entries[1].code;
-    if (!CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(vertex.data()), vertex.size(), m_vertShader))
-        return false;
-    if (!CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(fragment.data()), fragment.size(),
-                            m_fragShader))
+    if (m_depthFormat == VK_FORMAT_UNDEFINED)
         return false;
 
-    // ---- Descriptor set layout (identical to ImGui's) ----
     const VkDescriptorSetLayoutBinding binding = vkrender::MakeDescriptorSetLayoutBinding(
         kFontTextureBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
     if (!vkrender::CreateDescriptorSetLayout(m_device, &binding, 1, m_descriptorSetLayout))
         return false;
 
-    // Ortho projection plus the sampled texture's display-encoding flag.
-    auto pushConstRange = MakeVertexPushConstantRange(sizeof(ScreenUIPushConstants));
-    pushConstRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     std::array<VkDescriptorSetLayoutBinding, 2 * kUIMaterialTextureCapacity + 1> materialBindings{};
     materialBindings[0] = vkrender::MakeDescriptorSetLayoutBinding(
         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -1813,96 +1656,78 @@ bool InxScreenUIRenderer::CreatePipeline()
                                              static_cast<uint32_t>(materialBindings.size()),
                                              m_materialDescriptorSetLayout))
         return false;
-    if (!CreatePipelineLayout(m_device, m_descriptorSetLayout, m_materialDescriptorSetLayout, m_viewLayouts,
-                              pushConstRange, m_pipelineLayout))
-        return false;
 
-    return CreateScreenPipeline(m_vertShader, m_fragShader, m_pipeline);
+    m_uiLayouts = {m_rhiDevice->RegisterBindingLayout(m_materialDescriptorSetLayout),
+                   m_rhiDevice->RegisterBindingLayout(viewLayouts[0]),
+                   m_rhiDevice->RegisterBindingLayout(viewLayouts[1]),
+                   m_rhiDevice->RegisterBindingLayout(m_descriptorSetLayout)};
+    const auto screen = LoadBuiltinUIProgram(BuiltinUIProgram::Screen);
+    const auto world = LoadBuiltinUIProgram(BuiltinUIProgram::World);
+    m_screenProgram = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(screen),
+                                                           m_uiLayouts);
+    m_worldProgram = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(world),
+                                                          m_uiLayouts);
+
+    m_pipeline = CreateRasterPipeline(*m_screenProgram, DefaultTarget(false), false);
+    m_worldPipeline = CreateRasterPipeline(*m_worldProgram, DefaultTarget(true), true);
+    m_worldTopPipeline = CreateRasterPipeline(*m_worldProgram, DefaultTarget(true), true, true);
+    return m_pipeline.IsValid() && m_worldPipeline.IsValid() && m_worldTopPipeline.IsValid();
 }
 
-VkPipeline InxScreenUIRenderer::GetScreenPipeline(const rhi::GraphicsRenderingSignature *target)
+rhi::GraphicsRenderingSignature InxScreenUIRenderer::DefaultTarget(bool world) const
+{
+    rhi::GraphicsRenderingSignature target;
+    target.colorFormatCount = 1;
+    target.colorFormats[0] = rhi::FromVkFormat(m_colorFormat);
+    target.depthFormat = world ? rhi::FromVkFormat(m_depthFormat) : rhi::PixelFormat::Undefined;
+    target.samples = rhi::FromVkSampleCount(m_msaaSamples);
+    return target;
+}
+
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(
+    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop)
+{
+    auto desc = DescribeUIRasterPipeline(target, world, alwaysOnTop);
+    program.Apply(desc);
+    const auto abiBytes = world ? sizeof(WorldUIPushConstants) : sizeof(ScreenUIPushConstants);
+    if (desc.pushConstantBytes > abiBytes)
+        throw UIShaderMaterialError("UI shader root constants exceed the raster ABI");
+    // Include any unused slots and the host block's trailing padding so all
+    // variants of a UI pass remain compatible when switching materials.
+    desc.bindingLayoutCount = static_cast<uint32_t>(m_uiLayouts.size());
+    std::copy(m_uiLayouts.begin(), m_uiLayouts.end(), desc.bindingLayouts.begin());
+    desc.pushConstantBytes = static_cast<uint32_t>(abiBytes);
+    desc.pushConstantStages = kUIRootStages;
+    return m_rhiDevice->CreateGraphicsPipeline(desc);
+}
+
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetScreenPipeline(const rhi::GraphicsRenderingSignature *target)
 {
     if (!target)
         return m_pipeline;
     for (const auto &variant : m_screenPipelineVariants)
         if (variant.target == *target)
             return variant.pipeline;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (!CreateScreenPipeline(m_vertShader, m_fragShader, pipeline, target))
+    const auto pipeline = CreateRasterPipeline(*m_screenProgram, *target, false);
+    if (!pipeline.IsValid())
         throw std::runtime_error("Failed to create Screen UI pipeline for the actual target attachments");
     m_screenPipelineVariants.push_back({*target, false, pipeline});
     return pipeline;
 }
 
-bool InxScreenUIRenderer::CreateScreenPipeline(VkShaderModule vertex, VkShaderModule fragment, VkPipeline &pipeline,
-                                               const rhi::GraphicsRenderingSignature *target, const char *vertexEntry,
-                                               const char *fragmentEntry)
-{
-    rhi::GraphicsRenderingSignature standard;
-    standard.colorFormatCount = 1;
-    standard.colorFormats[0] = rhi::FromVkFormat(m_colorFormat);
-    standard.samples = rhi::FromVkSampleCount(m_msaaSamples);
-    auto desc = DescribeUIRasterPipeline(target ? *target : standard, false);
-    desc.vertexEntryPoint = vertexEntry;
-    desc.fragmentEntryPoint = fragmentEntry;
-    return m_rhiDevice->CreateNativeGraphicsPipeline(desc, vertex, fragment, m_pipelineLayout, pipeline);
-}
-
-bool InxScreenUIRenderer::CreateWorldPipeline()
-{
-    if (m_depthFormat == VK_FORMAT_UNDEFINED)
-        return false;
-
-    const auto compiled = LoadBuiltinUIProgram(BuiltinUIProgram::World);
-    const auto &vertex = compiled.entries[0].code;
-    const auto &fragment = compiled.entries[1].code;
-    if (!CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(vertex.data()), vertex.size(),
-                            m_worldVertShader))
-        return false;
-    if (!CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(fragment.data()), fragment.size(),
-                            m_worldFragShader))
-        return false;
-
-    VkPushConstantRange pushConstants = MakeVertexPushConstantRange(sizeof(WorldUIPushConstants));
-    pushConstants.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    if (!CreatePipelineLayout(m_device, m_descriptorSetLayout, m_materialDescriptorSetLayout, m_viewLayouts,
-                              pushConstants, m_worldPipelineLayout))
-        return false;
-
-    rhi::GraphicsRenderingSignature target;
-    target.colorFormatCount = 1;
-    target.colorFormats[0] = rhi::FromVkFormat(m_colorFormat);
-    target.depthFormat = rhi::FromVkFormat(m_depthFormat);
-    target.samples = rhi::FromVkSampleCount(m_msaaSamples);
-    return CreateWorldPipeline(target, m_worldPipeline) && CreateWorldPipeline(target, m_worldTopPipeline, true);
-}
-
-bool InxScreenUIRenderer::CreateWorldPipeline(const rhi::GraphicsRenderingSignature &target, VkPipeline &result,
-                                              bool alwaysOnTop, VkShaderModule vertex, VkShaderModule fragment,
-                                              const char *vertexEntry, const char *fragmentEntry)
-{
-    auto desc = DescribeUIRasterPipeline(target, true, alwaysOnTop);
-    desc.vertexEntryPoint = vertexEntry;
-    desc.fragmentEntryPoint = fragmentEntry;
-    return m_rhiDevice->CreateNativeGraphicsPipeline(
-        desc, vertex ? vertex : m_worldVertShader, fragment ? fragment : m_worldFragShader,
-        m_worldPipelineLayout, result);
-}
-
-VkPipeline InxScreenUIRenderer::GetWorldPipeline(const rhi::GraphicsRenderingSignature &target, bool alwaysOnTop)
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetWorldPipeline(const rhi::GraphicsRenderingSignature &target,
+                                                                 bool alwaysOnTop)
 {
     if (target.colorFormatCount != 1 || target.depthFormat == rhi::PixelFormat::Undefined)
         throw std::invalid_argument("World UI needs one color and one depth attachment");
-    if (target.colorFormats[0] == rhi::FromVkFormat(m_colorFormat) &&
-        target.depthFormat == rhi::FromVkFormat(m_depthFormat) && target.stencilFormat == rhi::PixelFormat::Undefined &&
-        target.samples == rhi::FromVkSampleCount(m_msaaSamples))
+    if (target == DefaultTarget(true))
         return alwaysOnTop ? m_worldTopPipeline : m_worldPipeline;
     for (const auto &variant : m_worldPipelineVariants) {
         if (variant.target == target && variant.alwaysOnTop == alwaysOnTop)
             return variant.pipeline;
     }
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    if (!CreateWorldPipeline(target, pipeline, alwaysOnTop))
+    const auto pipeline = CreateRasterPipeline(*m_worldProgram, target, true, alwaysOnTop);
+    if (!pipeline.IsValid())
         throw std::runtime_error("Failed to create World UI pipeline for the actual target attachments");
     m_worldPipelineVariants.push_back({target, alwaysOnTop, pipeline});
     return pipeline;
@@ -1928,16 +1753,15 @@ void InxScreenUIRenderer::RetireMaterialPipelineVariants(const ShaderProgramKey 
 {
     if (!m_deletionQueue)
         throw std::logic_error("UI shader pipeline retirement requires a GPU submission queue");
-    const VkDevice device = m_device;
     for (auto it = m_materialPipelineVariants.begin(); it != m_materialPipelineVariants.end();) {
         if (it->first.key != key) {
             ++it;
             continue;
         }
-        const VkPipeline pipeline = it->second;
-        m_deletionQueue->Retire([device, pipeline] { vkDestroyPipeline(device, pipeline, nullptr); });
+        m_rhiDevice->Release(it->second, m_deletionQueue);
         it = m_materialPipelineVariants.erase(it);
     }
+    m_devicePrograms.erase(key);
     if (m_ownedMaterialPrograms.erase(key) != 0 && m_materialProgramRelease)
         m_materialProgramRelease(key);
 }
@@ -2025,7 +1849,7 @@ void InxScreenUIRenderer::PruneUnusedMaterialPrograms()
 }
 
 bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                             VkPipeline &pipeline, VkDescriptorSet &descriptor,
+                                             rhi::GraphicsPipelineHandle &pipeline, VkDescriptorSet &descriptor,
                                              const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop)
 {
     const size_t domainIndex = domain == ShaderProgramDomain::ScreenUI ? 0 : 1;
@@ -2057,7 +1881,7 @@ bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &bind
     }
 }
 
-VkPipeline InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
                                                     const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop)
 {
     if (binding.materialGuid.empty())
@@ -2162,33 +1986,16 @@ VkPipeline InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBindin
         pipelineKey.target = *target;
     if (const auto found = m_materialPipelineVariants.find(pipelineKey); found != m_materialPipelineVariants.end())
         return found->second;
-    const auto *forward = artifact->FindPassCode(ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV);
-    if (!forward || !forward->vertex)
-        throw UIShaderMaterialError("UI material shader is missing its Forward variant for GUID " +
-                                    binding.materialGuid);
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    VkShaderModule vertex = VK_NULL_HANDLE;
-    VkShaderModule fragment = VK_NULL_HANDLE;
-    const bool created =
-        CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(forward->vertex->code.data()),
-                           forward->vertex->code.size(), vertex) &&
-        CreateShaderModule(m_device, reinterpret_cast<const uint32_t *>(forward->fragment->code.data()),
-                           forward->fragment->code.size(), fragment) &&
-        (domain == ShaderProgramDomain::ScreenUI
-             ? CreateScreenPipeline(vertex, fragment, pipeline, target, forward->vertex->name.c_str(),
-                                    forward->fragment->name.c_str())
-             : CreateWorldPipeline(*target, pipeline, alwaysOnTop, vertex, fragment, forward->vertex->name.c_str(),
-                                   forward->fragment->name.c_str()));
-    if (vertex)
-        vkDestroyShaderModule(m_device, vertex, nullptr);
-    if (fragment)
-        vkDestroyShaderModule(m_device, fragment, nullptr);
-    if (!created) {
-        if (pipeline)
-            vkDestroyPipeline(m_device, pipeline, nullptr);
-        throw std::runtime_error("Vulkan rejected UI material shader pipeline for GUID " + binding.materialGuid);
+    auto &program = m_devicePrograms[artifact->key];
+    if (!program) {
+        const auto stages = SelectMaterialShaderEntries(*artifact, ShaderCompileTarget::Forward,
+                                                        ShaderCodeTarget::SpirV);
+        program = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, stages, m_uiLayouts);
     }
+    const bool world = domain == ShaderProgramDomain::WorldUI;
+    const auto pipeline = CreateRasterPipeline(*program, target ? *target : DefaultTarget(world), world, alwaysOnTop);
+    if (!pipeline.IsValid())
+        throw UIShaderMaterialError("Vulkan rejected UI material shader pipeline for GUID " + binding.materialGuid);
     m_materialPipelineVariants.emplace(std::move(pipelineKey), pipeline);
     return pipeline;
 }
@@ -2351,12 +2158,23 @@ VkDescriptorSet InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMateria
 // Buffer Management
 // ============================================================================
 
-bool InxScreenUIRenderer::EnsureBuffers(ListBuffers &buf, VkDeviceSize vertexSize, VkDeviceSize indexSize)
+bool InxScreenUIRenderer::EnsureBuffers(ListBuffers &buf, uint64_t vertexSize, uint64_t indexSize)
 {
-    return EnsureHostVisibleBuffer(m_allocator, m_deletionQueue, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, buf.vertexBuffer,
-                                   buf.vertexAlloc, buf.vertexBufferSize, vertexSize) &&
-           EnsureHostVisibleBuffer(m_allocator, m_deletionQueue, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, buf.indexBuffer,
-                                   buf.indexAlloc, buf.indexBufferSize, indexSize);
+    const auto ensure = [this](rhi::BufferHandle &buffer, uint64_t &capacity, uint64_t required,
+                               rhi::BufferUsageFlags usage) {
+        if (required <= capacity)
+            return true;
+        const uint64_t byteSize = required + (required >> 1);
+        const auto replacement = m_rhiDevice->CreateBuffer({byteSize, usage, rhi::BufferMemory::Upload});
+        if (!replacement.IsValid())
+            return false;
+        m_rhiDevice->Release(buffer, m_deletionQueue);
+        buffer = replacement;
+        capacity = byteSize;
+        return true;
+    };
+    return ensure(buf.vertexBuffer, buf.vertexBufferSize, vertexSize, rhi::BufferUsageFlags::Vertex) &&
+           ensure(buf.indexBuffer, buf.indexBufferSize, indexSize, rhi::BufferUsageFlags::Index);
 }
 
 // ============================================================================
@@ -2441,7 +2259,7 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
         m_lastSubmittedDrawCounts[listIndex] = 0;
         m_lastSubmittedIndexCounts[listIndex] = 0;
     }
-    if (!m_initialized || !m_worldPipeline || width == 0 || height == 0 || !m_enabled)
+    if (!m_initialized || !m_worldPipeline.IsValid() || width == 0 || height == 0 || !m_enabled)
         return;
     PruneUnusedMaterialPrograms();
     ++m_materialRenderSerial;
@@ -2532,23 +2350,20 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
         return;
 
     // Resolve both immutable pipeline variants before recording draw commands.
-    const VkPipeline depthPipeline = GetWorldPipeline(target);
+    const auto depthPipeline = GetWorldPipeline(target);
     const bool hasTopElement = std::any_of(elementOrder.begin(), elementOrder.end(), [&](const ElementDepth &entry) {
         return m_worldElementSpans[entry.index].alwaysOnTop;
     });
-    const VkPipeline topPipeline = hasTopElement ? GetWorldPipeline(target, true) : VK_NULL_HANDLE;
-    VkPipeline lastPipeline = VK_NULL_HANDLE;
-    const VkDeviceSize vertexOffset = 0;
-    vkCmdBindVertexBuffers(cmdBuf, 0, 1, &buffers.vertexBuffer, &vertexOffset);
-    vkCmdBindIndexBuffer(cmdBuf, buffers.indexBuffer, 0,
-                         sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    const auto topPipeline = hasTopElement ? GetWorldPipeline(target, true) : rhi::GraphicsPipelineHandle{};
+    vk::VulkanGraphicsCommandContext recording;
+    const auto commands = m_rhiDevice->MakeGraphicsCommandEncoder(recording, cmdBuf);
+    rhi::GraphicsPipelineHandle lastPipeline;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    commands.BindVertexBuffer(0, buffers.vertexBuffer);
+    commands.BindIndexBuffer(buffers.indexBuffer, kUIIndexFormat);
     const VkViewport viewport = MakeViewport(width, height);
     vkCmdSetViewport(cmdBuf, 0, 1, &viewport);
-    const VkRect2D scissor{{0, 0}, {width, height}};
-    vkCmdSetScissor(cmdBuf, 0, 1, &scissor);
-    vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.View", cmdBuf,
-                                          VK_PIPELINE_BIND_POINT_GRAPHICS, m_worldPipelineLayout, 1, 2, viewSets.data(),
-                                          0, nullptr);
+    commands.SetScissor(0, 0, width, height);
     VkDescriptorSet lastDescriptor = VK_NULL_HANDLE;
     VkDescriptorSet lastMaterialDescriptor = VK_NULL_HANDLE;
     uint32_t submittedDraws = 0;
@@ -2595,26 +2410,31 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
                                                        m_commandBindings[ListIndex(ScreenUIList::World)].size())
                                  ? m_commandBindings[ListIndex(ScreenUIList::World)][static_cast<size_t>(commandIndex)]
                                  : UIShaderMaterialBinding{};
-        VkPipeline pipeline = alwaysOnTop ? topPipeline : depthPipeline;
+        auto pipeline = alwaysOnTop ? topPipeline : depthPipeline;
         VkDescriptorSet materialDescriptor = VK_NULL_HANDLE;
         if (!binding.materialGuid.empty() && !TryResolveMaterial(binding, ShaderProgramDomain::WorldUI, pipeline,
                                                                  materialDescriptor, &target, alwaysOnTop))
             return;
         if (pipeline != lastPipeline) {
-            vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
+            commands.BindPipeline(pipeline);
+            layout = m_rhiDevice->GetGraphicsPipelineLayout(pipeline);
+            if (!lastPipeline.IsValid())
+                vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.View", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 2,
+                                                      viewSets.data(), 0, nullptr);
             lastPipeline = pipeline;
         }
         if (!ValidateTextureUsage(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptor))))
             return;
         if (descriptor != lastDescriptor) {
             vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.Set3Tex", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, m_worldPipelineLayout, 3, 1,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1,
                                                   &descriptor, 0, nullptr);
             lastDescriptor = descriptor;
         }
         if (materialDescriptor != VK_NULL_HANDLE && materialDescriptor != lastMaterialDescriptor) {
             vkdebug::CmdBindDescriptorSetsTracked("InxScreenUIRenderer.RenderWorld.Set0Material", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, m_worldPipelineLayout, 0, 1,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                                                   &materialDescriptor, 0, nullptr);
             lastMaterialDescriptor = materialDescriptor;
         }
@@ -2627,10 +2447,8 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
         constants.cameraRight = cameraRight;
         constants.cameraUp = cameraUp;
         constants.screenScale[0] = screenPixelScale;
-        vkCmdPushConstants(cmdBuf, m_worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                           sizeof(constants), &constants);
-        vkCmdDrawIndexed(cmdBuf, command.ElemCount, 1, command.IdxOffset, static_cast<int32_t>(command.VtxOffset), 0);
-        vk::RenderStatisticsScope::Draw(cmdBuf);
+        commands.PushConstants(pipeline, kUIRootStages, sizeof(constants), &constants);
+        commands.DrawIndexed(command.ElemCount, 1, command.IdxOffset, static_cast<int32_t>(command.VtxOffset));
         ++submittedDraws;
         submittedIndices += command.ElemCount;
     };

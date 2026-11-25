@@ -1,5 +1,6 @@
 #include "ImGuiTestFont.h"
 #include <SDL3/SDL.h>
+#include <core/types/ShaderBuildStatistics.h>
 #include <function/renderer/InxVkCoreModular.h>
 #include <function/renderer/VkShaderCache.h>
 #include <function/renderer/gui/InxGUIContext.h>
@@ -35,7 +36,7 @@ namespace infernux
 {
 struct ScreenUIVulkanTestAccess
 {
-    static VkPipeline ResolveMaterialPipeline(InxScreenUIRenderer &renderer, const UIShaderMaterialBinding &binding,
+    static rhi::GraphicsPipelineHandle ResolveMaterialPipeline(InxScreenUIRenderer &renderer, const UIShaderMaterialBinding &binding,
                                               ShaderProgramDomain domain, const rhi::GraphicsRenderingSignature *target)
     {
         return renderer.GetMaterialPipeline(binding, domain, target);
@@ -1198,7 +1199,7 @@ int main(int argc, char **argv)
 
         // ShaderInfo values and a GUID-resolved Texture2D must reach both UI
         // domains through set 1. The readback depends on all seven UBO types.
-        const auto renderPropertyList = [&](ScreenUIList kind, bool visible = true) {
+        const auto renderPropertyList = [&](ScreenUIList kind, bool visible = true, int expectedMinimum = 226) {
             list = kind;
             buildGraph();
             renderer.BeginFrame(128, 128);
@@ -1224,9 +1225,8 @@ int main(int argc, char **argv)
                 assert(renderer.GetLastSubmittedDrawCount(list) == 0 && pixels[sample + 3] == 0);
                 return;
             }
-            assert(pixels[sample] >= 226 && pixels[sample] <= 229);
-            assert(pixels[sample + 1] >= 226 && pixels[sample + 1] <= 229);
-            assert(pixels[sample + 2] >= 226 && pixels[sample + 2] <= 229);
+            for (size_t channel = 0; channel < 3; ++channel)
+                assert(pixels[sample + channel] >= expectedMinimum && pixels[sample + channel] <= expectedMinimum + 3);
             assert(pixels[sample + 3] == 255);
         };
         for (auto kind : {ScreenUIList::Camera, ScreenUIList::Overlay, ScreenUIList::World})
@@ -1270,6 +1270,18 @@ int main(int argc, char **argv)
         renderPropertyList(ScreenUIList::Overlay);
         assert(textureResolutions == failedResolutions + 1);
         assert(screenPropertyMaterial->GetVersion() == propertyBinding.generation);
+
+        for (auto kind : {ScreenUIList::Overlay, ScreenUIList::World}) {
+            renderPropertyList(kind);
+            const auto buildsBefore = GetShaderBuildStatistics();
+            const auto &material = kind == ScreenUIList::World ? worldPropertyMaterial : screenPropertyMaterial;
+            material->SetFloat("gain", 0.75f);
+            renderPropertyList(kind, true, 244);
+            const auto buildsAfter = GetShaderBuildStatistics();
+            assert(buildsAfter.compilationAttempts == buildsBefore.compilationAttempts);
+            assert(buildsAfter.graphicsPipelineCreationAttempts == buildsBefore.graphicsPipelineCreationAttempts);
+            material->SetFloat("gain", 0.25f);
+        }
 
         // UI material samplers are authored per texture binding, including
         // when two bindings reference the same texture. The builtin resolver
