@@ -73,7 +73,8 @@ endfunction()
 
 function(infernux_cook_ui_programs target format)
     infernux_cook_program_archive(${target} ${format} ui UIShaderArchive.c
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/resources/ShaderAsset/SlangUIModule.h")
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/resources/ShaderAsset/SlangUIModule.h"
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/renderer/shaders/outline_mask.slang")
 endfunction()
 
 function(infernux_cook_scene_programs target format)

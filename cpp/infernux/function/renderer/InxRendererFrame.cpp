@@ -52,8 +52,6 @@
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
-#include <function/resources/ShaderAsset/SlangNativeModule.h>
-#include <function/resources/ShaderAsset/SlangParticleModule.h>
 #include <function/scene/Camera.h>
 #include <function/scene/Collider.h>
 #include <function/scene/GameObject.h>

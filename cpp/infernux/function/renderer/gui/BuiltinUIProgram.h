@@ -12,6 +12,7 @@ enum class BuiltinUIProgram : unsigned
     Host,
     Screen,
     World,
+    SelectionOutlineMask,
     Count
 };
 

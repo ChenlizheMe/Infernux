@@ -118,10 +118,12 @@ void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget ta
     });
 }
 
-void CookUI(ShaderCodeTarget target, const std::filesystem::path &output)
+void CookUI(const std::filesystem::path &root, ShaderCodeTarget target, const std::filesystem::path &output)
 {
+    const auto outlineMask = LoadModule(root / "cpp/infernux/function/renderer/shaders", "inx_outline_mask",
+                                        "outline_mask.slang");
     const ShaderSourceModule *const programs[] = {&GetSlangEditorUIModule(), &GetSlangScreenUIModule(),
-                                                  &GetSlangWorldUIModule()};
+                                                  &GetSlangWorldUIModule(), &outlineMask};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinUIProgram::Count));
     WritePrograms(output, "InfernuxUIShaderArchive", std::size(programs), [&](unsigned index) {
         return SlangCompiler::Get().CompileRootProgram(*programs[index], {}, {target});
@@ -222,7 +224,7 @@ try {
     if (kind == "inxphygpu")
         CookInxPhyGpuPhysics(root, target, output);
     else if (kind == "ui")
-        CookUI(target, output);
+        CookUI(root, target, output);
     else if (kind == "scene")
         CookScene(root, target, output);
     else if (kind == "particle")
