@@ -95,6 +95,16 @@ void InxRenderer::PrepareSceneAssets()
     SDL_PumpEvents();
 }
 
+bool InxRenderer::PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait)
+{
+    bool complete = true;
+    for (const auto &guid : guids) {
+        const auto result = m_vkCore->ResolveTextureForMaterial(guid, "ParticleGraph", nullptr, wait);
+        complete &= result.status != TextureResolveStatus::Pending;
+    }
+    return complete;
+}
+
 size_t InxRenderer::GetPendingMeshUploadCount() const
 {
     return m_vkCore ? m_vkCore->GetPendingMeshUploadCount() : 0;

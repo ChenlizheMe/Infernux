@@ -100,7 +100,8 @@ class SceneDocumentTransaction:
         self._ticket: Optional[_SceneDocumentReadTicket] = None
         self._file_state = None
         self._asset_load_tickets: list[Any] = []
-        self._particle_preload: Future[tuple[list[tuple[str, str]], list[str]]] | None = None
+        self._particle_preload: Future[tuple[list[tuple[str, str]], list[str], tuple[str, ...]]] | None = None
+        self._particle_texture_guids: tuple[str, ...] = ()
         self._linked_shader_ticket: Any = None
         self._linked_shader_preload_started = False
         self._resource_dependencies: tuple[tuple[str, str], ...] = ()
@@ -270,6 +271,7 @@ class SceneDocumentTransaction:
 
     def _release_preloads(self) -> None:
         self._asset_load_tickets.clear()
+        self._particle_texture_guids = ()
         if self._particle_preload is not None:
             self._particle_preload.cancel()
             self._particle_preload = None
@@ -318,6 +320,7 @@ class SceneDocumentTransaction:
 
     def _start_resource_preflight(self, *, admit: bool) -> None:
         self._state = SceneDocumentTransactionState.RESOURCE_PREFLIGHTING
+        self._particle_texture_guids = ()
         self._start_asset_preloads(prefer_published=admit)
         self._start_particle_preload()
         if not self._asset_load_tickets and self._particle_preload is None:
@@ -349,10 +352,11 @@ class SceneDocumentTransaction:
         from infernux.engine.ui.asset_load_errors import report_asset_load_error
         from infernux.lib import AssetRegistry
 
-        errors, shaders = future.result()
+        errors, shaders, textures = future.result()
         for path, reason in errors:
             report_asset_load_error(path, f"Particle artifact compile failed: {path}: {reason}")
         database = AssetRegistry.instance().get_asset_database()
+        self._particle_texture_guids = tuple(guid for guid in textures if database.get_path_from_guid(guid))
         shader_dependencies = {
             (guid, "Shader")
             for shader in shaders
@@ -570,7 +574,12 @@ class SceneDocumentTransaction:
             if self._state is SceneDocumentTransactionState.RESOURCE_PREFLIGHTING:
                 if not self._poll_asset_preloads(admit=admit_assets) or not self._poll_linked_shader_preload():
                     return False
-                if not self._poll_particle_preload(admit=admit_assets):
+                particles_ready = self._poll_particle_preload(admit=admit_assets)
+                textures_ready = (
+                    not self._particle_texture_guids
+                    or self._native_engine._prepare_scene_material_textures(self._particle_texture_guids, admit_assets)
+                )
+                if not particles_ready or not textures_ready:
                     return False
                 self._finish_resource_preflight()
                 return False

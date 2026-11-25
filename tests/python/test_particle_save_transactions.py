@@ -85,6 +85,21 @@ def test_particle_clear_never_recycles_an_in_flight_request(particle_project):
     assert _durable_state(path) == before
 
 
+def test_particle_preload_restores_the_library_artifact_after_restart(particle_project):
+    path = particle_project
+    saved = ParticleArtifactRegistry.save_graph_asset(ParticleGraphAsset(name="Disk cache"), str(path))
+    artifact_path = Path(saved.artifact_path)
+    modified = artifact_path.stat().st_mtime_ns
+    ParticleArtifactRegistry.clear()
+
+    restored = ParticleArtifactRegistry.ensure_source_compiled(str(path))
+
+    assert restored is not None
+    assert restored is ParticleArtifactRegistry.get(str(path))
+    assert restored.behavior_hash == saved.behavior_hash
+    assert artifact_path.stat().st_mtime_ns == modified
+
+
 def test_particle_move_retires_an_existing_request_for_the_destination(particle_project):
     source = particle_project
     destination = source.with_name("Moved.particlegraph")

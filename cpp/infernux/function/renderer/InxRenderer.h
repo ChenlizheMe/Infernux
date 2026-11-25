@@ -349,6 +349,7 @@ class InxRenderer
     void WaitForGpuIdle();
     void WaitForPresentation();
     void PrepareSceneAssets();
+    [[nodiscard]] bool PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait);
     [[nodiscard]] size_t GetPendingMeshUploadCount() const;
     [[nodiscard]] uint64_t GetSubmittedMeshUploadCount() const;
     [[nodiscard]] size_t GetResidentMeshVertexBufferCount() const;

@@ -17,6 +17,7 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
+from infernux.graph.types import AssetReference, ValueType
 from .asset import ParticleGraphAsset
 from .hir import ParticleGraphCompiler, ParticleProgramHIR
 from .kernel_ir import ParticleKernelLowerer, ParticleKernelProgram
@@ -439,35 +440,44 @@ class ParticleArtifactRegistry:
     def ensure_source_compiled(
         cls, source_path: str, *, guid: str = ""
     ) -> ParticleArtifact | None:
-        """Compile one source when its Library artifact is missing or stale."""
-        if not cls.source_needs_compile(source_path, guid=guid):
-            return cls.get(source_path, guid=guid)
-        return cls.compile_path(source_path, guid=guid, force_recompile=True)
+        """Load a current Library artifact or compile one when missing or stale."""
+        if cls.get(source_path, guid=guid) is None:
+            return cls.compile_path(source_path, guid=guid)
+        if cls.source_needs_compile(source_path, guid=guid):
+            return cls.compile_path(source_path, guid=guid, force_recompile=True)
+        return cls.get(source_path, guid=guid)
 
     @classmethod
     def begin_scene_preload(
         cls, sources: tuple[tuple[str, str], ...], project_root: str
-    ) -> Future[tuple[list[tuple[str, str]], list[str]]]:
+    ) -> _Future[tuple[list[tuple[str, str]], list[str], tuple[str, ...]]]:
         """Prepare the current scene's saved particle programs without creating emitters."""
         from infernux.engine.project_context import using_project_root
 
         def prepare():
             errors = []
             shaders = set()
+            textures = set()
             with using_project_root(project_root):
                 for source_path, guid in sources:
                     try:
                         artifact = cls.ensure_source_compiled(source_path, guid=guid)
-                        if artifact is not None:
-                            metadata, _, _ = cls.decode_runtime_artifact(artifact)
-                            shaders.update(
-                                output.shader
-                                for emitter in metadata.emitters
-                                for output in emitter.outputs
-                            )
+                        if artifact is None:
+                            continue
+                        metadata, _, _ = cls.decode_runtime_artifact(artifact)
+                        properties = list(metadata.parameters)
+                        for emitter in metadata.emitters:
+                            for output in emitter.outputs:
+                                shaders.add(output.shader)
+                                properties.extend(output.shader_properties)
+                        for binding in properties:
+                            if binding.value_type.value_type is ValueType.TEXTURE2D:
+                                reference = AssetReference.from_dict(binding.default)
+                                if reference:
+                                    textures.add(reference.guid)
                     except (OSError, ValueError) as exc:
                         errors.append((source_path, str(exc)))
-            return errors, sorted(shaders)
+            return errors, sorted(shaders), tuple(sorted(textures))
 
         return cls._submit_artifact_work(prepare)
 

@@ -2325,6 +2325,11 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             const WorldExecutionScope scope(world);
             RequireRenderer(self).PrepareSceneAssets();
         }, py::arg("world_id") = 0, py::call_guard<py::gil_scoped_release>())
+        .def("_prepare_scene_material_textures",
+             [](Infernux &self, const std::vector<std::string> &guids, bool wait) {
+                 return RequireRenderer(self).PrepareSceneMaterialTextures(guids, wait);
+             },
+             py::arg("guids"), py::arg("wait"), py::call_guard<py::gil_scoped_release>())
         .def(
             "resize_scene_render_target",
             [](Infernux &self, uint32_t width, uint32_t height) {
