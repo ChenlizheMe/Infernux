@@ -236,7 +236,7 @@ bool SceneRenderGraph::EnsureViewGpuResources()
         INXLOG_ERROR("SceneRenderGraph: failed to allocate camera-local canonical light buffers");
         return false;
     }
-    m_perViewLayout = rhiDevice.RegisterBindingLayout(vkCore->GetPerViewDescSetLayout());
+    m_perViewLayout = vkCore->GetPerViewBindingLayout();
     if (!m_perViewLayout.IsValid()) {
         INXLOG_ERROR("SceneRenderGraph: failed to register the canonical per-view descriptor layout");
         return false;
@@ -839,7 +839,6 @@ void SceneRenderGraph::ReleaseViewGpuResources() noexcept
             rhiDevice.Release(frame.fullscreenBindings.textures[6].sampler);
             frame = {};
         }
-        rhiDevice.Release(m_perViewLayout);
         rhiDevice.Release(m_defaultEnvironmentView);
     }
     m_perViewLayout = {};

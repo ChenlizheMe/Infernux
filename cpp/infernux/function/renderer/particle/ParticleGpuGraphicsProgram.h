@@ -3,7 +3,6 @@
 #include "ParticleGpuSurfaceBinding.h"
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
-#include <function/renderer/shader/ShaderViewBindings.h>
 
 #include <memory>
 #include <vector>
@@ -26,10 +25,8 @@ class ParticleGpuGraphicsProgram final
 
     [[nodiscard]] rhi::GraphicsPipelineHandle Get(const MaterialPassPipelineDescriptor &pass,
                                                   const GpuBillboardMaterialState &materialState,
-                                                  const ShaderViewBindings &perView,
+                                                  rhi::BindingLayoutHandle perViewLayout,
                                                   rhi::BindingLayoutHandle geometryLayout, uint8_t softDepthKind);
-
-    void ReleaseView(rhi::BufferHandle globals) noexcept;
 
   private:
     struct Pipeline
@@ -41,7 +38,6 @@ class ParticleGpuGraphicsProgram final
         uint8_t softDepthKind;
         std::unique_ptr<DeviceShaderProgram> program;
         rhi::GraphicsPipelineHandle handle;
-        std::vector<rhi::BufferHandle> viewGlobals;
     };
 
     rhi::Device &m_device;

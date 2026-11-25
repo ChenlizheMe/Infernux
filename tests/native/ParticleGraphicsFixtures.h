@@ -107,7 +107,8 @@ inline const std::shared_ptr<const ShaderProgramArtifact> &Surface(bool textured
 
 struct ViewResources
 {
-    explicit ViewResources(rhi::Device &owner) : device(owner)
+    explicit ViewResources(rhi::Device &owner, rhi::BindingLayoutHandle sharedLayout = {})
+        : device(owner), ownsLayout(!sharedLayout.IsValid())
     {
         UniformBufferObject camera{};
         camera.model = camera.view = camera.proj = camera.previousViewProj = camera.inverseViewProj = glm::mat4(1.0f);
@@ -129,7 +130,7 @@ struct ViewResources
         layout.entries[0] = {5, rhi::BindingType::UniformBuffer, rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment};
         layout.entries[1] = {7, rhi::BindingType::UniformBuffer, rhi::ShaderStage::Vertex};
         layout.entryCount = 2;
-        bindings.layout = device.CreateBindingLayout(layout);
+        bindings.layout = ownsLayout ? device.CreateBindingLayout(layout) : sharedLayout;
         rhi::BindGroupDesc group;
         group.layout = bindings.layout;
         group.buffers[0] = {5, rhi::BindingType::UniformBuffer, cameraBuffer, 0, sizeof(camera)};
@@ -141,12 +142,14 @@ struct ViewResources
     ~ViewResources()
     {
         device.Release(bindings.group);
-        device.Release(bindings.layout);
+        if (ownsLayout)
+            device.Release(bindings.layout);
         device.Release(cameraBuffer);
         device.Release(shadowBuffer);
         device.Release(globals);
     }
     rhi::Device &device;
+    bool ownsLayout;
     ShaderViewBindings bindings;
     rhi::BufferHandle cameraBuffer, shadowBuffer, globals;
 };

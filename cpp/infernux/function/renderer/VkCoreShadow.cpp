@@ -559,7 +559,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         if (visibleCount == 0) {
             if (additionalDraws) {
                 additionalDraws(viewIndex, shadowView,
-                                {cameraResources.bindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
+                                {m_perViewBindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
                 lastBoundPipeline = VK_NULL_HANDLE;
             }
             continue;
@@ -744,7 +744,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
 
         if (additionalDraws) {
             additionalDraws(viewIndex, shadowView,
-                            {cameraResources.bindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
+                            {m_perViewBindingLayout, cameraResources.bindGroups[descIdx], viewGlobals});
             // The callback owns its RHI pipeline state. Geometry must bind its
             // pipeline again before recording the next cascade.
             lastBoundPipeline = VK_NULL_HANDLE;
@@ -790,7 +790,6 @@ void InxVkCoreModular::DestroyShadowCameraResources(ShadowCameraResources &resou
         auto &rhiDevice = m_backend.Device().GetRhiDevice();
         for (const auto group : resources.bindGroups)
             rhiDevice.Release(group);
-        rhiDevice.Release(resources.bindingLayout);
         auto &descriptorManager = rhiDevice.GetDescriptorManager();
         for (const auto &lease : resources.descriptorLeases)
             descriptorManager.Retire(lease);
@@ -798,7 +797,6 @@ void InxVkCoreModular::DestroyShadowCameraResources(ShadowCameraResources &resou
             descriptorManager.Retire(lease);
     }
     resources.bindGroups.clear();
-    resources.bindingLayout = {};
     resources.descriptorLeases.clear();
     resources.streamDescriptorLeases.clear();
     resources.staticSubmissionCache = {};
@@ -836,7 +834,6 @@ bool InxVkCoreModular::EnsureShadowCameraResources(ShadowCameraResourceId resour
     const uint32_t totalSets = m_maxFramesInFlight * lighting::MaxShadowViews;
     auto &rhiDevice = m_backend.Device().GetRhiDevice();
     auto &descriptorManager = rhiDevice.GetDescriptorManager();
-    resources.bindingLayout = rhiDevice.RegisterBindingLayout(m_perViewDescSetLayout);
     resources.bindGroups.reserve(totalSets);
     resources.descriptorSets.resize(totalSets, VK_NULL_HANDLE);
     resources.descriptorLeases.reserve(totalSets);

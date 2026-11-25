@@ -249,7 +249,6 @@ void ParticleGpuRenderer::ReleaseView(rhi::BufferHandle globals) noexcept
                                           return true;
                                       }),
                        m_viewGroups.end());
-    m_program->ReleaseView(globals);
 }
 
 GpuParticleViewConstants ParticleGpuRenderer::DrawConstants(const GpuParticleViewConstants &view,
@@ -295,7 +294,7 @@ bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
     auto materialPass = pass;
     if (pass.target == ShaderCompileTarget::ForwardPlus && !m_semantics.receiveSceneLighting)
         materialPass.target = ShaderCompileTarget::Forward;
-    const auto pipeline = m_program->Get(materialPass, m_surface.ResolveMaterialState(), perView,
+    const auto pipeline = m_program->Get(materialPass, m_surface.ResolveMaterialState(), perView.layout,
                                          m_geometryLayouts[depthKind], depthKind);
     const auto geometry =
         GeometryGroup(indices, perView.globals, readsDepth ? sceneDepth : rhi::TextureViewHandle{}, depthKind);

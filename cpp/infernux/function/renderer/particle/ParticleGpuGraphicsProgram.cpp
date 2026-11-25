@@ -76,23 +76,19 @@ ParticleGpuGraphicsProgram::~ParticleGpuGraphicsProgram()
 
 rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPipelineDescriptor &pass,
                                                             const GpuBillboardMaterialState &materialState,
-                                                            const ShaderViewBindings &perView,
+                                                            rhi::BindingLayoutHandle perViewLayout,
                                                             rhi::BindingLayoutHandle geometryLayout,
                                                             uint8_t softDepthKind)
 {
     const auto state = PassState(pass.target, materialState);
     const auto signature = StateSignature(state);
     const auto existing = std::find_if(m_pipelines.begin(), m_pipelines.end(), [&](const auto &pipeline) {
-        return pipeline.pass == pass && pipeline.perViewLayout == perView.layout &&
+        return pipeline.pass == pass && pipeline.perViewLayout == perViewLayout &&
                pipeline.geometryLayout == geometryLayout && pipeline.state == signature &&
                pipeline.softDepthKind == softDepthKind;
     });
-    if (existing != m_pipelines.end()) {
-        auto &owners = existing->viewGlobals;
-        if (std::find(owners.begin(), owners.end(), perView.globals) == owners.end())
-            owners.push_back(perView.globals);
+    if (existing != m_pipelines.end())
         return existing->handle;
-    }
 
     const auto *variant = m_surface->FindPassCode(pass.target, m_surfaceTarget->target);
     if (!variant)
@@ -111,7 +107,7 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
         {*m_surfaceTarget, EntryIndex(*m_surfaceTarget, fragment)},
     };
     auto program = std::make_unique<DeviceShaderProgram>(
-        m_device, entries, std::vector<rhi::BindingLayoutHandle>{m_materialLayout, perView.layout, geometryLayout});
+        m_device, entries, std::vector<rhi::BindingLayoutHandle>{m_materialLayout, perViewLayout, geometryLayout});
     rhi::GraphicsPipelineDesc descriptor;
     program->Apply(descriptor);
     pass.ApplyRenderingContract(descriptor);
@@ -132,29 +128,9 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
     const auto pipeline = m_device.CreateGraphicsPipeline(descriptor);
     if (!pipeline.IsValid())
         throw std::runtime_error("Particle graphics pipeline creation failed");
-    m_pipelines.push_back({pass,
-                           perView.layout,
-                           geometryLayout,
-                           signature,
-                           softDepthKind,
-                           std::move(program),
-                           pipeline,
-                           {perView.globals}});
+    m_pipelines.push_back(
+        {pass, perViewLayout, geometryLayout, signature, softDepthKind, std::move(program), pipeline});
     return pipeline;
-}
-
-void ParticleGpuGraphicsProgram::ReleaseView(rhi::BufferHandle globals) noexcept
-{
-    m_pipelines.erase(std::remove_if(m_pipelines.begin(), m_pipelines.end(),
-                                     [&](auto &pipeline) {
-                                         auto &owners = pipeline.viewGlobals;
-                                         owners.erase(std::remove(owners.begin(), owners.end(), globals), owners.end());
-                                         if (!owners.empty())
-                                             return false;
-                                         m_device.Release(pipeline.handle);
-                                         return true;
-                                     }),
-                      m_pipelines.end());
 }
 
 } // namespace infernux::particle

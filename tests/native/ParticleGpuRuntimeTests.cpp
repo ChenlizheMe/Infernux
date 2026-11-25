@@ -779,6 +779,7 @@ static void VerifyParticleGraphics()
         pass.colorFormats = {rhi::PixelFormat::RGBA8UNorm};
         assert(renderer.RecordDraw(encoder, pass, {71, 1}, {}, view.bindings));
         assert(device.bindGroups.back().textureCount == 0);
+        renderer.Destroy();
     }
     for (size_t kind = 0; kind < 3; ++kind) {
         FakeDevice device;
@@ -882,23 +883,27 @@ static void VerifyParticleGraphics()
                 assert(renderer.ViewBindingCount() == baseline);
             }
             renderer.ReleaseViewBinding(persistent);
-            const auto baselinePipelines = device.graphicsPipelineCreates - device.graphicsPipelineReleases;
+            const auto baselinePipelineCreations = device.graphicsPipelineCreates;
             const auto baselineBindings = renderer.ViewBindingCount();
             for (unsigned index = 0; index < 16; ++index) {
-                particle_test::ViewResources transientView(device);
+                particle_test::ViewResources transientView(device, view.bindings.layout);
                 bindings = transientView.bindings;
                 assert(draw(ShaderCompileTarget::Shadow));
                 assert(draw(ShaderCompileTarget::Forward));
                 assert(renderer.ViewBindingCount() == baselineBindings + 2);
                 renderer.ReleaseView(bindings.globals);
                 assert(renderer.ViewBindingCount() == baselineBindings);
-                assert(device.graphicsPipelineCreates - device.graphicsPipelineReleases == baselinePipelines);
+                assert(device.graphicsPipelineCreates == baselinePipelineCreations);
             }
             bindings = view.bindings;
             renderer.ReleaseView(bindings.globals);
             assert(renderer.ViewBindingCount() == 0);
-            assert(device.graphicsPipelineCreates == device.graphicsPipelineReleases);
+            assert(device.graphicsPipelineReleases == 0);
+            bindings = view.bindings;
+            assert(draw(ShaderCompileTarget::Forward));
+            assert(device.graphicsPipelineCreates == baselinePipelineCreations);
             renderer.Destroy();
+            assert(device.graphicsPipelineCreates == device.graphicsPipelineReleases);
         }
         textureSlots.clear();
         for (const auto buffer : buffers)

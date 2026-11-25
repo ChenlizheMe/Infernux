@@ -984,6 +984,10 @@ class InxVkCoreModular
     {
         return m_perViewDescSetLayout;
     }
+    [[nodiscard]] rhi::BindingLayoutHandle GetPerViewBindingLayout() const noexcept
+    {
+        return m_perViewBindingLayout;
+    }
 
     /// Allocate a per-view descriptor lease. The owning RenderView retires the
     /// lease when its generation is replaced or destroyed.
@@ -1853,7 +1857,6 @@ class InxVkCoreModular
             std::array<StaticViewUpload, lighting::MaxShadowViews> staticViewUploads;
         };
 
-        rhi::BindingLayoutHandle bindingLayout;
         std::vector<rhi::BindGroupHandle> bindGroups;
         std::vector<vk::DescriptorLease> descriptorLeases;
         std::vector<VkDescriptorSet> descriptorSets;
@@ -1907,6 +1910,7 @@ class InxVkCoreModular
     // Per-View Descriptor Set (set 1) — multi-camera shadow isolation
     // ========================================================================
     VkDescriptorSetLayout m_perViewDescSetLayout = VK_NULL_HANDLE;
+    rhi::BindingLayoutHandle m_perViewBindingLayout;
 
     /// @brief Create per-view descriptor set layout and pool.
     bool CreatePerViewDescriptorResources();
