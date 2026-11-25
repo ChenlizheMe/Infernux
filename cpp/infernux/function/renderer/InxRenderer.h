@@ -76,7 +76,6 @@ struct RenderTextureDesc;
 } // namespace rhi
 class InxView;
 class OutlineRenderer;
-struct ParticleProgramBootstrap;
 class RenderPipelineCallback;
 class ResourcePreviewManager;
 class Scene;
@@ -901,7 +900,6 @@ class InxRenderer
     std::unique_ptr<particle::ParticleGpuSystemManager> m_particleGpuSystemManager;
     std::vector<particle::GpuParticleOutputProgram> m_authoringParticlePrograms;
     uint64_t m_authoringParticleRevision = 0;
-    std::shared_ptr<ParticleProgramBootstrap> m_particleProgramBootstrap;
     bool m_particleGpuSystemManagerInitializationAttempted = false;
     const Scene *m_particleCollisionSourceScene = nullptr;
     bool m_particleCollisionEmpty = false;

@@ -91,12 +91,6 @@ struct GpuParticleSpawnProgramStorage
     [[nodiscard]] GpuParticleSpawnProgram View() const noexcept;
 };
 
-struct GpuParticleSpawnShaderSources
-{
-    [[nodiscard]] static std::string_view Advance() noexcept;
-    [[nodiscard]] static std::string_view Prepare() noexcept;
-};
-
 struct GpuParticleParameterUpdate
 {
     uint32_t wordOffset = 0;

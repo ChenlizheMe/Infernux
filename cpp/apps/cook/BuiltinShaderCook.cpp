@@ -1,7 +1,10 @@
 #include <function/renderer/gui/BuiltinUIProgram.h>
+#include <function/renderer/particle/BuiltinParticleProgram.h>
+#include <function/renderer/particle/shader_sources/BuiltinParticleSources.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
+#include <function/resources/ShaderAsset/SlangParticleModule.h>
 #include <function/resources/ShaderAsset/SlangUIModule.h>
 #include <function/scene/physics/inxphygpu/InxPhyGpuProgramSources.h>
 
@@ -135,13 +138,61 @@ void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const
     WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs),
                   [&](unsigned index) { return SlangCompiler::Get().Compile(programs[index], {}, {target}); });
 }
+
+void CookParticles(ShaderCodeTarget target, const std::filesystem::path &output)
+{
+    using namespace particle;
+    using Program = BuiltinParticleProgram;
+    struct ComputeSource
+    {
+        Program program;
+        const char *name;
+        std::string_view (*source)() noexcept;
+    };
+    constexpr ComputeSource compute[] = {
+        {Program::SortSmall, "ParticleSortSmall", GpuParticleSortShaderSources::Small},
+        {Program::SortGenerate, "ParticleSortGenerate", GpuParticleSortShaderSources::Generate},
+        {Program::SortHistogram, "ParticleSortHistogram", GpuParticleSortShaderSources::Histogram},
+        {Program::SortScan, "ParticleSortScan", GpuParticleSortShaderSources::Scan},
+        {Program::SortScatter, "ParticleSortScatter", GpuParticleSortShaderSources::Scatter},
+        {Program::CullReset, "ParticleCullReset", GpuParticleCullShaderSources::Reset},
+        {Program::Cull, "ParticleCull", GpuParticleCullShaderSources::Cull},
+        {Program::CullFinalize, "ParticleCullFinalize", GpuParticleCullShaderSources::Finalize},
+        {Program::BoundsPrepare, "ParticleVisibilityPrepare", GpuParticleBoundsShaderSources::Prepare},
+        {Program::BoundsReset, "ParticleBoundsReset", GpuParticleBoundsShaderSources::Reset},
+        {Program::BoundsReduce, "ParticleBoundsReduce", GpuParticleBoundsShaderSources::Reduce},
+        {Program::MigrationReset, "ParticleMigrationReset", GpuParticleMigrationShaderSources::Reset},
+        {Program::Migration, "ParticleMigration", GpuParticleMigrationShaderSources::Migrate},
+        {Program::SpawnAdvance, "ParticleSpawnAdvance", GpuParticleSpawnShaderSources::Advance},
+        {Program::SpawnPrepare, "ParticleSpawnPrepare", GpuParticleSpawnShaderSources::Prepare},
+        {Program::RibbonReset, "ParticleRibbonReset", GpuParticleRibbonShaderSources::Reset},
+        {Program::RibbonInitialize, "ParticleRibbonInitialize", GpuParticleRibbonShaderSources::Initialize},
+        {Program::RibbonHistogram, "ParticleRibbonHistogram", GpuParticleRibbonShaderSources::Histogram},
+        {Program::RibbonScan, "ParticleRibbonScan", GpuParticleRibbonShaderSources::Scan},
+        {Program::RibbonScatter, "ParticleRibbonScatter", GpuParticleRibbonShaderSources::Scatter},
+        {Program::StateGather, "ParticleStateGather", GpuParticleStateGatherShaderSource},
+    };
+    static_assert(std::size(compute) == static_cast<unsigned>(Program::Billboard));
+    const auto &graphics = GetSlangParticleGraphicsModules();
+    auto &compiler = SlangCompiler::Get();
+    WritePrograms(output, "InfernuxParticleShaderArchive", static_cast<unsigned>(Program::Count), [&](unsigned index) {
+        if (index < std::size(compute)) {
+            const auto &entry = compute[index];
+            if (static_cast<unsigned>(entry.program) != index)
+                throw std::logic_error("Built-in particle compute order does not match its archive IDs");
+            const std::string path = std::string("Infernux/") + entry.name + ".slang";
+            return compiler.CompileRootProgram({path, path, std::string(entry.source())}, {}, {target});
+        }
+        return compiler.Compile(graphics.at(index - std::size(compute)).module, {}, {target});
+    });
+}
 } // namespace
 
 int main(int argc, char **argv)
 try {
     if (argc != 5)
         throw std::invalid_argument(
-            "Usage: InfernuxBuiltinShaderCook <inxphygpu|ui|scene> <engine-source> <spirv|wgsl> <output.c>");
+            "Usage: InfernuxBuiltinShaderCook <inxphygpu|ui|scene|particle> <engine-source> <spirv|wgsl> <output.c>");
     const std::string_view kind = argv[1];
     const auto root = std::filesystem::u8path(argv[2]);
     const std::string_view format = argv[3];
@@ -155,6 +206,8 @@ try {
         CookUI(target, output);
     else if (kind == "scene")
         CookScene(root, target, output);
+    else if (kind == "particle")
+        CookParticles(target, output);
     else
         throw std::invalid_argument("Unknown built-in program group");
     return 0;

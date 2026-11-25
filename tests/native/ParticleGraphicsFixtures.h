@@ -3,6 +3,7 @@
 #include <function/renderer/EngineGlobals.h>
 #include <function/renderer/InxRenderStruct.h>
 #include <function/renderer/particle/ParticleGpuOutputRenderer.h>
+#include <function/renderer/particle/shader_sources/BuiltinParticleSources.h>
 #include <function/renderer/rhi/RhiDevice.h>
 #include <function/resources/ShaderAsset/ShaderAuthorMaterial.h>
 #include <function/resources/ShaderAsset/SlangParticleModule.h>

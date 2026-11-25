@@ -299,8 +299,6 @@ struct GpuParticleDiagnosticSnapshot
     std::string error;
 };
 
-[[nodiscard]] std::string_view GpuParticleStateGatherShaderSource() noexcept;
-
 struct GpuParticleStateField
 {
     uint32_t wordOffset;

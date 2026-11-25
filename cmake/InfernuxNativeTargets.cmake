@@ -25,6 +25,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/InfernuxPhysicsCook.cmake")
 infernux_cook_inxphygpu_programs(InfernuxRuntime spirv)
 infernux_cook_ui_programs(InfernuxRuntime spirv)
 infernux_cook_scene_programs(InfernuxRuntime spirv)
+infernux_cook_particle_programs(InfernuxRuntime spirv)
 set_target_properties(InfernuxRuntime PROPERTIES
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden

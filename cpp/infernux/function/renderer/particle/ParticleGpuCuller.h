@@ -36,13 +36,6 @@ enum class GpuParticleCullMode : uint32_t
     RibbonSegments = 1,
 };
 
-struct GpuParticleCullShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reset() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Cull() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Finalize() noexcept;
-};
-
 struct GpuParticleCullerDesc
 {
     uint32_t capacity = 0;

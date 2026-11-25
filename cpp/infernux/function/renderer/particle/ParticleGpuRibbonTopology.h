@@ -12,15 +12,6 @@
 namespace infernux::particle
 {
 
-struct GpuParticleRibbonShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reset() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Initialize() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Histogram() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Scan() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Scatter() noexcept;
-};
-
 struct GpuParticleRibbonProgram
 {
     CompiledParticleShader reset;

@@ -30,13 +30,6 @@ struct GpuParticleBoundsProgramStorage
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API GpuParticleBoundsProgram View() const noexcept;
 };
 
-struct GpuParticleBoundsShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Prepare() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reset() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reduce() noexcept;
-};
-
 struct GpuParticleBoundsDesc
 {
     uint32_t capacity = 0;

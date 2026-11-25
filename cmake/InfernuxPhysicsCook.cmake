@@ -82,3 +82,11 @@ function(infernux_cook_scene_programs target format)
         "${_shaders}/scene_depth_resolve.slang" "${_shaders}/forward_plus_grid.slang"
         "${_shaders}/scene_mesh_visibility.slang")
 endfunction()
+
+function(infernux_cook_particle_programs target format)
+    set(_renderer "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/renderer")
+    file(GLOB _compute_sources CONFIGURE_DEPENDS "${_renderer}/particle/shader_sources/*.h")
+    infernux_cook_program_archive(${target} ${format} particle ParticleShaderArchive.c
+        ${_compute_sources} "${_renderer}/particle/ParticleGpuSortModule.h"
+        "${_renderer}/../resources/ShaderAsset/SlangParticleModule.h")
+endfunction()

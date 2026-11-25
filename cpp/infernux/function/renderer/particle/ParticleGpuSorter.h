@@ -35,15 +35,6 @@ struct GpuParticleSortProgramStorage
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API GpuParticleSortProgram View() const noexcept;
 };
 
-struct GpuParticleSortShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Small() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Generate() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Histogram() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Scan() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Scatter() noexcept;
-};
-
 struct GpuParticleSorterDesc
 {
     uint32_t capacity = 0;

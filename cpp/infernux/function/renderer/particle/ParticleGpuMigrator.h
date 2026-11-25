@@ -29,12 +29,6 @@ struct GpuParticleMigrationProgramStorage
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API GpuParticleMigrationProgram View() const noexcept;
 };
 
-struct GpuParticleMigrationShaderSources
-{
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Reset() noexcept;
-    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API static std::string_view Migrate() noexcept;
-};
-
 struct alignas(16) GpuParticleMigrationRange
 {
     uint32_t sourceOffsetWords = 0;

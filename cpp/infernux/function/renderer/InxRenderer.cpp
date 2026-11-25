@@ -22,6 +22,7 @@
 #include "gui/InxGUISemantics.h"
 #include "gui/InxScreenUIRenderer.h"
 #include "gui/UIMaterialTextureResolver.h"
+#include "particle/BuiltinParticleProgram.h"
 #include "particle/ParticleGpuBounds.h"
 #include "particle/ParticleGpuCollisionScene.h"
 #include "particle/ParticleGpuCuller.h"
@@ -48,12 +49,9 @@
 #include <core/threading/JobSystem.h>
 #include <cstdlib>
 #include <cstring>
-#include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
-#include <function/resources/ShaderAsset/SlangNativeModule.h>
-#include <function/resources/ShaderAsset/SlangParticleModule.h>
 #include <function/scene/Camera.h>
 #include <function/scene/Collider.h>
 #include <function/scene/GameObject.h>
@@ -85,181 +83,6 @@ namespace infernux
 namespace
 {
 
-bool PlayerHasParticleGraphs()
-{
-    const auto *database = AssetRegistry::Instance().GetAssetDatabase();
-    const auto catalog = database ? database->GetCatalogSnapshot() : nullptr;
-    if (!catalog)
-        return false;
-    for (const auto &directory : catalog->GetDirectories()) {
-        if (std::any_of(directory.second.begin(), directory.second.end(),
-                        [](const auto &entry) { return entry.resourceType == ResourceType::ParticleGraph; }))
-            return true;
-    }
-    return false;
-}
-
-template <typename Program, size_t Count> struct CompiledParticleProgram
-{
-    std::array<particle::CompiledParticleShader, Count> shaders;
-
-    [[nodiscard]] Program View() const noexcept
-    {
-        return View(std::make_index_sequence<Count>{});
-    }
-
-  private:
-    template <size_t... Index> Program View(std::index_sequence<Index...>) const noexcept
-    {
-        return {shaders[Index]...};
-    }
-};
-
-using CompiledParticleSortProgram = CompiledParticleProgram<particle::GpuParticleSortProgram, 5>;
-using CompiledParticleCullProgram = CompiledParticleProgram<particle::GpuParticleCullProgram, 3>;
-using CompiledParticleBoundsProgram = CompiledParticleProgram<particle::GpuParticleBoundsProgram, 3>;
-using CompiledParticleMigrationProgram = CompiledParticleProgram<particle::GpuParticleMigrationProgram, 2>;
-using CompiledParticleSpawnProgram = CompiledParticleProgram<particle::GpuParticleSpawnProgram, 2>;
-using CompiledParticleRibbonTopologyProgram = CompiledParticleProgram<particle::GpuParticleRibbonProgram, 5>;
-particle::CompiledParticleShader CompileParticleShader(std::string_view source, const char *name,
-                                                       ShaderCodeTarget target = ShaderCodeTarget::SpirV)
-{
-    return std::make_shared<const ShaderTargetCode>(
-        CompileSlangNativeModule({name, name, std::string(source)}, target));
-}
-
-struct CompiledParticleProgramBundle
-{
-    CompiledParticleSortProgram sort;
-    CompiledParticleCullProgram cull;
-    CompiledParticleBoundsProgram bounds;
-    CompiledParticleMigrationProgram migration;
-    CompiledParticleSpawnProgram spawn;
-    CompiledParticleRibbonTopologyProgram ribbonTopology;
-    particle::GpuParticleGraphicsPrograms graphics;
-    particle::CompiledParticleShader stateGather;
-
-    [[nodiscard]] bool IsValid() const noexcept
-    {
-        return sort.View().IsValid() && cull.View().IsValid() && bounds.View().IsValid() &&
-               migration.View().IsValid() && spawn.View().IsValid() && ribbonTopology.View().IsValid() &&
-               std::all_of(graphics.begin(), graphics.end(),
-                           [](const auto &code) { return code && !code->targets.empty(); }) &&
-               particle::IsCompiledParticleShaderValid(stateGather);
-    }
-};
-
-CompiledParticleSortProgram CompileParticleSortProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 5> sources = {{
-        {particle::GpuParticleSortShaderSources::Small(), "Infernux/ParticleSortSmall.slang"},
-        {particle::GpuParticleSortShaderSources::Generate(), "Infernux/ParticleSortGenerate.slang"},
-        {particle::GpuParticleSortShaderSources::Histogram(), "Infernux/ParticleSortHistogram.slang"},
-        {particle::GpuParticleSortShaderSources::Scan(), "Infernux/ParticleSortScan.slang"},
-        {particle::GpuParticleSortShaderSources::Scatter(), "Infernux/ParticleSortScatter.slang"},
-    }};
-    CompiledParticleSortProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-CompiledParticleCullProgram CompileParticleCullProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 3> sources = {{
-        {particle::GpuParticleCullShaderSources::Reset(), "Infernux/ParticleCullReset.slang"},
-        {particle::GpuParticleCullShaderSources::Cull(), "Infernux/ParticleCull.slang"},
-        {particle::GpuParticleCullShaderSources::Finalize(), "Infernux/ParticleCullFinalize.slang"},
-    }};
-    CompiledParticleCullProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-CompiledParticleBoundsProgram CompileParticleBoundsProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 3> sources = {{
-        {particle::GpuParticleBoundsShaderSources::Prepare(), "Infernux/ParticleVisibilityPrepare.slang"},
-        {particle::GpuParticleBoundsShaderSources::Reset(), "Infernux/ParticleBoundsReset.slang"},
-        {particle::GpuParticleBoundsShaderSources::Reduce(), "Infernux/ParticleBoundsReduce.slang"},
-    }};
-    CompiledParticleBoundsProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-CompiledParticleMigrationProgram CompileParticleMigrationProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 2> sources = {{
-        {particle::GpuParticleMigrationShaderSources::Reset(), "Infernux/ParticleMigrationReset.slang"},
-        {particle::GpuParticleMigrationShaderSources::Migrate(), "Infernux/ParticleMigration.slang"},
-    }};
-    CompiledParticleMigrationProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-CompiledParticleSpawnProgram CompileParticleSpawnProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 2> sources = {{
-        {particle::GpuParticleSpawnShaderSources::Advance(), "Infernux/ParticleSpawnAdvance.slang"},
-        {particle::GpuParticleSpawnShaderSources::Prepare(), "Infernux/ParticleSpawnPrepare.slang"},
-    }};
-    CompiledParticleSpawnProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-CompiledParticleRibbonTopologyProgram CompileParticleRibbonTopologyProgram()
-{
-    const std::array<std::pair<std::string_view, const char *>, 5> sources = {{
-        {particle::GpuParticleRibbonShaderSources::Reset(), "Infernux/ParticleRibbonReset.slang"},
-        {particle::GpuParticleRibbonShaderSources::Initialize(), "Infernux/ParticleRibbonInitialize.slang"},
-        {particle::GpuParticleRibbonShaderSources::Histogram(), "Infernux/ParticleRibbonHistogram.slang"},
-        {particle::GpuParticleRibbonShaderSources::Scan(), "Infernux/ParticleRibbonScan.slang"},
-        {particle::GpuParticleRibbonShaderSources::Scatter(), "Infernux/ParticleRibbonScatter.slang"},
-    }};
-    CompiledParticleRibbonTopologyProgram result;
-    for (size_t index = 0; index < sources.size(); ++index) {
-        result.shaders[index] = CompileParticleShader(sources[index].first, sources[index].second);
-    }
-    return result;
-}
-
-particle::GpuParticleGraphicsPrograms CompileParticleGraphicsPrograms()
-{
-    particle::GpuParticleGraphicsPrograms programs;
-    const auto &modules = GetSlangParticleGraphicsModules();
-    for (size_t index = 0; index < modules.size(); ++index)
-        programs[index] = std::make_shared<const ShaderCompilation>(
-            SlangCompiler::Get().Compile(modules[index].module, {}, {ShaderCodeTarget::SpirV}));
-    return programs;
-}
-
-CompiledParticleProgramBundle CompileParticleProgramBundle()
-{
-    CompiledParticleProgramBundle result;
-    result.sort = CompileParticleSortProgram();
-    result.cull = CompileParticleCullProgram();
-    result.bounds = CompileParticleBoundsProgram();
-    result.migration = CompileParticleMigrationProgram();
-    result.spawn = CompileParticleSpawnProgram();
-    result.ribbonTopology = CompileParticleRibbonTopologyProgram();
-    result.graphics = CompileParticleGraphicsPrograms();
-    result.stateGather =
-        CompileParticleShader(particle::GpuParticleStateGatherShaderSource(), "Infernux/ParticleStateGather.slang");
-    return result;
-}
-
 uint32_t ResolveMaxFramesInFlight() noexcept
 {
     auto &config = EngineConfig::Get();
@@ -277,12 +100,6 @@ uint32_t ResolveMaxFramesInFlight() noexcept
 }
 
 } // namespace
-
-struct ParticleProgramBootstrap
-{
-    CompiledParticleProgramBundle programs;
-    JobHandle job;
-};
 
 std::shared_ptr<rhi::RenderTexture> InxRenderer::CreateRenderTexture(const rhi::RenderTextureDesc &description,
                                                                      const std::string &assetGuid)
@@ -518,16 +335,6 @@ void InxRenderer::PreparePipeline()
         else
             InitializeDefaultScene();
         pumpStartup();
-
-        // Only prewarm support programs the cooked Player can use. Runtime-created
-        // systems still obtain the same programs when their first renderer is created.
-        if (JobSystem::IsAvailable() && !m_particleProgramBootstrap && (!playerMode || PlayerHasParticleGraphs())) {
-            m_particleProgramBootstrap = std::make_shared<ParticleProgramBootstrap>();
-            auto bootstrap = m_particleProgramBootstrap;
-            bootstrap->job =
-                JobSystem::Get().Schedule([bootstrap] { bootstrap->programs = CompileParticleProgramBundle(); },
-                                          JobDomain::Render, JobPriority::Low);
-        }
 
         // Initialize RenderGraph pipeline (scene rendering in pre-render pass)
         if (!m_sceneRenderGraph) {
@@ -1973,24 +1780,35 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
         lease.status = particle::GpuBillboardTextureStatus::Ready;
         return lease;
     };
-    CompiledParticleProgramBundle programs;
-    if (m_particleProgramBootstrap) {
-        JobSystem::Get().WaitPassive(m_particleProgramBootstrap->job);
-        programs = std::move(m_particleProgramBootstrap->programs);
-        m_particleProgramBootstrap.reset();
-    } else {
-        programs = CompileParticleProgramBundle();
-    }
-    if (!programs.IsValid()) {
-        INXLOG_ERROR("Failed to compile one or more GPU particle support programs");
-        return nullptr;
-    }
+    using Program = particle::BuiltinParticleProgram;
+    const auto compute = [](Program program) {
+        return std::make_shared<const ShaderTargetCode>(particle::LoadBuiltinParticleProgram(program));
+    };
+    const auto graphics = [](Program program) {
+        ShaderCompilation compilation;
+        compilation.targets.push_back(particle::LoadBuiltinParticleProgram(program));
+        return std::make_shared<const ShaderCompilation>(std::move(compilation));
+    };
+    const particle::GpuParticleSortProgram sort{
+        compute(Program::SortSmall), compute(Program::SortGenerate), compute(Program::SortHistogram),
+        compute(Program::SortScan), compute(Program::SortScatter)};
+    const particle::GpuParticleCullProgram cull{
+        compute(Program::CullReset), compute(Program::Cull), compute(Program::CullFinalize)};
+    const particle::GpuParticleBoundsProgram bounds{
+        compute(Program::BoundsPrepare), compute(Program::BoundsReset), compute(Program::BoundsReduce)};
+    const particle::GpuParticleMigrationProgram migration{
+        compute(Program::MigrationReset), compute(Program::Migration)};
+    const particle::GpuParticleSpawnProgram spawn{compute(Program::SpawnAdvance), compute(Program::SpawnPrepare)};
+    const particle::GpuParticleRibbonProgram ribbon{
+        compute(Program::RibbonReset), compute(Program::RibbonInitialize), compute(Program::RibbonHistogram),
+        compute(Program::RibbonScan), compute(Program::RibbonScatter)};
+    const particle::GpuParticleGraphicsPrograms geometry{
+        graphics(Program::Billboard), graphics(Program::Mesh), graphics(Program::Ribbon)};
     if (!manager->Initialize(m_vkCore->GetDeviceContext(), m_vkCore->GetPipelineManager(),
                              m_vkCore->GetResourceManager(), m_vkCore->GetRetirementQueue(), *m_particleGpuDrawRegistry,
                              std::move(particleTextureResolver), std::move(particleVectorFieldTextureResolver),
-                             particle::ResolveSceneSkinnedMeshSource, programs.sort.View(), programs.cull.View(),
-                             programs.bounds.View(), programs.migration.View(), programs.spawn.View(),
-                             programs.ribbonTopology.View(), programs.stateGather, programs.graphics)) {
+                             particle::ResolveSceneSkinnedMeshSource, sort, cull, bounds, migration, spawn,
+                             ribbon, compute(Program::StateGather), geometry)) {
         INXLOG_ERROR("Failed to initialize the GPU particle system manager");
         return nullptr;
     }

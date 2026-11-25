@@ -1,6 +1,7 @@
 // CPU regression of production graph declarations and emitted buffer barriers.
 // No Vulkan instance, VkDevice, allocation, or GPU submission.
 #include <function/renderer/particle/ParticleRenderGraph.h>
+#include <function/renderer/particle/shader_sources/BuiltinParticleSources.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/renderer/vk/RenderGraph.h>
 #include <function/renderer/vk/VkDeviceContext.h>
