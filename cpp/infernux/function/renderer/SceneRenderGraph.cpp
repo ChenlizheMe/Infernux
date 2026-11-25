@@ -1409,6 +1409,31 @@ uint32_t SceneRenderGraph::GetShadowMapResolution() const
 // Execution (Pure RenderGraph)
 // ============================================================================
 
+bool SceneRenderGraph::PrepareScreenUIPipelines(bool authoring)
+{
+    if (!m_graphBuilt || !m_screenUIRenderer)
+        return true;
+    const bool willDraw = m_screenUIOutput && m_renderView.kind == rhi::RenderViewKind::Game;
+    const bool warm = authoring && m_screenUIRenderer->HasAuthoringScreenMaterials();
+    if (!willDraw && !warm)
+        return true;
+    bool ready = true;
+    for (const auto &pass : m_pythonGraphDesc.passes) {
+        const auto *command = pass.PrimaryCommand();
+        if (!command || command->type != GraphCommandType::DrawScreenUI)
+            continue;
+        const auto descriptor = m_pythonMaterialPasses.find(pass.name);
+        if (descriptor == m_pythonMaterialPasses.end())
+            continue;
+        const auto contract = m_renderGraph->GetPassRenderingContract(pass.name);
+        const bool live = willDraw && contract.found && !contract.culled;
+        const auto list = command->screenUIList == 0 ? ScreenUIList::Camera : ScreenUIList::Overlay;
+        ready &= m_screenUIRenderer->PrepareScreenPipelines(
+            list, descriptor->second.RenderingSignature(), m_screenUISnapshot, warm, live);
+    }
+    return ready;
+}
+
 void SceneRenderGraph::PrepareAuthoringParticlePipelines(
     particle::ParticleGpuSystemManager &manager, const std::vector<particle::GpuParticleOutputProgram> &outputs,
     uint64_t revision)

@@ -111,6 +111,13 @@ void InxRenderer::SetAuthoringParticlePrograms(std::vector<particle::GpuParticle
     ++m_authoringParticleRevision;
 }
 
+void InxRenderer::SetAuthoringScreenMaterials(std::vector<UIShaderMaterialBinding> materials)
+{
+    m_authoringScreenMaterials = std::move(materials);
+    if (m_screenUIRenderer)
+        m_screenUIRenderer->SetAuthoringScreenMaterials(m_authoringScreenMaterials);
+}
+
 size_t InxRenderer::GetPendingMeshUploadCount() const
 {
     return m_vkCore ? m_vkCore->GetPendingMeshUploadCount() : 0;

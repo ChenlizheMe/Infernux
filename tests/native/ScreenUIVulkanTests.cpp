@@ -426,6 +426,16 @@ int main(int argc, char **argv)
     InxScreenUIRenderer renderer;
     assert(renderer.Initialize(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 4,
                                viewLayouts));
+    // Graph passes name their attachments explicitly, even for the target
+    // whose built-in pipeline was already created during initialization.
+    rhi::GraphicsRenderingSignature screenTarget;
+    screenTarget.colorFormatCount = 1;
+    screenTarget.colorFormats[0] = rhi::PixelFormat::RGBA8UNorm;
+    const auto builtinScreen = ScreenUIVulkanTestAccess::ResolveMaterialPipeline(
+        renderer, {}, ShaderProgramDomain::ScreenUI, nullptr);
+    assert(builtinScreen.IsValid());
+    assert(ScreenUIVulkanTestAccess::ResolveMaterialPipeline(
+               renderer, {}, ShaderProgramDomain::ScreenUI, &screenTarget) == builtinScreen);
     renderer.SetRetirementQueue(&retirement);
     std::vector<ShaderProgramKey> releasedProgramKeys;
     renderer.SetMaterialProgramRelease([&](const ShaderProgramKey &key) { releasedProgramKeys.push_back(key); });

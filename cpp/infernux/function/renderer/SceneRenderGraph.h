@@ -362,6 +362,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
      * generation is bound to an in-recording command buffer.
      */
     void EnsureGraphBuilt();
+    [[nodiscard]] bool PrepareScreenUIPipelines(bool authoring);
     void PrepareAuthoringParticlePipelines(particle::ParticleGpuSystemManager &manager,
                                            const std::vector<particle::GpuParticleOutputProgram> &outputs,
                                            uint64_t revision);

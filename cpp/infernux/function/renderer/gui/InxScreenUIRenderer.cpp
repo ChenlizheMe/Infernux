@@ -450,6 +450,49 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
     return true;
 }
 
+void InxScreenUIRenderer::SetAuthoringScreenMaterials(const std::vector<UIShaderMaterialBinding> &materials)
+{
+    m_authoringScreenMaterials = materials;
+    m_preparedAuthoringScreenTargets.clear();
+    ++m_materialBindingsRevision;
+}
+
+bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::GraphicsRenderingSignature &target,
+                                                 const Snapshot &snapshot, bool includeAuthoring, bool preparesDraw)
+{
+    const auto prepare = [&](const UIShaderMaterialBinding &binding) {
+        const auto rejected = m_rejectedMaterialGenerations.find(binding.materialGuid);
+        if (rejected != m_rejectedMaterialGenerations.end() && rejected->second[0].generation == binding.generation)
+            return true;
+        try {
+            return GetMaterialPipeline(binding, ShaderProgramDomain::ScreenUI, &target, false, true).IsValid();
+        } catch (const UIShaderMaterialError &error) {
+            m_rejectedMaterialGenerations[binding.materialGuid][0] = {binding.generation, error.textureGuid,
+                                                                     error.textureGeneration};
+            INXLOG_ERROR(error.what(), ". This Screen UI shader could not be prepared.");
+            return true;
+        }
+    };
+    if (includeAuthoring &&
+        std::find(m_preparedAuthoringScreenTargets.begin(), m_preparedAuthoringScreenTargets.end(), target) ==
+            m_preparedAuthoringScreenTargets.end()) {
+        bool ready = true;
+        for (const auto &binding : m_authoringScreenMaterials) {
+            if (!m_materialIdentityValidator || m_materialIdentityValidator(binding.materialGuid, binding.generation))
+                ready &= prepare(binding);
+        }
+        if (ready)
+            m_preparedAuthoringScreenTargets.push_back(target);
+    }
+    if (!preparesDraw)
+        return true;
+    SnapshotScope selected(*this, snapshot);
+    bool ready = true;
+    for (const auto &binding : m_commandBindings[ListIndex(list)])
+        ready &= prepare(binding);
+    return ready;
+}
+
 void InxScreenUIRenderer::AdoptCompletedSnapshots(InxScreenUIRenderer &previous)
 {
     if (m_rhiDevice != previous.m_rhiDevice ||
@@ -811,9 +854,10 @@ void InxScreenUIRenderer::Destroy()
             }
         }
         m_rhiDevice->Release(m_pipeline);
-        for (const auto &variant : m_materialPipelineVariants)
-            m_rhiDevice->Release(variant.second, m_deletionQueue);
+        for (auto &[key, variant] : m_materialPipelineVariants)
+            ReleaseMaterialPipeline(variant);
         m_materialPipelineVariants.clear();
+        m_preparedAuthoringScreenTargets.clear();
         for (const auto &variant : m_worldPipelineVariants)
             m_rhiDevice->Release(variant.pipeline);
         m_worldPipelineVariants.clear();
@@ -1611,8 +1655,8 @@ rhi::GraphicsRenderingSignature InxScreenUIRenderer::DefaultTarget(bool world) c
     return target;
 }
 
-rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(
-    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop)
+rhi::GraphicsPipelineDesc InxScreenUIRenderer::DescribeRasterPipeline(
+    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop) const
 {
     auto desc = DescribeUIRasterPipeline(target, world, alwaysOnTop);
     program.Apply(desc);
@@ -1625,12 +1669,18 @@ rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(
     std::copy(m_uiLayouts.begin(), m_uiLayouts.end(), desc.bindingLayouts.begin());
     desc.pushConstantBytes = static_cast<uint32_t>(abiBytes);
     desc.pushConstantStages = kUIRootStages;
-    return m_rhiDevice->CreateGraphicsPipeline(desc);
+    return desc;
+}
+
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(
+    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop)
+{
+    return m_rhiDevice->CreateGraphicsPipeline(DescribeRasterPipeline(program, target, world, alwaysOnTop));
 }
 
 rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetScreenPipeline(const rhi::GraphicsRenderingSignature *target)
 {
-    if (!target)
+    if (!target || *target == DefaultTarget(false))
         return m_pipeline;
     for (const auto &variant : m_screenPipelineVariants)
         if (variant.target == *target)
@@ -1676,6 +1726,16 @@ size_t InxScreenUIRenderer::MaterialPipelineKeyHash::operator()(const MaterialPi
     return hash;
 }
 
+void InxScreenUIRenderer::ReleaseMaterialPipeline(MaterialPipeline &pipeline) noexcept
+{
+    auto &completion = pipeline.preparation.completion;
+    if (completion.IsValid() && !completion.IsComplete()) {
+        completion.Cancel();
+        JobSystem::Get().WaitPassiveCompletion(completion);
+    }
+    m_rhiDevice->Release(pipeline.handle, m_deletionQueue);
+}
+
 void InxScreenUIRenderer::RetireMaterialPipelineVariants(const ShaderProgramKey &key)
 {
     if (!m_deletionQueue)
@@ -1685,7 +1745,7 @@ void InxScreenUIRenderer::RetireMaterialPipelineVariants(const ShaderProgramKey 
             ++it;
             continue;
         }
-        m_rhiDevice->Release(it->second, m_deletionQueue);
+        ReleaseMaterialPipeline(it->second);
         it = m_materialPipelineVariants.erase(it);
     }
     m_devicePrograms.erase(key);
@@ -1717,6 +1777,7 @@ void InxScreenUIRenderer::InvalidateMaterialRejection(const std::string &materia
 
 void InxScreenUIRenderer::InvalidateMaterialProgram(const ShaderStagePair &stages)
 {
+    m_preparedAuthoringScreenTargets.clear();
     m_rejectedMaterialGenerations.clear();
     for (auto it = m_resolvedMaterialPrograms.begin(); it != m_resolvedMaterialPrograms.end();) {
         if (!it->second.artifact || it->second.artifact->key.stages == stages) {
@@ -1749,6 +1810,8 @@ void InxScreenUIRenderer::PruneUnusedMaterialPrograms()
         return;
     m_prunedMaterialBindingsRevision = m_materialBindingsRevision;
     std::unordered_set<std::string> activeGuids;
+    for (const auto &binding : m_authoringScreenMaterials)
+        activeGuids.insert(binding.materialGuid);
     for (const auto &bindings : m_commandBindings) {
         for (const auto &binding : bindings) {
             if (!binding.materialGuid.empty())
@@ -1815,7 +1878,8 @@ bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &bind
 }
 
 rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                                    const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop)
+                                                    const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop,
+                                                    bool prepareAsync)
 {
     if (binding.materialGuid.empty())
         return domain == ShaderProgramDomain::ScreenUI ? GetScreenPipeline(target)
@@ -1911,26 +1975,42 @@ rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UISha
             throw;
         }
     }
+    const bool world = domain == ShaderProgramDomain::WorldUI;
     MaterialPipelineKey pipelineKey{};
     pipelineKey.key = artifact->key;
     pipelineKey.domain = domain;
     pipelineKey.alwaysOnTop = alwaysOnTop;
-    if (target)
-        pipelineKey.target = *target;
-    if (const auto found = m_materialPipelineVariants.find(pipelineKey); found != m_materialPipelineVariants.end())
-        return found->second;
-    auto &program = m_devicePrograms[artifact->key];
-    if (!program) {
-        const auto stages = SelectMaterialShaderEntries(*artifact, ShaderCompileTarget::Forward,
-                                                        ShaderCodeTarget::SpirV);
-        program = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, stages, m_uiLayouts);
+    pipelineKey.target = target ? *target : DefaultTarget(world);
+    auto &variant = m_materialPipelineVariants[pipelineKey];
+    if (variant.handle.IsValid())
+        return variant.handle;
+    auto &preparation = variant.preparation;
+    if (!preparation.publish) {
+        auto &program = m_devicePrograms[artifact->key];
+        if (!program) {
+            const auto stages = SelectMaterialShaderEntries(*artifact, ShaderCompileTarget::Forward,
+                                                            ShaderCodeTarget::SpirV);
+            program = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, stages, m_uiLayouts);
+        }
+        const auto descriptor = DescribeRasterPipeline(*program, pipelineKey.target, world, alwaysOnTop);
+        if (prepareAsync)
+            preparation = m_rhiDevice->PrepareGraphicsPipeline(descriptor);
+        else
+            variant.handle = m_rhiDevice->CreateGraphicsPipeline(descriptor);
     }
-    const bool world = domain == ShaderProgramDomain::WorldUI;
-    const auto pipeline = CreateRasterPipeline(*program, target ? *target : DefaultTarget(world), world, alwaysOnTop);
-    if (!pipeline.IsValid())
+    if (preparation.publish) {
+        if (preparation.completion.IsValid() && !preparation.completion.IsComplete()) {
+            if (prepareAsync)
+                return {};
+            JobSystem::Get().WaitPassiveCompletion(preparation.completion);
+        }
+        auto publish = std::exchange(preparation.publish, {});
+        preparation.completion = {};
+        variant.handle = publish();
+    }
+    if (!variant.handle.IsValid())
         throw UIShaderMaterialError("Vulkan rejected UI material shader pipeline for GUID " + binding.materialGuid);
-    m_materialPipelineVariants.emplace(std::move(pipelineKey), pipeline);
-    return pipeline;
+    return variant.handle;
 }
 
 rhi::BindGroupHandle InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMaterialBinding &binding,

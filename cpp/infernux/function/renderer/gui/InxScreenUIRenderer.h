@@ -21,6 +21,7 @@
 #include "../MaterialDescriptor.h"
 #include "../RenderWorld.h"
 #include "../rhi/GpuRetirementQueue.h"
+#include "../rhi/RhiGraphicsPipelinePreparation.h"
 #include "../rhi/RhiRenderTexture.h"
 #include "CompletedUISnapshot.h"
 #include "ScreenUITexturePublication.h"
@@ -208,6 +209,10 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     [[nodiscard]] Snapshot CaptureCompletedWorld(std::shared_ptr<const RenderWorldFrame> world);
     [[nodiscard]] Snapshot CaptureWorldCommands(std::shared_ptr<const RenderWorldFrame> world);
     [[nodiscard]] bool PrepareSnapshot(const Snapshot &snapshot);
+    void SetAuthoringScreenMaterials(const std::vector<UIShaderMaterialBinding> &materials);
+    [[nodiscard]] bool HasAuthoringScreenMaterials() const noexcept { return !m_authoringScreenMaterials.empty(); }
+    [[nodiscard]] bool PrepareScreenPipelines(ScreenUIList list, const rhi::GraphicsRenderingSignature &target,
+                                              const Snapshot &snapshot, bool includeAuthoring, bool preparesDraw);
     bool SetPreparedPoseReads(bool enabled) noexcept
     {
         return std::exchange(m_preparedPoseReads, enabled);
@@ -395,6 +400,9 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
 
     bool CreatePipelines(const std::array<VkDescriptorSetLayout, 2> &viewLayouts);
     rhi::GraphicsRenderingSignature DefaultTarget(bool world) const;
+    rhi::GraphicsPipelineDesc DescribeRasterPipeline(const DeviceShaderProgram &program,
+                                                     const rhi::GraphicsRenderingSignature &target,
+                                                     bool world, bool alwaysOnTop) const;
     rhi::GraphicsPipelineHandle CreateRasterPipeline(const DeviceShaderProgram &program,
                                                       const rhi::GraphicsRenderingSignature &target,
                                                       bool world, bool alwaysOnTop = false);
@@ -403,7 +411,7 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
                                                 bool alwaysOnTop = false);
     rhi::GraphicsPipelineHandle GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
                                                     const rhi::GraphicsRenderingSignature *target = nullptr,
-                                                    bool alwaysOnTop = false);
+                                                    bool alwaysOnTop = false, bool prepareAsync = false);
     bool TryResolveMaterial(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
                             rhi::GraphicsPipelineHandle &pipeline,
                             rhi::BindGroupHandle &descriptor, const rhi::GraphicsRenderingSignature *target = nullptr,
@@ -540,8 +548,16 @@ class InxScreenUIRenderer : public NativeLifetimeOwner
     {
         size_t operator()(const MaterialPipelineKey &value) const noexcept;
     };
-    std::unordered_map<MaterialPipelineKey, rhi::GraphicsPipelineHandle, MaterialPipelineKeyHash> m_materialPipelineVariants;
+    struct MaterialPipeline
+    {
+        rhi::GraphicsPipelineHandle handle;
+        rhi::GraphicsPipelinePreparation preparation;
+    };
+    void ReleaseMaterialPipeline(MaterialPipeline &pipeline) noexcept;
+    std::unordered_map<MaterialPipelineKey, MaterialPipeline, MaterialPipelineKeyHash> m_materialPipelineVariants;
     std::unordered_map<ShaderProgramKey, std::unique_ptr<DeviceShaderProgram>, ShaderProgramKeyHash> m_devicePrograms;
+    std::vector<UIShaderMaterialBinding> m_authoringScreenMaterials;
+    std::vector<rhi::GraphicsRenderingSignature> m_preparedAuthoringScreenTargets;
     struct ResolvedMaterialProgram
     {
         uint64_t generation = 0;

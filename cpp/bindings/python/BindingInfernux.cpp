@@ -2357,6 +2357,14 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                  auto &renderer = RequireRenderer(self);
                  renderer.SetAuthoringParticlePrograms(DecodeAuthoringParticlePrograms(renderer, sources));
              }, py::arg("sources"))
+        .def("_prepare_authoring_screen_materials",
+             [](Infernux &self, const std::vector<std::pair<std::string, uint64_t>> &sources) {
+                 std::vector<UIShaderMaterialBinding> materials;
+                 materials.reserve(sources.size());
+                 for (const auto &[guid, generation] : sources)
+                     materials.push_back({guid, generation, guid});
+                 RequireRenderer(self).SetAuthoringScreenMaterials(std::move(materials));
+             }, py::arg("sources"))
         .def("_prepare_scene_material_textures",
              [](Infernux &self, const std::vector<std::string> &guids, bool wait) {
                  return RequireRenderer(self).PrepareSceneMaterialTextures(guids, wait);

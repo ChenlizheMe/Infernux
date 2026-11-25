@@ -67,6 +67,22 @@ def reset_runtime_ui_state() -> None:
     invalidate_canvas_cache()
 
 
+def _prepare_authoring_screen_materials(scene, native_engine) -> None:
+    materials = set()
+    for owner in scene.get_all_objects():
+        if not owner.is_active_in_hierarchy():
+            continue
+        for element in owner.get_py_components():
+            if not is_ui_screen_component(element) or not element.enabled or element.get_canvas() is None:
+                continue
+            for slot in ("material", "text_material"):
+                material = getattr(element, slot, None)
+                native = getattr(material, "native", material)
+                if native is not None and native.guid:
+                    materials.add((str(native.guid), int(native.get_version())))
+    native_engine._prepare_authoring_screen_materials(sorted(materials))
+
+
 class WorldUIElementTarget:
     """Pointer target for one Canvas-free UI element.
 

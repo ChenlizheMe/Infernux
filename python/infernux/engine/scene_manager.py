@@ -1899,8 +1899,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             if not runtime_load and self._engine is not None and self._engine.has_renderer:
                 self._engine._prepare_scene_render_assets()
                 from infernux.components.particle_system import ParticleSystem
+                from infernux.engine.runtime_screen_ui import _prepare_authoring_screen_materials
 
                 ParticleSystem._prepare_scene_graphics(scene, self._engine)
+                _prepare_authoring_screen_materials(scene, self._engine)
             return bool(reconciled)
         finally:
             if activate_candidate and previous_active is not None:

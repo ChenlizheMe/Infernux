@@ -469,7 +469,8 @@ void InxRenderer::UpdateViewSchedule()
 {
     auto &scenes = SceneManager::Instance();
     const auto authorWorld = scenes.AuthoringWorld().id;
-    auto *authorParticleWarmup = !scenes.IsRuntimeWorldManagementActive() && !m_authoringParticlePrograms.empty()
+    const bool authoring = !scenes.IsRuntimeWorldManagementActive();
+    auto *authorParticleWarmup = authoring && !m_authoringParticlePrograms.empty()
                                      ? GetParticleGpuSystemManager()
                                      : nullptr;
     // The last admitted screen view composites the screen-space lists.
@@ -488,7 +489,8 @@ void InxRenderer::UpdateViewSchedule()
         if (authorParticleWarmup && owner == authorWorld)
             view.graph->PrepareAuthoringParticlePipelines(*authorParticleWarmup, m_authoringParticlePrograms,
                                                           m_authoringParticleRevision);
-        view.waitingForResult = view.graph->HasPendingBufferInputs();
+        const bool screenReady = view.graph->PrepareScreenUIPipelines(authoring && owner == authorWorld);
+        view.waitingForResult = !screenReady || view.graph->HasPendingBufferInputs();
         // An authored input can depend on a future script frame. An unavailable GPU slot or a pending
         // geometry upload, on the other hand, must keep precisely this World frame queued for drawing.
         if (view.waitingForResult && view.graph->HasPendingResultInputs()) {

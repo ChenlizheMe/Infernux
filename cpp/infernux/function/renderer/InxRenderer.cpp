@@ -2408,6 +2408,7 @@ void InxRenderer::SetSceneViewVisible(bool visible)
 
 void InxRenderer::ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &renderer)
 {
+    renderer.SetAuthoringScreenMaterials(m_authoringScreenMaterials);
     renderer.SetFontTexturePublisher([this] { m_gui->PrepareRuntimeFontTextures(); });
     renderer.SetTexturePublicationAcquire(
         [this](uint64_t textureId) { return m_gui->AcquireScreenUITexturePublication(textureId); });

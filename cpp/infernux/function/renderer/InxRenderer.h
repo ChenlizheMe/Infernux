@@ -85,6 +85,7 @@ class SceneRenderGraph;
 class SceneRenderTarget;
 class InxGUIContext;
 class InxScreenUIRenderer;
+struct UIShaderMaterialBinding;
 class GameScreenOutputs;
 struct ShaderProgramArtifact;
 struct ShaderStagePair;
@@ -351,6 +352,7 @@ class InxRenderer
     void WaitForPresentation();
     void PrepareSceneAssets();
     void SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs);
+    void SetAuthoringScreenMaterials(std::vector<UIShaderMaterialBinding> materials);
     [[nodiscard]] bool PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait);
     [[nodiscard]] size_t GetPendingMeshUploadCount() const;
     [[nodiscard]] uint64_t GetSubmittedMeshUploadCount() const;
@@ -954,6 +956,7 @@ class InxRenderer
     CollectRequestedViews(bool sceneActive, bool gameActive, const std::vector<uint64_t> &skippedAuthorGameCameras);
     void UpdateViewSchedule();
     std::unique_ptr<InxScreenUIRenderer> m_screenUIRenderer;
+    std::vector<UIShaderMaterialBinding> m_authoringScreenMaterials;
     bool m_gameCameraEnabled = false;
     bool m_sceneViewVisible = false; ///< Default false; Python editor sets true via SetSceneViewVisible()
     double m_lastGameRenderMs = 0.0; ///< Per-frame game render time (CPU command recording)
