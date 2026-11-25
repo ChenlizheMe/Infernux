@@ -9,6 +9,7 @@
 #include <function/renderer/particle/ParticleGpuCollisionScene.h>
 #include <function/renderer/particle/ParticleGpuCuller.h>
 #include <function/renderer/particle/ParticleGpuDrawRegistry.h>
+#include <function/renderer/particle/ParticleGpuGraphicsProgram.h>
 #include <function/renderer/particle/ParticleGpuMigrator.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleGpuRibbonTopology.h>
@@ -829,6 +830,8 @@ static void VerifyParticleGraphics()
                 desc.ribbon = std::make_shared<particle::ParticleGpuRibbonTopology>();
                 assert(desc.ribbon->Create(device, topology));
             }
+            auto programCache = std::make_unique<particle::ParticleGpuGraphicsProgramCache>(device);
+            desc.programCache = programCache.get();
             particle::ParticleGpuRenderer renderer;
             assert(renderer.Create(device, desc));
             GraphicsTrace trace;
@@ -903,7 +906,27 @@ static void VerifyParticleGraphics()
             bindings = view.bindings;
             assert(draw(ShaderCompileTarget::Forward));
             assert(device.graphicsPipelineCreates == baselinePipelineCreations);
+            const auto previousPipeline = trace.pipelines.back();
+            const auto previousSurface = trace.groups[trace.groups.size() - 3];
+            const auto previousGeometry = trace.groups.back();
+            auto secondDesc = desc;
+            secondDesc.material = std::make_shared<InxMaterial>("Second particle output");
+            secondDesc.material->SetVector4("color", glm::vec4(0.75f));
+            particle::ParticleGpuRenderer second;
+            assert(second.Create(device, secondDesc));
+            MaterialPassPipelineDescriptor forward;
+            forward.colorFormats = {rhi::PixelFormat::RGBA8UNorm};
+            forward.depthFormat = rhi::PixelFormat::D32SFloat;
+            assert(second.RecordDraw(encoder, forward, indirect, values, bindings, {}, texture));
+            assert(trace.pipelines.back() == previousPipeline && trace.groups[trace.groups.size() - 3] != previousSurface &&
+                   trace.groups.back() != previousGeometry && device.graphicsPipelineCreates == baselinePipelineCreations);
+            second.Destroy();
             renderer.Destroy();
+            assert(device.graphicsPipelineReleases == 0);
+            assert(renderer.Create(device, desc) && draw(ShaderCompileTarget::Forward));
+            assert(trace.pipelines.back() == previousPipeline && device.graphicsPipelineCreates == baselinePipelineCreations);
+            renderer.Destroy();
+            programCache.reset();
             assert(device.graphicsPipelineCreates == device.graphicsPipelineReleases);
         }
         textureSlots.clear();

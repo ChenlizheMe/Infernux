@@ -12,6 +12,7 @@ namespace infernux::particle
 {
 
 class ParticleGpuGraphicsProgram;
+class ParticleGpuGraphicsProgramCache;
 
 struct GpuParticleRendererDesc
 {
@@ -33,6 +34,7 @@ struct GpuParticleRendererDesc
     uint32_t flipbookColumns = 1, flipbookRows = 1;
     GpuBillboardTextureResolver textureResolver;
     GpuRetirementQueue *retirement = nullptr;
+    ParticleGpuGraphicsProgramCache *programCache = nullptr;
 };
 
 /// One device draw path, with output-specific geometry buffers and constants.
@@ -69,11 +71,6 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
                                          rhi::BufferHandle renderIndices = {}) override;
 
   private:
-    struct BufferSlot
-    {
-        uint32_t binding;
-        uint8_t source;
-    };
     struct ViewGroup
     {
         rhi::BufferHandle indices;
@@ -88,24 +85,19 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
                                                          rhi::BufferHandle indices) const;
 
     rhi::Device *m_device = nullptr;
-    std::unique_ptr<ParticleGpuGraphicsProgram> m_program;
+    std::shared_ptr<ParticleGpuGraphicsProgram> m_program;
     ParticleGpuSurfaceBinding m_surface;
-    std::shared_ptr<const ShaderProgramArtifact> m_shaderProgram;
     std::shared_ptr<void> m_meshOwner;
     std::shared_ptr<ParticleGpuRibbonTopology> m_ribbon;
     GpuParticleOutputType m_type = GpuParticleOutputType::Sprite;
     ParticleOutputSemantics m_semantics;
     std::array<rhi::BufferHandle, 4> m_buffers{};
-    std::vector<BufferSlot> m_bufferSlots;
     std::vector<GpuParticleStaticBuffer> m_staticBuffers;
     uint8_t m_viewIndexSlot = 1;
     uint32_t m_vertexCount = 6;
     uint32_t m_columns = 1, m_rows = 1;
     ParticleRibbonUvMode m_uvMode = ParticleRibbonUvMode::Stretch;
     float m_uvScale = 1.0f;
-    std::array<rhi::BindingLayoutHandle, 3> m_geometryLayouts{};
-    std::array<uint32_t, 2> m_depthBindings{};
-    std::array<bool, 2> m_depthReads{};
     std::vector<ViewGroup> m_viewGroups;
 };
 

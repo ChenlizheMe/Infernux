@@ -21,7 +21,8 @@ ParticleGpuSurfaceBinding::~ParticleGpuSurfaceBinding()
 bool ParticleGpuSurfaceBinding::Create(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> shaderProgram,
                                        std::shared_ptr<InxMaterial> material,
                                        GpuBillboardMaterialState fallbackMaterial, ParticleOutputSemantics semantics,
-                                       GpuBillboardTextureResolver textureResolver, GpuRetirementQueue *deletionQueue)
+                                       GpuBillboardTextureResolver textureResolver, GpuRetirementQueue *deletionQueue,
+                                       rhi::BindingLayoutHandle sharedLayout)
 {
     Destroy();
     if (!shaderProgram || !shaderProgram->IsValid() || !shaderProgram->compilation ||
@@ -57,7 +58,8 @@ bool ParticleGpuSurfaceBinding::Create(rhi::Device &device, std::shared_ptr<cons
     for (const auto &resource : m_target->resources) {
         if (resource.set != 0)
             continue;
-        layoutDesc.entries.at(layoutDesc.entryCount++) = resource.binding;
+        if (!sharedLayout.IsValid())
+            layoutDesc.entries.at(layoutDesc.entryCount++) = resource.binding;
         if (resource.binding.type == rhi::BindingType::UniformBuffer && resource.binding.binding == 0) {
             m_materialBufferSize = static_cast<uint32_t>((resource.value.byteSize + 15u) & ~uint64_t{15u});
             for (const auto &field : resource.value.fields)
@@ -82,7 +84,8 @@ bool ParticleGpuSurfaceBinding::Create(rhi::Device &device, std::shared_ptr<cons
         m_textures.push_back(
             {image->binding.binding, sampler->binding.binding, property.name, property.textureDefault});
     }
-    m_layout = device.CreateBindingLayout(layoutDesc);
+    m_ownsLayout = !sharedLayout.IsValid();
+    m_layout = m_ownsLayout ? device.CreateBindingLayout(layoutDesc) : sharedLayout;
     if (!m_layout.IsValid())
         return fail();
     if (!RefreshMaterialBuffer(true) || !RefreshTextureBindings(true)) {
@@ -97,7 +100,8 @@ void ParticleGpuSurfaceBinding::Destroy() noexcept
     if (m_device) {
         RetireBindGroup(m_group);
         RetireBuffer(m_materialBuffer);
-        m_device->Release(m_layout);
+        if (m_ownsLayout)
+            m_device->Release(m_layout);
     }
     m_device = nullptr;
     m_shaderProgram.reset();
@@ -107,6 +111,7 @@ void ParticleGpuSurfaceBinding::Destroy() noexcept
     m_textureResolver = {};
     m_deletionQueue = nullptr;
     m_layout = {};
+    m_ownsLayout = false;
     m_group = {};
     m_materialBuffer = {};
     m_materialBytes.clear();

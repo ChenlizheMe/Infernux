@@ -3,6 +3,7 @@
 
 #include "ParticleGpuCollisionScene.h"
 #include "ParticleGpuDrawRegistry.h"
+#include "ParticleGpuGraphicsProgram.h"
 #include "ParticleGpuRenderer.h"
 
 #include <core/log/InxLog.h>
@@ -451,6 +452,7 @@ struct ParticleGpuSystemManager::Impl
     std::shared_ptr<const GpuParticleSpawnProgramStorage> spawnProgram;
     std::shared_ptr<const GpuParticleRibbonProgramStorage> ribbonTopologyProgram;
     std::shared_ptr<ParticleComputeProgramCache> computePrograms;
+    std::unique_ptr<ParticleGpuGraphicsProgramCache> graphicsProgramCache;
     GpuParticleGraphicsPrograms graphicsPrograms;
     std::unique_ptr<StateGatherProgram> stateGatherProgram;
     std::unique_ptr<ParticleGpuCollisionScene> collisionScene;
@@ -1577,6 +1579,7 @@ struct ParticleGpuSystemManager::Impl
         desc.ribbonUvScale = output.ribbonUvScale;
         desc.textureResolver = textureResolver;
         desc.retirement = deletionQueue;
+        desc.programCache = graphicsProgramCache.get();
         if (output.type == GpuParticleOutputType::Mesh) {
             const auto mesh = ResolveMeshResources(output.mesh, uploadPending, error);
             if (!mesh)
@@ -2270,6 +2273,7 @@ bool ParticleGpuSystemManager::Initialize(
     m_impl->skinnedMeshResolver = std::move(skinnedMeshResolver);
     m_impl->graphicsPrograms = graphicsPrograms;
     m_impl->computePrograms = std::make_shared<ParticleComputeProgramCache>(context.GetRhiDevice());
+    m_impl->graphicsProgramCache = std::make_unique<ParticleGpuGraphicsProgramCache>(context.GetRhiDevice());
     m_impl->collisionScene = std::make_unique<ParticleGpuCollisionScene>();
     if (!m_impl->collisionScene->Create(context.GetRhiDevice(), ParticleGpuCollisionScene::DefaultCapacity)) {
         INXLOG_ERROR("ParticleGpuSystemManager failed to create the collision scene");
@@ -2372,6 +2376,7 @@ void ParticleGpuSystemManager::Shutdown() noexcept
     m_impl->graphicsPrograms = {};
     m_impl->stateGatherProgram.reset();
     m_impl->computePrograms.reset();
+    m_impl->graphicsProgramCache.reset();
     m_impl->deletionQueue = nullptr;
     m_impl->pipelines = nullptr;
     m_impl->resources = nullptr;

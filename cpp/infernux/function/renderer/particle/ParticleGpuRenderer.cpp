@@ -5,8 +5,6 @@
 #include <function/renderer/rhi/RhiDevice.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <unordered_map>
 
 namespace infernux::particle
 {
@@ -24,17 +22,19 @@ bool ParticleGpuRenderer::Create(rhi::Device &device, const GpuParticleRendererD
     m_device = &device;
     m_type = desc.type;
     m_semantics = desc.semantics;
-    m_shaderProgram = desc.surface;
     m_meshOwner = desc.meshOwner;
     m_ribbon = desc.ribbon;
     m_columns = desc.flipbookColumns;
     m_rows = desc.flipbookRows;
     m_uvMode = desc.ribbonUvMode;
     m_uvScale = desc.ribbonUvScale;
-    // Establish the prepared material contract before consuming its metadata.
-    // Cold publication and hot refresh enter through this same owner.
-    if (!desc.geometry || !m_surface.Create(device, desc.surface, desc.material, desc.materialState, desc.semantics,
-                                            desc.textureResolver, desc.retirement)) {
+    const auto cull = m_type == GpuParticleOutputType::Mesh ? rhi::CullMode::Back : rhi::CullMode::None;
+    m_program = desc.programCache
+                    ? desc.programCache->Acquire(desc.geometry, desc.surface, desc.semantics.softParticles, cull)
+                    : ParticleGpuGraphicsProgram::Create(device, desc.geometry, desc.surface,
+                                                         desc.semantics.softParticles, cull);
+    if (!m_program || !m_surface.Create(device, desc.surface, desc.material, desc.materialState, desc.semantics,
+                                        desc.textureResolver, desc.retirement, m_program->MaterialLayout())) {
         Destroy();
         return false;
     }
@@ -49,111 +49,28 @@ bool ParticleGpuRenderer::Create(rhi::Device &device, const GpuParticleRendererD
         m_staticBuffers = {desc.meshVertices, desc.meshIndices};
     }
 
-    const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV ? ShaderCodeTarget::SpirV
-                                                                                             : ShaderCodeTarget::Wgsl;
-    const auto geometry = std::find_if(desc.geometry->targets.begin(), desc.geometry->targets.end(),
-                                       [target](const auto &code) { return code.target == target; });
-    if (geometry == desc.geometry->targets.end())
-        throw std::invalid_argument("Particle geometry has no target for the selected device");
-    const std::unordered_map<std::string, uint8_t> sources = {
-        {"instances", 0},        {"render_indices", 1}, {"sorted_indices", 1},   {"mesh_vertices", 2},
-        {"visible_segments", 2}, {"mesh_indices", 3},   {"source_arguments", 3},
-    };
-    rhi::BindingLayoutDesc layout;
-    layout.entries[layout.entryCount++] = {0, rhi::BindingType::UniformBuffer,
-                                           rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment};
-    for (const auto &resource : geometry->resources) {
-        const std::array<uint32_t, 2> key{resource.set, resource.binding.binding};
-        const bool used = std::any_of(geometry->entries.begin(), geometry->entries.end(), [&](const auto &entry) {
-            return entry.stage == rhi::ShaderStage::Vertex &&
-                   std::find(entry.bindings.begin(), entry.bindings.end(), key) != entry.bindings.end();
-        });
-        if (resource.set != 2 || !used || resource.binding.binding == 0)
-            continue;
-        m_bufferSlots.push_back({resource.binding.binding, sources.at(resource.name)});
-        layout.entries.at(layout.entryCount++) = resource.binding;
-    }
-    m_geometryLayouts[0] = device.CreateBindingLayout(layout);
-    if (m_semantics.softParticles) {
-        const auto surface =
-            std::find_if(desc.surface->compilation->targets.begin(), desc.surface->compilation->targets.end(),
-                         [target](const auto &code) { return code.target == target; });
-        const std::array<std::array<std::string_view, 2>, 2> names{{
-            {"fragment_soft_depth", "fragment_forward_plus_soft_depth"},
-            {"fragment_soft_color", "fragment_forward_plus_soft_color"},
-        }};
-        for (size_t index = 0; index < names.size(); ++index) {
-            auto softLayout = layout;
-            for (const auto name : names[index]) {
-                const auto entry = std::find_if(surface->entries.begin(), surface->entries.end(),
-                                                [&](const auto &value) { return value.name == name; });
-                if (entry == surface->entries.end()) {
-                    Destroy();
-                    return false;
-                }
-                for (const auto &key : entry->bindings) {
-                    const auto mapped =
-                        std::find_if(softLayout.entries.begin(), softLayout.entries.begin() + softLayout.entryCount,
-                                     [&](const auto &value) { return value.binding == key[1]; });
-                    if (key[0] != 2 || mapped != softLayout.entries.begin() + softLayout.entryCount)
-                        continue;
-                    const auto resource =
-                        std::find_if(surface->resources.begin(), surface->resources.end(), [&](const auto &value) {
-                            return value.set == key[0] && value.binding.binding == key[1];
-                        });
-                    if (resource == surface->resources.end() ||
-                        resource->binding.type != rhi::BindingType::SampledTexture || m_depthReads[index]) {
-                        Destroy();
-                        return false;
-                    }
-                    auto &depthBinding = softLayout.entries.at(softLayout.entryCount++);
-                    depthBinding = resource->binding;
-                    // The color-depth variant loads resolved R32Float texels.
-                    if (index == 1)
-                        depthBinding.sampleType = rhi::TextureSampleType::UnfilterableFloat;
-                    m_depthReads[index] = true;
-                    m_depthBindings[index] = resource->binding.binding;
-                }
-            }
-            m_geometryLayouts[index + 1] = device.CreateBindingLayout(softLayout);
-        }
-    }
-    if (!m_geometryLayouts[0].IsValid()) {
-        Destroy();
-        return false;
-    }
-    m_program = std::make_unique<ParticleGpuGraphicsProgram>(
-        device, desc.geometry, desc.surface, m_surface.Layout(),
-        m_type == GpuParticleOutputType::Mesh ? rhi::CullMode::Back : rhi::CullMode::None);
     return true;
 }
 
 void ParticleGpuRenderer::Destroy() noexcept
 {
-    m_program.reset();
     if (m_device) {
         for (const auto &entry : m_viewGroups)
             m_device->Release(entry.group);
-        for (const auto layout : m_geometryLayouts)
-            m_device->Release(layout);
     }
     m_surface.Destroy();
+    m_program.reset();
     m_device = nullptr;
-    m_shaderProgram.reset();
     m_meshOwner.reset();
     m_ribbon.reset();
     m_buffers = {};
-    m_bufferSlots.clear();
     m_staticBuffers.clear();
     m_viewGroups.clear();
-    m_geometryLayouts = {};
-    m_depthReads = {};
-    m_depthBindings = {};
 }
 
 bool ParticleGpuRenderer::IsValid() const noexcept
 {
-    return m_device && m_program && m_geometryLayouts[0].IsValid() && m_surface.IsValid();
+    return m_device && m_program && m_surface.IsValid();
 }
 
 int32_t ParticleGpuRenderer::RenderQueue() const noexcept
@@ -163,12 +80,12 @@ int32_t ParticleGpuRenderer::RenderQueue() const noexcept
 
 bool ParticleGpuRenderer::RequiresSceneDepth() const noexcept
 {
-    return m_semantics.softParticles && (m_depthReads[0] || m_depthReads[1]);
+    return m_program && (m_program->DepthBinding(1) || m_program->DepthBinding(2));
 }
 
 bool ParticleGpuRenderer::CanCastShadows() const noexcept
 {
-    return m_shaderProgram && m_shaderProgram->FindVariant(ShaderCompileTarget::Shadow);
+    return m_program && m_program->CanCastShadows();
 }
 
 uint32_t ParticleGpuRenderer::VertexCount() const noexcept
@@ -211,14 +128,13 @@ rhi::BindGroupHandle ParticleGpuRenderer::GeometryGroup(rhi::BufferHandle indice
     auto buffers = m_buffers;
     buffers[m_viewIndexSlot] = indices;
     rhi::BindGroupDesc group;
-    group.layout = m_geometryLayouts[depthKind];
+    group.layout = m_program->GeometryLayout(depthKind);
     group.buffers[group.bufferCount++] = {0, rhi::BindingType::UniformBuffer, globals, 0, sizeof(EngineGlobalsUBO)};
-    for (const auto &slot : m_bufferSlots)
+    for (const auto &slot : m_program->BufferSlots())
         group.buffers[group.bufferCount++] = {slot.binding, rhi::BindingType::StorageBuffer, buffers[slot.source], 0,
                                               0};
-    if (depthKind != 0 && m_depthReads[depthKind - 1]) {
-        group.textures[0] = {
-            m_depthBindings[depthKind - 1], rhi::BindingType::SampledTexture, sceneDepth, {}, depthKind == 1};
+    if (const auto depthBinding = m_program->DepthBinding(depthKind)) {
+        group.textures[0] = {*depthBinding, rhi::BindingType::SampledTexture, sceneDepth, {}, depthKind == 1};
         group.textureCount = 1;
     }
     const auto handle = m_device->CreateBindGroup(group);
@@ -287,15 +203,15 @@ bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
 {
     const bool color = pass.target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(pass.target);
     const uint8_t depthKind = color && m_semantics.softParticles ? (sceneDepthIsDepth ? 1 : 2) : 0;
-    const bool readsDepth = depthKind != 0 && m_depthReads[depthKind - 1];
-    if (!m_surface.RefreshMaterialBuffer(false) || !m_surface.RefreshTextureBindings(false) ||
-        (readsDepth && !sceneDepth.IsValid()))
+    if (!m_surface.RefreshMaterialBuffer(false) || !m_surface.RefreshTextureBindings(false))
+        return false;
+    const bool readsDepth = m_program->DepthBinding(depthKind).has_value();
+    if (readsDepth && !sceneDepth.IsValid())
         return false;
     auto materialPass = pass;
     if (pass.target == ShaderCompileTarget::ForwardPlus && !m_semantics.receiveSceneLighting)
         materialPass.target = ShaderCompileTarget::Forward;
-    const auto pipeline = m_program->Get(materialPass, m_surface.ResolveMaterialState(), perView.layout,
-                                         m_geometryLayouts[depthKind], depthKind);
+    const auto pipeline = m_program->Get(materialPass, m_surface.ResolveMaterialState(), perView.layout, depthKind);
     const auto geometry =
         GeometryGroup(indices, perView.globals, readsDepth ? sceneDepth : rhi::TextureViewHandle{}, depthKind);
     const auto surface = m_surface.ResolveBindGroup();

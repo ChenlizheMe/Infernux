@@ -74,7 +74,7 @@ class ParticleGpuSurfaceBinding
     [[nodiscard]] bool Create(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> shaderProgram,
                               std::shared_ptr<InxMaterial> material, GpuBillboardMaterialState fallbackMaterial,
                               ParticleOutputSemantics semantics, GpuBillboardTextureResolver textureResolver,
-                              GpuRetirementQueue *deletionQueue);
+                              GpuRetirementQueue *deletionQueue, rhi::BindingLayoutHandle sharedLayout = {});
     void Destroy() noexcept;
 
     [[nodiscard]] bool IsValid() const noexcept;
@@ -130,6 +130,7 @@ class ParticleGpuSurfaceBinding
     GpuBillboardTextureResolver m_textureResolver;
     GpuRetirementQueue *m_deletionQueue = nullptr;
     rhi::BindingLayoutHandle m_layout;
+    bool m_ownsLayout = false;
     rhi::BindGroupHandle m_group;
     rhi::BufferHandle m_materialBuffer;
     std::vector<uint8_t> m_materialBytes;

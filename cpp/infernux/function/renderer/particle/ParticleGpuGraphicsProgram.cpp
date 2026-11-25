@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 
 namespace infernux::particle
 {
@@ -56,14 +58,105 @@ GpuBillboardMaterialState PassState(ShaderCompileTarget target, const GpuBillboa
 ParticleGpuGraphicsProgram::ParticleGpuGraphicsProgram(rhi::Device &device,
                                                        std::shared_ptr<const ShaderCompilation> geometry,
                                                        std::shared_ptr<const ShaderProgramArtifact> surface,
-                                                       rhi::BindingLayoutHandle materialLayout, rhi::CullMode cullMode)
+                                                       bool softParticles, rhi::CullMode cullMode)
     : m_device(device), m_geometry(std::move(geometry)), m_surface(std::move(surface)),
-      m_materialLayout(materialLayout), m_cullMode(cullMode)
+      m_softParticles(softParticles), m_cullMode(cullMode)
 {
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV ? ShaderCodeTarget::SpirV
                                                                                              : ShaderCodeTarget::Wgsl;
     m_geometryTarget = &DeviceTarget(*m_geometry, target);
     m_surfaceTarget = &DeviceTarget(*m_surface->compilation, target);
+}
+
+std::shared_ptr<ParticleGpuGraphicsProgram>
+ParticleGpuGraphicsProgram::Create(rhi::Device &device, std::shared_ptr<const ShaderCompilation> geometry,
+                                   std::shared_ptr<const ShaderProgramArtifact> surface, bool softParticles,
+                                   rhi::CullMode cullMode)
+{
+    if (!geometry || !surface || !surface->IsValid() || !surface->compilation ||
+        surface->domain != ShaderProgramDomain::ParticleSprite)
+        return {};
+    auto program = std::shared_ptr<ParticleGpuGraphicsProgram>(
+        new ParticleGpuGraphicsProgram(device, std::move(geometry), std::move(surface), softParticles, cullMode));
+    return program->PrepareLayouts() ? program : nullptr;
+}
+
+bool ParticleGpuGraphicsProgram::PrepareLayouts()
+{
+    rhi::BindingLayoutDesc materialLayout;
+    for (const auto &resource : m_surfaceTarget->resources) {
+        if (resource.set == 0)
+            materialLayout.entries.at(materialLayout.entryCount++) = resource.binding;
+    }
+    m_materialLayout = m_device.CreateBindingLayout(materialLayout);
+    if (!m_materialLayout.IsValid())
+        return false;
+
+    const std::unordered_map<std::string, uint8_t> sources = {
+        {"instances", 0},        {"render_indices", 1}, {"sorted_indices", 1},   {"mesh_vertices", 2},
+        {"visible_segments", 2}, {"mesh_indices", 3},   {"source_arguments", 3},
+    };
+    rhi::BindingLayoutDesc geometryLayout;
+    geometryLayout.entries[geometryLayout.entryCount++] = {0, rhi::BindingType::UniformBuffer,
+                                                           rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment};
+    for (const auto &resource : m_geometryTarget->resources) {
+        if (resource.set != 2 || resource.binding.binding == 0)
+            continue;
+        const std::array<uint32_t, 2> key{resource.set, resource.binding.binding};
+        const bool used = std::any_of(m_geometryTarget->entries.begin(), m_geometryTarget->entries.end(),
+                                      [&](const auto &entry) {
+                                          return entry.stage == rhi::ShaderStage::Vertex &&
+                                                 std::find(entry.bindings.begin(), entry.bindings.end(), key) !=
+                                                     entry.bindings.end();
+                                      });
+        if (used) {
+            m_bufferSlots.push_back({resource.binding.binding, sources.at(resource.name)});
+            geometryLayout.entries.at(geometryLayout.entryCount++) = resource.binding;
+        }
+    }
+    m_geometryLayouts[0] = m_device.CreateBindingLayout(geometryLayout);
+    if (!m_geometryLayouts[0].IsValid() || !m_softParticles)
+        return m_geometryLayouts[0].IsValid();
+
+    const std::array<std::array<std::string_view, 2>, 2> softEntries{{
+        {"fragment_soft_depth", "fragment_forward_plus_soft_depth"},
+        {"fragment_soft_color", "fragment_forward_plus_soft_color"},
+    }};
+    for (size_t index = 0; index < softEntries.size(); ++index) {
+        const size_t kind = index + 1;
+        auto softLayout = geometryLayout;
+        for (const auto name : softEntries[index]) {
+            const auto entry = std::find_if(m_surfaceTarget->entries.begin(), m_surfaceTarget->entries.end(),
+                                            [name](const auto &value) { return value.name == name; });
+            if (entry == m_surfaceTarget->entries.end())
+                return false;
+            for (const auto &key : entry->bindings) {
+                if (key[0] != 2)
+                    continue;
+                const auto end = softLayout.entries.begin() + softLayout.entryCount;
+                if (std::find_if(softLayout.entries.begin(), end,
+                                 [&](const auto &value) { return value.binding == key[1]; }) != end)
+                    continue;
+                const auto resource =
+                    std::find_if(m_surfaceTarget->resources.begin(), m_surfaceTarget->resources.end(),
+                                  [&](const auto &value) {
+                                      return value.set == key[0] && value.binding.binding == key[1];
+                                  });
+                if (resource == m_surfaceTarget->resources.end() ||
+                    resource->binding.type != rhi::BindingType::SampledTexture || m_depthBindings[kind])
+                    return false;
+                auto &binding = softLayout.entries.at(softLayout.entryCount++);
+                binding = resource->binding;
+                if (kind == 2)
+                    binding.sampleType = rhi::TextureSampleType::UnfilterableFloat;
+                m_depthBindings[kind] = binding.binding;
+            }
+        }
+        m_geometryLayouts[kind] = m_device.CreateBindingLayout(softLayout);
+        if (!m_geometryLayouts[kind].IsValid())
+            return false;
+    }
+    return true;
 }
 
 ParticleGpuGraphicsProgram::~ParticleGpuGraphicsProgram()
@@ -72,20 +165,27 @@ ParticleGpuGraphicsProgram::~ParticleGpuGraphicsProgram()
     // Keep stage entry names and modules alive through pipeline retirement.
     for (const auto &pipeline : m_pipelines)
         m_device.Release(pipeline.handle);
+    m_pipelines.clear();
+    for (const auto layout : m_geometryLayouts)
+        m_device.Release(layout);
+    m_device.Release(m_materialLayout);
+}
+
+bool ParticleGpuGraphicsProgram::CanCastShadows() const noexcept
+{
+    return m_surface->FindVariant(ShaderCompileTarget::Shadow) != nullptr;
 }
 
 rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPipelineDescriptor &pass,
                                                             const GpuBillboardMaterialState &materialState,
                                                             rhi::BindingLayoutHandle perViewLayout,
-                                                            rhi::BindingLayoutHandle geometryLayout,
                                                             uint8_t softDepthKind)
 {
     const auto state = PassState(pass.target, materialState);
     const auto signature = StateSignature(state);
     const auto existing = std::find_if(m_pipelines.begin(), m_pipelines.end(), [&](const auto &pipeline) {
         return pipeline.pass == pass && pipeline.perViewLayout == perViewLayout &&
-               pipeline.geometryLayout == geometryLayout && pipeline.state == signature &&
-               pipeline.softDepthKind == softDepthKind;
+               pipeline.state == signature && pipeline.softDepthKind == softDepthKind;
     });
     if (existing != m_pipelines.end())
         return existing->handle;
@@ -107,7 +207,8 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
         {*m_surfaceTarget, EntryIndex(*m_surfaceTarget, fragment)},
     };
     auto program = std::make_unique<DeviceShaderProgram>(
-        m_device, entries, std::vector<rhi::BindingLayoutHandle>{m_materialLayout, perViewLayout, geometryLayout});
+        m_device, entries,
+        std::vector<rhi::BindingLayoutHandle>{m_materialLayout, perViewLayout, GeometryLayout(softDepthKind)});
     rhi::GraphicsPipelineDesc descriptor;
     program->Apply(descriptor);
     pass.ApplyRenderingContract(descriptor);
@@ -128,9 +229,32 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
     const auto pipeline = m_device.CreateGraphicsPipeline(descriptor);
     if (!pipeline.IsValid())
         throw std::runtime_error("Particle graphics pipeline creation failed");
-    m_pipelines.push_back(
-        {pass, perViewLayout, geometryLayout, signature, softDepthKind, std::move(program), pipeline});
+    m_pipelines.push_back({pass, perViewLayout, signature, softDepthKind, std::move(program), pipeline});
     return pipeline;
+}
+
+std::shared_ptr<ParticleGpuGraphicsProgram>
+ParticleGpuGraphicsProgramCache::Acquire(const std::shared_ptr<const ShaderCompilation> &geometry,
+                                         const std::shared_ptr<const ShaderProgramArtifact> &surface,
+                                         bool softParticles, rhi::CullMode cullMode)
+{
+    const auto existing = std::find_if(m_recent.begin(), m_recent.end(), [&](const auto &program) {
+        return program->m_geometry == geometry && program->m_surface == surface &&
+               program->m_softParticles == softParticles && program->m_cullMode == cullMode;
+    });
+    if (existing != m_recent.end()) {
+        m_recent.splice(m_recent.begin(), m_recent, existing);
+        return m_recent.front();
+    }
+
+    auto program = ParticleGpuGraphicsProgram::Create(m_device, geometry, surface, softParticles, cullMode);
+    if (program) {
+        constexpr size_t retainedPrograms = 64;
+        m_recent.push_front(program);
+        if (m_recent.size() > retainedPrograms)
+            m_recent.pop_back();
+    }
+    return program;
 }
 
 } // namespace infernux::particle
