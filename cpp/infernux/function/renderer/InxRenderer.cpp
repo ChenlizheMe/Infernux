@@ -516,10 +516,12 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
     const auto key = [](const SceneRenderGraph *graph) {
         return std::make_pair(graph->GetRenderViewContext().id, graph->GetObjectBindingIdentity());
     };
-    const auto scheduledCount = m_nextScheduledViews.size();
+    // UpdateViewSchedule has already swapped the pending lists. The current
+    // schedule owns this frame's geometry, including views awaiting inputs.
+    const auto scheduledCount = m_scheduledViews.size();
     const bool sameBindings =
         m_objectBindingViews.size() == scheduledCount + retainedScreenViews.size() &&
-        std::equal(m_nextScheduledViews.begin(), m_nextScheduledViews.end(), m_objectBindingViews.begin(),
+        std::equal(m_scheduledViews.begin(), m_scheduledViews.end(), m_objectBindingViews.begin(),
                    [&](const ScheduledView &view, const auto &previous) { return key(view.graph) == previous; }) &&
         std::equal(retainedScreenViews.begin(), retainedScreenViews.end(),
                    m_objectBindingViews.begin() + scheduledCount,
@@ -527,7 +529,7 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
     if (sameBindings && m_sweptObjectBufferRevision == m_vkCore->GetObjectBufferRevision())
         return;
 
-    if (m_nextScheduledViews.empty())
+    if (m_scheduledViews.empty())
         m_vkCore->ReleaseActiveDrawLists();
 
     const auto keep = [this](const SceneRenderGraph *graph) {
@@ -535,7 +537,7 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
     };
     // The sweep includes both the views drawing now and screens between samples.
     m_objectBindingViews.clear();
-    for (const auto &view : m_nextScheduledViews) {
+    for (const auto &view : m_scheduledViews) {
         m_objectBindingViews.push_back(key(view.graph));
         // A requested view owns its geometry even while an upload prevents
         // admission. Readiness and residency have different lifetimes.
