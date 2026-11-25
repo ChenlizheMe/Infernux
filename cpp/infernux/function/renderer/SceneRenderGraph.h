@@ -884,10 +884,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     [[nodiscard]] MaterialPassPipelineDescriptor GetEditorOverlayMaterialPass() const;
 
-    [[nodiscard]] bool WritesDisplayRgb() const noexcept
-    {
-        return OutputDisplayEncoded() && !rhi::IsSrgbFormat(m_renderView.colorFormat);
-    }
 
     vk::ResourceHandle AppendGizmoPass(const char *name, vk::ResourceHandle colorTarget, vk::ResourceHandle depthTarget,
                                        int queueMin, int queueMax, const char *sortMode = "");

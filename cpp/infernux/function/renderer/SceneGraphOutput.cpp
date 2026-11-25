@@ -2,6 +2,7 @@
 #include "InxVkCoreModular.h"
 #include "MsaaPolicy.h"
 #include "OutlineRenderer.h"
+#include "RenderViewUniforms.h"
 #include "SceneRenderTarget.h"
 #include "vk/RhiVulkanTypes.h"
 #include "vk/VulkanRhiDevice.h"
@@ -183,7 +184,8 @@ vk::ResourceHandle SceneRenderGraph::AppendEditorOutline(vk::ResourceHandle disp
         builder.SetRenderArea(width, height);
         return [this](vk::RenderContext &context) {
             if (m_outlineRenderer)
-                m_outlineRenderer->RecordCompositeDraw(context.GetCommandBuffer(), WritesDisplayRgb());
+                m_outlineRenderer->RecordCompositeDraw(context.GetCommandBuffer(),
+                                                       ViewWritesDisplayRgb(m_renderView, OutputDisplayEncoded()));
         };
     });
     return composited.IsValid() ? composited : displayTarget;

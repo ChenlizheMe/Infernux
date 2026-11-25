@@ -1,4 +1,3 @@
-#include <core/math/DepthConvention.h>
 /**
  * @file SceneRenderGraph.cpp
  * @brief Implementation of RenderGraph-based scene rendering
@@ -15,6 +14,7 @@
 #include "OutlineRenderer.h"
 #include "RenderSurfaceRecords.h"
 #include "RenderViewHistory.h"
+#include "RenderViewUniforms.h"
 #include "RendererSelection.h"
 #include "SceneDrawRouting.h"
 #include "SceneShadowMeshDemand.h"
@@ -1174,33 +1174,19 @@ bool SceneRenderGraph::StageCameraMatrices(const glm::mat4 &view, const glm::mat
     if (!frame.cameraMatrix.IsValid())
         return false;
 
-    UniformBufferObject camera{};
-    camera.model = glm::mat4(1.0f);
-    camera.view = view;
-    camera.proj = proj;
-    camera.previousViewProj =
+    const auto previous =
         previousViewProj ? *previousViewProj : (m_cameraHistoryValid ? m_previousViewProj : proj * view);
-    camera.inverseViewProj = glm::inverse(proj * view);
-    const float nearClip = m_cachedCameraView.nearClip;
-    const float farClip = m_cachedCameraView.farClip;
-    camera.projectionParams = glm::vec4(nearClip, farClip, 1.0f / farClip, nearClip / farClip);
-    camera.zBufferParams = depth::LinearizationParams(nearClip, farClip);
+    const auto camera =
+        BuildViewCameraUniform(view, proj, previous, m_cachedCameraView.nearClip, m_cachedCameraView.farClip);
     auto &rhiDevice = m_vkCore->GetDeviceContext().GetRhiDevice();
-    EngineGlobalsUBO globals = m_vkCore->GetStagedGlobals();
-    m_stagedShaderTime = globals.time.x;
-    globals.frameParams.w = m_cameraHistoryValid ? m_previousShaderTime : m_stagedShaderTime;
-    const float width = static_cast<float>(m_width);
-    const float height = static_cast<float>(m_height);
-    globals.screenParams = glm::vec4(width, height, 1.0f / width, 1.0f / height);
-    globals.worldSpaceCameraPos = glm::vec4(glm::vec3(glm::inverse(view)[3]), 1.0f);
-    globals.projectionParams = camera.projectionParams;
-    globals.zBufferParams = camera.zBufferParams;
-    globals.viewOptions = MakeViewOptions(
-        m_cameraDithering, m_cameraStopNaNs, m_renderView.kind == rhi::RenderViewKind::Scene,
-        m_rayHistoryWorld.AcceptedGeometry(), static_cast<uint32_t>(m_executionCount),
-        m_cameraHistoryValid ? m_temporalJitterNdc - m_previousJitterNdc : glm::vec2(0.0f), WritesDisplayRgb());
-    globals.viewOptions.x |= m_rayHistoryWorld.ViewFlags();
-    globals.rasterJitterPixels = m_temporalJitterNdc * glm::vec2(width, height) * 0.5f;
+    const auto &frameGlobals = m_vkCore->GetStagedGlobals();
+    m_stagedShaderTime = frameGlobals.time.x;
+    const auto globals = BuildRenderViewGlobals(
+        frameGlobals, camera, m_renderView,
+        {m_cameraHistoryValid ? m_previousShaderTime : m_stagedShaderTime, m_temporalJitterNdc,
+         m_cameraHistoryValid ? m_temporalJitterNdc - m_previousJitterNdc : glm::vec2(0.0f),
+         m_rayHistoryWorld.AcceptedGeometry(), static_cast<uint32_t>(m_executionCount), m_rayHistoryWorld.ViewFlags(),
+         m_cameraDithering, m_cameraStopNaNs, OutputDisplayEncoded()});
     if (!rhiDevice.WriteBuffer(frame.globals.buffer, 0, &globals, sizeof(globals))) {
         INXLOG_ERROR("SceneRenderGraph: failed to upload camera-local globals UBO");
         return false;
