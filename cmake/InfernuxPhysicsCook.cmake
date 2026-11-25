@@ -80,7 +80,7 @@ function(infernux_cook_scene_programs target format)
     set(_shaders "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cpp/infernux/function/renderer/shaders")
     infernux_cook_program_archive(${target} ${format} scene SceneShaderArchive.c
         "${_shaders}/scene_depth_resolve.slang" "${_shaders}/forward_plus_grid.slang"
-        "${_shaders}/scene_mesh_visibility.slang")
+        "${_shaders}/scene_mesh_visibility.slang" "${_shaders}/texture_region.slang")
 endfunction()
 
 function(infernux_cook_particle_programs target format)

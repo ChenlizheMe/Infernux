@@ -656,7 +656,8 @@ if(INFERNUX_BUILD_TESTS)
         infernux_runtime_test_support InfernuxShaderCompiler)
     add_test(NAME infernux.render_texture_vulkan COMMAND infernux_render_texture_vulkan_tests
         "${_render_texture_sample}")
-    set_tests_properties(infernux.render_texture_vulkan PROPERTIES
+    add_test(NAME infernux.texture_region_vulkan COMMAND infernux_render_texture_vulkan_tests --sample-regions)
+    set_tests_properties(infernux.render_texture_vulkan infernux.texture_region_vulkan PROPERTIES
         LABELS "requires_vulkan_device" TIMEOUT 60 FAIL_REGULAR_EXPRESSION "Validation Error:")
 
     infernux_add_native_test(infernux_screen_ui_vulkan_tests tests/native/ScreenUIVulkanTests.cpp)

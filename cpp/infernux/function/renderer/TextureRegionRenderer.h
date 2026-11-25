@@ -4,7 +4,6 @@
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiTexture.h"
 #include <memory>
-#include <string>
 
 namespace infernux
 {
@@ -20,7 +19,6 @@ class TextureRegionRenderer
                                                    rhi::PixelFormat format, rhi::SampleCount samples);
     INFERNUX_RENDER_CORE_API ~TextureRegionRenderer();
     INFERNUX_RENDER_CORE_API void ClearBindings();
-    [[nodiscard]] INFERNUX_RENDER_CORE_API static std::string ShaderSource(bool depth, bool multisample);
     INFERNUX_RENDER_CORE_API void Record(const rhi::GraphicsCommandEncoder &commands,
                                          std::shared_ptr<const rhi::TextureResource> source, int32_t sourceX,
                                          int32_t sourceY, int32_t destinationX, int32_t destinationY);

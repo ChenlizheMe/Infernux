@@ -1,7 +1,6 @@
 #include "TextureRegionRenderer.h"
 #include "rhi/RhiDevice.h"
 #include "shader/DeviceShaderProgram.h"
-#include "shader/FullscreenTriangleSource.h"
 #include "shader/ShaderValueCopy.h"
 #include <algorithm>
 #include <array>
@@ -81,25 +80,6 @@ TextureRegionRenderer::~TextureRegionRenderer() = default;
 void TextureRegionRenderer::ClearBindings()
 {
     m_impl->ClearBindings();
-}
-
-std::string TextureRegionRenderer::ShaderSource(bool depth, bool multisample)
-{
-    std::string source = R"(
-struct Region { int4 offset; };
-ConstantBuffer<Region> parameters;)";
-    source += FullscreenTriangleVertexSource;
-    source += depth ? (multisample ? "DepthTexture2DMS" : "DepthTexture2D")
-                    : (multisample ? "Texture2DMS<float4>" : "Texture2D<float4>");
-    source += " source_texture;\n[shader(\"fragment\")]\n";
-    source += depth ? "float" : "float4";
-    source += " fragment_main(float4 position : SV_Position";
-    if (multisample)
-        source += ", uint sample_index : SV_SampleIndex";
-    source += depth ? ") : SV_Depth {\n" : ") : SV_Target0 {\n";
-    source += "int2 pixel = int2(position.xy) + parameters.offset.xy;\nreturn source_texture.Load(";
-    source += multisample ? "pixel, int(sample_index));\n}\n" : "int3(pixel, 0));\n}\n";
-    return source;
 }
 
 void TextureRegionRenderer::Record(const rhi::GraphicsCommandEncoder &commands,

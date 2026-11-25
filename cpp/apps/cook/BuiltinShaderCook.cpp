@@ -130,10 +130,20 @@ void CookUI(ShaderCodeTarget target, const std::filesystem::path &output)
 void CookScene(const std::filesystem::path &root, ShaderCodeTarget target, const std::filesystem::path &output)
 {
     const auto shaders = root / "cpp/infernux/function/renderer/shaders";
+    const auto region = ReadSource(shaders / "texture_region.slang");
+    const auto regionVariant = [&](const char *name, bool depth, bool multisample) {
+        auto source = std::string(depth ? "#define INX_REGION_DEPTH 1\n" : "#define INX_REGION_DEPTH 0\n");
+        source += multisample ? "#define INX_REGION_MULTISAMPLE 1\n" : "#define INX_REGION_MULTISAMPLE 0\n";
+        return ShaderSourceModule{name, "texture_region.slang", source + "#line 1\n" + region};
+    };
     const ShaderSourceModule programs[] = {
         LoadModule(shaders, "inx_scene_depth_resolve", "scene_depth_resolve.slang"),
         LoadModule(shaders, "inx_forward_plus_grid", "forward_plus_grid.slang"),
-        LoadModule(shaders, "inx_scene_mesh_visibility", "scene_mesh_visibility.slang")};
+        LoadModule(shaders, "inx_scene_mesh_visibility", "scene_mesh_visibility.slang"),
+        regionVariant("inx_texture_region_color", false, false),
+        regionVariant("inx_texture_region_color_ms", false, true),
+        regionVariant("inx_texture_region_depth", true, false),
+        regionVariant("inx_texture_region_depth_ms", true, true)};
     static_assert(std::size(programs) == static_cast<unsigned>(BuiltinSceneProgram::Count));
     WritePrograms(output, "InfernuxSceneShaderArchive", std::size(programs),
                   [&](unsigned index) { return SlangCompiler::Get().Compile(programs[index], {}, {target}); });

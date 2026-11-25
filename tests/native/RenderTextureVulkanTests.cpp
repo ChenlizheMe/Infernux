@@ -5,6 +5,7 @@
 #include <function/renderer/TextureRegionRenderer.h>
 #include <function/renderer/rhi/RenderTextureRegistry.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
+#include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/vk/RenderGraph.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <function/renderer/vk/VkDeviceContext.h>
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -605,14 +607,10 @@ float4 fragment_main(Vertex input, uint sample : SV_SampleIndex) : SV_Target0 {
     desc.sampledDepth = true;
     auto owners = std::make_shared<rhi::RenderTexture>(device, "sample-identities", desc);
     auto copied = std::make_shared<rhi::RenderTexture>(device, "sample-region-copy", desc);
-    const auto colorCode = SlangCompiler::Get().Compile(
-        {"region_color", "<test/region-color>", TextureRegionRenderer::ShaderSource(false, true)}, {},
-        {ShaderCodeTarget::SpirV});
-    const auto depthCode = SlangCompiler::Get().Compile(
-        {"region_depth", "<test/region-depth>", TextureRegionRenderer::ShaderSource(true, true)}, {},
-        {ShaderCodeTarget::SpirV});
-    TextureRegionRenderer colorCopy(device, colorCode.targets[0], desc.colorFormat, desc.samples);
-    TextureRegionRenderer depthCopy(device, depthCode.targets[0], desc.depthFormat, desc.samples);
+    TextureRegionRenderer colorCopy(device, LoadBuiltinTextureRegionProgram(desc.colorFormat, desc.samples),
+                                    desc.colorFormat, desc.samples);
+    TextureRegionRenderer depthCopy(device, LoadBuiltinTextureRegionProgram(desc.depthFormat, desc.samples),
+                                    desc.depthFormat, desc.samples);
     desc.colorFormat = rhi::PixelFormat::RGBA8UNorm;
     auto result = std::make_shared<rhi::RenderTexture>(device, "sample-colors", desc);
     vk::RenderGraph graph;
@@ -1035,8 +1033,8 @@ float4 fragment_main(Vertex input) : SV_Target0 {
 
 static int RunTests(int argc, char **argv)
 {
+    const bool sampleRegionsOnly = argc == 2 && std::string_view(argv[1]) == "--sample-regions";
     assert(argc == 2);
-    const auto code = infernux::test::FixtureSpirv(argv[1]);
 
     assert(SDL_Init(SDL_INIT_VIDEO));
     auto *window = SDL_CreateWindow("RenderTexture GPU regression", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
@@ -1049,19 +1047,6 @@ static int RunTests(int argc, char **argv)
     auto &device = context.GetRhiDevice();
     rhi::SubmissionSerial epoch = 1;
     device.UseSubmissionSerials([&] { return epoch; });
-
-    const auto shader = device.CreateShaderModule(rhi::ShaderModuleDesc::FromSpirV(code.data(), code.size()));
-    rhi::BindingLayoutDesc layoutDesc;
-    layoutDesc.entries[0] = {0, rhi::BindingType::CombinedTextureSampler, rhi::ShaderStage::Compute, 1};
-    layoutDesc.entries[1] = {1, rhi::BindingType::StorageBuffer, rhi::ShaderStage::Compute, 1};
-    layoutDesc.entryCount = 2;
-    const auto layout = device.CreateBindingLayout(layoutDesc);
-    rhi::ComputePipelineDesc pipelineDesc;
-    pipelineDesc.computeShader = shader;
-    pipelineDesc.bindingLayouts[0] = layout;
-    pipelineDesc.bindingLayoutCount = 1;
-    const auto pipeline = device.CreateComputePipeline(pipelineDesc);
-    assert(shader.IsValid() && layout.IsValid() && pipeline.IsValid());
 
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     poolInfo.queueFamilyIndex = context.GetQueueIndices().graphicsFamily.value();
@@ -1077,6 +1062,35 @@ static int RunTests(int argc, char **argv)
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
     assert(vkCreateFence(context.GetDevice(), &fenceInfo, nullptr, &fence) == VK_SUCCESS);
+
+    const auto finish = [&] {
+        device.CollectDescriptorRetirements(epoch);
+        device.CollectResourceRetirements(epoch);
+        vkDestroyFence(context.GetDevice(), fence, nullptr);
+        vkDestroyCommandPool(context.GetDevice(), pool, nullptr);
+        context.Destroy();
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+    };
+    if (sampleRegionsOnly) {
+        CheckFullscreenSamples(context, command, fence, epoch);
+        finish();
+        return 0;
+    }
+
+    const auto code = infernux::test::FixtureSpirv(argv[1]);
+    const auto shader = device.CreateShaderModule(rhi::ShaderModuleDesc::FromSpirV(code.data(), code.size()));
+    rhi::BindingLayoutDesc layoutDesc;
+    layoutDesc.entries[0] = {0, rhi::BindingType::CombinedTextureSampler, rhi::ShaderStage::Compute, 1};
+    layoutDesc.entries[1] = {1, rhi::BindingType::StorageBuffer, rhi::ShaderStage::Compute, 1};
+    layoutDesc.entryCount = 2;
+    const auto layout = device.CreateBindingLayout(layoutDesc);
+    rhi::ComputePipelineDesc pipelineDesc;
+    pipelineDesc.computeShader = shader;
+    pipelineDesc.bindingLayouts[0] = layout;
+    pipelineDesc.bindingLayoutCount = 1;
+    const auto pipeline = device.CreateComputePipeline(pipelineDesc);
+    assert(shader.IsValid() && layout.IsValid() && pipeline.IsValid());
 
     CheckDepthSamplingDeclaration(context);
     CheckSharedFullscreenPipelines(context);
@@ -1395,13 +1409,7 @@ static int RunTests(int argc, char **argv)
     device.Release(pipeline);
     device.Release(layout);
     device.Release(shader);
-    device.CollectDescriptorRetirements(epoch);
-    device.CollectResourceRetirements(epoch);
-    vkDestroyFence(context.GetDevice(), fence, nullptr);
-    vkDestroyCommandPool(context.GetDevice(), pool, nullptr);
-    context.Destroy();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    finish();
     return 0;
 }
 
