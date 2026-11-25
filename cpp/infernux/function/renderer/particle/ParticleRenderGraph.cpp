@@ -168,7 +168,8 @@ ParticleGpuGraphSpawnDomain::~ParticleGpuGraphSpawnDomain()
 
 bool ParticleGpuGraphSpawnDomain::Create(rhi::Device &device, uint64_t graphInstanceId, uint32_t slotCount,
                                          const GpuParticleSpawnProgram &program,
-                                         const std::vector<uint32_t> &parameterWords)
+                                         const std::vector<uint32_t> &parameterWords,
+                                         ParticleComputeProgramCache *programCache)
 {
     Destroy();
     const auto &capabilities = device.GetCapabilities();
@@ -237,11 +238,11 @@ bool ParticleGpuGraphSpawnDomain::Create(rhi::Device &device, uint64_t graphInst
     m_playingStateInputs.Initialize(m_emitterPlayingStates, playingStates.data(), playingStates.size(), 1);
     m_parameterInputs.Initialize(m_parameterBuffer, parameterData, parameterWordCount, 4);
 
-    m_advancePipeline = std::make_unique<ParticleComputePipeline>(device, *program.advance);
+    m_advancePipeline = std::make_unique<ParticleComputePipeline>(device, program.advance, programCache);
     m_advancePipeline->AddBindings(
         ParticleBufferBindings({m_burstRequestCounts, m_consumingCounts, m_acceptingRequestSlots,
                                 m_emitterPlayingRequests, m_emitterPlayingStates, m_spawnMetadata}));
-    m_preparePipeline = std::make_unique<ParticleComputePipeline>(device, *program.prepare);
+    m_preparePipeline = std::make_unique<ParticleComputePipeline>(device, program.prepare, programCache);
     m_runtimeGroups.resize(slotCount);
     m_prepareRuntimeGroups.resize(slotCount);
     m_resetPending = true;

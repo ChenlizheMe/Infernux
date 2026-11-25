@@ -4,6 +4,7 @@
 #include <core/types/ColorSpace.h>
 #include <function/renderer/SceneDepthResolver.h>
 #include <function/renderer/VkTextureCache.h>
+#include <function/renderer/particle/ParticleComputePipeline.h>
 #include <function/renderer/particle/ParticleGpuBounds.h>
 #include <function/renderer/particle/ParticleGpuCollisionScene.h>
 #include <function/renderer/particle/ParticleGpuCuller.h>
@@ -2289,10 +2290,13 @@ int main()
     portableCull.reset();
     assert(!portableWeak.expired() && portableStorage.View().reset->target == ShaderCodeTarget::Wgsl &&
            portableStorage.View().reset->entries.front().rootConstants);
+    auto cullPrograms = std::make_unique<particle::ParticleComputeProgramCache>(cullDevice);
+    cullerDesc.programCache = cullPrograms.get();
     particle::ParticleGpuCuller sceneCuller;
     particle::ParticleGpuCuller gameCuller;
     assert(sceneCuller.Create(cullDevice, cullerDesc));
     assert(gameCuller.Create(cullDevice, cullerDesc));
+    assert(cullDevice.pipelineCreates == 3 && cullDevice.shaderCreates == 3 && cullDevice.layoutCreates == 3);
     assert(sceneCuller.IsValid() && gameCuller.IsValid() && sceneCuller.Capacity() == 1000 &&
            sceneCuller.VisibilityBuffer() == runtime.VisibilityBuffer() &&
            sceneCuller.SourceIndirectBuffer() == runtime.IndirectBuffer() &&
@@ -2336,11 +2340,17 @@ int main()
     assert(cullTrace.constants.back().viewEnabled == 0u);
     sceneCuller.RecordReset(cullEncoder, frustumPlanes, true);
     assert(cullTrace.constants.back().viewEnabled == 1u);
+    gameCuller.RecordReset(cullEncoder, frustumPlanes);
+    assert(cullTrace.pipelines.back() == cullTrace.pipelines.front() &&
+           cullTrace.groups.back() != cullTrace.groups.front());
     sceneCuller.Destroy();
     gameCuller.Destroy();
     assert(!sceneCuller.IsValid() && !gameCuller.IsValid() && cullDevice.bufferReleases == 6 &&
-           cullDevice.groupReleases == cullDevice.groupCreates &&
-           cullDevice.layoutReleases == cullDevice.layoutCreates && cullDevice.pipelineReleases == 6);
+           cullDevice.groupReleases == cullDevice.groupCreates && cullDevice.pipelineReleases == 0);
+    assert(sceneCuller.Create(cullDevice, cullerDesc) && cullDevice.pipelineCreates == 3);
+    sceneCuller.Destroy();
+    cullPrograms.reset();
+    assert(cullDevice.layoutReleases == cullDevice.layoutCreates && cullDevice.pipelineReleases == 3);
 
     FakeDevice sortDevice;
     particle::GpuParticleSorterDesc sorterDesc;

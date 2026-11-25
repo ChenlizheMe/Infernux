@@ -60,6 +60,7 @@ struct GpuParticleMigrationDesc
     std::vector<GpuParticleMigrationRange> copyRanges;
     std::vector<uint32_t> defaultStateWords;
     GpuParticleMigrationProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 struct alignas(16) GpuParticleMigrationConstants

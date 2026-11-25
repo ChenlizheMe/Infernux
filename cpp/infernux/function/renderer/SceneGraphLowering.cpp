@@ -304,6 +304,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         desc.simulationControl = entry.simulationControl;
         desc.mode = entry.cullMode;
         desc.program = entry.cullProgram->View();
+        desc.programCache = entry.computePrograms.get();
         if (!culler->Create(m_vkCore->GetDeviceContext().GetRhiDevice(), desc)) {
             INXLOG_ERROR("SceneRenderGraph: failed to create per-view culler for GPU particle output ", entry.id);
             activeCullers.erase(entry.id);
@@ -358,6 +359,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         desc.sourceIndices = culler->VisibleIndexBuffer();
         desc.dispatchArguments = culler->SortDispatchBuffer();
         desc.program = entry.sortProgram->View();
+        desc.programCache = entry.computePrograms.get();
         if (!sorter->Create(m_vkCore->GetDeviceContext().GetRhiDevice(), desc)) {
             INXLOG_ERROR("SceneRenderGraph: failed to create per-view sorter for GPU particle output ", entry.id);
             activeSorters.erase(entry.id);

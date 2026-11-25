@@ -49,6 +49,7 @@ struct GpuParticleRibbonDesc
     rhi::BufferHandle sourceIndirectArguments;
     rhi::BufferHandle simulationControl;
     GpuParticleRibbonProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 struct GpuParticleRibbonConstants

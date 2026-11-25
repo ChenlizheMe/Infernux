@@ -278,7 +278,7 @@ bool ParticleGpuMigrator::Create(rhi::Device &device, const GpuParticleMigration
     const std::array<CompiledParticleShader, 2> shaders = {desc.program.reset, desc.program.migrate};
     std::array<std::unique_ptr<ParticleComputePipeline> *, 2> pipelines = {&m_resetPipeline, &m_migratePipeline};
     for (size_t index = 0; index < shaders.size(); ++index) {
-        auto program = std::make_unique<ParticleComputePipeline>(device, *shaders[index]);
+        auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
         auto bindings = ParticleBufferBindings({m_sourceStates, m_sourceCounters, m_destinationStates,
                                                 m_destinationFreeList, m_destinationCounters, m_copyRanges,
                                                 m_defaultState, m_destinationAliveIndices, m_destinationAliveControl});

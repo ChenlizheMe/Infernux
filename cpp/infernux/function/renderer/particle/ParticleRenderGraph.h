@@ -141,7 +141,8 @@ class ParticleGpuGraphSpawnDomain
     ParticleGpuGraphSpawnDomain &operator=(ParticleGpuGraphSpawnDomain &&) = delete;
 
     [[nodiscard]] bool Create(rhi::Device &device, uint64_t graphInstanceId, uint32_t slotCount,
-                              const GpuParticleSpawnProgram &program, const std::vector<uint32_t> &parameterWords);
+                              const GpuParticleSpawnProgram &program, const std::vector<uint32_t> &parameterWords,
+                              ParticleComputeProgramCache *programCache = nullptr);
     void Destroy() noexcept;
     [[nodiscard]] bool RegisterEmitter(uint32_t targetSlot, const ParticleGpuRuntime &runtime);
     [[nodiscard]] bool SetEmitterAcceptingBurstRequests(uint32_t targetSlot, bool accepting);

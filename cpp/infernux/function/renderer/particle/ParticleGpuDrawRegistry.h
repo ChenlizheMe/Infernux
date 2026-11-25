@@ -38,6 +38,7 @@ struct GpuParticleDrawEntry
     std::shared_ptr<ParticleGpuOutputRenderer> renderer;
     std::shared_ptr<const GpuParticleCullProgramStorage> cullProgram;
     std::shared_ptr<const GpuParticleSortProgramStorage> sortProgram;
+    std::shared_ptr<ParticleComputeProgramCache> computePrograms;
     GpuParticleCullMode cullMode = GpuParticleCullMode::Instances;
     ParticleOutputSemantics semantics;
 };

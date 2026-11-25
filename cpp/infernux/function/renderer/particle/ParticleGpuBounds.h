@@ -45,6 +45,7 @@ struct GpuParticleBoundsDesc
     rhi::BufferHandle sourceIndirectArguments;
     rhi::BufferHandle simulationControl;
     GpuParticleBoundsProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 enum class GpuParticleBoundsMode : uint32_t

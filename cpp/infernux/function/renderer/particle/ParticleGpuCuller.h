@@ -57,6 +57,7 @@ struct GpuParticleCullerDesc
     rhi::BufferHandle simulationControl;
     GpuParticleCullMode mode = GpuParticleCullMode::Instances;
     GpuParticleCullProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 struct alignas(16) GpuParticleCullConstants

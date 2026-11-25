@@ -334,7 +334,7 @@ bool ParticleGpuSorter::Create(rhi::Device &device, const GpuParticleSorterDesc 
     std::array<std::unique_ptr<ParticleComputePipeline> *, 5> pipelines = {
         &m_smallPipeline, &m_generatePipeline, &m_histogramPipeline, &m_scanPipeline, &m_scatterPipeline};
     for (size_t index = 0; index < shaders.size(); ++index) {
-        auto program = std::make_unique<ParticleComputePipeline>(device, *shaders[index]);
+        auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
         for (uint32_t pingPong = 0; pingPong < 2; ++pingPong) {
             const uint32_t output = 1u - pingPong;
             program->AddBindings(

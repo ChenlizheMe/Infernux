@@ -318,7 +318,7 @@ bool ParticleGpuCuller::Create(rhi::Device &device, const GpuParticleCullerDesc 
     std::array<std::unique_ptr<ParticleComputePipeline> *, 3> pipelines = {&m_resetPipeline, &m_cullPipeline,
                                                                            &m_finalizePipeline};
     for (size_t index = 0; index < shaders.size(); ++index) {
-        auto program = std::make_unique<ParticleComputePipeline>(device, *shaders[index]);
+        auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
         program->AddBindings(ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_visibleIndices,
                                                      m_drawIndirectArguments, m_sortDispatchArguments, m_bounds,
                                                      m_simulationControl, m_sourceIndices, m_ribbonInstances}));

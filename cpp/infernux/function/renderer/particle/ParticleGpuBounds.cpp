@@ -272,7 +272,7 @@ bool ParticleGpuBounds::Create(rhi::Device &device, const GpuParticleBoundsDesc 
     std::array<std::unique_ptr<ParticleComputePipeline> *, 3> pipelines = {&m_preparePipeline, &m_resetPipeline,
                                                                            &m_reducePipeline};
     for (size_t index = 0; index < shaders.size(); ++index) {
-        auto program = std::make_unique<ParticleComputePipeline>(device, *shaders[index]);
+        auto program = std::make_unique<ParticleComputePipeline>(device, shaders[index], desc.programCache);
         program->AddBindings(ParticleBufferBindings({m_visibility, m_sourceIndirectArguments, m_bounds,
                                                      m_dispatchArguments, m_simulationControl, m_sourceIndices}));
         *pipelines[index] = std::move(program);

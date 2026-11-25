@@ -6,6 +6,8 @@
 namespace infernux::particle
 {
 
+class ParticleComputeProgramCache;
+
 using CompiledParticleShader = std::shared_ptr<const ShaderTargetCode>;
 
 inline bool IsCompiledParticleShaderValid(const CompiledParticleShader &shader) noexcept

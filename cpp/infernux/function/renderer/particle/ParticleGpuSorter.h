@@ -52,6 +52,7 @@ struct GpuParticleSorterDesc
     rhi::BufferHandle sourceIndices;
     rhi::BufferHandle dispatchArguments;
     GpuParticleSortProgram program;
+    ParticleComputeProgramCache *programCache = nullptr;
 };
 
 struct alignas(16) GpuParticleSortConstants

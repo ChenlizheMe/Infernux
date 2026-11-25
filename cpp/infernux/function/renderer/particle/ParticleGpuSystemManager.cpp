@@ -68,7 +68,7 @@ class StateGatherProgram
     static constexpr uint32_t IdentityWords = 3;
     static constexpr uint32_t SkipIdentities = UINT32_MAX;
 
-    StateGatherProgram(rhi::Device &device, const CompiledParticleShader &code) : m_program(device, *code)
+    StateGatherProgram(rhi::Device &device, const CompiledParticleShader &code) : m_program(device, code)
     {
     }
 
@@ -450,6 +450,7 @@ struct ParticleGpuSystemManager::Impl
     std::shared_ptr<const GpuParticleMigrationProgramStorage> migrationProgram;
     std::shared_ptr<const GpuParticleSpawnProgramStorage> spawnProgram;
     std::shared_ptr<const GpuParticleRibbonProgramStorage> ribbonTopologyProgram;
+    std::shared_ptr<ParticleComputeProgramCache> computePrograms;
     GpuParticleGraphicsPrograms graphicsPrograms;
     std::unique_ptr<StateGatherProgram> stateGatherProgram;
     std::unique_ptr<ParticleGpuCollisionScene> collisionScene;
@@ -1761,6 +1762,7 @@ struct ParticleGpuSystemManager::Impl
             migrationDesc.copyRanges = migration.copyRanges;
             migrationDesc.defaultStateWords = migration.defaultStateWords;
             migrationDesc.program = migrationProgram->View();
+            migrationDesc.programCache = computePrograms.get();
             emitter->migration = std::make_shared<ParticleGpuMigrator>();
             if (!emitter->migration->Create(device, migrationDesc)) {
                 SetError(error, "failed to create GPU particle state migrator");
@@ -1789,6 +1791,7 @@ struct ParticleGpuSystemManager::Impl
         boundsDesc.sourceIndirectArguments = emitter->runtime->IndirectBuffer();
         boundsDesc.simulationControl = emitter->runtime->SimulationControlBuffer();
         boundsDesc.program = boundsProgram->View();
+        boundsDesc.programCache = computePrograms.get();
         if (!emitter->bounds->Create(device, boundsDesc)) {
             SetError(error, "failed to create GPU particle bounds reducer");
             return {};
@@ -1801,6 +1804,7 @@ struct ParticleGpuSystemManager::Impl
             ribbonDesc.sourceIndirectArguments = emitter->runtime->IndirectBuffer();
             ribbonDesc.simulationControl = emitter->runtime->SimulationControlBuffer();
             ribbonDesc.program = ribbonTopologyProgram->View();
+            ribbonDesc.programCache = computePrograms.get();
             emitter->ribbonTopology = std::make_shared<ParticleGpuRibbonTopology>();
             if (!emitter->ribbonTopology->Create(device, ribbonDesc)) {
                 SetError(error, "failed to create GPU-resident Ribbon topology");
@@ -2017,7 +2021,7 @@ struct ParticleGpuSystemManager::Impl
                 if (!spawnProgram || !spawnProgram->IsValid() ||
                     !domain->Create(context->GetRhiDevice(), graphInstanceId,
                                     static_cast<uint32_t>(graphEmitters.size()), spawnProgram->View(),
-                                    parameterWords)) {
+                                    parameterWords, computePrograms.get())) {
                     SetError(error, "failed to create the GPU particle graph spawn domain");
                     return {};
                 }
@@ -2144,6 +2148,7 @@ struct ParticleGpuSystemManager::Impl
                 entry.simulationControl = emitter->runtime->SimulationControlBuffer();
                 entry.renderer = output.renderer;
                 entry.cullProgram = cullProgram;
+                entry.computePrograms = computePrograms;
                 entry.cullMode = output.type == GpuParticleOutputType::Ribbon ? GpuParticleCullMode::RibbonSegments
                                                                               : GpuParticleCullMode::Instances;
                 entry.sortProgram =
@@ -2264,6 +2269,7 @@ bool ParticleGpuSystemManager::Initialize(
     m_impl->vectorFieldTextureResolver = std::move(vectorFieldTextureResolver);
     m_impl->skinnedMeshResolver = std::move(skinnedMeshResolver);
     m_impl->graphicsPrograms = graphicsPrograms;
+    m_impl->computePrograms = std::make_shared<ParticleComputeProgramCache>(context.GetRhiDevice());
     m_impl->collisionScene = std::make_unique<ParticleGpuCollisionScene>();
     if (!m_impl->collisionScene->Create(context.GetRhiDevice(), ParticleGpuCollisionScene::DefaultCapacity)) {
         INXLOG_ERROR("ParticleGpuSystemManager failed to create the collision scene");
@@ -2365,6 +2371,7 @@ void ParticleGpuSystemManager::Shutdown() noexcept
     m_impl->ribbonTopologyProgram.reset();
     m_impl->graphicsPrograms = {};
     m_impl->stateGatherProgram.reset();
+    m_impl->computePrograms.reset();
     m_impl->deletionQueue = nullptr;
     m_impl->pipelines = nullptr;
     m_impl->resources = nullptr;
