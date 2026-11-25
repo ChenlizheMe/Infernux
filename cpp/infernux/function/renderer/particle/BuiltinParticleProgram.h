@@ -2,6 +2,8 @@
 
 #include <function/renderer/shader/ShaderTargetArchive.h>
 
+#include <memory>
+
 extern "C" const void *InfernuxParticleShaderArchive(unsigned program, size_t *size);
 
 namespace infernux::particle
@@ -41,6 +43,13 @@ inline ShaderTargetCode LoadBuiltinParticleProgram(BuiltinParticleProgram progra
     size_t size;
     const auto *bytes = static_cast<const char *>(InfernuxParticleShaderArchive(static_cast<unsigned>(program), &size));
     return DecodeShaderTarget({bytes, size});
+}
+
+inline std::shared_ptr<const ShaderCompilation> LoadBuiltinParticleGraphicsProgram(BuiltinParticleProgram program)
+{
+    ShaderCompilation compilation;
+    compilation.targets.push_back(LoadBuiltinParticleProgram(program));
+    return std::make_shared<const ShaderCompilation>(std::move(compilation));
 }
 
 } // namespace infernux::particle

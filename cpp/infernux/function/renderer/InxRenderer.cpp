@@ -1786,11 +1786,6 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
     const auto compute = [](Program program) {
         return std::make_shared<const ShaderTargetCode>(particle::LoadBuiltinParticleProgram(program));
     };
-    const auto graphics = [](Program program) {
-        ShaderCompilation compilation;
-        compilation.targets.push_back(particle::LoadBuiltinParticleProgram(program));
-        return std::make_shared<const ShaderCompilation>(std::move(compilation));
-    };
     const particle::GpuParticleSortProgram sort{
         compute(Program::SortSmall), compute(Program::SortGenerate), compute(Program::SortHistogram),
         compute(Program::SortScan), compute(Program::SortScatter)};
@@ -1805,7 +1800,9 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
         compute(Program::RibbonReset), compute(Program::RibbonInitialize), compute(Program::RibbonHistogram),
         compute(Program::RibbonScan), compute(Program::RibbonScatter)};
     const particle::GpuParticleGraphicsPrograms geometry{
-        graphics(Program::Billboard), graphics(Program::Mesh), graphics(Program::Ribbon)};
+        particle::LoadBuiltinParticleGraphicsProgram(Program::Billboard),
+        particle::LoadBuiltinParticleGraphicsProgram(Program::Mesh),
+        particle::LoadBuiltinParticleGraphicsProgram(Program::Ribbon)};
     if (!manager->Initialize(m_vkCore->GetDeviceContext(), m_vkCore->GetPipelineManager(),
                              m_vkCore->GetResourceManager(), m_vkCore->GetRetirementQueue(), *m_particleGpuDrawRegistry,
                              std::move(particleTextureResolver), std::move(particleVectorFieldTextureResolver),
