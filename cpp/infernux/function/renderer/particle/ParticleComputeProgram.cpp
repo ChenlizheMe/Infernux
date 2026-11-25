@@ -1,4 +1,7 @@
 #include "ParticleComputePipeline.h"
+#include "ParticleGpuRuntime.h"
+
+#include <function/renderer/shader/ShaderTargetArchive.h>
 
 #include <string_view>
 #include <tuple>
@@ -30,6 +33,15 @@ bool SameComputeCode(const ShaderTargetCode &left, const ShaderTargetCode &right
 }
 
 } // namespace
+
+ShaderTargetCode DecodeParticleComputeStage(std::string_view archive, ShaderCodeTarget expectedTarget, const char *stage)
+{
+    auto target = DecodeShaderTarget(archive);
+    if (target.target != expectedTarget || target.entries.size() != 1 ||
+        target.entries.front().stage != rhi::ShaderStage::Compute || target.entries.front().code.empty())
+        throw std::invalid_argument(std::string("Invalid particle compute stage archive: ") + stage);
+    return target;
+}
 
 std::shared_ptr<const ParticleComputeProgram>
 ParticleComputeProgramCache::Acquire(const ShaderTargetCode &code,

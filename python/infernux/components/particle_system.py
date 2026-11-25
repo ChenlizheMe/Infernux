@@ -2066,8 +2066,6 @@ class ParticleSystem(InxComponent):
                     "owner_object_id": int(self.game_object.id),
                     "owner_layer_mask": 1 << int(self.game_object.layer),
                     "artifact_revision": artifact.revision,
-                    "kernel_hash": source_emitter["kernel_hash"],
-                    "kernel_sources": dict(source_emitter["stages"]),
                     "stable_id": emitter.stable_id,
                     "capacity": emitter.settings.capacity,
                     "state_stride": source_emitter["state_stride"],

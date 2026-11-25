@@ -28,7 +28,6 @@
 #include <function/renderer/gui/InxTextGeometry.h>
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
 #include <function/renderer/particle/ParticleSceneSources.h>
-#include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/renderer/vk/VkResourceManager.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/EditorCameraController.h>
@@ -191,18 +190,11 @@ const char *ParticleSortModeName(particle::ParticleSortMode value)
 
 ShaderTargetCode DecodeParticleStage(const py::handle &value, const char *stage)
 {
-    auto target = DecodeShaderTarget(py::cast<std::string>(value));
-    if (target.target != ShaderCodeTarget::SpirV || target.entries.size() != 1 ||
-        target.entries.front().stage != rhi::ShaderStage::Compute || target.entries.front().code.empty())
-        throw std::invalid_argument(std::string("Invalid Vulkan particle stage archive: ") + stage);
-    return target;
+    return particle::DecodeParticleComputeStage(py::cast<std::string>(value), ShaderCodeTarget::SpirV, stage);
 }
 
 particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &value)
 {
-    static constexpr std::array<const char *, static_cast<size_t>(particle::GpuKernelStage::Count)> StageNames = {
-        "bootstrap",        "init",         "update",   "update_rendering_fused", "contact_prepare", "contact_solve",
-        "contact_dispatch", "render_reset", "rendering"};
     for (const char *field :
          {"id", "graph_instance_id", "graph_emitter_index", "owner_object_id", "owner_layer_mask", "artifact_revision",
           "stable_id", "capacity", "state_stride", "event_type_count", "collision_enabled", "parameter_words",
@@ -462,8 +454,8 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleProgram(const py::dict &val
     if (py::len(stages) != expectedStageCount)
         throw std::invalid_argument("GPU particle stages do not match update_render_fusion eligibility");
     auto shaderTargets = std::make_shared<particle::ParticleSimulationTargets>();
-    for (size_t index = 0; index < StageNames.size(); ++index) {
-        const char *stage = StageNames[index];
+    for (size_t index = 0; index < particle::ParticleSimulationStageNames.size(); ++index) {
+        const char *stage = particle::ParticleSimulationStageNames[index];
         const bool isFusedStage =
             static_cast<particle::GpuKernelStage>(index) == particle::GpuKernelStage::UpdateRenderingFused;
         if (isFusedStage && !program.supportsFusedUpdateRendering)

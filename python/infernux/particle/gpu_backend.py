@@ -46,7 +46,9 @@ from .kernel_ir import (
 from .kernel_semantics import KernelStage
 
 
-_SLANG_TARGET_CACHE: dict[str, str] = {}
+_SLANG_TARGET_CACHE: dict[tuple[str, str], str] = {}
+PARTICLE_SPIRV_TARGET = "vulkan1.2-spirv1.5"
+PARTICLE_WGSL_TARGET = "wgsl"
 _CURVE_MIN_SPAN = array("f", (0.0001,))[0]
 
 
@@ -426,20 +428,22 @@ def _compile_cached_programs(
     native,
     sources: Mapping[str, str],
     label: str,
+    target: str,
 ) -> dict[str, str]:
     result = {}
     for stage, source in sources.items():
-        encoded = _SLANG_TARGET_CACHE.get(source)
+        key = (target, source)
+        encoded = _SLANG_TARGET_CACHE.get(key)
         if encoded is None:
             compiled = native._compile_shader_program(
                 source,
                 f"<{label}:{stage}>",
                 f"particle_{stage.replace('.', '_')}",
-                targets=["spirv"], root_constants=True, archive_targets=True,
+                targets=[target], root_constants=True, archive_targets=True,
             )
             archive = compiled["targets"][0]["archive"]
             encoded = base64.b64encode(zlib.compress(archive, 9)).decode("ascii")
-            _SLANG_TARGET_CACHE[source] = encoded
+            _SLANG_TARGET_CACHE[key] = encoded
         result[stage] = encoded
     return result
 
@@ -448,37 +452,47 @@ def _compile_cached_programs(
 
 def compile_gpu_particle_spirv(program: GpuParticleProgramSource) -> dict[str, Any]:
     """Compile simulation kernels; the native renderer owns shared geometry."""
+    return _compile_gpu_particle_target(
+        program.to_dict(), list(pack_gpu_particle_parameters(program.parameters)), target="spirv"
+    )
+
+
+def _compile_gpu_particle_target(
+    program: Mapping[str, Any], parameter_words: list[int], *, target: str
+) -> dict[str, Any]:
     from infernux.lib import _Infernux as native
 
     emitters = []
-    for emitter in program.emitters:
-        sources = emitter.stages()
-        if emitter.continuation is not None:
+    for emitter in program["emitters"]:
+        sources = dict(emitter["stages"])
+        if target == PARTICLE_WGSL_TARGET:
+            # The Web runtime dispatches update and render export separately.
+            sources.pop("update_rendering_fused", None)
+        continuation_source = emitter["continuation"]
+        if continuation_source is not None:
             sources.update(
                 {
                     f"continuation.{stage}": source
-                    for stage, source in emitter.continuation.stages().items()
+                    for stage, source in continuation_source["stages"].items()
                 }
             )
         binaries = _compile_cached_programs(
-            native, sources, f"particle:{emitter.stable_id}"
+            native, sources, f"particle:{emitter['stable_id']}", target
         )
         continuation = None
-        if emitter.continuation is not None:
+        if continuation_source is not None:
             continuation = {
-                "record_stride": emitter.continuation.record_stride,
-                "lane_count": emitter.continuation.lane_count,
-                "join_count": emitter.continuation.join_count,
+                **continuation_source,
                 "stages": {
                     stage: binaries[f"continuation.{stage}"]
-                    for stage in emitter.continuation.stages()
+                    for stage in continuation_source["stages"]
                 },
             }
         emitters.append(
             {
-                "stable_id": emitter.stable_id,
-                "collision_enabled": emitter.collision_enabled,
-                "update_render_fusion": dict(emitter.update_render_fusion),
+                "stable_id": emitter["stable_id"],
+                "collision_enabled": emitter["collision_enabled"],
+                "update_render_fusion": dict(emitter["update_render_fusion"]),
                 "stages": {
                     stage: value
                     for stage, value in binaries.items()
@@ -489,10 +503,10 @@ def compile_gpu_particle_spirv(program: GpuParticleProgramSource) -> dict[str, A
         )
     return {
         "$schema": "infernux.particle_slang_targets",
-        "target": "vulkan1.2-spirv1.5",
-        "kernel_hash": program.kernel_hash,
-        "parameters": [parameter.to_dict() for parameter in program.parameters],
-        "parameter_words": list(pack_gpu_particle_parameters(program.parameters)),
+        "target": PARTICLE_SPIRV_TARGET if target == "spirv" else PARTICLE_WGSL_TARGET,
+        "kernel_hash": program["kernel_hash"],
+        "parameters": program["parameters"],
+        "parameter_words": parameter_words,
         "emitters": emitters,
     }
 
@@ -513,7 +527,7 @@ def validate_gpu_particle_spirv(
         raise GpuParticleCompileError("particle GPU SPIR-V payload is invalid")
     if (
         value["$schema"] != "infernux.particle_slang_targets"
-        or value["target"] != "vulkan1.2-spirv1.5"
+        or value["target"] != PARTICLE_SPIRV_TARGET
         or value["kernel_hash"] != program.kernel_hash
         or value["parameters"]
         != [parameter.to_dict() for parameter in program.parameters]
@@ -585,7 +599,7 @@ def validate_gpu_particle_spirv(
     return value
 
 
-def decode_gpu_particle_spirv(value: Any, emitter_index: int) -> dict[str, Any]:
+def decode_gpu_particle_target(value: Any, emitter_index: int) -> dict[str, Any]:
     """Decompress the Slang target archives for one emitter."""
     if type(emitter_index) is not int or emitter_index < 0:
         raise GpuParticleCompileError("particle GPU emitter index is invalid")
@@ -3807,7 +3821,7 @@ __all__ = [
     "GpuParticleProgramSource",
     "build_gpu_particle_migration",
     "compile_gpu_particle_spirv",
-    "decode_gpu_particle_spirv",
+    "decode_gpu_particle_target",
     "pack_gpu_particle_parameters",
     "pack_gpu_particle_parameter_updates",
     "validate_gpu_particle_spirv",

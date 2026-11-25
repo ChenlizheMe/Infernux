@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernux::particle
@@ -40,6 +41,14 @@ enum class GpuKernelStage : uint8_t
 };
 
 using ParticleSimulationTargets = std::array<ShaderTargetCode, static_cast<size_t>(GpuKernelStage::Count)>;
+
+inline constexpr std::array<const char *, static_cast<size_t>(GpuKernelStage::Count)> ParticleSimulationStageNames = {
+    "bootstrap",        "init",         "update",    "update_rendering_fused", "contact_prepare", "contact_solve",
+    "contact_dispatch", "render_reset", "rendering",
+};
+
+[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API ShaderTargetCode
+DecodeParticleComputeStage(std::string_view archive, ShaderCodeTarget expectedTarget, const char *stage);
 
 inline bool HasParticleSimulationTargets(const ParticleSimulationTargets *targets, bool fused) noexcept
 {

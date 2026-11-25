@@ -882,7 +882,7 @@ def test_gpu_wait_emits_bounded_continuation_program_and_valid_spirv(fork):
     encoded = compiled["emitters"][0]["continuation"]
     assert encoded is not None
     assert set(encoded["stages"]) == {"prepare", "classify", "dispatch"}
-    decoded = gpu_backend.decode_gpu_particle_spirv(compiled, 0)["continuation"]
+    decoded = gpu_backend.decode_gpu_particle_target(compiled, 0)["continuation"]
     assert decoded is not None
     assert decoded["record_stride"] == 64
     assert all(decoded["stages"][stage] for stage in encoded["stages"])

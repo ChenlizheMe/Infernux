@@ -24,8 +24,11 @@ from .kernel_ir import ParticleKernelLowerer, ParticleKernelProgram
 from .runtime_metadata import decode_particle_runtime_metadata
 from .gpu_backend import (
     GpuParticleLowerer,
+    PARTICLE_SPIRV_TARGET,
+    PARTICLE_WGSL_TARGET,
+    _compile_gpu_particle_target,
     compile_gpu_particle_spirv,
-    decode_gpu_particle_spirv,
+    decode_gpu_particle_target,
     validate_gpu_particle_spirv,
 )
 from .script import ParticleScriptCompiler
@@ -69,7 +72,7 @@ class ParticleArtifact:
     hir: Mapping[str, Any]
     kernel_ir: Mapping[str, Any]
     gpu_source: Mapping[str, Any]
-    gpu_spirv: Mapping[str, Any]
+    gpu_target: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -82,7 +85,7 @@ class _CompiledParticleArtifact:
     hir: Mapping[str, Any]
     kernel_ir: Mapping[str, Any]
     gpu_source: Mapping[str, Any]
-    gpu_spirv: Mapping[str, Any]
+    gpu_target: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -151,7 +154,7 @@ class ParticleArtifactRegistry:
     # the same AOT revision.  Instance parameters, controllers and playback
     # state deliberately remain on ParticleSystem.
     _runtime_decode_cache: dict[
-        tuple[str, str, int],
+        tuple[str, str, int, str],
         tuple[Any, ParticleKernelProgram, tuple[Mapping[str, Any], ...]],
     ] = {}
     _revision = 0
@@ -191,7 +194,8 @@ class ParticleArtifactRegistry:
         """Decode one immutable AOT revision once for all scene instances."""
         if not isinstance(artifact, ParticleArtifact):
             raise TypeError("particle runtime artifact has an invalid type")
-        key = (artifact.source_hash, artifact.behavior_hash, artifact.revision)
+        target = artifact.gpu_target.get("target")
+        key = (artifact.source_hash, artifact.behavior_hash, artifact.revision, target)
         with cls._lock:
             cached = cls._runtime_decode_cache.get(key)
         if cached is not None:
@@ -204,13 +208,13 @@ class ParticleArtifactRegistry:
             or kernel.source_behavior_hash != artifact.behavior_hash
             or artifact.gpu_source.get("$schema") != "infernux.particle_gpu_slang"
             or artifact.gpu_source.get("kernel_hash") != kernel.kernel_hash
-            or artifact.gpu_spirv.get("$schema") != "infernux.particle_slang_targets"
-            or artifact.gpu_spirv.get("target") != "vulkan1.2-spirv1.5"
-            or artifact.gpu_spirv.get("kernel_hash") != kernel.kernel_hash
+            or artifact.gpu_target.get("$schema") != "infernux.particle_slang_targets"
+            or target not in (PARTICLE_SPIRV_TARGET, PARTICLE_WGSL_TARGET)
+            or artifact.gpu_target.get("kernel_hash") != kernel.kernel_hash
         ):
             raise ParticleArtifactError("particle artifact metadata and GPU target disagree")
         decoded_emitters = tuple(
-            decode_gpu_particle_spirv(artifact.gpu_spirv, index)
+            decode_gpu_particle_target(artifact.gpu_target, index)
             for index in range(len(metadata.emitters))
         )
         decoded = (metadata, kernel, decoded_emitters)
@@ -931,7 +935,7 @@ class ParticleArtifactRegistry:
             artifact.hir,
             artifact.kernel_ir,
             artifact.gpu_source,
-            artifact.gpu_spirv,
+            artifact.gpu_target,
         )
 
     @classmethod
@@ -986,7 +990,7 @@ class ParticleArtifactRegistry:
                     compiled.hir,
                     compiled.kernel_ir,
                     compiled.gpu_source,
-                    compiled.gpu_spirv,
+                    compiled.gpu_target,
                 )
 
                 from infernux.core.document_store import submit_document_text, write_document_text
@@ -1153,8 +1157,22 @@ class ParticleArtifactRegistry:
             "hir": artifact.hir,
             "kernel_ir": artifact.kernel_ir,
             "gpu_source": artifact.gpu_source,
-            "gpu_spirv": artifact.gpu_spirv,
+            "gpu_target": artifact.gpu_target,
         }
+
+    @staticmethod
+    def stage_web_artifact(artifact_path: str, destination: str) -> None:
+        """Package WGSL compute archives and emission layout for Web Player."""
+        payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+        source = payload["gpu_source"]
+        payload["gpu_target"] = _compile_gpu_particle_target(
+            source, payload["gpu_target"]["parameter_words"], target=PARTICLE_WGSL_TARGET
+        )
+        for emitter in source["emitters"]:
+            del emitter["stages"]
+            if emitter["continuation"] is not None:
+                del emitter["continuation"]["stages"]
+        Path(destination).write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
 
     @staticmethod
     def _source_key(path: str, guid: str = "") -> str:
@@ -1259,7 +1277,7 @@ class ParticleArtifactRegistry:
             gpu_program = GpuParticleLowerer().lower(kernel_program)
             if artifact.gpu_source != gpu_program.to_dict():
                 return None
-            validate_gpu_particle_spirv(artifact.gpu_spirv, gpu_program)
+            validate_gpu_particle_spirv(artifact.gpu_target, gpu_program)
             return artifact
         except (OSError, TypeError, ValueError, KeyError):
             return None
@@ -1270,14 +1288,14 @@ class ParticleArtifactRegistry:
             type(payload) is not dict
             or set(payload) != {
                 "$schema", "source_key", "source_hash", "source_kind", "revision",
-                "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_source", "gpu_spirv",
+                "semantic_hash", "behavior_hash", "hir", "kernel_ir", "gpu_source", "gpu_target",
             }
             or payload["$schema"] != PARTICLE_ARTIFACT_SCHEMA
             or any(type(payload[name]) is not str for name in (
                 "source_key", "source_hash", "source_kind", "semantic_hash", "behavior_hash",
             ))
             or any(type(payload[name]) is not dict for name in (
-                "hir", "kernel_ir", "gpu_source", "gpu_spirv",
+                "hir", "kernel_ir", "gpu_source", "gpu_target",
             ))
             or type(payload["revision"]) is not int
             or payload["revision"] <= 0
@@ -1286,7 +1304,7 @@ class ParticleArtifactRegistry:
         return ParticleArtifact(
             key, payload["source_hash"], payload["source_kind"], payload["revision"],
             payload["semantic_hash"], payload["behavior_hash"], artifact_path,
-            payload["hir"], payload["kernel_ir"], payload["gpu_source"], payload["gpu_spirv"],
+            payload["hir"], payload["kernel_ir"], payload["gpu_source"], payload["gpu_target"],
         )
 
 

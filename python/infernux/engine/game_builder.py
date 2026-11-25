@@ -2004,6 +2004,7 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
 
     def _stage_library_runtime_artifacts(self, data_dir: str) -> None:
         """Stage current compiled artifacts and remember source replacements."""
+        from infernux.particle.artifact import ParticleArtifactRegistry
 
         selected = self._cooked_asset_entries
         by_guid = {str(entry["guid"]): entry for entry in self._asset_index_entries()}
@@ -2063,7 +2064,10 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                 destination = os.path.join(data_dir, "Library", "Artifacts", *artifact_name.split("/")[2:])
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 if artifact_name not in copied:
-                    shutil.copy2(artifact_path, destination)
+                    if self._runtime_platform == "web" and asset_type == "particlegraph":
+                        ParticleArtifactRegistry.stage_web_artifact(artifact_path, destination)
+                    else:
+                        shutil.copy2(artifact_path, destination)
                     copied.add(artifact_name)
                 self._runtime_artifact_source_paths.add(source_relative.casefold())
                 binding["source_path"] = source_relative

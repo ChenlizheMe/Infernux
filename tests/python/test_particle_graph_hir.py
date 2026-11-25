@@ -480,8 +480,8 @@ def test_integer_emitter_shape_preserves_saved_aot_signature(tmp_path):
     gpu = GpuParticleLowerer().lower(ParticleKernelLowerer().lower(program))
 
     assert program.behavior_hash == artifact.behavior_hash
-    assert gpu.kernel_hash == artifact.gpu_spirv["kernel_hash"]
-    validate_gpu_particle_spirv(artifact.gpu_spirv, gpu)
+    assert gpu.kernel_hash == artifact.gpu_target["kernel_hash"]
+    validate_gpu_particle_spirv(artifact.gpu_target, gpu)
     shape = asset.emitters[0].settings.shape
     assert type(shape.radius) is float
     assert type(shape.angle_degrees) is float

@@ -136,7 +136,7 @@ def _particle_artifact_load_probe(monkeypatch, tmp_path, *, editor: bool):
         hir={},
         kernel_ir={},
         gpu_source={"emitters": []},
-        gpu_spirv={},
+        gpu_target={},
         revision=1,
         source_key=str(source),
     )

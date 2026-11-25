@@ -184,14 +184,14 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
         "render_reset",
         "rendering",
     }
-    assert graph_artifact.gpu_spirv["target"] == "vulkan1.2-spirv1.5"
-    assert graph_artifact.gpu_spirv["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
-    assert set(graph_artifact.gpu_spirv["emitters"][0]["stages"]) == set(
+    assert graph_artifact.gpu_target["target"] == "vulkan1.2-spirv1.5"
+    assert graph_artifact.gpu_target["kernel_hash"] == graph_artifact.kernel_ir["kernel_hash"]
+    assert set(graph_artifact.gpu_target["emitters"][0]["stages"]) == set(
         graph_artifact.gpu_source["emitters"][0]["stages"]
     )
-    from infernux.particle import decode_gpu_particle_spirv
+    from infernux.particle import decode_gpu_particle_target
 
-    decoded = decode_gpu_particle_spirv(graph_artifact.gpu_spirv, 0)
+    decoded = decode_gpu_particle_target(graph_artifact.gpu_target, 0)
     assert decoded["stable_id"] == "smoke"
     assert set(decoded["stages"]) == set(graph_artifact.gpu_source["emitters"][0]["stages"])
     assert all(archive.startswith(b"INXSTGT1") for archive in decoded["stages"].values())
@@ -206,8 +206,10 @@ def test_particle_graph_and_script_save_to_equivalent_aot_artifacts(tmp_path, mo
     assert graph_artifact.artifact_path.endswith("smoke-graph.inxparticle")
 
 
-def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("web", (False, True), ids=("spirv", "wgsl"))
+def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, monkeypatch, web):
     from infernux.engine import project_context
+    from infernux.lib import _Infernux as native
 
     ParticleArtifactRegistry.clear()
     monkeypatch.setattr(project_context, "get_project_root", lambda: str(tmp_path))
@@ -216,6 +218,8 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     source_path.write_text(PARTICLE_SCRIPT_SOURCE, encoding="utf-8")
     compiled = ParticleArtifactRegistry.compile_path(str(source_path), guid="smoke-guid")
     assert Path(compiled.artifact_path).is_file()
+    if web:
+        ParticleArtifactRegistry.stage_web_artifact(compiled.artifact_path, compiled.artifact_path)
 
     runtime_index = Path(compiled.artifact_path).parent / "RuntimeIndex.json"
     runtime_index.write_text(
@@ -242,6 +246,7 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
         pytest.fail("Player must load the cooked GPU program without lowering it")
 
     monkeypatch.setattr(GpuParticleLowerer, "lower", unexpected_lowering)
+    monkeypatch.setattr(native, "_compile_shader_program", unexpected_lowering)
     restored = ParticleArtifactRegistry.load_runtime_reference(guid="smoke-guid")
 
     assert restored is not None
@@ -249,7 +254,9 @@ def test_particle_runtime_index_loads_aot_without_authoring_source(tmp_path, mon
     assert restored.behavior_hash == compiled.behavior_hash
     assert restored.artifact_path == compiled.artifact_path
     assert ParticleArtifactRegistry.get(guid="smoke-guid") is restored
-    assert ParticleArtifactRegistry.decode_runtime_artifact(restored)[2]
+    assert restored.gpu_target["target"] == ("wgsl" if web else "vulkan1.2-spirv1.5")
+    assert ("stages" in restored.gpu_source["emitters"][0]) is not web
+    assert ParticleArtifactRegistry.decode_runtime_artifact(restored)[2][0]["stages"]["update"]
 
 
 def test_particle_graph_rebuilds_deterministically_after_library_cleanup(tmp_path, monkeypatch):
@@ -279,7 +286,7 @@ def test_particle_graph_rebuilds_deterministically_after_library_cleanup(tmp_pat
     assert rebuilt.hir == first.hir
     assert rebuilt.kernel_ir == first.kernel_ir
     assert rebuilt.gpu_source == first.gpu_source
-    assert rebuilt.gpu_spirv == first.gpu_spirv
+    assert rebuilt.gpu_target == first.gpu_target
 
 
 def test_particle_graph_latest_request_wins_out_of_order_compilation(tmp_path, monkeypatch):
