@@ -83,11 +83,6 @@
 namespace infernux
 {
 
-namespace
-{
-constexpr auto BackgroundViewportInterval = std::chrono::microseconds(33334); // 30 Hz
-}
-
 const RenderViewData *InxRenderer::MainScreenCamera(const RenderWorldFrame &frame)
 {
     const RenderViewData *main = nullptr;
@@ -351,15 +346,6 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             m_view->AcknowledgeSurfaceRecreation();
     }
 
-    // A visible editor can share the GPU with a foreground Player. Limit its
-    // presentation and viewport work without pacing the World or its offscreen cameras.
-    const bool backgroundEditor = pace && !explicitDelta && !m_guiPlayerMode &&
-                                  SDL_GetKeyboardFocus() != m_view->m_window;
-    const auto viewportTime = backgroundEditor ? FrameClock::now() : FrameClock::time_point{};
-    const bool viewportDue = !backgroundEditor || viewportTime >= m_nextBackgroundViewportFrame;
-    if (!backgroundEditor)
-        m_nextBackgroundViewportFrame = {};
-
     auto &sceneManager = SceneManager::Instance();
     const bool windowSuspended = m_view->IsMinimized();
     const bool presentationPending = m_vkCore->HasQueuedPresentation();
@@ -369,12 +355,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // normal paths below.
     const bool forceGuiBuild = m_view->NeedsImmediateGuiRefresh() ||
                                ((!m_guiPlayerMode || windowSuspended) && InxGUISemantics::HasPendingCaptureRequest());
-    const auto wantsWindowOutput = [&] {
-        return !windowSuspended && (viewportDue || HasPendingCapture(CaptureSource::Editor) ||
-                                    sceneManager.HasPendingRuntimeSteps());
-    };
-    const bool guiScheduled = ((!windowSuspended && viewportDue) || forceGuiBuild) &&
-                              m_gui->ScheduleFrameBuild(forceGuiBuild);
+    const bool guiScheduled = (!windowSuspended || forceGuiBuild) && m_gui->ScheduleFrameBuild(forceGuiBuild);
 #if INFERNUX_FRAME_PROFILE
     double gpuPrepareMs = 0.0;
 #endif
@@ -425,7 +406,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             const WorldExecutionScope editorView(m_guiPlayerMode ? nullptr : bridge.GetEditorViewedWorld());
             // Editor panels query the viewed World but consume live Host input.
             const InputReadScope hostInput({}, 0);
-            m_gui->BuildScheduledFrame(slotReady && displayAvailable && wantsWindowOutput());
+            m_gui->BuildScheduledFrame(slotReady && displayAvailable);
         }
         // Combo/tile selection is made during this GUI build. Its next render
         // service must consume that view, without changing the primary World.
@@ -499,11 +480,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool needsWindowCapture = HasPendingCapture(CaptureSource::Editor);
     const bool stepping = sceneManager.HasPendingRuntimeSteps();
     const bool screenDue = screenTime >= m_nextPlayerScreenFrame || stepping || needsWindowCapture;
-    const bool allowPresentation = wantsWindowOutput() && screenDue && !m_vkCore->HasQueuedPresentation() &&
+    const bool allowPresentation = !windowSuspended && screenDue && !m_vkCore->HasQueuedPresentation() &&
                                    m_vkCore->RefreshPresentationSize();
     // Explicit screen consumers and off-screen cameras are still selected by
     // ShouldRenderGameCamera while the standalone window waits for the display.
-    const bool allowViewportViews = (syncedPlayer ? allowPresentation : wantsWindowOutput()) || stepping;
+    const bool allowViewportViews = (syncedPlayer ? allowPresentation : !windowSuspended) || stepping;
     const bool sceneViewActive =
         (((allowViewportViews && m_sceneViewVisible) || HasPendingCapture(CaptureSource::Scene) ||
           (m_scenePickingService && m_scenePickingService->HasPendingRecord())) &&
@@ -799,8 +780,6 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             const auto next = m_nextPlayerScreenFrame + screenPeriod;
             m_nextPlayerScreenFrame = next > screenTime ? next : screenTime + screenPeriod;
         }
-        if (backgroundEditor && viewportDue)
-            m_nextBackgroundViewportFrame = viewportTime + BackgroundViewportInterval;
         ++m_frameCount;
         sceneManager.CommitSkinPoseHistories();
     }

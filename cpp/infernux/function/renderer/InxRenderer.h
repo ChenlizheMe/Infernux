@@ -823,7 +823,6 @@ class InxRenderer
 
     // Delta time tracking
     std::chrono::steady_clock::time_point m_lastFrameTime;
-    std::chrono::steady_clock::time_point m_nextBackgroundViewportFrame;
     std::chrono::steady_clock::time_point m_nextPlayerScreenFrame;
     float m_deltaTime = 0.016f;
     /// Negative = no override. Consumed by the next DrawFrame().
