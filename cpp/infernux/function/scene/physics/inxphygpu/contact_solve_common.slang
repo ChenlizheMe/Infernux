@@ -64,7 +64,10 @@ float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
         if (lane == 0u)
             cgReduction[0] = reduced;
         GroupMemoryBarrierWithGroupSync();
-        return cgReduction[0];
+        const float4 result = cgReduction[0];
+        // The first wave writes slot 0 again in the next reduction; every wave must read this total first.
+        GroupMemoryBarrierWithGroupSync();
+        return result;
     default:
         cgReduction[lane] = partial;
         GroupMemoryBarrierWithGroupSync();

@@ -49,7 +49,10 @@ float4 reduceSuperGroup(float4 val, uint lane, uint width)
         if (lane == 0u)
             superWaveScratch[0] = total;
         GroupMemoryBarrierWithGroupSync();
-        return superWaveScratch[0];
+        const float4 result = superWaveScratch[0];
+        // The first wave writes slot 0 again in the next reduction; every wave must read this total first.
+        GroupMemoryBarrierWithGroupSync();
+        return result;
     default:
         superWaveScratch[lane] = val;
         GroupMemoryBarrierWithGroupSync();
@@ -389,7 +392,6 @@ void superFusedGradPrecondDot<let First : bool>(uint3 group, uint lane)
     const uint4 limits = settings[0];
     const uint nv = settings[1].y;
     const uint worldDofBase = d.world * nv;
-    const uint tileBase = asuint(superPartials[d.dofTileOffset + group.x].w);
 
     float g = 0.0;
     uint globalDof = 0u;
@@ -399,8 +401,15 @@ void superFusedGradPrecondDot<let First : bool>(uint3 group, uint lane)
         origBlock = islandWork[d.firstBlock + memberIdx];
         globalDof = SceneBlockDofs * origBlock + axis;
         const uint scratch = islandDofScratch(d.packedDofBase + localDof);
-        const uint entryBase = d.world * limits.w + d.transposeBase + tileBase;
-        const uint start = entryBase + islandWork[scratch + 0u];
+        // The tile partials are reused for reductions below, so the first pass
+        // folds the tile's transpose base into this DOF's own offset.
+        uint offset = islandWork[scratch + 0u];
+        if (First)
+        {
+            offset += asuint(superPartials[d.dofTileOffset + group.x].w);
+            islandWork[scratch + 0u] = offset;
+        }
+        const uint start = d.world * limits.w + d.transposeBase + offset;
         const uint end = start + islandWork[scratch + 1u];
         if (First)
             sortTransposeEntries(start, end);
