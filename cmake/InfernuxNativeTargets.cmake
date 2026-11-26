@@ -176,7 +176,14 @@ if(MSVC)
             /bigobj
             /W4
             "$<$<CONFIG:RelWithDebInfo>:/UNDEBUG>"
+            # Release keeps full optimization; symbols only enable profiling.
+            "$<$<CONFIG:Release>:/Zi>"
         )
+        get_target_property(_infernux_target_type ${_infernux_target} TYPE)
+        if(NOT _infernux_target_type STREQUAL "STATIC_LIBRARY")
+            target_link_options(${_infernux_target} PRIVATE
+                "$<$<CONFIG:Release>:/DEBUG:FULL;/OPT:REF;/OPT:ICF>")
+        endif()
     endforeach()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(_infernux_target ${INFERNUX_NATIVE_TARGETS})

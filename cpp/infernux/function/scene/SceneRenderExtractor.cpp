@@ -260,7 +260,11 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
             auto *object = renderer->GetGameObject();
             if (!object || !object->IsActiveInHierarchy())
                 continue;
-            if (renderer->HasInlineMesh() || dynamic_cast<SkinnedMeshRenderer *>(renderer) != nullptr)
+            // Shared primitives (Cube, Sphere, ...) reference immutable engine
+            // storage; every edit detaches them through a notified path. Only
+            // private inline streams and skins can change without a revision.
+            const bool privateInlineMesh = renderer->HasInlineMesh() && !renderer->HasSharedInlineMesh();
+            if (privateInlineMesh || dynamic_cast<SkinnedMeshRenderer *>(renderer) != nullptr)
                 foundDynamicGeometry = true;
             renderer->EnsureProceduralGeometryCurrent();
             for (uint32_t slot = 0, count = std::max(1u, renderer->GetMaterialCount()); slot < count; ++slot) {
