@@ -536,10 +536,12 @@ class SceneRenderGraph : public NativeLifetimeOwner
     }
 
     /// @brief Cache owned or borrowed shadow-caster candidates for this graph.
-    void SetCachedShadowRendererList(RendererList rendererList)
+    /// A nonzero mesh identity fingerprints the list's mesh bindings across frames.
+    void SetCachedShadowRendererList(RendererList rendererList, uint64_t meshIdentity = 0)
     {
         m_hasCachedShadowDrawCalls = !rendererList.Empty();
         m_cachedShadowRenderers = std::move(rendererList);
+        m_cachedShadowMeshIdentity = meshIdentity;
     }
 
     /// @brief Clear cached shadow-caster candidates.
@@ -547,6 +549,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     {
         m_cachedShadowRenderers.Clear();
         m_hasCachedShadowDrawCalls = false;
+        m_cachedShadowMeshIdentity = 0;
         m_cachedSubmissionSignature = 0;
         m_cachedObjectBufferRevision = 0;
         m_cachedParticleDrawRegistryRevision = 0;
@@ -1100,6 +1103,11 @@ class SceneRenderGraph : public NativeLifetimeOwner
     bool m_hasCachedDrawCalls = false;
     RendererList m_cachedShadowRenderers;
     bool m_hasCachedShadowDrawCalls = false;
+    uint64_t m_cachedShadowMeshIdentity = 0;
+    // Shadow mesh identity and object-buffer revision whose demanded casters
+    // were all resident after the last preparation.
+    uint64_t m_preparedShadowMeshIdentity = 0;
+    uint64_t m_preparedShadowBufferRevision = 0;
     uint64_t m_cachedSubmissionSignature = 0;
     uint64_t m_cachedObjectBufferRevision = 0;
     uint64_t m_cachedParticleDrawRegistryRevision = 0;

@@ -1539,10 +1539,20 @@ void SceneRenderGraph::EnsureGraphBuilt()
 
     const auto &shadowFrame = m_viewLighting.Lights().GetShadowFrame();
     if (!shadowFrame.views.empty()) {
-        const SceneShadowMeshDemand shadowDemand(shadowFrame);
-        for (const auto &draw : GetCachedShadowDrawCalls())
-            if (draw.meshVertices && draw.meshIndices && shadowDemand.Includes(draw))
-                (void)m_vkCore->PrepareObjectBuffers(draw);
+        // An unchanged mesh identity and binding revision means every caster
+        // is already resident. Casters entering a moved shadow frustum were
+        // prepared too, because a complete pass covers every caster.
+        const bool resident = m_cachedShadowMeshIdentity != 0 &&
+                              m_preparedShadowMeshIdentity == m_cachedShadowMeshIdentity &&
+                              m_preparedShadowBufferRevision == m_vkCore->GetObjectBufferRevision();
+        if (!resident) {
+            bool ready = true;
+            for (const auto &draw : GetCachedShadowDrawCalls())
+                if (draw.meshVertices && draw.meshIndices && draw.castsShadows)
+                    ready &= m_vkCore->PrepareObjectBuffers(draw);
+            m_preparedShadowMeshIdentity = ready ? m_cachedShadowMeshIdentity : 0;
+            m_preparedShadowBufferRevision = m_vkCore->GetObjectBufferRevision();
+        }
     }
 
     // Culling is submitted after the Python graph. Discover runtime material

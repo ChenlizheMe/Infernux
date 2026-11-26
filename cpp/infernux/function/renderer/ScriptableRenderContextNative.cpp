@@ -405,8 +405,14 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
         m_graph->SetCachedRendererList(
             RendererList::Own(std::move(m_orderedDrawCalls), RendererListPurpose::CameraVisible, submittedDomains));
+        // A borrowed full-world shadow list shares the RenderWorld mesh identity.
+        const uint64_t shadowIdentity =
+            (shadowSource && m_renderWorldOwner && !m_renderWorldOwner->HasForcedBufferUpdate() &&
+             shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)
+                ? m_renderWorldOwner->MeshBufferIdentity()
+                : 0;
         if (shadowSource) {
-            m_graph->SetCachedShadowRendererList(std::move(culling.shadowCasters));
+            m_graph->SetCachedShadowRendererList(std::move(culling.shadowCasters), shadowIdentity);
         } else {
             m_graph->ClearCachedShadowDrawCalls();
         }
@@ -416,11 +422,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
             m_graph->SetCachedCameraView(*m_cachedCameraView);
         }
         // Point VkCore at the graph's cached copy (survives this scope).
-        const uint64_t shadowIdentity =
-            (shadowSource && m_renderWorldOwner &&
-             shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)
-                ? m_renderWorldOwner->MeshBufferIdentity()
-                : 0;
         m_vkCore->SetDrawCalls(&m_graph->GetCachedDrawCalls(), true, bufferIdentity);
         m_vkCore->SetShadowDrawCalls(
             m_graph->HasCachedShadowDrawCalls() ? &m_graph->GetCachedShadowDrawCalls() : nullptr, true,
