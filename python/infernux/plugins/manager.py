@@ -98,6 +98,8 @@ _SOURCE_DESCRIPTOR_FIELDS = frozenset(
         "acquisition",
         "commit",
         "source_snapshot",
+        "sha256",
+        "release_manifest",
     }
 )
 
@@ -2164,12 +2166,12 @@ class PluginManager:
             )
             return self._materialize_local(local, descriptor, workspace, progress)
         if source_type == "url":
-            from ._download import download_file
+            from ._download import download_file, published_sha256
 
             target = os.path.join(workspace, "download.inxpkg")
             _report_progress(progress, "download_package", 0.08)
             try:
-                download_file(location, target, progress=progress)
+                download_file(location, target, progress=progress, sha256=published_sha256(descriptor))
             except OSError:
                 repository = str(descriptor.get("repository", "")).strip()
                 reference = str(descriptor.get("reference", "")).strip()

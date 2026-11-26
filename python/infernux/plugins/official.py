@@ -143,7 +143,9 @@ def sync_official_registry(
         for entry in _catalog_entries(cached_document, ""):
             key = str(entry["reference"]).casefold()
             bundled = entries.get(key)
-            if bundled is None or Version(str(entry["version"])) >= Version(str(bundled["version"])):
+            # The bundled entry is authoritative for its own release identity;
+            # only a strictly newer refreshed release replaces it.
+            if bundled is None or Version(str(entry["version"])) > Version(str(bundled["version"])):
                 entries[key] = entry
     return _merge_official_registry(resolved_path(project_root), entries.values())
 

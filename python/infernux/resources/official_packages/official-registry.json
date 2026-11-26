@@ -15,7 +15,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_mcp",
       "source": {
         "type": "url",
-        "location": "https://github.com/InfernuxEngine/infernux_mcp/releases/download/v0.3.0/infernux.mcp.inxpkg"
+        "location": "https://github.com/InfernuxEngine/infernux_mcp/releases/download/v0.3.0/infernux.mcp.inxpkg",
+        "sha256": "f3e0182a6feb0ffaff00bd772af35c8979532a5f42c670c6e2062cfc247fc5f1"
       },
       "category": "editor_tools",
       "targets": [],
@@ -62,7 +63,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_android",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-android/0.4.8/infernux.platform-android.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-android/0.4.8/infernux.platform-android.inxpkg",
+        "release_manifest": "https://downloads.infernux-engine.com/plugins/infernux.platform-android/0.4.8/infernux.platform-android.release.json"
       },
       "category": "platform_build",
       "targets": [
@@ -99,7 +101,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_linux",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-linux/0.4.8/infernux.platform-linux.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-linux/0.4.8/infernux.platform-linux.inxpkg",
+        "release_manifest": "https://downloads.infernux-engine.com/plugins/infernux.platform-linux/0.4.8/infernux.platform-linux.release.json"
       },
       "category": "platform_build",
       "targets": [
@@ -135,7 +138,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_web",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-web/0.4.8/infernux.platform-web.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-web/0.4.8/infernux.platform-web.inxpkg",
+        "release_manifest": "https://downloads.infernux-engine.com/plugins/infernux.platform-web/0.4.8/infernux.platform-web.release.json"
       },
       "category": "platform_build",
       "targets": [
@@ -171,7 +175,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_windows",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-windows/0.4.8/infernux.platform-windows.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.platform-windows/0.4.8/infernux.platform-windows.inxpkg",
+        "release_manifest": "https://downloads.infernux-engine.com/plugins/infernux.platform-windows/0.4.8/infernux.platform-windows.release.json"
       },
       "category": "platform_build",
       "targets": [
@@ -224,7 +229,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_text_animator",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.text_animator/0.1.4/infernux.text_animator.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.text_animator/0.1.4/infernux.text_animator.inxpkg",
+        "sha256": "6a2e951dc8cb3736d3d3b60f57a53fca0a992f64688eddfcc4c2c902776838ad"
       }
     },
     {
@@ -258,7 +264,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_tween",
       "source": {
         "type": "url",
-        "location": "https://downloads.infernux-engine.com/plugins/infernux.tween/0.3.1/infernux.tween.inxpkg"
+        "location": "https://downloads.infernux-engine.com/plugins/infernux.tween/0.3.1/infernux.tween.inxpkg",
+        "sha256": "5f5d372eae0506a0b36eabbbb154a5631b5f6654d1bab18943460f79936d1e0e"
       }
     }
   ]

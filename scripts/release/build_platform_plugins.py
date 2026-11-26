@@ -62,9 +62,13 @@ def catalog():
         artifact = reference.replace("/", ".") + ".inxpkg"
         item.update(version=PACKAGE_VERSION, engine="==" + PACKAGE_VERSION, engine_release=RELEASE,
                     artifact=artifact, targets=descriptor["targets"], release_tag="v" + PACKAGE_VERSION)
+        location = f"https://downloads.infernux-engine.com/platform-plugins/{RELEASE}/{artifact}"
+        # The digest is only known after packaging; package() publishes it in
+        # the release manifest that is uploaded beside the archive.
         item["source"] = {
             "type": "url",
-            "location": f"https://downloads.infernux-engine.com/platform-plugins/{RELEASE}/{artifact}",
+            "location": location,
+            "release_manifest": location.removesuffix(".inxpkg") + ".release.json",
         }
     return document
 

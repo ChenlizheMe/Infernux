@@ -1,6 +1,7 @@
 """Registry acquisition preserves the selected identity before publishing anything."""
 
 from contextlib import contextmanager
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -39,6 +40,10 @@ def local_archive_server(archive):
         server.server_close()
         thread.join(timeout=5)
         assert not thread.is_alive()
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def archive_at(tmp_path, reference, version, marker, *, requirements=""):
@@ -206,7 +211,7 @@ def test_default_library_install_respects_catalog_identity(package_project, tmp_
                             "version": "1.0.0",
                             "engine": "==" + ENGINE_COMPATIBILITY_VERSION,
                             "artifact": "default.inxpkg",
-                            "source": {"type": "url", "location": url},
+                            "source": {"type": "url", "location": url, "sha256": sha256_of(archive)},
                         }
                     ],
                 }
@@ -336,7 +341,8 @@ def test_bundled_first_install_keeps_the_highest_compatible_catalog_release(pack
         entries = [{
             "reference": reference, "version": version,
             "engine": ">999" if version == "9.0.0" else "==" + ENGINE_COMPATIBILITY_VERSION,
-            "artifact": version + ".inxpkg", "source": {"type": "url", "location": url},
+            "artifact": version + ".inxpkg",
+            "source": {"type": "url", "location": url, "sha256": sha256_of(selected_archive)},
         } for version in ("1.0.0", "9.0.0", "2.0.0")]
         (catalog / "official-registry.json").write_text(json.dumps({
             "$schema": "infernux.official_plugin_registry", "packages": entries,

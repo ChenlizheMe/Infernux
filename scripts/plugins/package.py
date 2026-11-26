@@ -260,7 +260,7 @@ def release_manifest(path: Path, output: Path, tag: str) -> None:
         "reference": metadata["reference"],
         "version": metadata["version"],
         "engine": metadata["engine"],
-        "artifact": {"name": path.name},
+        "artifact": {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
         "generator": {"name": "package.py", "version": "1"},
     }
     output.parent.mkdir(parents=True, exist_ok=True)

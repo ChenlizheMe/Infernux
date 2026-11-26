@@ -29,8 +29,19 @@ def merge_history(published, incoming):
             key = (item['reference'].casefold(), item['version'])
             old = releases.get(key)
             if old is not None:
-                for field in ('engine', 'artifact', 'source', 'repository'):
+                for field in ('engine', 'artifact', 'repository'):
                     if old.get(field) != item.get(field):
                         raise ValueError(f'Published plugin identity is immutable: {key}: {field}')
+                if _payload_identity(old['source']) != _payload_identity(item['source']):
+                    raise ValueError(f'Published plugin identity is immutable: {key}: source')
+                # Older catalogs predate published digests; a release may gain
+                # its digest, but an existing digest can never change.
+                for field in ('sha256', 'release_manifest'):
+                    if field in old['source'] and old['source'][field] != item['source'].get(field):
+                        raise ValueError(f'Published plugin identity is immutable: {key}: source.{field}')
             releases[key] = copy.deepcopy(item)
     return {'$schema': SCHEMA, 'packages': [releases[key] for key in sorted(releases)]}
+
+
+def _payload_identity(source):
+    return {key: value for key, value in source.items() if key not in {'sha256', 'release_manifest'}}

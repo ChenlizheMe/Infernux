@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -93,6 +94,14 @@ def build(source_root: Path, output_root: Path, catalog_path: Path, releases_pat
         }
         if source_entry.get("packager"):
             source["location"] = f"{repository}/releases/download/v{metadata['version']}/{artifact}"
+        if bool(source_entry.get("default", False)):
+            # The packager is reproducible: the built archive is the published one.
+            with archive.open("rb") as stream:
+                source["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            # Independently released archives publish their digest in the
+            # release manifest beside the archive.
+            source["release_manifest"] = str(source["location"]).removesuffix(".inxpkg") + ".release.json"
         registry.append(
             {
                 "reference": reference,

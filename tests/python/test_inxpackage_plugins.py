@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 import io
 import json
 import os
@@ -808,7 +809,8 @@ def test_package_cli_build_verify_and_release_manifest(tmp_path):
     assert document["reference"] == "vendor/cli"
     assert document["version"] == "1.2.3"
     assert document["artifact"]["name"] == package.name
-    assert document["artifact"] == {"name": package.name}
+    assert document["artifact"] == {"name": package.name,
+                                    "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
     assert (
         package_cli_main(
             [
@@ -888,7 +890,7 @@ def test_direct_local_github_git_and_http_sources_converge_on_same_inventory(tmp
             download_source,
         )
 
-        def retrieve(_url, destination, *, progress=None):
+        def retrieve(_url, destination, *, progress=None, sha256=""):
             shutil.copy2(package, destination)
             _FakeInxPack.archives[str(Path(destination).resolve())] = dict(expected_archive)
 
@@ -958,6 +960,79 @@ def test_http_package_download_streams_and_preserves_destination_on_failure(tmp_
         )
     assert destination.read_bytes() == b"123456789"
     assert list(tmp_path.glob("*.part")) == []
+
+
+def _serve(monkeypatch, documents):
+    class Response(io.BytesIO):
+        def __init__(self, payload):
+            super().__init__(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, *, timeout: Response(documents[request.full_url]))
+
+
+def test_http_package_download_rejects_a_payload_that_differs_from_its_published_sha256(tmp_path, monkeypatch):
+    payload = b"INXPKG published archive"
+    _serve(monkeypatch, {"https://packages.example/plugin.inxpkg": payload})
+    destination = tmp_path / "download.inxpkg"
+    download_module.download_file("https://packages.example/plugin.inxpkg", destination,
+                                  sha256=hashlib.sha256(payload).hexdigest())
+    assert destination.read_bytes() == payload
+    destination.unlink()
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        download_module.download_file("https://packages.example/plugin.inxpkg", destination,
+                                      sha256=hashlib.sha256(b"other").hexdigest())
+    assert not destination.exists() and list(tmp_path.glob("*.part")) == []
+
+
+def test_published_sha256_comes_from_the_source_or_its_release_manifest(monkeypatch):
+    digest = hashlib.sha256(b"archive").hexdigest()
+    location = "https://downloads.example/plugins/vendor.tool/1.0.0/vendor.tool.inxpkg"
+    manifest = location.removesuffix(".inxpkg") + ".release.json"
+    assert download_module.published_sha256({"type": "url", "location": location, "sha256": digest}) == digest
+    _serve(monkeypatch, {manifest: json.dumps({"$schema": "infernux.plugin_release",
+        "artifact": {"name": "vendor.tool.inxpkg", "sha256": digest}}).encode()})
+    assert download_module.published_sha256(
+        {"type": "url", "location": location, "release_manifest": manifest, "official": True}) == digest
+    # Unpublished digests are only accepted for user-supplied URLs.
+    assert download_module.published_sha256({"type": "url", "location": location}) == ""
+    with pytest.raises(RuntimeError, match="publishes no sha256"):
+        download_module.published_sha256({"type": "url", "location": location, "official": True})
+    with pytest.raises(ValueError, match="invalid sha256"):
+        download_module.published_sha256({"type": "url", "location": location, "sha256": "ABC"})
+    _serve(monkeypatch, {manifest: json.dumps({"$schema": "infernux.plugin_release",
+        "artifact": {"name": "other.inxpkg", "sha256": digest}}).encode()})
+    with pytest.raises(RuntimeError, match="does not publish this archive"):
+        download_module.published_sha256({"type": "url", "location": location, "release_manifest": manifest})
+
+
+@pytest.mark.parametrize("manifest_digest,asset_digest,accepted", [
+    ("a" * 64, "", True),
+    ("", "sha256:" + "b" * 64, True),
+    ("a" * 64, "sha256:" + "a" * 64, True),
+    ("a" * 64, "sha256:" + "b" * 64, False),
+    ("", "", False),
+])
+def test_github_release_requires_one_consistent_published_artifact_sha256(manifest_digest, asset_digest, accepted):
+    from infernux.plugins import github_releases
+
+    artifact = {"name": "vendor.tool.inxpkg", **({"sha256": manifest_digest} if manifest_digest else {})}
+    manifest = {"reference": "vendor/tool", "version": "1.0.0", "engine": "", "artifact": artifact}
+    assets = {"vendor.tool.inxpkg": {"name": "vendor.tool.inxpkg", "digest": asset_digest}}
+    release = {"tag_name": "v1.0.0"}
+    if accepted:
+        _version, selected, _asset = github_releases._validated_candidate(
+            release, manifest, assets, expected_reference="vendor/tool")
+        assert selected["sha256"] == (manifest_digest or asset_digest.removeprefix("sha256:"))
+    else:
+        with pytest.raises(RuntimeError, match="sha256"):
+            github_releases._validated_candidate(release, manifest, assets, expected_reference="vendor/tool")
 
 
 def test_uninstall_follows_guid_and_removes_plugin_owned_modification(tmp_path):

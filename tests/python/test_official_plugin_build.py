@@ -57,6 +57,10 @@ def test_offline_build_retains_standalone_releases(catalog_build):
     document = json.loads(first)
     assert document["packages"][0] == release
     assert [item["reference"] for item in document["packages"]] == ["fixture/animation", "fixture/editor"]
+    # Independently released archives publish their digest beside the archive.
+    assert document["packages"][1]["source"]["release_manifest"] == (
+        document["packages"][1]["source"]["location"].removesuffix(".inxpkg") + ".release.json"
+    )
     assert list(output.glob("*.inxpkg")) == []
     assert json.loads((output / "default-libraries.json").read_text())["libraries"] == []
 
