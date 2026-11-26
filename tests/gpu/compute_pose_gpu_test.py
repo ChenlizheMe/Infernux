@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import tempfile
+from time import monotonic
 
 import numpy as np
 import infernux as inx
@@ -89,7 +90,10 @@ def main():
             pipeline.object_id = owner.id
             frontend.set_render_pipeline(pipeline)
             native.set_game_camera_enabled(True)
-            frame = changed = phase = 0
+            world = SceneManager.instance()._authoring_runtime_world_id
+            changed = motion_sample = native._game_screen_status(world)["accepted_sequence"]
+            phase = 0
+            deadline = monotonic() + 30
             ticket = baseline = baseline_center = None
             labels = ("gpu_baseline", "gpu_offset", "moving", "stopped", "gpu_bounds_cull", "bounds_restore",
                       "unpublished_write", "published_write", "cpu_restore")
@@ -100,11 +104,15 @@ def main():
                     poses.publish(model_input, bounds_input)
 
             def after_draw():
-                nonlocal frame, changed, phase, ticket, baseline, baseline_center, complete
+                nonlocal changed, motion_sample, phase, ticket, baseline, baseline_center, complete
                 nonlocal poses, model_input, bounds_input
                 try:
-                    frame += 1
-                    if ticket is None and frame >= changed + 8:
+                    native.request_full_speed_frame()
+                    screen = native._game_screen_status(world)
+                    accepted = screen["accepted_sequence"]
+                    # A host callback can run without a camera draw. Wait for
+                    # completed images, including their per-view motion history.
+                    if ticket is None and native.game_presentation_ready and screen["completed_sequence"] >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -159,13 +167,16 @@ def main():
                         elif phase == 8:
                             renderer.clear_pose_buffer()
                             owner.transform.position = Vector3(0, 0, 0)
-                        changed, ticket = frame, None
-                    if phase == 2:
+                        changed = motion_sample = accepted
+                        ticket = None
+                    if phase == 2 and accepted > motion_sample:
                         # Two complete producer generations between rendering
                         # samples must not replace the view's previous value.
-                        update(0.01 * (frame - changed) + 0.03)
-                        update(0.01 * (frame - changed))
-                    if frame > 500:
+                        next_x = 0.01 * (accepted - changed)
+                        update(next_x + 0.03)
+                        update(next_x)
+                        motion_sample = accepted
+                    if monotonic() > deadline:
                         raise AssertionError("Device pose rendering timed out")
                 except BaseException as error:
                     failures.append(error)

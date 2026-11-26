@@ -412,7 +412,16 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
                 ? m_renderWorldOwner->MeshBufferIdentity()
                 : 0;
         if (shadowSource) {
-            m_graph->SetCachedShadowRendererList(std::move(culling.shadowCasters), shadowIdentity);
+            // The cull publication revision includes source content, CPU poses
+            // and transforms, so a newly demanded caster invalidates readiness
+            // even when its mesh buffers have not changed.
+            // A full-world visible source was copied without filtering and its
+            // complete mesh bindings were prepared above. It already owns this
+            // residency, including canonical skybox/editor appends. Forced or
+            // deferred geometry cannot publish the complete-source proof.
+            const bool preparedByVisible = borrowedFullWorldList && shadowIdentity != 0 && objectBuffersReady;
+            m_graph->SetCachedShadowRendererList(std::move(culling.shadowCasters), shadowIdentity,
+                                                 culling.shadowListRevision, preparedByVisible);
         } else {
             m_graph->ClearCachedShadowDrawCalls();
         }

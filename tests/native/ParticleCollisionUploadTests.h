@@ -6,7 +6,8 @@ bool VerifyParticleCollisionUploads(TestResources &resources)
     constexpr uint32_t staticCount = 513, colliderCount = staticCount + 1;
     constexpr uint32_t wordsPerCollider = sizeof(particle::GpuParticleColliderRecord) / sizeof(uint32_t);
     constexpr uint32_t colliderWords = colliderCount * wordsPerCollider;
-    constexpr uint32_t wordCount = 16 + colliderWords + 2 + colliderCount + 12 + 3 + 12;
+    constexpr uint32_t bvhWords = sizeof(spatial::BvhNode) / sizeof(uint32_t);
+    constexpr uint32_t wordCount = 16 + colliderWords + 2 + colliderCount + 12 + 3 + bvhWords;
     constexpr uint64_t byteSize = wordCount * 4;
     auto &device = resources.context.GetRhiDevice();
     particle::ParticleGpuCollisionScene scene;
@@ -54,7 +55,8 @@ bool VerifyParticleCollisionUploads(TestResources &resources)
                  "Collision executor creation failed"))
         return false;
     const auto code =
-        CompileTestCompute("#define COLLIDER_WORD_COUNT " + std::to_string(colliderWords) + "u\n" + R"slang(
+        CompileTestCompute("#define COLLIDER_WORD_COUNT " + std::to_string(colliderWords) + "u\n" +
+                               "#define BVH_WORD_COUNT " + std::to_string(bvhWords) + "u\n" + R"slang(
 
 [[vk::binding(0, 0)]] StructuredBuffer<uint> header;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> colliders;
@@ -73,7 +75,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     if (i < 514u) { result[outIndex] = grid[i]; return; } i -= 514u;
     if (i < 12u) { result[outIndex] = vertices[i]; return; } i -= 12u;
     if (i < 3u) { result[outIndex] = indices[i]; return; } i -= 3u;
-    if (i < 12u) result[outIndex] = bvh[i];
+    if (i < BVH_WORD_COUNT) result[outIndex] = bvh[i];
 }
 )slang",
                            "Tests/ParticleCollisionUpload.comp.slang");
@@ -105,7 +107,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     const std::array<rhi::BufferHandle, 8> buffers{
         scene.HeaderBuffer(),     scene.ColliderBuffer(),  scene.GridOffsetBuffer(), scene.GridColliderIndexBuffer(),
         scene.MeshVertexBuffer(), scene.MeshIndexBuffer(), scene.MeshBvhBuffer(),    owner.output};
-    const std::array<uint64_t, 8> sizes{64, colliderWords * 4, 8, colliderCount * 4, 48, 12, 48, byteSize};
+    const std::array<uint64_t, 8> sizes{64, colliderWords * 4, 8, colliderCount * 4, 48, 12,
+                                         sizeof(spatial::BvhNode), byteSize};
     for (uint32_t binding = 0; binding < 8; ++binding)
         group.buffers[binding] = {binding, rhi::BindingType::StorageBuffer, buffers[binding], 0, sizes[binding]};
     owner.group = device.CreateBindGroup(group);
@@ -261,7 +264,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
             const auto *topology = grid + 2 + colliderCount;
             matched &= std::memcmp(topology, vertices.data(), sizeof(vertices)) == 0;
             matched &= topology[12] == 0 && topology[13] == 1 && topology[14] == 2;
-            matched &= topology[15 + 10] == 0 && topology[15 + 11] == 1;
+            const spatial::BvhNode expectedNode{{-1, float(cycle), -1}, 0,
+                                                {1, float(cycle), 1}, spatial::kBvhLeafBit | 1u};
+            matched &= std::memcmp(topology + 15, &expectedNode, sizeof(expectedNode)) == 0;
         }
         const bool unmapped = device.UnmapBuffer(owner.readback, 0, byteSize * 2, rhi::BufferMapAccess::Read);
         if (!Require(matched && unmapped, "GPU collision descriptors contained stale or overwritten data"))

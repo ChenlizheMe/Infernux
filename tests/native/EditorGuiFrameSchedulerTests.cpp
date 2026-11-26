@@ -1,3 +1,4 @@
+#include <function/renderer/gui/DesktopPresentationState.h>
 #include <function/renderer/gui/EditorGuiFrameScheduler.h>
 
 #include <cassert>
@@ -9,6 +10,28 @@ using infernux::EditorGuiInputRearmBudget;
 int main()
 {
     using namespace std::chrono_literals;
+
+    infernux::DesktopPresentationState desktop;
+    assert(desktop.NeedsPresentation()); // The first image cannot be skipped.
+    const auto initial = desktop.Revision();
+    // An unavailable swapchain or an offscreen-only submission has no desktop
+    // receipt and therefore cannot consume the pending image.
+    assert(desktop.NeedsPresentation() && desktop.Revision() == initial);
+    desktop.Acknowledge(initial);
+    assert(!desktop.NeedsPresentation());
+    for (int host = 0; host != 100; ++host)
+        assert(!desktop.NeedsPresentation());
+
+    desktop.Invalidate(); // UI, sampled pixels, restore or surface replacement.
+    const auto queuedImage = desktop.Revision();
+    desktop.Invalidate(); // New content arrives while the old present is queued.
+    desktop.Acknowledge(queuedImage);
+    assert(desktop.NeedsPresentation());
+    const auto latestImage = desktop.Revision();
+    desktop.Acknowledge(latestImage);
+    assert(!desktop.NeedsPresentation());
+    desktop.Acknowledge(queuedImage); // A stale receipt cannot rewind acknowledgement.
+    assert(!desktop.NeedsPresentation());
 
     EditorGuiFrameScheduler scheduler;
     const auto start = EditorGuiFrameScheduler::TimePoint{};

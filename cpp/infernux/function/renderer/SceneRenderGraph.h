@@ -536,12 +536,20 @@ class SceneRenderGraph : public NativeLifetimeOwner
     }
 
     /// @brief Cache owned or borrowed shadow-caster candidates for this graph.
-    /// A nonzero mesh identity fingerprints the list's mesh bindings across frames.
-    void SetCachedShadowRendererList(RendererList rendererList, uint64_t meshIdentity = 0)
+    /// A nonzero mesh identity fingerprints mesh bindings. Source revision must
+    /// change with poses, bounds, layers and cast flags; both must be zero when
+    /// the producer cannot prove immutable captured geometry and demand.
+    /// preparedByVisible requires this complete source to be a subset of the
+    /// graph's already prepared visible list. The ready binding revision still
+    /// gates that proof at use time.
+    void SetCachedShadowRendererList(RendererList rendererList, uint64_t meshIdentity = 0,
+                                     uint64_t sourceRevision = 0, bool preparedByVisible = false)
     {
         m_hasCachedShadowDrawCalls = !rendererList.Empty();
         m_cachedShadowRenderers = std::move(rendererList);
         m_cachedShadowMeshIdentity = meshIdentity;
+        m_cachedShadowSourceRevision = sourceRevision;
+        m_shadowSourcePreparedByVisible = preparedByVisible;
     }
 
     /// @brief Clear cached shadow-caster candidates.
@@ -550,6 +558,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_cachedShadowRenderers.Clear();
         m_hasCachedShadowDrawCalls = false;
         m_cachedShadowMeshIdentity = 0;
+        m_cachedShadowSourceRevision = 0;
+        m_shadowSourcePreparedByVisible = false;
         m_cachedSubmissionSignature = 0;
         m_cachedObjectBufferRevision = 0;
         m_cachedParticleDrawRegistryRevision = 0;
@@ -659,10 +669,14 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_hasCachedDrawCalls = false;
         m_cachedShadowRenderers.Clear();
         m_hasCachedShadowDrawCalls = false;
+        m_cachedShadowMeshIdentity = 0;
+        m_cachedShadowSourceRevision = 0;
+        m_shadowSourcePreparedByVisible = false;
         m_cachedSubmissionSignature = 0;
         m_cachedObjectBufferRevision = 0;
         m_cachedParticleDrawRegistryRevision = 0;
         m_cachedRenderWorldOwner.reset();
+        ReleaseMeshVisibilitySource();
         m_cachedView = glm::mat4(1.0f);
         m_cachedProj = glm::mat4(1.0f);
         m_cachedUnjitteredProj = glm::mat4(1.0f);
@@ -1104,9 +1118,20 @@ class SceneRenderGraph : public NativeLifetimeOwner
     RendererList m_cachedShadowRenderers;
     bool m_hasCachedShadowDrawCalls = false;
     uint64_t m_cachedShadowMeshIdentity = 0;
-    // Shadow mesh identity and object-buffer revision whose demanded casters
-    // were all resident after the last preparation.
+    uint64_t m_cachedShadowSourceRevision = 0;
+    bool m_shadowSourcePreparedByVisible = false;
+    // A readiness proof covers exactly the demanded subset of this captured
+    // source. Retain the small culling contract exactly, without hashing or
+    // pinning off-frustum geometry to make cache hits possible.
+    struct PreparedShadowView
+    {
+        glm::mat4 viewProjection;
+        uint32_t cullingMask;
+        bool directional;
+    };
+    std::vector<PreparedShadowView> m_preparedShadowViews;
     uint64_t m_preparedShadowMeshIdentity = 0;
+    uint64_t m_preparedShadowSourceRevision = 0;
     uint64_t m_preparedShadowBufferRevision = 0;
     uint64_t m_cachedSubmissionSignature = 0;
     uint64_t m_cachedObjectBufferRevision = 0;
@@ -1152,6 +1177,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     std::shared_ptr<const RenderViewPlan> m_appliedPlan;
     std::unique_ptr<VkSceneMeshVisibility> m_meshVisibility;
     void PrepareMeshVisibility();
+    void ReleaseMeshVisibilitySource() noexcept;
     void DeclareMeshVisibility();
     uint32_t m_temporalSampleIndex = 0;
     glm::vec2 m_temporalJitterNdc{0.0f};

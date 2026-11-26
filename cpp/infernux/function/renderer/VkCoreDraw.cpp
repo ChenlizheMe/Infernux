@@ -179,6 +179,7 @@ try {
     m_frameResidentVertexReads.clear();
     RetirePoseBindings();
     m_frameSubmission.Reset();
+    m_frameSubmission.SetPreviousFrameCompletion(m_previousFrameCompletion);
     if (presenting && !EnsureGuiRenderGraph(imageIndex))
         throw std::runtime_error("Failed to prepare the presentation render graph");
 
@@ -346,14 +347,27 @@ try {
         m_backend.Compute().LastSubmission().completionTicket.serial;
     m_frameSubmissionTelemetry.residentComputeWriteSerial = 0;
     m_frameSubmissionTelemetry.residentComputeWaitPending = false;
-    std::array<VkPipelineStageFlags, static_cast<size_t>(rhi::QueueRole::Count)> residentReadStages{};
+    struct ResidentReadScope
+    {
+        VkPipelineStageFlags source = 0;
+        VkPipelineStageFlags destination = 0;
+    };
+    std::array<ResidentReadScope, static_cast<size_t>(rhi::QueueRole::Count)> residentReadScopes{};
     for (const auto &read : m_frameBufferReadDependencies) {
         const auto point = m_backend.Queues().DependencyFor(read.producer, read.consumer);
         if (point.semaphore != VK_NULL_HANDLE)
             externalSync.producers.push_back(
                 {point.semaphore, point.value, rhi::ToVkPipelineStages(read.stages), read.consumer});
         else {
-            residentReadStages[static_cast<size_t>(read.consumer)] |= rhi::ToVkPipelineStages(read.stages);
+            auto &scope = residentReadScopes[static_cast<size_t>(read.consumer)];
+            // Compute submissions write storage through dispatch or transfer;
+            // upload submissions only write through transfer. Graphics tickets
+            // may also contain raster writes and retain the general fallback.
+            scope.source |= read.producer.queue == rhi::QueueRole::Compute
+                                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+                            : read.producer.queue == rhi::QueueRole::Transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                                                           : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            scope.destination |= rhi::ToVkPipelineStages(read.stages);
         }
         // Compute-only diagnostics are not a device-wide resource version.
         if (read.producer.queue == rhi::QueueRole::Compute) {
@@ -365,10 +379,12 @@ try {
     externalSync.completionFence = m_backend.Queues().GetGraphicsFrameFence(frameSlot);
     externalSync.completionEpoch = m_backend.Queues().GetFrameCompletionEpoch(frameSlot);
     if (m_previousFrameCompletion.IsValid() &&
-        (asyncCompute || separateComputeBatch || m_previousFrameCompletion.queue != rhi::QueueRole::Graphics)) {
-        // The old export can have ended on Compute even when this frame only
-        // reads resident particles from Graphics. Carry the actual terminal
-        // dependency across changes in simulation and capture readiness.
+        (primeAsyncCompute || separateComputeBatch ||
+         (!asyncCompute && m_previousFrameCompletion.queue != rhi::QueueRole::Graphics))) {
+        // Generation changes and inline simulation can touch old raw particle
+        // storage before a view graph records. Keep their lifecycle backstop.
+        // Steady async views instead require this accepted producer at each
+        // actual cross-lane resource consumer in VulkanFrameSubmission.
         externalSync.previousFrameTimeline = m_backend.Queues().GetDependencyTimeline(m_previousFrameCompletion.queue);
         externalSync.previousFrameTimelineValue = m_previousFrameCompletion.serial;
         externalSync.previousFrameStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -380,20 +396,20 @@ try {
         m_backend.Queues().ReserveWorkCompletions(m_frameSubmission.WorkPublicationCount());
         executeResult = m_submissionExecutor.Execute(
             frameSlot, submissionPlan,
-            [this, &submissionPlan, &residentReadStages](uint32_t batchIndex, VkCommandBuffer commandBuffer) {
+            [this, &submissionPlan, &residentReadScopes](uint32_t batchIndex, VkCommandBuffer commandBuffer) {
                 if (batchIndex >= submissionPlan.batches.size())
                     return false;
                 const auto queue = submissionPlan.batches[batchIndex].queue;
-                auto &readStages = residentReadStages[static_cast<size_t>(queue)];
-                if (readStages) {
+                auto &readScope = residentReadScopes[static_cast<size_t>(queue)];
+                if (readScope.destination) {
                     // Same native lane: explicit memory visibility is still
                     // needed for compute, indirect and transfer consumers too.
                     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, readStages, 0, 1, &barrier,
-                                         0, nullptr, 0, nullptr);
-                    readStages = 0;
+                    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+                    vkCmdPipelineBarrier(commandBuffer, readScope.source, readScope.destination, 0, 1, &barrier, 0,
+                                         nullptr, 0, nullptr);
+                    readScope = {};
                 }
                 return m_frameSubmission.RecordBatch(submissionPlan, batchIndex, commandBuffer);
             },

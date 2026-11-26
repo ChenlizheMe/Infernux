@@ -1539,19 +1539,41 @@ void SceneRenderGraph::EnsureGraphBuilt()
 
     const auto &shadowFrame = m_viewLighting.Lights().GetShadowFrame();
     if (!shadowFrame.views.empty()) {
-        // An unchanged mesh identity and binding revision means every caster
-        // is already resident. Casters entering a moved shadow frustum were
-        // prepared too, because a complete pass covers every caster.
-        const bool resident = m_cachedShadowMeshIdentity != 0 &&
-                              m_preparedShadowMeshIdentity == m_cachedShadowMeshIdentity &&
-                              m_preparedShadowBufferRevision == m_vkCore->GetObjectBufferRevision();
+        // Readiness belongs to the demanded subset, matching selective
+        // KeepGeometryResident ownership. Mesh identity alone cannot prove it:
+        // moving lights/objects and changing cast flags can admit new casters.
+        // A full-world visible submission already prepared and owns every
+        // possible shadow input. Its current ready revision proves residency
+        // even when poses or light frusta changed; no broader pinning is needed.
+        const bool preparedByVisible =
+            m_shadowSourcePreparedByVisible && HasReadyObjectBindings(m_vkCore->GetObjectBufferRevision());
+        const bool resident =
+            preparedByVisible ||
+            (m_cachedShadowMeshIdentity != 0 && m_cachedShadowSourceRevision != 0 &&
+             m_preparedShadowMeshIdentity == m_cachedShadowMeshIdentity &&
+             m_preparedShadowSourceRevision == m_cachedShadowSourceRevision &&
+             m_preparedShadowBufferRevision == m_vkCore->GetObjectBufferRevision() &&
+             m_preparedShadowViews.size() == shadowFrame.views.size() &&
+             std::equal(m_preparedShadowViews.begin(), m_preparedShadowViews.end(), shadowFrame.views.begin(),
+                        [](const auto &prepared, const auto &view) {
+                            return prepared.cullingMask == view.cullingMask &&
+                                   prepared.directional == (view.type == lighting::ShadowViewType::DirectionalCascade) &&
+                                   std::memcmp(&prepared.viewProjection, &view.viewProjection, sizeof(glm::mat4)) == 0;
+                        }));
         if (!resident) {
             bool ready = true;
+            const SceneShadowMeshDemand demand(shadowFrame);
             for (const auto &draw : GetCachedShadowDrawCalls())
-                if (draw.meshVertices && draw.meshIndices && draw.castsShadows)
+                if (draw.meshVertices && draw.meshIndices && demand.Includes(draw))
                     ready &= m_vkCore->PrepareObjectBuffers(draw);
             m_preparedShadowMeshIdentity = ready ? m_cachedShadowMeshIdentity : 0;
+            m_preparedShadowSourceRevision = ready ? m_cachedShadowSourceRevision : 0;
             m_preparedShadowBufferRevision = m_vkCore->GetObjectBufferRevision();
+            m_preparedShadowViews.clear();
+            if (ready && m_preparedShadowMeshIdentity != 0 && m_preparedShadowSourceRevision != 0)
+                for (const auto &view : shadowFrame.views)
+                    m_preparedShadowViews.push_back(
+                        {view.viewProjection, view.cullingMask, view.type == lighting::ShadowViewType::DirectionalCascade});
         }
     }
 

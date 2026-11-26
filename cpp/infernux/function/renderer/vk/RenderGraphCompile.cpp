@@ -86,15 +86,16 @@ void RenderGraph::IssuePipelineBarriers(VkCommandBuffer commandBuffer, VkPipelin
     m_barrier2Scratch.reserve(m_barrierScratch.size());
     m_bufferBarrier2Scratch.reserve(m_bufferBarrierScratch.size());
 
-    const VkPipelineStageFlags2 sourceStages2 = static_cast<VkPipelineStageFlags2>(sourceStages);
-    const VkPipelineStageFlags2 destinationStages2 = static_cast<VkPipelineStageFlags2>(destinationStages);
-
-    for (const VkBufferMemoryBarrier &barrier : m_bufferBarrierScratch) {
+    for (size_t index = 0; index < m_bufferBarrierScratch.size(); ++index) {
+        const auto &barrier = m_bufferBarrierScratch[index];
+        const auto stages = index < m_bufferBarrierStages.size()
+                                ? m_bufferBarrierStages[index]
+                                : std::pair{sourceStages, destinationStages};
         VkBufferMemoryBarrier2 converted{};
         converted.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        converted.srcStageMask = sourceStages2;
+        converted.srcStageMask = stages.first;
         converted.srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask);
-        converted.dstStageMask = destinationStages2;
+        converted.dstStageMask = stages.second;
         converted.dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask);
         converted.srcQueueFamilyIndex = barrier.srcQueueFamilyIndex;
         converted.dstQueueFamilyIndex = barrier.dstQueueFamilyIndex;
@@ -104,12 +105,16 @@ void RenderGraph::IssuePipelineBarriers(VkCommandBuffer commandBuffer, VkPipelin
         m_bufferBarrier2Scratch.push_back(converted);
     }
 
-    for (const VkImageMemoryBarrier &barrier : m_barrierScratch) {
+    for (size_t index = 0; index < m_barrierScratch.size(); ++index) {
+        const auto &barrier = m_barrierScratch[index];
+        const auto stages = index < m_imageBarrierStages.size()
+                                ? m_imageBarrierStages[index]
+                                : std::pair{sourceStages, destinationStages};
         VkImageMemoryBarrier2 converted{};
         converted.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        converted.srcStageMask = sourceStages2;
+        converted.srcStageMask = stages.first;
         converted.srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask);
-        converted.dstStageMask = destinationStages2;
+        converted.dstStageMask = stages.second;
         converted.dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask);
         converted.oldLayout = barrier.oldLayout;
         converted.newLayout = barrier.newLayout;
@@ -968,12 +973,64 @@ void RenderGraph::PrecomputeExecuteData()
 // Barrier Insertion
 // ============================================================================
 
+rhi::PipelineStage RenderGraph::GetPreviousExecutionWaitStages(uint32_t batchIndex) const
+{
+    if (batchIndex >= m_submissionPlan.batches.size())
+        return rhi::PipelineStage::None;
+    const auto &batch = m_submissionPlan.batches[batchIndex];
+    const auto target = m_queueTopology[static_cast<size_t>(batch.queue)];
+    rhi::PipelineStage stages = rhi::PipelineStage::None;
+    const auto include = [&](const ResourceAccess &access) {
+        if ((access.usage & ResourceUsage::VersionDependency) != ResourceUsage::None ||
+            access.handle.id >= m_resources.size() || (access.usage & ResourceUsage::Present) != ResourceUsage::None)
+            return;
+        const auto id = ResourceStateIndex(access.handle.id);
+        const auto &resource = m_resources[id];
+        if (resource.type == ResourceType::RendererList || id >= m_initialResourceStates.size() ||
+            id >= m_resourceStates.size())
+            return;
+        const auto &retained = m_resourceStates[id];
+        // Match PrepareExecutionResourceStates: an imported owner is the
+        // authority for its current allocation, layout and producing lane.
+        const auto &previous = resource.isExternal || retained.writerPassId == UINT32_MAX
+                                   ? m_initialResourceStates[id]
+                                   : retained;
+        if (!target.IsValid() || previous.nativeQueueLane == UINT32_MAX ||
+            previous.nativeQueueLane == target.lane)
+            return;
+        const bool ownership = !resource.concurrentQueueSharing &&
+                               previous.queueFamily != VK_QUEUE_FAMILY_IGNORED && previous.queueFamily != target.family;
+        // A final read state does not prove that the remote allocation has no
+        // preceding writer (imported shadow/history images are an example).
+        // Keep that producer dependency, including WAR/WAW, but wait only at
+        // this resource's consumer stages. Host-only initialization has no
+        // preceding device access to order against another frame.
+        if (!ownership && (previous.accessMask == rhi::Access::None || previous.stages == rhi::PipelineStage::Host))
+            return;
+        // Without maintenance8, a queue-family acquire has no narrower
+        // pipeline stage. Its semaphore must order the acquire itself.
+        stages = stages | (ownership || access.stages == rhi::PipelineStage::None
+                               ? rhi::PipelineStage::AllCommands
+                               : access.stages);
+    };
+    for (const auto passId : batch.workItems) {
+        const auto &pass = m_passes[passId];
+        for (const auto &read : pass.reads)
+            include(read);
+        for (const auto &write : pass.writes)
+            include(write);
+    }
+    return stages;
+}
+
 void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
 {
     const auto &pass = m_passes[passIndex];
 
     m_barrierScratch.clear();
     m_bufferBarrierScratch.clear();
+    m_imageBarrierStages.clear();
+    m_bufferBarrierStages.clear();
     VkPipelineStageFlags srcStageMask = 0;
     VkPipelineStageFlags dstStageMask = 0;
     VkPipelineStageFlags localWriteStages = 0;
@@ -1015,8 +1072,10 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
         if (!present && laneChange) {
             // A timeline wait makes the source writes available. The target
             // command buffer only performs visibility/layout acquisition.
+            // Its source scope must meet the consumer-stage semaphore wait;
+            // TOP would let a layout transition run before that wait.
             srcAccessMask = 0;
-            srcStages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            srcStages = ownershipTransfer ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : dstStages;
         } else if (present) {
             // PresentRead is the producer-side release/layout transition.
             dstAccessMask = 0;
@@ -1053,6 +1112,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
             barrier.offset = 0;
             barrier.size = resource.bufferDesc.byteSize;
             m_bufferBarrierScratch.push_back(barrier);
+            m_bufferBarrierStages.emplace_back(srcStages, dstStages);
             srcStageMask |= srcStages;
             dstStageMask |= dstStages;
             return;
@@ -1090,6 +1150,7 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
         barrier.dstAccessMask = dstAccessMask;
 
         m_barrierScratch.push_back(barrier);
+        m_imageBarrierStages.emplace_back(srcStages, dstStages);
         srcStageMask |= srcStages;
         dstStageMask |= dstStages;
     };
@@ -1134,6 +1195,8 @@ void RenderGraph::InsertBarriers(VkCommandBuffer cmdBuffer, uint32_t passIndex)
 
         m_barrierScratch.clear();
         m_bufferBarrierScratch.clear();
+        m_imageBarrierStages.clear();
+        m_bufferBarrierStages.clear();
         srcStageMask = 0;
         dstStageMask = 0;
     }
@@ -1193,6 +1256,8 @@ void RenderGraph::InsertQueueOwnershipReleases(VkCommandBuffer cmdBuffer, uint32
 
     m_barrierScratch.clear();
     m_bufferBarrierScratch.clear();
+    m_imageBarrierStages.clear();
+    m_bufferBarrierStages.clear();
     VkPipelineStageFlags srcStageMask = 0;
 
     for (const uint32_t transferIndex : *outgoing) {
@@ -1226,6 +1291,7 @@ void RenderGraph::InsertQueueOwnershipReleases(VkCommandBuffer cmdBuffer, uint32
             barrier.offset = 0;
             barrier.size = resource.bufferDesc.byteSize;
             m_bufferBarrierScratch.push_back(barrier);
+            m_bufferBarrierStages.emplace_back(sourceStages, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             continue;
         }
 
@@ -1247,6 +1313,7 @@ void RenderGraph::InsertQueueOwnershipReleases(VkCommandBuffer cmdBuffer, uint32
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = resource.textureDesc.arrayLayers;
         m_barrierScratch.push_back(barrier);
+        m_imageBarrierStages.emplace_back(sourceStages, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
 
     if (!m_barrierScratch.empty() || !m_bufferBarrierScratch.empty()) {

@@ -104,8 +104,13 @@ class SceneRenderExtractor final
     uint64_t m_surfaceStructureRevision = 0;
     std::shared_ptr<InxMaterial> m_baseSkybox;
     SceneEnvironmentSettings m_lightingEnvironment;
-    std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_framePoseValues;
-    std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_previousPoseValues;
+    struct PosePublication
+    {
+        std::weak_ptr<RenderPoseBuffer> source;
+        std::shared_ptr<const RenderPoseValue> value;
+    };
+    std::unordered_map<const RenderPoseBuffer *, PosePublication> m_framePoseValues;
+    std::unordered_map<const RenderPoseBuffer *, PosePublication> m_previousPoseValues;
     const RenderPoseBuffer *m_lastPoseSource = nullptr;
     std::shared_ptr<const RenderPoseValue> m_lastPoseValue;
 

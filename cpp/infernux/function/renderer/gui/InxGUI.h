@@ -6,6 +6,7 @@
 #include "ScreenUITexturePublication.h"
 
 #include "InxVkCoreModular.h"
+#include "gui/DesktopPresentationState.h"
 #include "gui/EditorGuiFrameScheduler.h"
 #include "gui/InxGUIContext.h"
 #include "gui/InxGUIRenderable.h"
@@ -18,6 +19,7 @@
 #include <functional>
 #include <imgui.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -62,6 +64,20 @@ class InxGUI
     [[nodiscard]] uint64_t GetFrameCounter() const noexcept
     {
         return m_guiFrameCounter;
+    }
+    /// Observe live images independently of Python/ImGui layout cadence.
+    [[nodiscard]] uint64_t RefreshPresentationRevision();
+    [[nodiscard]] bool NeedsPresentation() const noexcept
+    {
+        return m_desktopPresentation.NeedsPresentation();
+    }
+    void InvalidatePresentation() noexcept
+    {
+        m_desktopPresentation.Invalidate();
+    }
+    void AcknowledgePresentation(uint64_t revision) noexcept
+    {
+        m_desktopPresentation.Acknowledge(revision);
     }
     [[nodiscard]] EditorGuiFrameScheduler::Snapshot GetFrameSchedulerSnapshot() const noexcept
     {
@@ -129,7 +145,8 @@ class InxGUI
     /// A cached editor image resolves completed pixels at native command recording,
     /// independently of Python layout frequency. The returned ID is layout-only.
     uint64_t PublishLiveImageForImGui(const std::string &name, std::shared_ptr<const rhi::TextureGpuView> initialView,
-                                      std::function<FrameImage()> resolve);
+                                      std::function<FrameImage()> resolve,
+                                      std::function<std::pair<uint64_t, uint64_t>()> revision);
     [[nodiscard]] vk::RenderGraph::PersistentImageInitializations TakeRenderTextureInitializations();
     /// Explicit CPU consumer; ordinary GUI display never requests this copy.
     std::shared_ptr<vk::ImageReadbackTicket> RequestTextureReadback(const std::string &name);
@@ -171,6 +188,7 @@ class InxGUI
     /// this to keep old image resources alive until every visible panel has
     /// rebuilt against the replacement descriptor.
     [[nodiscard]] bool IsTextureReferencedByCurrentDrawData(uint64_t textureId) const;
+    [[nodiscard]] bool IsRenderTextureReferencedByCurrentDrawData(const std::shared_ptr<rhi::RenderTexture> &texture) const;
     [[nodiscard]] uint64_t GetImGuiTextureVersion(const std::string &name) const;
     [[nodiscard]] uint64_t GetFailedImGuiTextureVersion(const std::string &name) const;
 
@@ -347,6 +365,8 @@ class InxGUI
     {
         std::string name;
         std::function<FrameImage()> resolve;
+        std::function<std::pair<uint64_t, uint64_t>()> revision;
+        std::pair<uint64_t, uint64_t> observedRevision{};
         uint64_t lastUsedFrame = 0;
     };
     struct ImageCommandOverride
@@ -360,6 +380,7 @@ class InxGUI
     std::vector<std::pair<uint64_t, FrameImage>> m_resolvedFrameImages;
     EditorGuiInputRearmBudget m_syntheticInputRearm;
     EditorGuiFrameScheduler m_editorFrameScheduler;
+    DesktopPresentationState m_desktopPresentation;
 
     void IndexDrawDataTextures();
     void ApplyPendingDockTabSelections();

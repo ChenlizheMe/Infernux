@@ -547,6 +547,7 @@ class Scene : public NativeLifetimeOwner
     // hierarchy for every Update, FixedUpdate and LateUpdate phase.
     uint64_t m_lifecycleObjectCacheVersion = UINT64_MAX;
     std::vector<ObjectHandle> m_updateObjects;
+    std::vector<ObjectHandle> m_editorUpdateObjects;
     std::vector<ObjectHandle> m_fixedUpdateObjects;
     std::vector<ObjectHandle> m_contactCallbackObjects;
     std::pair<uint64_t, uint64_t> m_fixedDispatchStep{};

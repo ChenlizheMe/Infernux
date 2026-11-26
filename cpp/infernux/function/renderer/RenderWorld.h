@@ -448,10 +448,18 @@ class RenderWorldSnapshot final
     {
         if (!m_writable)
             return;
+        const auto worldId = m_writable->WorldId();
+        const auto structuralRevision = m_writable->StructuralRevision();
         std::shared_ptr<const RenderWorldFrame> next = std::move(m_writable);
         auto previous = std::atomic_exchange_explicit(&m_published, std::move(next), std::memory_order_acq_rel);
-        if (previous)
+        if (previous && previous->MatchesSource(worldId, structuralRevision)) {
             m_recycled.push_back(std::const_pointer_cast<RenderWorldFrame>(std::move(previous)));
+        } else {
+            // A retired view can share an older frame's geometry. Drop the
+            // pool's references across a layout change so idle views do not
+            // keep old geometry alive after their consumers release it.
+            m_recycled.clear();
+        }
 
         // Do not retain an unbounded number of frames when a slow consumer
         // intentionally keeps historical publications alive.

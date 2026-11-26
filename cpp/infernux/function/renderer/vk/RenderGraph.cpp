@@ -213,6 +213,8 @@ RenderGraph::RenderGraph(RenderGraph &&other) noexcept
       m_initialResourceStates(std::move(other.m_initialResourceStates)),
       m_reusableImages(std::exchange(other.m_reusableImages, {})), m_barrierScratch(std::move(other.m_barrierScratch)),
       m_bufferBarrierScratch(std::move(other.m_bufferBarrierScratch)),
+      m_imageBarrierStages(std::move(other.m_imageBarrierStages)),
+      m_bufferBarrierStages(std::move(other.m_bufferBarrierStages)),
       m_barrier2Scratch(std::move(other.m_barrier2Scratch)),
       m_bufferBarrier2Scratch(std::move(other.m_bufferBarrier2Scratch)),
       m_cmdPipelineBarrier2(std::exchange(other.m_cmdPipelineBarrier2, nullptr)),
@@ -258,6 +260,8 @@ RenderGraph &RenderGraph::operator=(RenderGraph &&other) noexcept
         m_reusableImages = std::exchange(other.m_reusableImages, {});
         m_barrierScratch = std::move(other.m_barrierScratch);
         m_bufferBarrierScratch = std::move(other.m_bufferBarrierScratch);
+        m_imageBarrierStages = std::move(other.m_imageBarrierStages);
+        m_bufferBarrierStages = std::move(other.m_bufferBarrierStages);
         m_barrier2Scratch = std::move(other.m_barrier2Scratch);
         m_bufferBarrier2Scratch = std::move(other.m_bufferBarrier2Scratch);
         m_cmdPipelineBarrier2 = std::exchange(other.m_cmdPipelineBarrier2, nullptr);

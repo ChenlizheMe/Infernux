@@ -120,11 +120,11 @@ RenderPoseBinding SceneRenderExtractor::CaptureDevicePose(const MeshRenderer &re
     auto binding = renderer.GetDevicePose();
     if (!binding.value)
         return binding;
-    const auto [entry, inserted] = m_framePoseValues.emplace(source, binding.value);
-    binding.value = entry->second;
+    const auto [entry, inserted] = m_framePoseValues.try_emplace(source, PosePublication{poseBuf, binding.value});
+    binding.value = entry->second.value;
     if (inserted) {
         const auto previous = m_previousPoseValues.find(source);
-        if (previous == m_previousPoseValues.end() || previous->second != binding.value)
+        if (previous == m_previousPoseValues.end() || previous->second.value != binding.value)
             ++m_poseRevision;
     }
     m_lastPoseSource = source;
@@ -313,10 +313,18 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     m_lastPoseSource = nullptr;
     m_lastPoseValue.reset();
 
-    // Check whether the previously published snapshot already holds identical geometry,
-    // transforms, and materials. Sharing its immutable owner avoids rescanning recycled frames.
+    // Explicit pose buffers can publish without changing an object's Transform.
+    // Check each distinct source once before reusing a captured render frame.
+    const bool unchangedPoseInputs =
+        !m_hasDynamicGeometryRenderers &&
+        std::all_of(m_previousPoseValues.begin(), m_previousPoseValues.end(), [](const auto &entry) {
+            const auto source = entry.second.source.lock();
+            return source && source->Acquire() == entry.second.value;
+        });
+
+    // Sharing an immutable owner avoids rescanning recycled geometry frames.
     bool canSharePreviousGeometry =
-        previous && !m_hasDynamicGeometryRenderers &&
+        previous && unchangedPoseInputs &&
         previous->MatchesSource(worldId, currentVersion) &&
         previous->SimulationEpoch() == simulationEpoch &&
         previous->TransformRevision() == transformRevision &&
@@ -358,7 +366,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     const bool fastPath =
         frame.MatchesSource(worldId, currentVersion) && frame.m_proxies.size() == m_sceneSources.size();
     const bool unchangedContentAndTransforms =
-        fastPath && !m_hasDynamicGeometryRenderers &&
+        fastPath && unchangedPoseInputs && frame.m_poseRevision == m_poseRevision &&
         transformRevision == frame.m_transformRevision &&
         contentRevision == frame.m_sourceContentRevision;
     if (fastPath) {
@@ -444,7 +452,8 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         (previous->TransformRevision() == transformRevision ||
          SameRayTransforms(previous->DrawCalls(), frame.m_drawCalls)))
         frame.m_rayTransformRevision = previous->RayTransformRevision();
-    m_previousPoseValues.swap(m_framePoseValues);
+    if (!unchangedContentAndTransforms)
+        m_previousPoseValues.swap(m_framePoseValues);
 #if INFERNUX_FRAME_PROFILE
     m_profileSnapshot.prepareMs += std::chrono::duration<double, std::milli>(Clock::now() - prepareStart).count();
     m_profileSnapshot.prepareCalls += 1.0;

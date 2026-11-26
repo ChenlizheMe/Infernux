@@ -354,7 +354,10 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
         // A versioned geometry generation already identifies immutable bytes.
         if (generationMatches && (runtimeVersion != 0 || cpuGeometryReleased || sourceMatches)) {
             binding.ensuredOnFrame = m_ensureFrameCounter;
-            binding.requestedGeometryReady = true;
+            if (!binding.requestedGeometryReady) {
+                binding.requestedGeometryReady = true;
+                ++m_objectBufferRevision;
+            }
             if (runtimeVersion != 0 || cpuGeometryReleased) {
                 if (const auto shared = m_sharedMeshBuffers.find(binding.sharedKey);
                     shared != m_sharedMeshBuffers.end())
@@ -452,7 +455,10 @@ InxVkCoreModular::PerObjectBuffers *InxVkCoreModular::PrepareObjectGeometry(cons
         // private. A view with deferred geometry cannot reuse its bindings.
         if (objectIt != m_perObjectBuffers.end()) {
             objectIt->second.ensuredOnFrame = m_ensureFrameCounter;
-            objectIt->second.requestedGeometryReady = false;
+            if (objectIt->second.requestedGeometryReady) {
+                objectIt->second.requestedGeometryReady = false;
+                ++m_objectBufferRevision;
+            }
         }
         return nullptr;
     }

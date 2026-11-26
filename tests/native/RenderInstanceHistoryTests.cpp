@@ -115,5 +115,67 @@ int main()
     otherView.BeginFrame();
     assert(!otherView.Previous(first, 0, poseB));
 
+    // Visibility preparation may retain immutable input streams while the
+    // accepted history exposes exactly the same values and membership.
+    RenderInstanceHistory retained;
+    const auto initialRevision = retained.AcceptedRevision();
+    retained.BeginFrame();
+    retained.Record(first, modelA, {}, 0, poseA);
+    assert(retained.AcceptedRevision() == initialRevision);
+    retained.CommitFrame();
+    const auto populatedRevision = retained.AcceptedRevision();
+    assert(populatedRevision != initialRevision);
+    for (unsigned frame = 0; frame != 4; ++frame) {
+        retained.BeginFrame();
+        retained.Record(first, modelA, {}, 0, poseA);
+        // Replaying another pass must preserve the first record's value and
+        // must not increase membership, even when it supplies another model.
+        retained.Record(first, modelC, {}, 0, poseB);
+        retained.CommitFrame();
+        assert(retained.AcceptedRevision() == populatedRevision);
+    }
+    retained.BeginFrame();
+    retained.Record(first, modelB, {}, 0, poseB);
+    retained.BeginFrame(); // abandoned changes do not advance accepted history
+    retained.Record(first, modelA, {}, 0, poseA);
+    retained.CommitFrame();
+    assert(retained.AcceptedRevision() == populatedRevision);
+
+    retained.BeginFrame();
+    retained.Record(first, modelB, {}, 0, poseA);
+    retained.CommitFrame();
+    const auto modelRevision = retained.AcceptedRevision();
+    assert(modelRevision != populatedRevision);
+    retained.BeginFrame();
+    retained.Record(first, modelB, {}, 1, poseA);
+    retained.CommitFrame();
+    const auto continuityRevision = retained.AcceptedRevision();
+    assert(continuityRevision != modelRevision);
+
+    // A different frozen device value invalidates cached previous-pose indices,
+    // even when the CPU model and source continuity remain the same.
+    retained.BeginFrame();
+    retained.Record(first, modelB, {}, 1, poseB);
+    retained.CommitFrame();
+    const auto deviceRevision = retained.AcceptedRevision();
+    assert(deviceRevision != continuityRevision);
+
+    // Replacing an identity keeps the count unchanged but changes membership.
+    retained.BeginFrame();
+    retained.Record(second, modelB, {}, 1, poseB);
+    retained.CommitFrame();
+    const auto membershipRevision = retained.AcceptedRevision();
+    assert(membershipRevision != deviceRevision);
+    assert(!retained.Previous(first, 1, poseB));
+    retained.BeginFrame();
+    retained.CommitFrame();
+    const auto emptyRevision = retained.AcceptedRevision();
+    assert(emptyRevision != membershipRevision);
+    retained.BeginFrame();
+    retained.CommitFrame();
+    assert(retained.AcceptedRevision() == emptyRevision);
+    retained.Clear();
+    assert(retained.AcceptedRevision() != emptyRevision);
+
     return 0;
 }

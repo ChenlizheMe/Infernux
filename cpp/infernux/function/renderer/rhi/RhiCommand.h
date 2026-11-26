@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 
 namespace infernux::rhi
 {
@@ -32,10 +33,18 @@ class GraphicsCommandEncoder
         }
     };
 
+    /// An empty encoder is only a placeholder until a backend assigns a
+    /// recording encoder; recording through it is invalid.
     constexpr GraphicsCommandEncoder() noexcept = default;
-    constexpr GraphicsCommandEncoder(void *context, const Dispatch *dispatch) noexcept
-        : m_context(context), m_dispatch(dispatch)
+
+    /// Contract: a recording encoder has a context and a complete dispatch
+    /// table. This is checked once here, in every build configuration; the
+    /// recording methods rely on it and do not re-check. The optional entries
+    /// (bindGroupDynamic, setScissor) are checked by their own methods.
+    GraphicsCommandEncoder(void *context, const Dispatch *dispatch) noexcept : m_context(context), m_dispatch(dispatch)
     {
+        if (context == nullptr || dispatch == nullptr || !dispatch->IsComplete())
+            std::terminate();
     }
 
     [[nodiscard]] constexpr bool IsValid() const noexcept
@@ -43,9 +52,8 @@ class GraphicsCommandEncoder
         return m_context != nullptr && m_dispatch != nullptr;
     }
 
-    /// A valid context can still expose an incomplete optional table. Callers
-    /// that require the full graphics contract must check this explicitly;
-    /// incomplete tables are never treated as a successful command stream.
+    /// Equivalent to IsValid(): a constructed encoder always has a complete
+    /// table. Kept for callers that state the full graphics contract.
     [[nodiscard]] constexpr bool HasCompleteDispatch() const noexcept
     {
         return IsValid() && m_dispatch->IsComplete();
@@ -53,43 +61,49 @@ class GraphicsCommandEncoder
 
     void BindPipeline(GraphicsPipelineHandle pipeline) const
     {
-        if (IsValid() && m_dispatch->bindPipeline)
-            m_dispatch->bindPipeline(m_context, pipeline);
+        m_dispatch->bindPipeline(m_context, pipeline);
     }
 
     void BindGroup(GraphicsPipelineHandle pipeline, uint32_t setIndex, BindGroupHandle group) const
     {
-        if (IsValid() && m_dispatch->bindGroup)
-            m_dispatch->bindGroup(m_context, pipeline, setIndex, group);
+        m_dispatch->bindGroup(m_context, pipeline, setIndex, group);
     }
 
+    /// Optional entry: only backends that provide bindGroupDynamic accept a
+    /// dynamic offset; calling it on another backend violates the contract.
     void BindGroup(GraphicsPipelineHandle pipeline, uint32_t setIndex, BindGroupHandle group,
                    uint32_t dynamicOffset) const
     {
+        if (m_dispatch->bindGroupDynamic == nullptr)
+            std::terminate();
         m_dispatch->bindGroupDynamic(m_context, pipeline, setIndex, group, dynamicOffset);
     }
 
+    /// Optional entry: only backends that provide setScissor accept it.
     void SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) const
     {
+        if (m_dispatch->setScissor == nullptr)
+            std::terminate();
         m_dispatch->setScissor(m_context, x, y, width, height);
     }
 
+    /// An empty push (byteSize == 0 or no data) records nothing.
     void PushConstants(GraphicsPipelineHandle pipeline, ShaderStage stages, uint32_t byteSize, const void *data) const
     {
-        if (IsValid() && m_dispatch->pushConstants && byteSize > 0 && data)
+        if (byteSize > 0 && data)
             m_dispatch->pushConstants(m_context, pipeline, stages, byteSize, data);
     }
 
     void Draw(uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t firstVertex = 0,
               uint32_t firstInstance = 0) const
     {
-        if (IsValid() && m_dispatch->draw)
-            m_dispatch->draw(m_context, vertexCount, instanceCount, firstVertex, firstInstance);
+        m_dispatch->draw(m_context, vertexCount, instanceCount, firstVertex, firstInstance);
     }
 
+    /// An indirect draw without an argument buffer or with no draws records nothing.
     void DrawIndirect(BufferHandle arguments, uint64_t offset = 0, uint32_t drawCount = 1, uint32_t stride = 16) const
     {
-        if (IsValid() && m_dispatch->drawIndirect && arguments.IsValid() && drawCount > 0)
+        if (arguments.IsValid() && drawCount > 0)
             m_dispatch->drawIndirect(m_context, arguments, offset, drawCount, stride);
     }
 

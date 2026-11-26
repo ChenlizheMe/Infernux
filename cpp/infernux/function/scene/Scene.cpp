@@ -536,6 +536,7 @@ void Scene::RetireRootObjects()
     ++m_structureVersion;
     m_lifecycleObjectCacheVersion = UINT64_MAX;
     m_updateObjects.clear();
+    m_editorUpdateObjects.clear();
     m_fixedUpdateObjects.clear();
     m_contactCallbackObjects.clear();
     m_lateUpdateObjects.clear();
@@ -1210,6 +1211,11 @@ void Scene::FixedUpdate(float fixedDeltaTime)
 
 void Scene::TraverseActiveObjects(GameObject *obj, float dt, void (GameObject::*updateMethod)(float))
 {
+    // Retain the original live traversal when callbacks change the hierarchy
+    // or receiver set. A stale summary must never hide a newly added receiver.
+    if (obj && updateMethod == &GameObject::EditorUpdate &&
+        m_lifecycleObjectCacheVersion == m_structureVersion && !obj->m_hasEditorUpdateSubtreeReceivers)
+        return;
     if (!obj || !obj->IsActiveInHierarchy() || IsPendingDestroy(obj))
         return;
     const ObjectHandle owner = obj->GetHandle();
@@ -1231,6 +1237,9 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
 
     if (obj->m_hasUpdateReceivers)
         m_updateObjects.push_back(obj->GetHandle());
+    obj->m_hasEditorUpdateSubtreeReceivers = obj->m_hasEditorUpdateReceivers;
+    if (obj->m_hasEditorUpdateReceivers)
+        m_editorUpdateObjects.push_back(obj->GetHandle());
     if (obj->m_hasFixedUpdateReceivers)
         m_fixedUpdateObjects.push_back(obj->GetHandle());
     if (obj->m_hasLateUpdateReceivers)
@@ -1242,8 +1251,11 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
         m_contactCallbackObjects.push_back(obj->GetHandle());
 
     const auto &children = obj->GetChildren();
-    for (const auto &child : children)
+    for (const auto &child : children) {
         CollectRuntimeLifecycleObjects(child.get());
+        if (child && child->m_hasEditorUpdateSubtreeReceivers)
+            obj->m_hasEditorUpdateSubtreeReceivers = true;
+    }
 }
 
 void Scene::RebuildRuntimeLifecycleObjectCaches()
@@ -1252,6 +1264,7 @@ void Scene::RebuildRuntimeLifecycleObjectCaches()
         return;
 
     m_updateObjects.clear();
+    m_editorUpdateObjects.clear();
     m_fixedUpdateObjects.clear();
     m_lateUpdateObjects.clear();
     m_contactCallbackObjects.clear();
@@ -1313,6 +1326,10 @@ void Scene::EditorUpdate(float deltaTime)
     TransformECSStore::Instance().SyncSceneWorldMatrices(this);
 
     PyComponentProxy::PythonLifecyclePhaseScope pythonPhase;
+
+    RebuildRuntimeLifecycleObjectCaches();
+    if (m_editorUpdateObjects.empty())
+        return;
 
     const size_t rootCount = m_rootObjects.size();
     for (size_t i = 0; i < rootCount && i < m_rootObjects.size(); ++i) {

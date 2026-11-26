@@ -5,7 +5,6 @@
 #include <function/renderer/VulkanFrameSubmission.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
-#include <function/renderer/shader/FullscreenTriangleSource.h>
 #include <function/renderer/vk/RenderGraph.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanComputeQueue.h>
@@ -871,7 +870,12 @@ void write_parameters() { parameters[0] = parameters[1]; }
                                  ShaderCodeTarget::SpirV);
     const auto rendererParameterGraphics =
         CompileSlangNativeModule({"renderer_parameter_draw", "RendererParameterBuffer.graphics.slang",
-                                  std::string(FullscreenTriangleVertexSource) + R"(
+                                  infernux::test::ReadSceneShaderFixture("fullscreen_triangle.slang").source + R"(
+[shader("vertex")]
+float4 fullscreen_vertex(uint id : SV_VulkanVertexID) : SV_Position
+{
+    return fullscreen_triangle_position(id);
+}
 [[vk::binding(0, 0)]] StructuredBuffer<float4> parameters;
 [shader("fragment")]
 float4 parameter_color() : SV_Target0 { return parameters[0]; }

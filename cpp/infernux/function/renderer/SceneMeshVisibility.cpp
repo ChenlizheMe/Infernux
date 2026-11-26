@@ -352,6 +352,8 @@ struct SceneMeshVisibilityFrame::Impl
     };
     std::shared_ptr<const SceneMeshVisibilityProgram> program;
     uint64_t uploadBytes = 0;
+    uint64_t inputRevision = 0;
+    VisibilityView preparedView{};
     std::array<BufferOwner, BufferCount> buffers;
     std::array<rhi::BindGroupHandle, EntryNames.size()> groups{};
     std::vector<PoseBinding> poseBindings;
@@ -382,13 +384,28 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
                                        const std::vector<SceneVisibilityBatch> &batches, const Frustum &frustum,
                                        uint32_t layerMask, uint32_t planeMask,
                                        const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds,
-                                       const std::vector<SceneMeshInstanceSeed> &seeds)
+                                       const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision)
 {
     auto &frame = *m_impl;
+    frame.uploadBytes = 0;
+    // Each object belongs to one fenced frame slot. Immutable inputs already
+    // uploaded to this slot survive until their revision changes; the camera
+    // still changes independently and GPU classification runs every execution.
+    if (inputRevision != 0 && frame.inputRevision == inputRevision) {
+        auto view = frame.preparedView;
+        view.layerMask = layerMask;
+        view.planeMask = planeMask;
+        for (int index = 0; index < Frustum::PlaneIndex::Count; ++index) {
+            const auto &plane = frustum.GetPlane(static_cast<Frustum::PlaneIndex>(index));
+            view.planes[index] = {plane.normal, plane.distance};
+        }
+        frame.Write(View, &view, sizeof(view));
+        return;
+    }
+    frame.inputRevision = 0;
     frame.batchGrid = {};
     frame.instanceGrid = {};
     frame.tileGrid = {};
-    frame.uploadBytes = 0;
     frame.hasStaticTiles = false;
     if (candidates.empty()) {
         frame.ClearPoseBindings();
@@ -473,6 +490,8 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
     frame.PrepareGroups();
     frame.tileGrid = tileGrid;
     frame.batchGrid = batchGrid;
+    frame.preparedView = view;
+    frame.inputRevision = inputRevision;
 }
 
 bool SceneMeshVisibilityFrame::HasWork(SceneVisibilityStage stage) const noexcept

@@ -707,8 +707,17 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     const bool foregroundReady = result.foregroundReady;
     const auto lateStart = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
     auto &sceneManager = SceneManager::Instance();
-    sceneManager.ContinueRuntimeFrames(m_frameWork, m_renderer ? m_renderer->GetPlayFrameDeadline() : Clock::time_point{},
-                                       !m_renderer || !result.submitted);
+    auto pacingDeadline = m_renderer ? m_renderer->GetPlayFrameDeadline() : Clock::time_point{};
+    const bool canWaitWithoutGraphics = !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps());
+    if (m_renderer && m_runLoopActive.load(std::memory_order_relaxed) && !result.submitted && foregroundReady &&
+        !canWaitWithoutGraphics &&
+        pacingDeadline == Clock::time_point{} && sceneManager.HasPendingRuntimeContinuation()) {
+        // Input and graphics have already been serviced. On an opportunity
+        // without a render submission, let a submitted Fixed packet wake the
+        // host instead of immediately polling it again in a new opportunity.
+        pacingDeadline = Clock::now() + std::chrono::microseconds(500);
+    }
+    sceneManager.ContinueRuntimeFrames(m_frameWork, pacingDeadline, canWaitWithoutGraphics);
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });
     if (pending && m_renderer)

@@ -20,6 +20,7 @@ void VulkanFrameSubmission::Reset(uint32_t firstWorkItemId)
     m_publications.clear();
     m_workPublications.clear();
     m_lastWork.fill(0);
+    m_previousFrameCompletion = {};
 }
 
 void VulkanFrameSubmission::Retain(std::shared_ptr<void> owner)
@@ -112,6 +113,11 @@ rhi::ComposedSubmissionRange VulkanFrameSubmission::AppendRenderGraph(RenderGrap
     rhi::ComposedSubmissionRange range = m_composer.Append(source, externalDependencies);
     for (size_t batchIndex = 0; batchIndex < range.workItems.size(); ++batchIndex) {
         const uint32_t workItem = range.workItems[batchIndex];
+        if (m_previousFrameCompletion.IsValid()) {
+            const auto stages = graph.GetPreviousExecutionWaitStages(static_cast<uint32_t>(batchIndex));
+            if (stages != rhi::PipelineStage::None)
+                Require(workItem, m_previousFrameCompletion, stages);
+        }
         m_recorders.emplace(workItem, [&graph, batchIndex, batchCount = range.workItems.size(), beforeBatch,
                                        afterGraph, statistics](VkCommandBuffer cmd) {
             using Clock = std::chrono::steady_clock;

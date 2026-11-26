@@ -555,6 +555,8 @@ class GameObject : public NativeLifetimeOwner
     bool m_hasUpdateReceivers = false;
     bool m_hasFixedUpdateReceivers = false;
     bool m_hasLateUpdateReceivers = false;
+    bool m_hasEditorUpdateReceivers = false;
+    bool m_hasEditorUpdateSubtreeReceivers = false;
     std::string m_tag = "Untagged";
     int m_layer = 0; // Default layer
 

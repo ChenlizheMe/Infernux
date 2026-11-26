@@ -90,6 +90,12 @@ void GameObject::SetLayer(int layer)
     }
 
     m_layer = layer;
+    // Layers are captured in render proxies and draw lists. Rebuild the
+    // affected object's registered renderers in their owning World even when
+    // physics is inactive, so camera and light culling see the new mask.
+    for (const auto &component : m_components)
+        if (auto *renderer = dynamic_cast<MeshRenderer *>(component.get()))
+            SceneManager::Instance().NotifyMeshRendererChanged(renderer);
     PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
 
     auto &physics = PhysicsWorld::Instance();
@@ -304,10 +310,12 @@ std::shared_ptr<const std::vector<ObjectHandle>> GameObject::GetComponentDispatc
 
 void GameObject::RefreshLifecycleDispatchFlags()
 {
+    const bool hadEditorUpdateReceivers = m_hasEditorUpdateReceivers;
     m_hasPyProxy = false;
     m_hasUpdateReceivers = false;
     m_hasFixedUpdateReceivers = false;
     m_hasLateUpdateReceivers = false;
+    m_hasEditorUpdateReceivers = false;
 
     for (const auto &component : m_components) {
         if (!component) {
@@ -319,9 +327,15 @@ void GameObject::RefreshLifecycleDispatchFlags()
             m_hasUpdateReceivers = true;
             m_hasFixedUpdateReceivers = true;
             m_hasLateUpdateReceivers = true;
+            // Script reload can change ExecuteInEditMode without replacing
+            // the proxy. Keep prospective Python receivers; dispatch checks
+            // the current opt-in before invoking any edit-mode callback.
+            m_hasEditorUpdateReceivers = true;
             continue;
         }
 
+        if (component->WantsEditModeUpdate())
+            m_hasEditorUpdateReceivers = true;
         if (component->WantsRuntimeUpdate()) {
             m_hasUpdateReceivers = true;
         }
@@ -330,6 +344,8 @@ void GameObject::RefreshLifecycleDispatchFlags()
         if (component->WantsRuntimeLateUpdate())
             m_hasLateUpdateReceivers = true;
     }
+    if (m_scene && hadEditorUpdateReceivers != m_hasEditorUpdateReceivers)
+        m_scene->m_lifecycleObjectCacheVersion = UINT64_MAX;
 }
 
 void GameObject::SetActive(bool active)
@@ -1494,7 +1510,7 @@ void GameObject::LateUpdate(float deltaTime)
 
 void GameObject::EditorUpdate(float deltaTime)
 {
-    if (m_active)
+    if (m_active && m_hasEditorUpdateReceivers)
         DispatchUpdates(deltaTime, &Component::Update, true);
 }
 

@@ -328,7 +328,14 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 
     if (!pace)
         m_vkCore->WaitForPresentation();
+    const auto acknowledgeDesktopPresentation = [this](const auto &receipt) {
+        if (receipt.acceptedNs && m_pendingDesktopPresentationRevision)
+            m_gui->AcknowledgePresentation(m_pendingDesktopPresentationRevision);
+        if (!m_vkCore->HasQueuedPresentation())
+            m_pendingDesktopPresentationRevision = 0;
+    };
     auto presentation = m_vkCore->PollQueuedPresentation();
+    acknowledgeDesktopPresentation(presentation);
     if (m_vkCore->ConsumeFirstVisiblePresentation())
         m_view->RevealAfterFirstPresentation();
     if (m_vkCore->ConsumePresentationSurfaceLost())
@@ -357,13 +364,13 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #if INFERNUX_FRAME_PROFILE
     double gpuPrepareMs = 0.0;
 #endif
-    const auto prepareGpuFrame = [&](bool collectRetired) {
+    const auto prepareGpuFrame = [&](bool collectRetired, uint64_t timeoutNanoseconds = 0) {
         const auto waitStart =
             samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 #if INFERNUX_FRAME_PROFILE
         const auto start = std::chrono::high_resolution_clock::now();
 #endif
-        const bool ready = m_vkCore->TryPrepareCurrentFrame();
+        const bool ready = m_vkCore->TryPrepareCurrentFrame(timeoutNanoseconds);
         if (ready && collectRetired)
             m_vkCore->CollectRetiredGpuResources();
         if (samplePerformanceFrame)
@@ -435,9 +442,12 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #endif
     auto _sceneUpdateEnd = std::chrono::high_resolution_clock::now();
     m_sceneUpdateMs = std::chrono::duration<double, std::milli>(_sceneUpdateEnd - _sceneUpdateStart).count();
-    // Rendering can use a slot that finished during the logical phases.
+    // Logic and input have had their turn. If the next graphics slot is still
+    // occupied, wait briefly for a reusable graphics slot instead of spinning
+    // the Host or waiting on a physics submission. Explicit Tick only polls.
+    constexpr uint64_t graphicsSlotWaitNs = 500'000;
     if (!slotReady)
-        slotReady = prepareGpuFrame(!guiScheduled);
+        slotReady = prepareGpuFrame(!guiScheduled, pace && !windowSuspended ? graphicsSlotWaitNs : 0);
     // Calls after view selection belong to the next opportunity. A skipped
     // opportunity leaves the camera's resident texture available as-is.
     frameScope.CloseCameraRequests();
@@ -462,6 +472,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // while this opportunity serviced input, Fixed and Update.
     if (presentationPending) {
         const auto ready = m_vkCore->PollQueuedPresentation();
+        acknowledgeDesktopPresentation(ready);
         if (ready.acceptedNs)
             presentation = ready;
     }
@@ -480,6 +491,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool screenDue = screenTime >= m_nextPlayerScreenFrame || stepping || needsWindowCapture;
     const bool allowPresentation = !windowSuspended && screenDue && !m_vkCore->HasQueuedPresentation() &&
                                    m_vkCore->RefreshPresentationSize();
+    const auto surfaceRevision = m_vkCore->GetPresentationViewContext().revision;
+    if (surfaceRevision != m_desktopSurfaceRevision) {
+        m_desktopSurfaceRevision = surfaceRevision;
+        m_gui->InvalidatePresentation();
+    }
     // Explicit screen consumers and off-screen cameras are still selected by
     // ShouldRenderGameCamera while the standalone window waits for the display.
     const bool allowViewportViews = (syncedPlayer ? allowPresentation : !windowSuspended) || stepping;
@@ -489,14 +505,10 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
          m_sceneRenderTarget && m_sceneRenderTarget->IsReady() && m_sceneRenderTarget->GetWidth() > 1 &&
          m_sceneRenderTarget->GetHeight() > 1);
 
-    // Prepare scene rendering data (collect + cull + sort) AFTER GUI processing
-    // so we always operate on the current scene state. If a fast GPU physics step
-    // was submitted in ServiceRuntimeFrames above, harvest its completion here so
-    // the current frame renders the fresh simulation state without skipping a frame.
-    if (sceneManager.HasPendingRuntimeContinuation() && m_frameWorkOwner && m_frameWorkOwner->IsAccepting()) {
-        const auto harvestDeadline = std::chrono::steady_clock::now() + std::chrono::microseconds(4000);
-        sceneManager.ContinueRuntimeFrames(*m_frameWorkOwner, harvestDeadline, true);
-    }
+    // Pick up poses that have already completed during GUI work. Views use the
+    // last published World if the next GPU step still owns its output.
+    if (sceneManager.HasPendingRuntimeContinuation())
+        sceneManager.ContinueRuntimeFrames(*m_frameWorkOwner, {}, false);
     auto _prepareStart = std::chrono::high_resolution_clock::now();
     // This is the actual Host extraction boundary for editor views and
     // previews. Logical World completion has its own publication callback.
@@ -763,8 +775,24 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Publish physical scene data once, before either GPU recording path.
     // This also retires history on frames with no particle compute work.
     UpdateParticleCollisionScene();
+    // Shared Scene/Preview targets and authored RenderTextures can change
+    // beneath cached ImGui commands. Game screens instead expose completed
+    // sample revisions; submitting their next work image is not new desktop
+    // content until that sample is ready.
+    for (const auto index : m_viewSchedule.order) {
+        const auto *graph = m_scheduledViews[index].graph;
+        const auto &camera = graph->GetCachedCameraView();
+        if (graph->GetRenderViewContext().kind == rhi::RenderViewKind::Game && !camera.renderToTexture)
+            continue;
+        const auto *target = graph->GetOutputTarget();
+        if ((target && m_gui->IsTextureReferencedByCurrentDrawData(target->GetImGuiTextureId())) ||
+            m_gui->IsRenderTextureReferencedByCurrentDrawData(camera.outputTexture))
+            m_gui->InvalidatePresentation();
+    }
+    const auto desktopRevision = m_gui->RefreshPresentationRevision();
+    const bool presentDesktop = allowPresentation && (needsWindowCapture || m_gui->NeedsPresentation());
     using WindowOutput = InxVkCoreModular::WindowOutput;
-    const auto windowOutput = !allowPresentation  ? WindowOutput::Disabled
+    const auto windowOutput = !presentDesktop     ? WindowOutput::Disabled
                               : needsWindowCapture ? WindowOutput::DisplayAndCapture
                                                    : WindowOutput::Display;
     const auto drawStart =
@@ -775,12 +803,20 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                             pace && !explicitDelta);
     if (submittedPresentation.acceptedNs)
         presentation = submittedPresentation;
+    const bool desktopSubmitted =
+        presentDesktop && (submittedPresentation.acceptedNs || m_vkCore->HasQueuedPresentation());
+    if (desktopSubmitted) {
+        if (submittedPresentation.acceptedNs)
+            m_gui->AcknowledgePresentation(desktopRevision);
+        else
+            m_pendingDesktopPresentationRevision = desktopRevision;
+    }
     if (samplePerformanceFrame)
         performanceSample.drawMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
     const bool renderSubmitted = m_vkCore->GetLastSubmittedCompletionEpoch() != previousCompletionEpoch;
     if (renderSubmitted) {
-        if (allowPresentation && screenPeriod != FrameClock::duration{} && screenTime >= m_nextPlayerScreenFrame) {
+        if (desktopSubmitted && screenPeriod != FrameClock::duration{} && screenTime >= m_nextPlayerScreenFrame) {
             const auto next = m_nextPlayerScreenFrame + screenPeriod;
             m_nextPlayerScreenFrame = next > screenTime ? next : screenTime + screenPeriod;
         }
@@ -800,7 +836,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     _fp.stamp(); // [8] after VkCore::DrawFrame (GPU submit + present)
 #endif
 
-    sceneManager.FinishStepPresentation((renderSubmitted || !allowPresentation) && !pendingStepView);
+    sceneManager.FinishStepPresentation((renderSubmitted || !presentDesktop) && !pendingStepView);
 
     // Budget accounting is diagnostic work, not a per-second render task. At
     // uncapped frame rates a 60-frame cadence runs every ~86 ms and the VMA

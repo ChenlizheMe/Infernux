@@ -66,6 +66,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 #include <vk_mem_alloc.h>
@@ -1135,6 +1136,11 @@ class RenderGraph
     GetImportedBufferAccessStages(rhi::BufferHandle buffer,
                                   rhi::QueueRole queue = rhi::QueueRole::Count) const noexcept;
 
+    /// Cross-lane hazards against the state preceding this execution. Same
+    /// native-lane reuse is ordered by the resource's ordinary pass barriers.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::PipelineStage
+    GetPreviousExecutionWaitStages(uint32_t batchIndex) const;
+
     [[nodiscard]] const std::vector<QueueOwnershipTransferInfo> &GetQueueOwnershipTransfers() const noexcept
     {
         return m_queueOwnershipTransferInfos;
@@ -1397,6 +1403,8 @@ class RenderGraph
     // Pre-allocated scratch buffers reused every Execute() to avoid per-pass heap allocs.
     std::vector<VkImageMemoryBarrier> m_barrierScratch;
     std::vector<VkBufferMemoryBarrier> m_bufferBarrierScratch;
+    std::vector<std::pair<VkPipelineStageFlags, VkPipelineStageFlags>> m_imageBarrierStages;
+    std::vector<std::pair<VkPipelineStageFlags, VkPipelineStageFlags>> m_bufferBarrierStages;
     std::vector<VkImageMemoryBarrier2> m_barrier2Scratch;
     std::vector<VkBufferMemoryBarrier2> m_bufferBarrier2Scratch;
     PFN_vkCmdPipelineBarrier2 m_cmdPipelineBarrier2 = nullptr;

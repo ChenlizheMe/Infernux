@@ -7,6 +7,7 @@
 
 namespace infernux
 {
+class RenderWorldFrame;
 
 /// Geometry publication for one native view. GPU buffers are fenced per frame
 /// slot while the source rows and batch heads are used only for recording.
@@ -29,6 +30,15 @@ struct VkSceneMeshVisibility
     std::vector<uint8_t> includedBySourceIndex;
     std::vector<RenderDrawIdentity> instanceSlots;
     std::vector<uint8_t> instanceSlotUsed;
+    // Retaining the immutable publication makes vector identity safe even when
+    // the extraction pool recycles older RenderWorldFrame allocations.
+    std::shared_ptr<const RenderWorldFrame> drawOwner;
+    const RenderInstanceHistory *historySource = nullptr;
+    uint64_t geometryRevision = 0;
+    uint64_t historyRevision = 0;
+    uint64_t renderMetaRevision = 0;
+    uint64_t materialRoutingRevision = 0;
+    uint64_t inputRevision = 0;
 
     void ClearInstances(const std::vector<DrawCall> &draws)
     {

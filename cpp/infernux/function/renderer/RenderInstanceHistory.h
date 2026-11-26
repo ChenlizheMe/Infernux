@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -74,6 +75,15 @@ class RenderInstanceHistory
     void BeginFrame() noexcept
     {
         ++m_recordingFrame;
+        m_recordedCount = 0;
+        m_recordingChanged = false;
+    }
+
+    /// Changes only when Previous() would expose different accepted values or
+    /// membership. Unsubmitted recordings leave this revision unchanged.
+    [[nodiscard]] uint64_t AcceptedRevision() const noexcept
+    {
+        return m_acceptedRevision;
     }
 
     [[nodiscard]] const Pose *Previous(const RenderDrawIdentity &identity, uint64_t skinContinuity,
@@ -109,6 +119,15 @@ class RenderInstanceHistory
         auto &entry = FindOrInsert(identity);
         auto &current = entry.frames[m_recordingSlot];
         if (current.serial != m_recordingFrame) {
+            const auto &previous = entry.frames[m_recordingSlot ^ 1u];
+            const auto &pose = previous.pose;
+            m_recordingChanged = m_recordingChanged || previous.serial != m_acceptedFrame ||
+                                 m_acceptedFrame == 0 ||
+                                 std::memcmp(&pose.model, &model, sizeof(model)) != 0 || pose.skin != skin ||
+                                 pose.skinContinuity != skinContinuity || pose.devicePose.value != devicePose.value ||
+                                 pose.devicePose.element != devicePose.element ||
+                                 pose.devicePose.continuity != devicePose.continuity;
+            ++m_recordedCount;
             current.pose = {model, skin, skinContinuity, devicePose};
             current.serial = m_recordingFrame;
         }
@@ -116,6 +135,9 @@ class RenderInstanceHistory
 
     void CommitFrame()
     {
+        if (m_recordingChanged || m_recordedCount != m_acceptedCount)
+            ++m_acceptedRevision;
+        m_acceptedCount = m_recordedCount;
         m_acceptedFrame = m_recordingFrame;
         m_recordingSlot ^= 1u;
         if (m_acceptedFrame - m_lastPruneFrame < kPruneInterval)
@@ -142,6 +164,10 @@ class RenderInstanceHistory
         m_size = 0;
         m_tombstones = 0;
         m_acceptedFrame = 0;
+        m_recordedCount = 0;
+        m_acceptedCount = 0;
+        m_recordingChanged = false;
+        ++m_acceptedRevision;
     }
 
   private:
@@ -234,6 +260,10 @@ class RenderInstanceHistory
     uint64_t m_acceptedFrame = 0;
     uint64_t m_lastPruneFrame = 0;
     unsigned m_recordingSlot = 0;
+    uint64_t m_acceptedRevision = 1;
+    size_t m_recordedCount = 0;
+    size_t m_acceptedCount = 0;
+    bool m_recordingChanged = false;
 };
 
 } // namespace infernux

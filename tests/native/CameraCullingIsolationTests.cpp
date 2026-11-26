@@ -952,6 +952,60 @@ int main()
     assert(cachedMaskedShadows.shadowDrawCallsRef == maskedShadows.shadowDrawCallsRef);
     assert(cachedMaskedShadows.shadowListRevision == maskedShadows.shadowListRevision);
     assert(cachedMaskedShadows.shadowListRevision != 0);
+
+    // Shadow buffer readiness uses this publication revision: an off-camera
+    // object can enter light demand by changing its cast flag, pose or layer
+    // while its own mesh bindings remain unchanged. The whole-world mesh
+    // identity may change because unrelated private inline meshes acquire new
+    // captured storage while these old publications are retained.
+    const auto findOffscreenShadow = [offscreenCaster](const CameraDrawCallResult &result) -> const DrawCall & {
+        assert(result.shadowDrawCallsRef);
+        const auto found =
+            std::find_if(result.shadowDrawCallsRef->begin(), result.shadowDrawCallsRef->end(),
+                         [offscreenCaster](const DrawCall &draw) { return draw.objectId == offscreenCaster->GetID(); });
+        assert(found != result.shadowDrawCallsRef->end());
+        return *found;
+    };
+    const auto sameCasterGeometry = [&](const CameraDrawCallResult &result) {
+        const auto &original = findOffscreenShadow(maskedShadows);
+        const auto &current = findOffscreenShadow(result);
+        assert(current.objectId == original.objectId);
+        assert(current.meshVertices == original.meshVertices && current.meshIndices == original.meshIndices);
+        assert(current.meshVertexBuffer == original.meshVertexBuffer);
+        assert(current.meshAssetGuid == original.meshAssetGuid && current.meshRuntimeVersion == original.meshRuntimeVersion);
+        assert(current.meshUsesDetachedStorage == original.meshUsesDetachedStorage);
+        assert(current.meshIndexFormat == original.meshIndexFormat && current.meshGeometryView == original.meshGeometryView);
+    };
+    auto *offscreenRenderer = offscreenCaster->GetComponent<MeshRenderer>();
+    assert(offscreenRenderer && findOffscreenShadow(maskedShadows).castsShadows);
+    offscreenRenderer->SetCastShadows(false);
+    bridge.PrepareFrame(false);
+    const auto disabledCaster = CullView(bridge, leftCamera, true);
+    assert(disabledCaster.shadowListRevision != maskedShadows.shadowListRevision);
+    sameCasterGeometry(disabledCaster);
+    assert(!findOffscreenShadow(disabledCaster).castsShadows);
+    assert(findOffscreenShadow(maskedShadows).castsShadows);
+
+    offscreenRenderer->SetCastShadows(true);
+    bridge.PrepareFrame(false);
+    const auto enabledCaster = CullView(bridge, leftCamera, true);
+    assert(enabledCaster.shadowListRevision != disabledCaster.shadowListRevision);
+    sameCasterGeometry(enabledCaster);
+    assert(findOffscreenShadow(enabledCaster).castsShadows);
+
+    offscreenCaster->GetTransform()->SetPosition({-4.0f, 3.0f, -2.5f});
+    bridge.PrepareFrame(false);
+    const auto movedCaster = CullView(bridge, leftCamera, true);
+    assert(movedCaster.shadowListRevision != enabledCaster.shadowListRevision);
+    sameCasterGeometry(movedCaster);
+    assert(findOffscreenShadow(movedCaster).worldBounds.min != findOffscreenShadow(enabledCaster).worldBounds.min);
+
+    offscreenCaster->SetLayer(3);
+    bridge.PrepareFrame(false);
+    const auto relayeredCaster = CullView(bridge, leftCamera, true);
+    assert(relayeredCaster.shadowListRevision != movedCaster.shadowListRevision);
+    sameCasterGeometry(relayeredCaster);
+    assert(findOffscreenShadow(relayeredCaster).layerMask != findOffscreenShadow(movedCaster).layerMask);
     const auto withoutShadows = CullView(bridge, leftCamera, false);
     assert(!withoutShadows.shadowDrawCallsRef && withoutShadows.shadowDrawCalls.empty());
     leftCamera->SetCullingMask(0xFFFFFFFFu);

@@ -163,10 +163,12 @@ class SceneMeshVisibilityFrame final
     SceneMeshVisibilityFrame(const SceneMeshVisibilityFrame &) = delete;
     SceneMeshVisibilityFrame &operator=(const SceneMeshVisibilityFrame &) = delete;
 
+    /// A nonzero revision identifies immutable inputs for this frame object.
+    /// Reusing it only updates the view; zero always rebuilds and uploads.
     void Prepare(const std::vector<SceneVisibilityCandidate> &candidates,
                  const std::vector<SceneVisibilityBatch> &batches, const Frustum &frustum, uint32_t layerMask,
                  uint32_t planeMask, const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds,
-                 const std::vector<SceneMeshInstanceSeed> &seeds);
+                 const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision = 0);
     [[nodiscard]] rhi::BufferHandle GetBuffer(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t GetBufferSize(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t UploadBytes() const noexcept;

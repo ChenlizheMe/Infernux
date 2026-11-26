@@ -205,6 +205,12 @@ uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
                                                output->guiRecordedSequence = completed->sequence;
                                                ++output->guiRecordingCount;
                                                return {texture, completed};
+                                           },
+                                           [this, worldId]() -> std::pair<uint64_t, uint64_t> {
+                                               const auto output = GameScreens().Find(worldId);
+                                               if (!output || !GameScreens().Requested(worldId) || !output->front)
+                                                   return {};
+                                               return {output->front->generation, output->front->sequence};
                                            });
 }
 

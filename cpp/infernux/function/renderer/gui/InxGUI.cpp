@@ -1056,6 +1056,7 @@ void InxGUI::BuildScheduledFrame(bool canCollectRetiredFonts)
     const ImDrawData *drawData = ImGui::GetDrawData();
     m_hasDrawData = drawData != nullptr && drawData->Valid;
     IndexDrawDataTextures();
+    InvalidatePresentation();
 
     for (auto it = m_liveImageBindings.begin(); it != m_liveImageBindings.end();) {
         if (it->second.lastUsedFrame != m_guiFrameCounter) {
@@ -1710,12 +1711,14 @@ uint64_t InxGUI::PublishRenderTextureForImGui(const std::shared_ptr<rhi::RenderT
 
 uint64_t InxGUI::PublishLiveImageForImGui(const std::string &name,
                                           std::shared_ptr<const rhi::TextureGpuView> initialView,
-                                          std::function<FrameImage()> resolve)
+                                          std::function<FrameImage()> resolve,
+                                          std::function<std::pair<uint64_t, uint64_t>()> revision)
 {
     const auto existing = m_textures_umap.find(name);
     if (existing != m_textures_umap.end()) {
         const auto id = reinterpret_cast<uint64_t>(existing->second.descriptorSet);
         auto &binding = m_liveImageBindings.at(id);
+        binding.revision = std::move(revision);
         binding.lastUsedFrame = m_guiFrameCounter;
         existing->second.lastUsedFrame = m_guiFrameCounter;
         return id;
@@ -1723,7 +1726,8 @@ uint64_t InxGUI::PublishLiveImageForImGui(const std::string &name,
     // A genuine descriptor gives the opaque layout ID a collision-free lifetime.
     // It is never submitted: RecordCommand replaces it with completed pixels.
     const auto id = PublishTextureViewForImGui(name, std::move(initialView), true);
-    m_liveImageBindings.emplace(id, LiveImageBinding{name, std::move(resolve), m_guiFrameCounter});
+    m_liveImageBindings.emplace(
+        id, LiveImageBinding{name, std::move(resolve), std::move(revision), {}, m_guiFrameCounter});
     return id;
 }
 
@@ -1855,6 +1859,29 @@ bool InxGUI::IsTextureReferencedByCurrentDrawData(uint64_t textureId) const
                [textureId](const auto *texture) { return static_cast<uint64_t>(texture->TexID) == textureId; }) ||
            std::any_of(m_resolvedFrameImages.begin(), m_resolvedFrameImages.end(),
                        [textureId](const auto &image) { return image.second.textureId == textureId; });
+}
+
+uint64_t InxGUI::RefreshPresentationRevision()
+{
+    for (auto &[id, binding] : m_liveImageBindings) {
+        if (!IsTextureReferencedByCurrentDrawData(id))
+            continue;
+        const auto revision = binding.revision();
+        if (revision != binding.observedRevision) {
+            binding.observedRevision = revision;
+            InvalidatePresentation();
+        }
+    }
+    return m_desktopPresentation.Revision();
+}
+
+bool InxGUI::IsRenderTextureReferencedByCurrentDrawData(const std::shared_ptr<rhi::RenderTexture> &texture) const
+{
+    if (!texture || !m_hasDrawData)
+        return false;
+    return std::any_of(m_drawTextureIds.begin(), m_drawTextureIds.end(), [this, &texture](uint64_t id) {
+        return ResolveImGuiRenderTexture(id) == texture;
+    });
 }
 
 uint64_t InxGUI::GetImGuiTextureVersion(const std::string &name) const

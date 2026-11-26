@@ -30,6 +30,10 @@ class VulkanFrameSubmission
     using GraphHook = std::function<bool(VkCommandBuffer)>;
 
     void Reset(uint32_t firstWorkItemId = 1);
+    void SetPreviousFrameCompletion(rhi::SubmissionTicket ticket) noexcept
+    {
+        m_previousFrameCompletion = ticket;
+    }
     void Retain(std::shared_ptr<void> owner);
     [[nodiscard]] std::vector<std::shared_ptr<void>> TakeResourceOwners();
     void OnAccepted(std::function<void(rhi::SubmissionTicket)> publish);
@@ -78,6 +82,7 @@ class VulkanFrameSubmission
     std::vector<std::function<void(rhi::SubmissionTicket)>> m_publications;
     std::unordered_map<uint32_t, std::vector<std::function<void(rhi::SubmissionTicket)>>> m_workPublications;
     std::array<uint32_t, static_cast<size_t>(rhi::QueueRole::Count)> m_lastWork{};
+    rhi::SubmissionTicket m_previousFrameCompletion;
 };
 
 } // namespace infernux::vk

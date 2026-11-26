@@ -93,12 +93,16 @@ struct RecordingDevice final : rhi::Device {
 };
 
 static std::vector<VkBufferMemoryBarrier2> captured;
+static std::vector<VkImageMemoryBarrier2> capturedImages;
 static uint32_t globalMemoryBarriers = 0;
 static VKAPI_ATTR void VKAPI_CALL CaptureBarriers(VkCommandBuffer, const VkDependencyInfo* info) {
     globalMemoryBarriers += info->memoryBarrierCount;
     if (info->bufferMemoryBarrierCount)
         captured.insert(captured.end(), info->pBufferMemoryBarriers,
                         info->pBufferMemoryBarriers + info->bufferMemoryBarrierCount);
+    if (info->imageMemoryBarrierCount)
+        capturedImages.insert(capturedImages.end(), info->pImageMemoryBarriers,
+                              info->pImageMemoryBarriers + info->imageMemoryBarrierCount);
 }
 static bool HasVisibility(VkBuffer buffer) {
     return std::any_of(captured.begin(), captured.end(), [&](const auto& b) {
@@ -244,6 +248,82 @@ int main() {
             (corrected.*audit_member(InsertTag{}))(VK_NULL_HANDLE, reader.id);
             record("correct_declarations_record_visibility_control", HasVisibility(records));
             record("correct_declarations_particle_state_visibility_control", HasVisibility(states));
+
+            // Two unrelated resource dependencies in one pass must keep their
+            // own Sync2 stage scopes instead of a pass-wide cross product.
+            vk::RenderGraph scoped;
+            scoped.*audit_member(ContextTag{}) = &context;
+            scoped.*audit_member(IdentityTag{}) = 1;
+            scoped.*audit_member(DeviceTag{}) = &device.registry;
+            scoped.*audit_member(BarrierTag{}) = &CaptureBarriers;
+            scoped.SetQueueTopology(topology);
+            vk::ResourceHandle vertexInput, fragmentInput, imageInput;
+            const VkImage importedImage = Sentinel<VkImage>(0x4000);
+            const auto consumer = scoped.AddComputePass("ScopedReads", [&](vk::PassBuilder& b) {
+                b.SetQueueRole(rhi::QueueRole::Graphics);
+                vertexInput = b.ImportBuffer("VertexInput", records, 96);
+                fragmentInput = b.ImportBuffer("FragmentInput", states, 16);
+                b.ReadStorageBuffer(vertexInput, rhi::PipelineStage::VertexShader);
+                b.ReadStorageBuffer(fragmentInput, rhi::PipelineStage::FragmentShader);
+                imageInput = scoped.ImportTexture("RemoteImage", importedImage, Sentinel<VkImageView>(0x4001),
+                                                  VK_FORMAT_R8G8B8A8_UNORM, 1, 1);
+                b.Read(imageInput);
+                b.SetSideEffect();
+                return [](vk::RenderContext&) {};
+            });
+            scoped.SetResourceInitialState(vertexInput, rhi::TextureLayout::Undefined, rhi::Access::ShaderWrite,
+                                           rhi::PipelineStage::ComputeShader);
+            scoped.SetResourceInitialState(fragmentInput, rhi::TextureLayout::Undefined, rhi::Access::TransferWrite,
+                                           rhi::PipelineStage::Transfer);
+            if (!scoped.Compile())
+                throw std::runtime_error("resource-scoped barrier graph failed to compile");
+            captured.clear();
+            (scoped.*audit_member(InsertTag{}))(VK_NULL_HANDLE, consumer.id);
+            const auto hasScope = [&](VkBuffer buffer, VkPipelineStageFlags2 source, VkPipelineStageFlags2 destination) {
+                return std::any_of(captured.begin(), captured.end(), [&](const auto& barrier) {
+                    return barrier.buffer == buffer && barrier.srcStageMask == source &&
+                           barrier.dstStageMask == destination;
+                });
+            };
+            record("resource_scopes_keep_compute_to_vertex", hasScope(records, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT));
+            record("resource_scopes_keep_transfer_to_fragment", hasScope(states, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
+            record("previous_execution_same_native_lane_uses_resource_barriers",
+                   scoped.GetPreviousExecutionWaitStages(0) == rhi::PipelineStage::None);
+
+            auto splitTopology = topology;
+            splitTopology[static_cast<size_t>(rhi::QueueRole::Compute)] = {0, 1};
+            splitTopology[static_cast<size_t>(rhi::QueueRole::Transfer)] = {2, 2};
+            scoped.SetQueueTopology(splitTopology);
+            scoped.SetResourceInitialState(vertexInput, rhi::TextureLayout::Undefined, rhi::Access::ShaderWrite,
+                                           rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
+            scoped.SetResourceInitialState(fragmentInput, rhi::TextureLayout::Undefined, rhi::Access::ShaderRead,
+                                           rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
+            record("previous_execution_waits_at_actual_cross_lane_consumers",
+                   scoped.GetPreviousExecutionWaitStages(0) ==
+                       (rhi::PipelineStage::VertexShader | rhi::PipelineStage::FragmentShader));
+            scoped.SetResourceInitialState(vertexInput, rhi::TextureLayout::Undefined, rhi::Access::ShaderRead,
+                                           rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
+            record("previous_execution_final_read_state_keeps_earlier_remote_producer_dependency",
+                   scoped.GetPreviousExecutionWaitStages(0) ==
+                       (rhi::PipelineStage::VertexShader | rhi::PipelineStage::FragmentShader));
+            scoped.SetResourceInitialState(imageInput, rhi::TextureLayout::General, rhi::Access::ShaderWrite,
+                                           rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
+            capturedImages.clear();
+            (scoped.*audit_member(InsertTag{}))(VK_NULL_HANDLE, consumer.id);
+            record("same_family_remote_image_transition_chains_after_consumer_stage_wait",
+                   std::any_of(capturedImages.begin(), capturedImages.end(), [&](const auto& barrier) {
+                       return barrier.image == importedImage && barrier.srcAccessMask == 0 &&
+                              barrier.srcStageMask == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT &&
+                              barrier.dstStageMask == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+                   }));
+            scoped.SetResourceInitialState(vertexInput, rhi::TextureLayout::Undefined, rhi::Access::TransferWrite,
+                                           rhi::PipelineStage::Transfer, rhi::QueueRole::Transfer);
+            record("previous_execution_family_acquire_retains_full_wait_scope",
+                   (scoped.GetPreviousExecutionWaitStages(0) & rhi::PipelineStage::AllCommands) !=
+                       rhi::PipelineStage::None);
+            scoped.Destroy();
             result["global_memory_barriers"] = globalMemoryBarriers;
             corrected.Destroy(); graph.Destroy();
             spawn.Destroy(); bounds.Destroy(); runtime.Destroy();
