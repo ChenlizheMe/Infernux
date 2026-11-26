@@ -27,9 +27,15 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
     if (ng <= sweepTile) {
         // Project and test the small domain in one workgroup per admitted World.
         b.AddAdmitted("broadphase", "collide_candidate_tile", ng,
-                      {{0, dimensions, R}, {1, output.settings, R}, {2, geometry.bounds, R},
-                       {3, geometry.frames, W, true}, {9, output.rules, R}, {10, output.counts, W, true},
-                       {11, output.pairs, W}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+                      {{0, dimensions, R},
+                       {1, output.settings, R},
+                       {2, geometry.bounds, R},
+                       {3, geometry.frames, W, true},
+                       {9, output.rules, R},
+                       {10, output.counts, W, true},
+                       {11, output.pairs, W},
+                       {14, geometry.geometries, R},
+                       {15, bodyPose, R}});
         return;
     }
     const auto geometryWords = uint64_t{ng} * b.worlds;
@@ -46,8 +52,13 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
         b.AddAdmitted("broadphase", entry, jobs, uses);
     };
     sweep("sap_project_tiles", ng,
-          {{0, dimensions, R}, {2, geometry.bounds, R}, {3, geometry.frames, W, true}, {4, projected, W, true},
-           {6, sorts[0], W, true}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+          {{0, dimensions, R},
+           {2, geometry.bounds, R},
+           {3, geometry.frames, W, true},
+           {4, projected, W, true},
+           {6, sorts[0], W, true},
+           {14, geometry.geometries, R},
+           {15, bodyPose, R}});
     std::vector<uint32_t> strides;
     uint32_t currentSort = 0;
     for (uint64_t width = sweepTile; width < ng; width *= 2) {
@@ -69,8 +80,7 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
     uint32_t currentScan = 0;
     if (tiles > 2 && tiles <= 4 * sweepTile) {
         // Each lane scans a short, contiguous run of tile totals.
-        sweep("sap_scan_world_tiles", 1,
-              {{0, dimensions, R}, {7, prefixes[0], R}, {8, prefixes[1], W, true}});
+        sweep("sap_scan_world_tiles", 1, {{0, dimensions, R}, {7, prefixes[0], R}, {8, prefixes[1], W, true}});
         currentScan = 1;
     } else {
         for (const auto settings : strides) {
@@ -110,9 +120,9 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     constexpr uint32_t parentFilter = 16;
     const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
     const auto emitWorkers = static_cast<uint32_t>(
-        ng > InxPhyGpuSweepTileWidth
-            ? std::max<uint64_t>(ng, std::min<uint64_t>({uint64_t{capacity.candidatesPerWorld}, uint64_t{ng} * 4, 32768}))
-            : ng);
+        ng > InxPhyGpuSweepTileWidth ? std::max<uint64_t>(ng, std::min<uint64_t>({uint64_t{capacity.candidatesPerWorld},
+                                                                                  uint64_t{ng} * 4, 32768}))
+                                     : ng);
     const ModelWords options{0, capacity.candidatesPerWorld, filters, emitWorkers};
     const auto emitSettings = b.Seed("sweepEmission", 4, &options);
     AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings, emitWorkers});
@@ -138,8 +148,14 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
     const auto rowTileCount = b.Slot(1);
     b.Add("primitive_contacts", b.worlds == 1 ? "prepare_single_world_narrowphase" : "prepare_narrowphase", 1,
-          {{0, settings, R}, {4, spans, W, true}, {7, counts, W, true}, {8, arguments, W, true},
-           {9, pairCounts, R}, {10, status, W, true}, {26, rowGrid, W, true}, {27, rowTileCount, W, true}});
+          {{0, settings, R},
+           {4, spans, W, true},
+           {7, counts, W, true},
+           {8, arguments, W, true},
+           {9, pairCounts, R},
+           {10, status, W, true},
+           {26, rowGrid, W, true},
+           {27, rowTileCount, W, true}});
     b.dispatches.back().groupCountY = 1;
     auto narrow = b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
                              {{0, settings, R},

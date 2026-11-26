@@ -21,9 +21,9 @@ bool InxPhyGpuStep::PrepareSceneFixedPipelines()
                 pipelines.push_back(dispatch.kernel);
     }
     auto &pipelines = *m_unpreparedFixedPipelines;
-    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(), [](const auto &kernel) {
-                        return kernel->TryPreparePipeline();
-                    }), pipelines.end());
+    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(),
+                                   [](const auto &kernel) { return kernel->TryPreparePipeline(); }),
+                    pipelines.end());
     return pipelines.empty();
 }
 
@@ -68,7 +68,7 @@ void InxPhyGpuStep::AppendNumericalWork(std::vector<rhi::ComputeDispatchDesc> &d
 }
 
 void InxPhyGpuStep::LimitAdmittedDispatches(std::vector<rhi::ComputeDispatchDesc> &dispatches, size_t first,
-                                           uint32_t worlds) const
+                                            uint32_t worlds) const
 {
     if (worlds == m_controls.worlds)
         return;
@@ -129,7 +129,8 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     const auto numericalDispatches = m_work->GetRecipe().GetDispatches().size();
     const bool sweptReporting = reporting && !m_reports.appendSwept.empty();
     const bool advancing = driving || kinematics || reporting;
-    const auto width = (blocks ? 0 : numericalDispatches) + driving + kinematics + reporting + sweptReporting + advancing;
+    const auto width =
+        (blocks ? 0 : numericalDispatches) + driving + kinematics + reporting + sweptReporting + advancing;
     auto stepWidth = dispatches.size() + m_substeps.count * width + 4;
     for (const auto &substep : stages)
         for (const auto &phase : substep)
@@ -180,7 +181,6 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     if (m_substeps.clock.kernel)
         dispatches.push_back(m_substeps.clock);
 }
-
 
 std::vector<InxPhyGpuStep::SubstepStages>
 InxPhyGpuStep::PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork> stages,
@@ -270,24 +270,22 @@ InxPhyGpuStep::PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork> stages,
     return work;
 }
 
-std::shared_ptr<rhi::PreparedComputeBatch>
-InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, InxPhyGpuBodyPublication publication,
-                                 std::vector<rhi::ComputeBufferUpdate> updates, bool captureContacts,
-                                 std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
-                                 const std::vector<InxPhyGpuFixedInputUpdate> &fixedInputs,
-                                 std::vector<InxPhyGpuFixedStageWork> projectStages,
-                                 std::vector<rhi::ComputeDispatchDesc> outputDispatches, uint32_t fixedTicks,
-                                 std::vector<rhi::ComputeBufferRead> outputReads,
-                                 const std::vector<uint32_t> &enabledWorlds, uint32_t activeWorlds,
-                                 bool statusPackedWithOutput) const
+std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
+    std::vector<InxPhyGpuBodyCommand> commands, InxPhyGpuBodyPublication publication,
+    std::vector<rhi::ComputeBufferUpdate> updates, bool captureContacts,
+    std::vector<InxPhyGpuJointParameterUpdate> jointUpdates, const std::vector<InxPhyGpuFixedInputUpdate> &fixedInputs,
+    std::vector<InxPhyGpuFixedStageWork> projectStages, std::vector<rhi::ComputeDispatchDesc> outputDispatches,
+    uint32_t fixedTicks, std::vector<rhi::ComputeBufferRead> outputReads, const std::vector<uint32_t> &enabledWorlds,
+    uint32_t activeWorlds, bool statusPackedWithOutput) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
     std::vector<rhi::ComputeDispatchDesc> dispatches;
     if (!enabledWorlds.empty()) {
         const auto bytes = enabledWorlds.size() * sizeof(uint32_t);
-        auto &data = updates.emplace_back(
-            rhi::ComputeBufferUpdate{m_controls.enabledWorlds, 0, std::vector<uint8_t>(bytes)}).data;
+        auto &data =
+            updates.emplace_back(rhi::ComputeBufferUpdate{m_controls.enabledWorlds, 0, std::vector<uint8_t>(bytes)})
+                .data;
         std::memcpy(data.data(), enabledWorlds.data(), bytes);
         if (m_controls.planWorlds.kernel)
             dispatches.push_back(m_controls.planWorlds);
@@ -326,8 +324,8 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
         LimitAdmittedDispatches(dispatches, firstFixed, cache.worlds);
     }
     if (fixedTicks > 1)
-        blocks.push_back({FixedBlock(cache, FixedPart::Continuing), fixedTicks - 1,
-                          static_cast<uint32_t>(dispatches.size())});
+        blocks.push_back(
+            {FixedBlock(cache, FixedPart::Continuing), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
@@ -335,7 +333,7 @@ InxPhyGpuStep::PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, Inx
     if (publication == InxPhyGpuBodyPublication::Cpu)
         outputReads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
     if (publication == InxPhyGpuBodyPublication::Status && FixedStatus() && !statusPackedWithOutput)
-        outputReads.push_back({m_controls.fixedStatus, 0, sizeof(uint32_t)});
+        outputReads.push_back({m_controls.fixedStatus, 0, 2 * sizeof(uint32_t)});
     if (reportContacts)
         outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
     auto host = m_work->GetRecipe().GetHost();
@@ -353,11 +351,11 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareFixedStatusDeta
 
 std::shared_ptr<rhi::PreparedComputeBatch>
 InxPhyGpuStep::PrepareEdits(std::vector<InxPhyGpuBodyCommand> commands,
-                            std::vector<InxPhyGpuJointParameterUpdate> jointUpdates) const
+                            std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
+                            std::vector<rhi::ComputeBufferUpdate> updates) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
-    std::vector<rhi::ComputeBufferUpdate> updates;
     AppendJointEdits(updates, std::move(jointUpdates));
     std::vector<rhi::ComputeDispatchDesc> dispatches;
     if (!commands.empty()) {
@@ -367,6 +365,38 @@ InxPhyGpuStep::PrepareEdits(std::vector<InxPhyGpuBodyCommand> commands,
     }
     auto host = m_work->GetRecipe().GetHost();
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches));
+}
+
+void InxPhyGpuStep::AppendWorldClockSync(std::vector<rhi::ComputeBufferUpdate> &updates,
+                                         const std::vector<InxPhyGpuStateHandoff::WorldClockSeed> &clocks) const
+{
+    if (clocks.empty() || !m_controls.clocks || !m_controls.fixedSteps || !m_controls.states)
+        return;
+    const uint64_t headerBase =
+        5ull * uint64_t{m_controls.worlds} * uint64_t{m_controls.bodyCount} * sizeof(ModelWords);
+    for (const auto &entry : clocks) {
+        if (entry.world >= m_controls.worlds)
+            continue;
+        auto &clockBytes =
+            updates
+                .emplace_back(rhi::ComputeBufferUpdate{m_controls.clocks, uint64_t{entry.world} * sizeof(float),
+                                                       std::vector<uint8_t>(sizeof(float))})
+                .data;
+        std::memcpy(clockBytes.data(), &entry.clock, sizeof(float));
+        auto &stepBytes =
+            updates
+                .emplace_back(rhi::ComputeBufferUpdate{m_controls.fixedSteps, uint64_t{entry.world} * sizeof(uint32_t),
+                                                       std::vector<uint8_t>(sizeof(uint32_t))})
+                .data;
+        std::memcpy(stepBytes.data(), &entry.fixedStep, sizeof(uint32_t));
+        const ModelWords header{FloatWord(entry.clock), 0u, entry.fixedStep, 1u};
+        auto &headerBytes = updates
+                                .emplace_back(rhi::ComputeBufferUpdate{
+                                    m_controls.states, headerBase + uint64_t{entry.world} * sizeof(ModelWords),
+                                    std::vector<uint8_t>(sizeof(ModelWords))})
+                                .data;
+        std::memcpy(headerBytes.data(), &header, sizeof(ModelWords));
+    }
 }
 
 void InxPhyGpuStep::AppendJointEdits(std::vector<rhi::ComputeBufferUpdate> &updates,
@@ -603,9 +633,9 @@ InxPhyGpuStep::PrepareContactReports(const std::vector<uint32_t> &counts) const
         return rhi::PrepareComputeBatch(host, {}, {}, {{m_reports.records, ranges.front().sourceOffset, total}});
     if (!m_packedContactReports || m_packedContactReports->GetByteSize() < total) {
         using Usage = rhi::BufferUsageFlags;
-        m_packedContactReports = rhi::ComputeBuffer::TryCreatePrivate(
-            host, {total / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1,
-                   Usage::TransferDestination | Usage::TransferSource});
+        m_packedContactReports =
+            rhi::ComputeBuffer::TryCreatePrivate(host, {total / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1,
+                                                        Usage::TransferDestination | Usage::TransferSource});
         if (!m_packedContactReports)
             throw std::runtime_error("inxphygpu could not reserve the packed contact report");
     }

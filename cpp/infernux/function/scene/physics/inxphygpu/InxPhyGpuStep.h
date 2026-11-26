@@ -43,6 +43,12 @@ struct InxPhyGpuContactSolver
     float lineTolerance = 0.01f;
     float minimumRestitutionSpeed = 2.0f;
     float linearCastThreshold = 0.5f;
+    // MuJoCo impratio for elliptic cones: friction rows are this much stiffer than the
+    // normal row, which suppresses the slow viscous slip of soft frictional contacts.
+    float impedanceRatio = 10.0f;
+    // Deepest penetration (m) that feeds the contact spring. Deeper overlap is recovered
+    // at this bounded rate instead of injecting an explosive separation velocity.
+    float maxPenetrationRecovery = 0.05f;
 };
 
 struct InxPhyGpuSleepSettings
@@ -321,6 +327,13 @@ struct InxPhyGpuStateHandoff
         ModelWords orientation;
     };
 
+    struct WorldClockSeed
+    {
+        uint32_t world;
+        float clock;
+        uint32_t fixedStep;
+    };
+
     struct Source
     {
         std::shared_ptr<rhi::ComputeBuffer> states, pendingWrenches;
@@ -333,6 +346,7 @@ struct InxPhyGpuStateHandoff
     };
     std::vector<Source> sources;
     std::vector<PoseTarget> poseTargets{};
+    std::vector<WorldClockSeed> worldClocks{};
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -372,7 +386,8 @@ class InxPhyGpuStep
     /// Time-dependent force and movement commands are admitted by the fixed step.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareEdits(std::vector<InxPhyGpuBodyCommand> commands,
-                 std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {}) const;
+                 std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {},
+                 std::vector<rhi::ComputeBufferUpdate> updates = {}) const;
 
     /// A reporting step appends device counts to its receipt. Publish the
     /// accepted records in substep/world order through one host readback.
@@ -448,6 +463,12 @@ class InxPhyGpuStep
     {
         return m_controls.fixedStatus;
     }
+    [[nodiscard]] bool SupportsQuiescentFixedSkip() const noexcept
+    {
+        return m_controls.quiescentEligible && static_cast<bool>(m_controls.fixedStatus);
+    }
+    void AppendWorldClockSync(std::vector<rhi::ComputeBufferUpdate> &updates,
+                              const std::vector<InxPhyGpuStateHandoff::WorldClockSeed> &clocks) const;
 
   private:
     struct BodyCommandStreams
@@ -459,10 +480,13 @@ class InxPhyGpuStep
     {
         BodyCommandStreams streams;
         std::shared_ptr<rhi::ComputeBuffer> states, activity, pendingWrenches, fixedStatus, enabledWorlds;
+        std::shared_ptr<rhi::ComputeBuffer> clocks, fixedSteps;
         rhi::ComputeDispatchDesc apply, edit, finish, publish, publishWithStatus, deviceMotion, deviceImpulse;
         rhi::ComputeDispatchDesc clearResetWarmstart, planWorlds;
         std::vector<uint8_t> motion;
         uint32_t worlds = 0;
+        uint32_t bodyCount = 0;
+        bool quiescentEligible = false;
     };
     struct ContactReports
     {
@@ -496,13 +520,23 @@ class InxPhyGpuStep
         std::shared_ptr<rhi::ComputeBuffer> timestep, substep, gravity, constraints;
         ModelWords constraintDefaults{};
 
-        void Append(std::vector<rhi::ComputeBufferUpdate> &updates, const std::vector<InxPhyGpuFixedInputUpdate> &values,
-                    uint32_t substeps) const;
+        void Append(std::vector<rhi::ComputeBufferUpdate> &updates,
+                    const std::vector<InxPhyGpuFixedInputUpdate> &values, uint32_t substeps) const;
     };
 
     using SubstepStages = std::array<std::vector<rhi::ComputeDispatchDesc>, 4>;
-    enum class FixedPart { Initial, Continuing, ContactReports };
-    enum class SolverPart { Whole, Collision, Dynamics };
+    enum class FixedPart
+    {
+        Initial,
+        Continuing,
+        ContactReports
+    };
+    enum class SolverPart
+    {
+        Whole,
+        Collision,
+        Dynamics
+    };
     struct FixedBlocks
     {
         uint32_t worlds = 0;
@@ -529,9 +563,9 @@ class InxPhyGpuStep
     void AppendBodyPublication(std::vector<rhi::ComputeDispatchDesc> &dispatches, bool includeStatus) const;
     [[nodiscard]] FixedBlocks &BlocksForWorldCount(uint32_t worlds) const;
     [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &FixedBlock(FixedBlocks &cache,
-                                                                              FixedPart part) const;
+                                                                               FixedPart part) const;
     [[nodiscard]] const std::shared_ptr<rhi::ComputeDispatchBlock> &SolverBlock(FixedBlocks &cache,
-                                                                               SolverPart part) const;
+                                                                                SolverPart part) const;
 
     InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi::ComputeDispatchDesc snapshot, uint32_t positions,
                   uint32_t velocities, uint32_t appliedForces, InxPhyGpuContactStream contacts,

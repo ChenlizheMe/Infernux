@@ -25,7 +25,7 @@ namespace infernux
 {
 class PhysicsParticipant;
 struct PhysicsFixedMotionRows;
-}
+} // namespace infernux
 
 namespace infernux::physics::inxphygpu
 {
@@ -86,6 +86,8 @@ struct InxPhyGpuFixedWorld
     uint64_t attemptedFixedStepIndex = 0; // The request that produced status.
     bool projectStateInvalidated = false;
     uint32_t completedTicks = 0;
+    float clockSeconds = 0.0f;
+    bool quiescentHeader = false;
 };
 
 struct InxPhyGpuBodyPoseRows
@@ -93,8 +95,8 @@ struct InxPhyGpuBodyPoseRows
     PhysicsGpuPoseSource source;
     std::shared_ptr<const InxPhyGpuSceneLayout> layout;
 
-    [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding>
-    FindBody(uint64_t worldId, PhysicsActorHandle actor, uint32_t bodyId) const;
+    [[nodiscard]] std::optional<PhysicsGpuBodyPoseBinding> FindBody(uint64_t worldId, PhysicsActorHandle actor,
+                                                                    uint32_t bodyId) const;
     [[nodiscard]] std::optional<PhysicsGpuMotionBinding> FindMotion(uint64_t worldId, uint32_t bodyId) const;
 };
 
@@ -276,7 +278,10 @@ class InxPhyGpuSceneRuntime final
     [[nodiscard]] bool ResolveReusableFixedMembers(std::vector<FixedMember> &members, uint32_t substeps) const noexcept;
     void WithdrawWorld(uint64_t worldId) noexcept;
     [[nodiscard]] uint32_t EnrolledRow(uint64_t worldId) const;
-    [[nodiscard]] bool IsRetiring() const noexcept { return m_retiring; }
+    [[nodiscard]] bool IsRetiring() const noexcept
+    {
+        return m_retiring;
+    }
 
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.
@@ -285,7 +290,10 @@ class InxPhyGpuSceneRuntime final
         return m_initialPublication.has_value();
     }
     [[nodiscard]] std::optional<InxPhyGpuFixedPublication> TakeInitial();
-    [[nodiscard]] bool PrepareFixedPipelines() { return m_step->PrepareSceneFixedPipelines(); }
+    [[nodiscard]] bool PrepareFixedPipelines()
+    {
+        return m_step->PrepareSceneFixedPipelines();
+    }
     [[nodiscard]] std::shared_ptr<InxPhyGpuSceneRuntime> Rebuild(const InxPhyGpuSceneSetup &setup,
                                                                  const InxPhyGpuFixedPublication &previous,
                                                                  PhysicsFixedInputs input, uint32_t substeps) const;
@@ -333,6 +341,7 @@ class InxPhyGpuSceneRuntime final
                     const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses = {},
                     const std::vector<InxPhyGpuSceneParticipants> &participants = {}, uint32_t fixedTicks = 1);
     [[nodiscard]] uint32_t ResidentFixedTickLimit(uint32_t requested, float fixedDuration) const noexcept;
+    [[nodiscard]] bool CanSkipQuiescentFixed(ContactStreamIdentity identity, PhysicsFixedInputs input) const noexcept;
     /// Apply world-scoped body and joint edits at each world's accepted simulation time.
     /// Forces and kinematic targets wait for the next accepted fixed step, while
     /// pose edits publish immediately. Joint changes wake their endpoints on integration.
@@ -464,7 +473,8 @@ class InxPhyGpuSceneRuntime final
     void FinishFixed(const std::shared_ptr<rhi::PreparedComputeBatch> &packet);
     void FinishFixedStatusDetails(const rhi::PreparedComputeBatch &packet);
     void FinishAcceptedFixed(InxPhyGpuFixedPublication result, const uint8_t *headers,
-                             const rhi::PreparedComputeBatch &packet);
+                             const rhi::PreparedComputeBatch *packet, bool quiescentHeader = false);
+    void AppendQuiescentClockSync(std::vector<rhi::ComputeBufferUpdate> &updates);
     void FinishReports(const rhi::PreparedComputeBatch &packet);
     void PrepareConsumer(InxPhyGpuFixedPublication publication);
     void ContinueConsumer(PublicationWork work);
@@ -504,6 +514,8 @@ class InxPhyGpuSceneRuntime final
     Packet m_packetKind = Packet::Initialize;
     bool m_retiring = false;
     bool m_projectStepFailed = false;
+    uint32_t m_quiescentStreak = 0;
+    bool m_quiescentClockCatchup = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
     std::vector<uint32_t> m_enabledWorlds;
     size_t m_enabledWorldCount = 0;

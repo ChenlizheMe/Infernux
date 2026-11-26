@@ -6,12 +6,12 @@
 
 #pragma once
 
-#include "InxPhyGpuStep.h"
 #include "../../GameObject.h"
 #include "../../Rigidbody.h"
 #include "InxPhyGpuCollisionModel.h"
 #include "InxPhyGpuParticleExport.h"
 #include "InxPhyGpuProgramSources.h"
+#include "InxPhyGpuStep.h"
 #include "PhysicsRayIndex.h"
 #include "contact_report_layout.slang"
 
@@ -273,15 +273,15 @@ class StepBuilder
         if (words > UINT32_MAX)
             throw std::length_error("inxphygpu scratch exceeds the shader address space");
         ports.push_back({std::move(name), Range(slot), true});
-        auto clear = Dispatch("state_snapshot", "initialize_step_scratch",
-                              static_cast<uint32_t>(words), {{5, slot, W, true}});
+        auto clear =
+            Dispatch("state_snapshot", "initialize_step_scratch", static_cast<uint32_t>(words), {{5, slot, W, true}});
         LinearGrid(clear);
         initialize.push_back(std::move(clear));
     }
 
     template <class Uses>
-    ComputeWorkDispatch BindAdmitted(std::string_view module, std::string_view entry, uint32_t jobs,
-                                     const Uses &uses, bool groups = false)
+    ComputeWorkDispatch BindAdmitted(std::string_view module, std::string_view entry, uint32_t jobs, const Uses &uses,
+                                     bool groups = false)
     {
         if (worlds == 1)
             return Bind(module, entry, jobs, uses, groups);
@@ -350,7 +350,7 @@ class StepBuilder
 };
 
 inline ComputeWorkDispatch BindMassSolve(StepBuilder &builder, const MassSolve &solve, uint32_t input, uint32_t output,
-                                  uint32_t activeWorlds = NoModelIndex, bool useFixedAdmission = false)
+                                         uint32_t activeWorlds = NoModelIndex, bool useFixedAdmission = false)
 {
     auto uses = solve.uses;
     uses.push_back({13, input, R});
@@ -442,8 +442,8 @@ constexpr uint32_t ContactMergeWork = 2;
 inline void SetContactWorkGrid(ComputeWorkDispatch &dispatch, ContactWorkSlots work, uint32_t phase)
 {
     dispatch.groupCountY = 1;
-    dispatch.indirectArguments = ComputeWorkRange{work.grids, uint64_t{phase} * sizeof(ModelWords),
-                                                  ComputeIndirectArguments::ByteSize};
+    dispatch.indirectArguments =
+        ComputeWorkRange{work.grids, uint64_t{phase} * sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
 }
 
 struct ContactResponse
@@ -514,7 +514,6 @@ struct BodyBoundsSlots
     std::vector<uint32_t> rows;
     ComputeWorkDispatch select;
 };
-
 
 // Collision and spatial-index stage builders (InxPhyGpuStepCollision.cpp)
 GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,

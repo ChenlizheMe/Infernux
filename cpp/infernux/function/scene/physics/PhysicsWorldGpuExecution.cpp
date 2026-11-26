@@ -100,6 +100,7 @@ std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> CreateInxPhyGpuRuntim
     InxPhyGpuContactSolver solver{static_cast<uint32_t>(rows), static_cast<uint32_t>(rows * 12)};
     solver.minimumRestitutionSpeed = config.physicsMinVelocityForRestitution;
     solver.linearCastThreshold = config.physicsLinearCastThreshold;
+    solver.maxPenetrationRecovery = config.physicsMaxPenetrationDistance;
     return std::make_shared<InxPhyGpuSceneRuntime>(
         work, host, PhysicsShaderTarget(host), model, std::move(worlds), input.duration,
         ModelVector{input.gravity.x, input.gravity.y, input.gravity.z}, collision, solver, 16, true, substeps,
@@ -124,8 +125,8 @@ void PhysicsWorld::LaunchInxPhyGpuTopologies(const std::vector<PhysicsDomain *> 
             const PhysicsFixedInputs input{first.owner.simulation.fixedTimeStep, first.gravity};
             const auto model = first.nativeSetup->model;
             if (members.size() == 1 && first.nativeRuntime) {
-                batch->runtime = first.nativeRuntime->Rebuild(*first.nativeSetup, *first.nativeFixedPublication,
-                                                              input, substeps);
+                batch->runtime =
+                    first.nativeRuntime->Rebuild(*first.nativeSetup, *first.nativeFixedPublication, input, substeps);
             } else {
                 std::vector<InxPhyGpuRegisteredWorld> worlds;
                 std::vector<const InxPhyGpuFixedPublication *> predecessors;
@@ -196,7 +197,6 @@ bool PhysicsWorld::PrepareInxPhyGpuTopology(PhysicsDomain &domain, uint32_t subs
     return false;
 }
 
-
 std::shared_ptr<PhysicsGpuRenderJob> PhysicsWorld::CaptureGpuRenderJob(PhysicsDomain &domain,
                                                                        bool numericalChange) const
 {
@@ -261,8 +261,8 @@ struct PhysicsGpuRenderConsumer
 };
 
 GpuSceneRuntime::FixedOutput PrepareInxPhyGpuRender(const physics::inxphygpu::InxPhyGpuBodyPoseRows &poses,
-                                                   const std::vector<PhysicsGpuRenderConsumer> &consumers,
-                                                   const PhysicsGpuRenderPoses &program)
+                                                    const std::vector<PhysicsGpuRenderConsumer> &consumers,
+                                                    const PhysicsGpuRenderPoses &program)
 {
     std::vector<std::shared_ptr<PhysicsGpuRenderJob>> jobs;
     std::vector<PhysicsGpuRenderBindings::Export *> exports;
@@ -295,8 +295,9 @@ void PhysicsWorld::AcceptInxPhyGpuPublication(
     PhysicsDomain &domain, std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> publication,
     bool numericalChange, const std::shared_ptr<PhysicsGpuRenderJob> &job)
 {
-    if (numericalChange) {
+    if (publication)
         domain.nativeFixedPublication = std::move(publication);
+    if (numericalChange) {
         domain.queryGeneration.fetch_add(1, std::memory_order_release);
         domain.requestedMotion.clear();
     }
@@ -315,18 +316,31 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
         identity.worldId != owner.id || identity.simulationEpoch != owner.simulation.simulationEpoch)
         throw std::logic_error("inxphygpu fixed admission requires its live scene layout and fixed identity");
     auto policy = physics.CaptureContactPolicy(*this);
-    auto job = physics.CaptureGpuRenderJob(*this, true);
     auto edits = CaptureGpuJointEdits();
-    const auto fixedTicks = !policy.Requested() && participants.empty() && nextFixedMotion.empty()
-                                ? requestedFixedTicks : 1u;
+    const auto fixedTicks =
+        !policy.Requested() && participants.empty() && nextFixedMotion.empty() ? requestedFixedTicks : 1u;
     auto motion = std::exchange(nextFixedMotion, {});
     // A view consumes the final accepted pose of the frame. It can share the
     // final output of a resident window without adding a per-tick barrier.
     if (auto views = physics.CaptureGpuViewMotion())
         motion.push_back(std::move(views));
-    nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity, input, std::move(policy), std::move(job),
-                                                         std::exchange(gpuBodyCommands, {}), std::move(edits),
-                                                         participants, {}, fixedTicks, std::move(motion)});
+    const bool canQuiescentSkip = nativeRuntime && !nativeNeedsLayout && gpuBodyCommands.empty() && edits.empty() &&
+                                  !policy.Requested() && participants.empty() && motion.empty() &&
+                                  nativeRuntime->CanSkipQuiescentFixed(identity, input);
+    auto job = physics.CaptureGpuRenderJob(*this, !canQuiescentSkip);
+    const bool numericalChange = !canQuiescentSkip || static_cast<bool>(job);
+    nativeFixedAdmission.emplace(InxPhyGpuFixedAdmission{identity,
+                                                         input,
+                                                         std::move(policy),
+                                                         std::move(job),
+                                                         std::exchange(gpuBodyCommands, {}),
+                                                         std::move(edits),
+                                                         participants,
+                                                         {},
+                                                         fixedTicks,
+                                                         std::move(motion),
+                                                         0,
+                                                         numericalChange});
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -340,18 +354,16 @@ void PhysicsWorld::EnqueueGpuSceneBatch(const std::shared_ptr<PhysicsGpuSceneBat
     });
     if (previous != running.rend())
         batch->predecessor = *previous;
-    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &entry) {
-                      return !entry->InFlight();
-                  }), running.end());
+    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &entry) { return !entry->InFlight(); }),
+                  running.end());
     running.push_back(batch);
 }
 
 bool PhysicsWorld::HasReadyInxPhyGpuBatch()
 {
     auto &running = m_runningGpuBatches;
-    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &batch) {
-                      return !batch->InFlight();
-                  }), running.end());
+    running.erase(std::remove_if(running.begin(), running.end(), [](const auto &batch) { return !batch->InFlight(); }),
+                  running.end());
     return std::any_of(running.begin(), running.end(), [](const auto &batch) { return batch->Ready(); });
 }
 
@@ -422,9 +434,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
     if (pending.empty())
         return false;
     std::sort(pending.begin(), pending.end(), [](auto *a, auto *b) { return a->owner.id < b->owner.id; });
-    const auto groups = GroupInxPhyGpuModels(pending, [](const auto &world, const auto &first) {
-        return world.admittedSubsteps == first.admittedSubsteps;
-    });
+    const auto groups = GroupInxPhyGpuModels(
+        pending, [](const auto &world, const auto &first) { return world.admittedSubsteps == first.admittedSubsteps; });
     const bool pausedGroup = collectPausedGroup && SceneManager::Instance().NeedsPausedStepObservation();
     bool dispatched = false;
     for (const auto &members : groups) {
@@ -434,8 +445,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 if (peer->nativeFixedAdmission || !peer->owner.simulation.pausedStepPending)
                     return false;
                 const auto *predecessor = peer->nativeTopology ? peer->nativeTopology->batch.get()
-                                                              : peer->nativeEdit ? peer->nativeEdit->batch.get()
-                                                                                 : nullptr;
+                                          : peer->nativeEdit   ? peer->nativeEdit->batch.get()
+                                                               : nullptr;
                 if (!predecessor || predecessor->error)
                     return false;
                 const auto &model = peer->nativeSetup->model;
@@ -463,9 +474,10 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 fixedMembers.push_back({admission.identity, admission.input});
             }
             const bool reuse = runtime &&
-                               std::all_of(members.begin(), members.end(), [&](const auto *domain) {
-                                   return runtime == domain->nativeRuntime && !domain->nativeNeedsLayout;
-                               }) &&
+                               std::all_of(members.begin(), members.end(),
+                                           [&](const auto *domain) {
+                                               return runtime == domain->nativeRuntime && !domain->nativeNeedsLayout;
+                                           }) &&
                                runtime->ResolveReusableFixedMembers(fixedMembers, substeps);
             if (!reuse) {
                 std::vector<InxPhyGpuRegisteredWorld> worlds;
@@ -480,8 +492,8 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 if (members.size() == 1 && runtime)
                     runtime = runtime->Rebuild(*members.front()->nativeSetup, *predecessors.front(), input, substeps);
                 else
-                    runtime = CreateInxPhyGpuRuntime(*m_gpuWork, *m_gpuHost, *model, std::move(worlds), input,
-                                                     substeps, predecessors);
+                    runtime = CreateInxPhyGpuRuntime(*m_gpuWork, *m_gpuHost, *model, std::move(worlds), input, substeps,
+                                                     predecessors);
                 for (auto &member : fixedMembers)
                     member.row = runtime->EnrolledRow(member.identity.worldId);
                 batch->initialize = true;
@@ -577,14 +589,13 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
         if ((result.status & physics::inxphygpu::SceneCcdUnresolvedSweep) != 0)
             throw std::runtime_error("inxphygpu CCD sweep did not converge");
         const auto firstRejected = id.fixedStepIndex - admission.fixedTicks + 1 + completedFixedTicks;
-        throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(firstRejected) +
-                                 " for world " + std::to_string(id.worldId) +
-                                 " with device status " + std::to_string(result.status));
+        throw std::runtime_error("inxphygpu rejected fixed step " + std::to_string(firstRejected) + " for world " +
+                                 std::to_string(id.worldId) + " with device status " + std::to_string(result.status));
     }
     completed->PublishContacts(admission.batchRow, contacts, admission.contacts);
     auto &physics = PhysicsWorld::Instance();
     physics.AcceptInxPhyGpuGeometry(*this);
-    physics.AcceptInxPhyGpuPublication(*this, completed, true, admission.renderJob);
+    physics.AcceptInxPhyGpuPublication(*this, completed, admission.numericalChange, admission.renderJob);
     --admission.batch->admissions;
     nativeFixedAdmission.reset();
     return true;
@@ -605,7 +616,8 @@ void PhysicsDomain::RetireInxPhyGpuFixed() noexcept
         } else {
             auto &pending = PhysicsWorld::Instance().m_pendingGpuEdits;
             pending.erase(std::remove_if(pending.begin(), pending.end(),
-                                         [this](const auto &edit) { return edit.domain == this; }), pending.end());
+                                         [this](const auto &edit) { return edit.domain == this; }),
+                          pending.end());
         }
     }
     nativeFixedAdmission.reset();
@@ -647,12 +659,12 @@ void PhysicsDomain::MarkInxPhyGpuTopology() noexcept
     }
 }
 
-
 void PhysicsWorld::AdvanceInxPhyGpuSource(physics::inxphygpu::InxPhyGpuSceneRuntime &runtime, bool synchronous) const
 {
     if (synchronous) {
-        m_gpuWork->DrainRequired(runtime.SourceId(), [] { return FrameGpuAvailability::Ready; },
-                                 [&](auto, auto timeout) { return runtime.WaitForProgress(timeout); });
+        m_gpuWork->DrainRequired(
+            runtime.SourceId(), [] { return FrameGpuAvailability::Ready; },
+            [&](auto, auto timeout) { return runtime.WaitForProgress(timeout); });
     } else if (m_gpuWork->IsActive()) {
         const bool requiredService = m_gpuWork->IsRequiredService();
         const auto availability = [this, requiredService] {

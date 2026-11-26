@@ -287,12 +287,16 @@ bool boundsOverlap(ProjectedBound a, ProjectedBound b, CollisionPairRule rule, u
         return false;
     if ((filters & FilterObb) != 0)
     {
-        return !(separated(a, b, centerOffset, a.axisX.xyz, margin) ||
-                 separated(a, b, centerOffset, a.axisY.xyz, margin) ||
-                 separated(a, b, centerOffset, a.axisZ.xyz, margin) ||
-                 separated(a, b, centerOffset, b.axisX.xyz, margin) ||
-                 separated(a, b, centerOffset, b.axisY.xyz, margin) ||
-                 separated(a, b, centerOffset, b.axisZ.xyz, margin));
+        const bool alignedA = abs(a.axisX.x) + abs(a.axisY.y) + abs(a.axisZ.z) > 2.99999;
+        if (!alignedA && (separated(a, b, centerOffset, a.axisX.xyz, margin) ||
+                          separated(a, b, centerOffset, a.axisY.xyz, margin) ||
+                          separated(a, b, centerOffset, a.axisZ.xyz, margin)))
+            return false;
+        const bool alignedB = abs(b.axisX.x) + abs(b.axisY.y) + abs(b.axisZ.z) > 2.99999;
+        if (!alignedB && (separated(a, b, centerOffset, b.axisX.xyz, margin) ||
+                          separated(a, b, centerOffset, b.axisY.xyz, margin) ||
+                          separated(a, b, centerOffset, b.axisZ.xyz, margin)))
+            return false;
     }
     return true;
 }

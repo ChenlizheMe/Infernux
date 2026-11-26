@@ -824,6 +824,8 @@ void publishBodies<let HasStatus : bool>(uint3 id)
     const SceneBodyActivity activity = bodyActivity[row];
     const bool dynamic = body.dofs.y != 0;
     const bool sleeping = dynamic && activity.group != NoIndex;
+    if (HasStatus && ((dynamic && !sleeping) || velocityMode != 0.0 || any(speed != 0.0) || any(spin != 0.0)))
+        fixedSummary[1].or(1u);
     bodyStates[base + 2] = asuint(float4(pose.position.xyz + offset, sleeping ? 1.0 : 0.0));
     bodyStates[base + 3] = uint4(asuint(speed), velocityMode != 0.0 ? PersistentKinematicVelocity : 0u);
     bodyStates[base + 4] = asuint(float4(spin, 0.0));

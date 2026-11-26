@@ -182,6 +182,7 @@ struct PhysicsDomain final
         uint32_t fixedTicks = 1;
         std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> motion;
         uint32_t batchRow = 0;
+        bool numericalChange = true;
     };
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;

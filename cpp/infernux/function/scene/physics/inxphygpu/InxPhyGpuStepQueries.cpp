@@ -372,8 +372,8 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
     if (m_geometry.kernel) {
         geometry = &m_rayGeometry[source.firstRow];
         const auto poseWrite = source.states->GetLastWriteSubmission();
-        if (geometry->poses.lock() != source.states || !(geometry->poseWrite == poseWrite) ||
-            !geometry->frames || geometry->frames->GetLastWriteSubmission() == geometry->framesBeforeProjection) {
+        if (geometry->poses.lock() != source.states || !(geometry->poseWrite == poseWrite) || !geometry->frames ||
+            geometry->frames->GetLastWriteSubmission() == geometry->framesBeforeProjection) {
             // Prepared queries can still be awaiting submission. Give the new
             // projection other storage while any of those packets retains it.
             const auto reuse = [&host](auto &buffer, uint64_t bytes) {
@@ -460,7 +460,8 @@ InxPhyGpuPublishedRayQuery::Prepare(rhi::ComputeHost &host, const PhysicsGpuPose
     if (publish)
         reads.push_back({m_output, 0, bytes});
     InxPhyGpuPreparedRayBatch result{
-        rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads)), m_output, rayCount};
+        rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(reads)), m_output,
+        rayCount};
     if (geometry)
         result.geometry = {geometry->frames, geometry->bounds};
     return result;

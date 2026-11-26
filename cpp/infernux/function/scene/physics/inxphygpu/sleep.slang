@@ -57,6 +57,7 @@
 [[vk::binding(38, 0)]] StructuredBuffer<float> scenePositions;
 [[vk::binding(39, 0)]] StructuredBuffer<JointModel> sceneFreeJoints;
 [[vk::binding(40, 0)]] RWStructuredBuffer<float> sceneSmoothForce;
+[[vk::binding(41, 0)]] RWStructuredBuffer<float4> sceneSleepAnchors;
 
 uint4 treeRange(uint tree)
 {
@@ -626,17 +627,68 @@ void measureSceneQuiet(uint3 id)
         return;
     const JointModel joint = sceneFreeJoints[body.hierarchy.y];
     const uint v = id.y * size.state.y + joint.indices.z;
-    const uint q = id.y * size.state.x + joint.indices.y + 3u;
-    const float4 rotation = float4(scenePositions[q], scenePositions[q + 1], scenePositions[q + 2], scenePositions[q + 3]);
-    const float3 spin = rotateVector(float3(qvel[v + 3], qvel[v + 4], qvel[v + 5]), rotation);
+    const uint p = id.y * size.state.x + joint.indices.y;
+    const float3 origin = float3(scenePositions[p], scenePositions[p + 1u], scenePositions[p + 2u]);
+    const float4 rotation = float4(scenePositions[p + 3u], scenePositions[p + 4u], scenePositions[p + 5u], scenePositions[p + 6u]);
+    const float3 spin = rotateVector(float3(qvel[v + 3u], qvel[v + 4u], qvel[v + 5u]), rotation);
     const float3 offset = rotateVector(body.inertialPosition.xyz, rotation);
-    const float3 speed = float3(qvel[v], qvel[v + 1], qvel[v + 2]) + cross(spin, offset);
+    const float3 com = origin + offset;
+    const float3 speed = float3(qvel[v], qvel[v + 1u], qvel[v + 2u]) + cross(spin, offset);
     const float bound = length(speed) + body.subtreeMass.z * length(spin);
     const float2 options = sceneSleepSettings[id.y];
-    bool quiet = bound <= options.y;
-    for (uint dof = 0; dof < 6 && quiet; ++dof)
-        quiet = appliedForce[v + dof] == 0.0 && sceneCommandedForce[v + dof] == 0.0;
-    const uint duration = quiet ? asuint(min(options.x, asfloat(state.marker) + sceneTimestep[id.y])) : 0u;
+    const float dt = sceneTimestep[id.y];
+    bool unforced = true;
+    for (uint dof = 0u; dof < 6u && unforced; ++dof)
+        unforced = appliedForce[v + dof] == 0.0 && sceneCommandedForce[v + dof] == 0.0;
+
+    // Track net world-space surface-point drift from a pose anchor over quietTime (options.x),
+    // matching Jolt's bounding-sphere sleep detector. Zero-mean solver micro-vibrations in resting
+    // contact stacks stay inside maxDrift = options.x * options.y regardless of instantaneous 1/dt
+    // velocity jitter, while any body steadily moving or swinging past a turning point exits the
+    // sphere before quietTime elapses and re-centers its anchor.
+    const uint anchorSlot = 2u * index;
+    const float maxDrift = options.x * options.y;
+    const float warmupTime = 0.15 * options.x;
+    const float4 prevAnchor = sceneSleepAnchors[anchorSlot];
+    const float prevTimer = prevAnchor.w;
+    // Detect external resets where body_controls or wake resolution cleared state.marker to 0.
+    const bool externallyReset = prevTimer >= warmupTime && state.marker == 0u;
+
+    float nextTimer = 0.0;
+    uint duration = 0u;
+    if (!unforced || (options.y <= 0.0 && bound > 0.0))
+    {
+        sceneSleepAnchors[anchorSlot] = float4(com, 0.0);
+    }
+    else if (prevTimer <= 0.0 || externallyReset)
+    {
+        nextTimer = min(options.x, dt);
+        sceneSleepAnchors[anchorSlot] = float4(com, nextTimer);
+        sceneSleepAnchors[anchorSlot + 1u] = rotation;
+        if (bound <= options.y || nextTimer >= warmupTime)
+            duration = asuint(nextTimer);
+    }
+    else
+    {
+        const float4 anchorRot = sceneSleepAnchors[anchorSlot + 1u];
+        const float4 alignedRot = dot(rotation, anchorRot) < 0.0 ? -anchorRot : anchorRot;
+        const float drift = length(com - prevAnchor.xyz) + body.subtreeMass.z * 2.0 * length(rotation - alignedRot);
+        if (drift <= maxDrift)
+        {
+            nextTimer = min(options.x, prevTimer + dt);
+            sceneSleepAnchors[anchorSlot] = float4(prevAnchor.xyz, nextTimer);
+            if (bound <= options.y || nextTimer >= warmupTime)
+                duration = asuint(nextTimer);
+        }
+        else
+        {
+            nextTimer = min(options.x, dt);
+            sceneSleepAnchors[anchorSlot] = float4(com, nextTimer);
+            sceneSleepAnchors[anchorSlot + 1u] = rotation;
+            if (bound <= options.y)
+                duration = asuint(nextTimer);
+        }
+    }
     sceneActivity[index].marker = duration;
     activity[base + rootOf<false>(base, id.x)].quietAge.min(duration);
 }
@@ -701,6 +753,7 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
     if (asfloat(quietBits) < sceneSleepSettings[id.y].x)
         return;
     sceneActivity[index].group = root;
+    sceneSleepAnchors[2u * index].w = 0.0;
     const uint v = id.y * size.state.y + body.dofs.x;
     for (uint dof = 0; dof < 6; ++dof)
     {

@@ -13,6 +13,8 @@
 #include "fixed_world_selection.slang"
 
 [[vk::binding(18, 0)]] RWStructuredBuffer<float> smallMassFactors;
+// Per-solve Cholesky factors of each scene body's 6x6 Hessian block (same layout as the mass factors).
+[[vk::binding(19, 0)]] RWStructuredBuffer<float> hessianFactors;
 [[vk::binding(25, 0)]] StructuredBuffer<uint> candidateCount;
 [[vk::binding(26, 0)]] StructuredBuffer<uint> contactCounts;
 [[vk::binding(27, 0)]] RWStructuredBuffer<uint> contactStepStatus;
@@ -39,8 +41,10 @@ static const uint ContactGridCount = 7;
 
 groupshared uint2 activeWorldStats[2][CgWidth]; // Prefix maximum rows and number of worlds still solving.
 groupshared uint transposePrefix[2][LargeCgWidth];
-// Workgroup scratch fits a whole small world or a single contact island.
-static const uint LocalCgDofLimit = 512;
+// Workgroup scratch fits a whole small world or a 170-body cooperative contact island in SRAM.
+static const uint LocalCgDofLimit = 1024;
+// Multi-workgroup super-CG is reserved for giant single-island worlds (> 16,384 free bodies).
+static const uint SuperIslandMaxLocalBlocks = 16384;
 groupshared float localGradient[LocalCgDofLimit];
 groupshared float localPreconditioned[LocalCgDofLimit];
 groupshared Atomic<uint> localTransposeCursor[LocalCgDofLimit];
@@ -52,16 +56,19 @@ static const uint SceneBlockDofs = 6;
 static const uint IslandWords = 5;
 static const uint IslandPlanWords = IslandWords + 2;
 static const uint IslandPrefixWords = 5;
-static const uint LocalIslandBlocks = 128; // Planner shared storage is separate from the CG DOF limit.
+static const uint LocalIslandBlocks = 85; // Planner shared storage fits worlds with <= 85 blocks.
 static const uint PackedIslandWidth = 32;
-static const uint PackedIslandParallelGroups = 256;
-static const uint PackedIslandDofs = 2 * SceneBlockDofs;
+static const uint PackedIslandParallelGroups = 32;
+static const uint PackedIslandDofs = SceneBlockDofs;
 static const uint PackedIslandRows = 16;
-static const uint IslandSortTile = 128;
+static const uint IslandSortTile = 256;
+static const uint MaxLocalOwnerRows = 512;
 
 groupshared uint localIslandPlan[IslandPlanWords * LocalIslandBlocks];
-groupshared Atomic<uint> localIslandCounters[2 * LocalIslandBlocks];
+groupshared Atomic<uint> localIslandCounters[3 * LocalIslandBlocks];
 groupshared uint islandSortTile[IslandSortTile];
+groupshared uint localOwnerRows[MaxLocalOwnerRows];
+groupshared Atomic<uint> localOwnerCount;
 
 uint islandWorldBase(uint world, uint blocks)
 {
@@ -116,7 +123,7 @@ CgRegion worldRegion()
 
 bool packIsland(uint blocks, uint rowsInIsland)
 {
-    return blocks * SceneBlockDofs <= PackedIslandDofs && rowsInIsland <= PackedIslandRows;
+    return blocks == 1u && rowsInIsland <= PackedIslandRows;
 }
 
 uint packedIslandGroups(uint islands)
@@ -135,6 +142,16 @@ uint mappedDof<let Island : bool>(CgRegion region, uint index)
 uint mappedRow<let Island : bool>(CgRegion region, uint index)
 {
     return Island ? islandWork[region.rows + index] : index;
+}
+
+uint activeRowCount(CgWorld state, uint ownerCount)
+{
+    return ownerCount <= MaxLocalOwnerRows ? ownerCount : state.progress.z;
+}
+
+uint activeRowIndex<let Island : bool>(CgRegion region, uint ownerCount, uint slot)
+{
+    return ownerCount <= MaxLocalOwnerRows ? localOwnerRows[slot] : mappedRow<Island>(region, slot);
 }
 
 uint islandDofIndex(CgRegion region, uint dof)
@@ -594,15 +611,21 @@ uint cgStopStatus(uint world, CgWorld state, float4 sums)
 {
     const float scale = state.search.w;
     const float tolerance = asfloat(settings[2 + world].z);
-    const bool done = state.progress.x == 0u ? max(0.0, 0.5 * scale * sums.w) < tolerance :
-                      state.search.x == 0.0 || scale * sqrt(sums.z) < tolerance ||
-                      (state.search.y > 0.0 && scale * state.search.y < tolerance);
+    // Coulomb friction bounds follow the normal forces between iterations, so a small step only
+    // means the previous objective was minimized. Such solves stop on the gradient alone.
+    const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
+    const bool stalled = !coulomb && (state.search.x == 0.0 || (state.search.y > 0.0 && scale * state.search.y < tolerance));
+    const bool done = (state.progress.x > 0u && stalled) || scale * sqrt(sums.z) < tolerance;
     return done ? Converged : state.progress.x >= cgOptions[0].x ? IterationLimit : Running;
 }
 
+// Number of leading iterations that refresh each body's 6x6 Hessian block as active contacts and
+// Coulomb friction bounds settle; subsequent iterations keep the preconditioner fixed for CG.
+static const uint HessianRefreshIterations = 3u;
+
 float cgDirectionBeta(CgWorld state, float4 sums)
 {
-    return state.progress.x == 0u ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
+    return state.progress.x < HessianRefreshIterations ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
 }
 
 bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool>(
@@ -622,7 +645,7 @@ bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool>(
     }
     const float4 sums = reduceCg(partial, lane, region.width);
     const bool initial = state.progress.x == 0;
-    const uint status = broadcastCg(cgStopStatus(world, state, sums), lane);
+    const uint status = cgStopStatus(world, state, sums);
     if (status != Running)
     {
         state.progress.y = status;
@@ -749,104 +772,239 @@ float frictionRayCostChange(float start, float delta, float friction, float radi
     return (end >= radius ? friction : -friction) * (end + start);
 }
 
-float4 cgRowRay(uint index, uint contactBase, bool elliptic, float inverseFrictionRatio, float alpha)
+static const uint PreloadRowSkipped = 0u;
+static const uint PreloadRowScalar = 1u;
+static const uint PreloadRowFriction = 2u;
+static const uint PreloadRowCone = 3u;
+static const uint PreloadRowCoulomb = 4u;
+
+struct PreloadedRowRay
 {
+    uint mode;
+    uint tangentCount;
+    float start;
+    float direction;
+    float diagonal;
+    float frictionLoss;
+    float mu;
+    float dm;
+    float n0;
+    float t0;
+    uint previous;
+    float previousGap;
+    float oldCost;
+    float3 quadratic;
+    float2 tangentStart;
+    float tangentZz;
+    float uu[5];
+    float vv[5];
+    // Coulomb contacts: per friction row diagonal and force bound, fixed for the line search.
+    float dd[5];
+    float bb[5];
+};
+
+// Isotropic Huber cost of a sliding-friction pair: quadratic while the friction force
+// D * |r| stays inside the bound, linear (constant force magnitude) beyond it.
+float coulombPairCost(float2 residual, float diagonal, float bound)
+{
+    if (bound <= 0.0)
+        return 0.0;
+    const float magnitude = length(residual);
+    if (diagonal * magnitude <= bound)
+        return 0.5 * diagonal * magnitude * magnitude;
+    return bound * magnitude - 0.5 * bound * bound / diagonal;
+}
+
+// Cost, slope and curvature of a Coulomb friction pair at residual r moving along v.
+float3 coulombPairRay(float2 r, float2 v, float diagonal, float bound)
+{
+    if (bound <= 0.0)
+        return float3(0.0);
+    const float magnitude = length(r);
+    if (diagonal * magnitude <= bound)
+        return float3(0.5 * diagonal * magnitude * magnitude, diagonal * dot(r, v), diagonal * dot(v, v));
+    const float along = dot(r, v) / magnitude;
+    return float3(bound * magnitude - 0.5 * bound * bound / diagonal, bound * along,
+                  bound * max(0.0, dot(v, v) - along * along) / magnitude);
+}
+
+PreloadedRowRay preloadRowRay(uint index, uint contactBase, bool elliptic, float inverseFrictionRatio)
+{
+    PreloadedRowRay p = {};
     const ConstraintRow row = rows[index];
     const uint kind = row.kind;
-    const bool cone = elliptic && kind == ContactRow;
-    // A cone's first row evaluates all components. Skip the others before
+    const bool contactBlock = elliptic && kind == ContactRow;
+    const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
+    // A contact's normal row evaluates all of its rows. Skip the others before
     // loading their solve state and contact records.
-    if (kind == EqualityRow || (cone && row.layout.w != 0u))
-        return float4(0.0);
-    const float start = constraintState[index].residual;
-    const float direction = constraintState[index].ray;
-    const float diagonal = row.diagonal;
-    const float delta = alpha * direction;
-    const float end = start + delta;
+    if (kind == EqualityRow || kind == ContactFrictionRow || (contactBlock && row.layout.w != 0u))
+        return p;
+    const ConstraintSolveState state0 = constraintState[index];
+    p.start = state0.residual;
+    p.direction = state0.ray;
+    p.diagonal = row.diagonal;
     if (isFrictionConstraint(kind))
     {
-        const float friction = row.frictionLoss;
-        const float radius = friction / diagonal;
-        const ConstraintEvaluation before = evaluateFriction(start, diagonal, friction);
-        const ConstraintEvaluation after = evaluateFriction(end, diagonal, friction);
-        return float4(frictionRayCostChange(start, delta, friction, radius, diagonal), -after.force * direction,
-                      after.state == QuadraticConstraint ? diagonal * direction * direction : 0.0, before.cost);
+        p.mode = PreloadRowFriction;
+        p.frictionLoss = row.frictionLoss;
+        p.oldCost = evaluateFriction(p.start, p.diagonal, p.frictionLoss).cost;
+        return p;
     }
-    if (cone)
+    const uint count = contactBlock ? contacts[contactBase + row.layout.z].geometry.z : 1u;
+    if (contactBlock && coulomb && count > 1u)
+    {
+        p.mode = PreloadRowCoulomb;
+        p.tangentCount = count - 1u;
+        const float before = min(p.start, 0.0);
+        p.oldCost = 0.5 * p.diagonal * before * before;
+        for (uint j = 1u; j < count; ++j)
+        {
+            const ConstraintSolveState stateJ = constraintState[index + j];
+            p.uu[j - 1u] = stateJ.residual;
+            p.vv[j - 1u] = stateJ.ray;
+            p.dd[j - 1u] = rows[index + j].diagonal;
+            p.bb[j - 1u] = stateJ.bound;
+        }
+        p.oldCost += coulombPairCost(float2(p.uu[0], p.tangentCount > 1u ? p.uu[1] : 0.0), p.dd[0], p.bb[0]);
+        for (uint j = 2u; j < p.tangentCount; ++j)
+            p.oldCost += evaluateFriction(p.uu[j], p.dd[j], p.bb[j]).cost;
+        return p;
+    }
+    if (contactBlock && count > 1u)
     {
         const Contact contact = contacts[contactBase + row.layout.z];
-        if (contact.geometry.z > 1)
         {
-            const float mu = contact.friction.x * inverseFrictionRatio;
-            float3 quadratic = diagonal * float3(0.5 * start * start, start * direction, direction * direction);
-            float3 tangent = float3(0.0);
-            float2 tangentStart = float2(0.0);
-            for (uint j = 1; j < contact.geometry.z; ++j)
+            p.mode = PreloadRowCone;
+            p.tangentCount = contact.geometry.z - 1u;
+            p.mu = contact.friction.x * inverseFrictionRatio;
+            p.quadratic = p.diagonal * float3(0.5 * p.start * p.start, p.start * p.direction, p.direction * p.direction);
+            p.tangentStart = float2(0.0);
+            p.tangentZz = 0.0;
+            for (uint j = 1u; j < contact.geometry.z; ++j)
             {
-                const float u = constraintState[index + j].residual;
-                const float v = constraintState[index + j].ray;
-                const float t = u + alpha * v;
+                const ConstraintSolveState stateJ = constraintState[index + j];
+                const float u = stateJ.residual;
+                const float v = stateJ.ray;
                 const float d = rows[index + j].diagonal;
-                const float muj = contactFriction(contact, j - 1);
-                quadratic += d * float3(0.5 * u * u, u * v, v * v);
-                const float tv = muj * t;
-                const float vv = muj * v;
+                const float muj = contactFriction(contact, j - 1u);
+                p.quadratic += d * float3(0.5 * u * u, u * v, v * v);
                 const float uu = muj * u;
-                tangent += float3(tv * tv, tv * vv, vv * vv);
-                tangentStart += float2(uu * uu, uu * vv);
+                const float vv = muj * v;
+                p.uu[j - 1u] = uu;
+                p.vv[j - 1u] = vv;
+                p.tangentStart += float2(uu * uu, uu * vv);
+                p.tangentZz += vv * vv;
             }
-            const float dm = diagonal / max(CgMinValue, mu * mu * (1.0 + mu * mu));
-            const float n0 = mu * start;
-            const float n = mu * end;
-            const float t0 = sqrt(tangentStart.x);
-            const float t = sqrt(tangent.x);
-            const uint previous = coneRegion(n0, t0, mu);
-            const uint next = coneRegion(n, t, mu);
-            const float previousGap = n0 - mu * t0;
-            const float oldCost = previous == ConeQuadratic ? quadratic.x :
-                                  previous == ConeMiddle ? 0.5 * dm * previousGap * previousGap : 0.0;
-            const float quadraticDelta = alpha * (quadratic.y + 0.5 * alpha * quadratic.z);
-            if (next == ConeSatisfied)
-                return float4(-oldCost, 0.0, 0.0, oldCost);
-            if (next == ConeQuadratic)
-            {
-                float change = quadraticDelta;
-                if (previous == ConeMiddle)
-                {
-                    const float boundary = mu * n0 + t0;
-                    change += 0.5 * dm * boundary * boundary;
-                }
-                else if (previous == ConeSatisfied)
-                    change = 0.5 * dm * (1.0 + mu * mu) * (n * n + tangent.x);
-                return float4(change, quadratic.y + alpha * quadratic.z, quadratic.z, oldCost);
-            }
-
-            const float tSlope = tangent.y / t;
-            const float tCurvature = max(0.0, tangent.z - tSlope * tSlope) / t;
-            const float gap = n - mu * t;
-            const float gapSlope = mu * (direction - tSlope);
-            float change = 0.5 * dm * gap * gap;
-            if (previous == ConeMiddle)
-            {
-                const float tDelta = alpha * (2.0 * tangentStart.y + alpha * tangent.z) / (t + t0);
-                const float gapDelta = mu * (delta - tDelta);
-                change = 0.5 * dm * gapDelta * (2.0 * previousGap + gapDelta);
-            }
-            else if (previous == ConeQuadratic)
-            {
-                const float boundary = mu * n + t;
-                change = quadraticDelta - 0.5 * dm * boundary * boundary;
-            }
-            return float4(change, dm * gap * gapSlope,
-                          dm * (gapSlope * gapSlope - gap * mu * tCurvature), oldCost);
+            p.dm = p.diagonal / max(CgMinValue, p.mu * p.mu * (1.0 + p.mu * p.mu));
+            p.n0 = p.mu * p.start;
+            p.t0 = sqrt(p.tangentStart.x);
+            p.previous = coneRegion(p.n0, p.t0, p.mu);
+            p.previousGap = p.n0 - p.mu * p.t0;
+            p.oldCost = p.previous == ConeQuadratic ? p.quadratic.x :
+                        p.previous == ConeMiddle ? 0.5 * p.dm * p.previousGap * p.previousGap : 0.0;
+            return p;
         }
     }
+    p.mode = PreloadRowScalar;
+    const float before = min(p.start, 0.0);
+    p.oldCost = 0.5 * p.diagonal * before * before;
+    return p;
+}
 
-    const float before = min(start, 0.0);
+float4 evalPreloadedRowRay(PreloadedRowRay p, float alpha)
+{
+    if (p.mode == PreloadRowSkipped)
+        return float4(0.0);
+    const float delta = alpha * p.direction;
+    const float end = p.start + delta;
+    if (p.mode == PreloadRowFriction)
+    {
+        const float radius = p.frictionLoss / p.diagonal;
+        const ConstraintEvaluation after = evaluateFriction(end, p.diagonal, p.frictionLoss);
+        return float4(frictionRayCostChange(p.start, delta, p.frictionLoss, radius, p.diagonal),
+                      -after.force * p.direction,
+                      after.state == QuadraticConstraint ? p.diagonal * p.direction * p.direction : 0.0, p.oldCost);
+    }
+    if (p.mode == PreloadRowCoulomb)
+    {
+        // Unilateral normal row plus bounded friction rows with fixed bounds.
+        const float before = min(p.start, 0.0);
+        const float after = min(end, 0.0);
+        const float displacement = p.start < 0.0 && end < 0.0 ? delta : after - before;
+        float3 value = float3(0.5 * p.diagonal * displacement * (after + before), p.diagonal * after * p.direction,
+                              end < 0.0 ? p.diagonal * p.direction * p.direction : 0.0);
+        const float2 pairStart = float2(p.uu[0], p.tangentCount > 1u ? p.uu[1] : 0.0);
+        const float2 pairRay = float2(p.vv[0], p.tangentCount > 1u ? p.vv[1] : 0.0);
+        const float3 pair = coulombPairRay(pairStart + alpha * pairRay, pairRay, p.dd[0], p.bb[0]);
+        value += float3(pair.x - coulombPairCost(pairStart, p.dd[0], p.bb[0]), pair.yz);
+        for (uint j = 2u; j < p.tangentCount; ++j)
+        {
+            const float rayDelta = alpha * p.vv[j];
+            const ConstraintEvaluation spin = evaluateFriction(p.uu[j] + rayDelta, p.dd[j], p.bb[j]);
+            value += float3(frictionRayCostChange(p.uu[j], rayDelta, p.bb[j], p.bb[j] / p.dd[j], p.dd[j]),
+                            -spin.force * p.vv[j],
+                            spin.state == QuadraticConstraint ? p.dd[j] * p.vv[j] * p.vv[j] : 0.0);
+        }
+        return float4(value, p.oldCost);
+    }
+    if (p.mode == PreloadRowCone)
+    {
+        float2 tangentXY = float2(0.0);
+        for (uint j = 0u; j < p.tangentCount; ++j)
+        {
+            const float tv = p.uu[j] + alpha * p.vv[j];
+            tangentXY += float2(tv * tv, tv * p.vv[j]);
+        }
+        const float3 tangent = float3(tangentXY, p.tangentZz);
+        const float n = p.mu * end;
+        const float t = sqrt(tangent.x);
+        const uint next = coneRegion(n, t, p.mu);
+        const float quadraticDelta = alpha * (p.quadratic.y + 0.5 * alpha * p.quadratic.z);
+        if (next == ConeSatisfied)
+            return float4(-p.oldCost, 0.0, 0.0, p.oldCost);
+        if (next == ConeQuadratic)
+        {
+            float change = quadraticDelta;
+            if (p.previous == ConeMiddle)
+            {
+                const float boundary = p.mu * p.n0 + p.t0;
+                change += 0.5 * p.dm * boundary * boundary;
+            }
+            else if (p.previous == ConeSatisfied)
+                change = 0.5 * p.dm * (1.0 + p.mu * p.mu) * (n * n + tangent.x);
+            return float4(change, p.quadratic.y + alpha * p.quadratic.z, p.quadratic.z, p.oldCost);
+        }
+
+        const float tSlope = tangent.y / t;
+        const float tCurvature = max(0.0, tangent.z - tSlope * tSlope) / t;
+        const float gap = n - p.mu * t;
+        const float gapSlope = p.mu * (p.direction - tSlope);
+        float change = 0.5 * p.dm * gap * gap;
+        if (p.previous == ConeMiddle)
+        {
+            const float tDelta = alpha * (2.0 * p.tangentStart.y + alpha * tangent.z) / (t + p.t0);
+            const float gapDelta = p.mu * (delta - tDelta);
+            change = 0.5 * p.dm * gapDelta * (2.0 * p.previousGap + gapDelta);
+        }
+        else if (p.previous == ConeQuadratic)
+        {
+            const float boundary = p.mu * n + t;
+            change = quadraticDelta - 0.5 * p.dm * boundary * boundary;
+        }
+        return float4(change, p.dm * gap * gapSlope,
+                      p.dm * (gapSlope * gapSlope - gap * p.mu * tCurvature), p.oldCost);
+    }
+
+    const float before = min(p.start, 0.0);
     const float after = min(end, 0.0);
-    const float displacement = start < 0.0 && end < 0.0 ? delta : after - before;
-    return diagonal * float4(0.5 * displacement * (after + before), after * direction,
-                             end < 0.0 ? direction * direction : 0.0, 0.5 * before * before);
+    const float displacement = p.start < 0.0 && end < 0.0 ? delta : after - before;
+    return float4(0.5 * p.diagonal * displacement * (after + before), p.diagonal * after * p.direction,
+                  end < 0.0 ? p.diagonal * p.direction * p.direction : 0.0, p.oldCost);
+}
+
+float4 cgRowRay(uint index, uint contactBase, bool elliptic, float inverseFrictionRatio, float alpha)
+{
+    return evalPreloadedRowRay(preloadRowRay(index, contactBase, elliptic, inverseFrictionRatio), alpha);
 }
 
 float2 equalityRayTerms<let Island : bool, let Serial : bool>(uint world, uint rowCount, uint lane, CgRegion region)
@@ -867,20 +1025,56 @@ float2 equalityRayTerms<let Island : bool, let Serial : bool>(uint world, uint r
     return Serial ? sum : reduceCg(float4(sum, 0.0, 0.0), lane, region.width).xy;
 }
 
-float4 evaluateCgRay<let Island : bool, let Serial : bool>(CgWorld state, uint world, uint lane, float alpha, CgRegion region)
+float4 evaluateCgRay<let Island : bool, let Serial : bool>(
+    CgWorld state, uint world, uint lane, float alpha, CgRegion region, uint ownerCount = NoIndex)
 {
     const uint4 limit = settings[0];
     const bool elliptic = (settings[1].w & EllipticCone) != 0;
     const float ratio = asfloat(settings[2 + world].y);
     const uint stride = Serial ? 1u : region.width;
+    const uint count = activeRowCount(state, ownerCount);
     float4 sum = float4(0.0);
-    for (uint row = lane; row < state.progress.z; row += stride)
-        sum += cgRowRay(world * limit.z + mappedRow<Island>(region, row), world * limit.y, elliptic, ratio, alpha);
+    for (uint row = lane; row < count; row += stride)
+        sum += cgRowRay(world * limit.z + activeRowIndex<Island>(region, ownerCount, row), world * limit.y, elliptic, ratio, alpha);
     if (!Serial)
         sum = reduceCg(sum, lane, region.width);
     sum.xyz += float3(alpha * (state.gauss.x + 0.5 * alpha * state.gauss.y),
                       state.gauss.x + alpha * state.gauss.y, state.gauss.y);
     return sum;
+}
+
+void evaluateCgRayTriple<let Island : bool, let Serial : bool>(
+    CgWorld state, uint world, uint lane, float3 alphas, CgRegion region, uint ownerCount,
+    out float3 val0, out float3 val1, out float3 val2)
+{
+    const uint4 limit = settings[0];
+    const bool elliptic = (settings[1].w & EllipticCone) != 0;
+    const float ratio = asfloat(settings[2 + world].y);
+    const uint stride = Serial ? 1u : region.width;
+    const uint rowBase = world * limit.z;
+    const uint contactBase = world * limit.y;
+    const uint count = activeRowCount(state, ownerCount);
+    float3 sum0 = float3(0.0);
+    float3 sum1 = float3(0.0);
+    float3 sum2 = float3(0.0);
+    for (uint row = lane; row < count; row += stride)
+    {
+        const PreloadedRowRay p = preloadRowRay(rowBase + activeRowIndex<Island>(region, ownerCount, row), contactBase, elliptic, ratio);
+        if (p.mode != PreloadRowSkipped)
+        {
+            sum0 += evalPreloadedRowRay(p, alphas.x).xyz;
+            sum1 += evalPreloadedRowRay(p, alphas.y).xyz;
+            sum2 += evalPreloadedRowRay(p, alphas.z).xyz;
+        }
+    }
+    if (!Serial)
+        reduceCgTriple(sum0, sum1, sum2, lane, region.width, sum0, sum1, sum2);
+    val0 = sum0 + float3(alphas.x * (state.gauss.x + 0.5 * alphas.x * state.gauss.y),
+                         state.gauss.x + alphas.x * state.gauss.y, state.gauss.y);
+    val1 = sum1 + float3(alphas.y * (state.gauss.x + 0.5 * alphas.y * state.gauss.y),
+                         state.gauss.x + alphas.y * state.gauss.y, state.gauss.y);
+    val2 = sum2 + float3(alphas.z * (state.gauss.x + 0.5 * alphas.z * state.gauss.y),
+                         state.gauss.x + alphas.z * state.gauss.y, state.gauss.y);
 }
 
 struct RayPoint
@@ -929,647 +1123,58 @@ void syncCgScratch<let Local : bool>()
         syncConstraintRayStorage();
 }
 
-uint sceneIslandRoot(uint world, uint block)
-{
-    const uint layout = cgOptions[3].y;
-    const uint base = world * settings[1].x;
-    uint body = massTopology[layout + 4u * block + 3u];
-    uint parent = islandLinks[base + body].islandParent.load();
-    while (parent != body)
-    {
-        body = parent;
-        parent = islandLinks[base + body].islandParent.load();
-    }
-    return islandBodies[body].dofs.x / SceneBlockDofs;
-}
-
-uint localSceneRowRoot(uint world, ConstraintRow row, uint roots)
-{
-    const uint firstDof = columns[world * settings[0].w + row.layout.x].dof;
-    return localIslandPlan[roots + firstDof / SceneBlockDofs];
-}
-
-void sortIslandIndices(uint first, uint end)
-{
-    uint gap = 1u;
-    while (gap < (end - first) / 3u)
-        gap = 3u * gap + 1u;
-    for (; gap != 0u; gap /= 3u)
-    {
-        for (uint i = first + gap; i < end; ++i)
-        {
-            const uint row = islandWork[i];
-            uint at = i;
-            while (at - first >= gap && islandWork[at - gap] > row)
-            {
-                islandWork[at] = islandWork[at - gap];
-                at -= gap;
-            }
-            islandWork[at] = row;
-        }
-    }
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    const uint world = solverDispatchId(group).y;
-    if (world == NoIndex)
-        return;
-    const uint blocks = cgOptions[3].x;
-    const uint nv = settings[1].y;
-    const uint4 limits = settings[0];
-    const uint base = islandWorldBase(world, blocks);
-    const uint blockMap = base + IslandWords * blocks;
-    const uint blockList = blockMap + blocks;
-    const uint rowList = blockList + blocks;
-    const uint worldCount = settings[1].z;
-    const uint roots = IslandWords * blocks;
-    const uint blockSlots = roots + blocks;
-    const uint rowBase = world * limits.z;
-    const uint count = rowCounts[2u * world].load();
-    const uint columnCount = rowCounts[2u * world + 1u].load();
-    const bool enabled = fixedDispatchWorldEnabled(world);
-    const bool overflow = enabled && (count > limits.z || columnCount > limits.w);
-    if (broadcastCg(enabled && !overflow && count != 0u ? 1u : 0u, lane) == 0u)
-    {
-        for (uint i = lane; enabled && !overflow && i < nv; i += CgWidth)
-            acceleration[world * nv + i] = islandSmoothAcceleration[world * nv + i];
-        if (lane == 0u)
-            remainingIslands[world].store(overflow ? IslandConstraintOverflow : 0u);
-        return;
-    }
-
-    for (uint block = lane; block < blocks; block += CgWidth)
-    {
-        localIslandPlan[roots + block] = sceneIslandRoot(world, block);
-        localIslandCounters[block].store(0u);
-        localIslandCounters[blocks + block].store(0u);
-        localIslandCounters[2u * blocks + block].store(0u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint block = lane; block < blocks; block += CgWidth)
-    {
-        const uint root = localIslandPlan[roots + block];
-        localIslandPlan[blockSlots + block] = localIslandCounters[2u * blocks + root].add(1u);
-    }
-    for (uint i = lane; i < count; i += CgWidth)
-    {
-        const ConstraintRow row = rows[rowBase + i];
-        const uint root = localSceneRowRoot(world, row, roots);
-        localIslandCounters[root].add(1u);
-        localIslandCounters[blocks + root].add(row.layout.y);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    IslandPrefix runningPrefix = {uint3(rowList, blockList, 0u), uint2(0u)};
-    for (uint baseRoot = 0u; baseRoot < blocks; baseRoot += CgWidth)
-    {
-        const uint root = baseRoot + lane;
-        IslandPrefix item = {uint3(0u), uint2(0u)};
-        uint rowsInIsland = 0u;
-        uint memberCount = 0u;
-        if (root < blocks)
-        {
-            rowsInIsland = localIslandCounters[root].exchange(0u);
-            memberCount = localIslandCounters[2u * blocks + root].load();
-            const uint colsInIsland = localIslandCounters[blocks + root].load();
-            const bool packed = packIsland(memberCount, rowsInIsland);
-            item = {uint3(rowsInIsland, memberCount, colsInIsland),
-                    uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed))};
-        }
-        IslandPrefix chunkTotal;
-        const IslandPrefix inclusive = scanIslandPrefix(lane, item, chunkTotal);
-        if (root < blocks)
-        {
-            const IslandPrefix excl = addIslandPrefix(runningPrefix, subtractIslandPrefix(inclusive, item));
-            const uint record = IslandWords * root;
-            localIslandPlan[record + 0u] = excl.spans.x;
-            localIslandPlan[record + 1u] = rowsInIsland;
-            localIslandPlan[record + 2u] = excl.spans.y;
-            localIslandPlan[record + 3u] = memberCount;
-            localIslandPlan[record + 4u] = packIsland(memberCount, rowsInIsland) ? excl.jobs.x : excl.jobs.y;
-            if (rowsInIsland != 0u)
-            {
-                const uint output = base + record;
-                islandWork[output + 0u] = excl.spans.x;
-                islandWork[output + 1u] = rowsInIsland;
-                islandWork[output + 2u] = excl.spans.y;
-                islandWork[output + 3u] = memberCount;
-                islandWork[output + 4u] = excl.spans.z;
-            }
-        }
-        runningPrefix = addIslandPrefix(runningPrefix, chunkTotal);
-    }
-
-    if (lane == 0u)
-    {
-        const uint2 jobs = runningPrefix.jobs;
-        remainingIslands[world].store(jobs.x + jobs.y);
-        for (uint kind = 0u; kind < 2u; ++kind)
-        {
-            const uint firstJob = jobs[kind] != 0u ? remainingIslands[worldCount + kind].add(jobs[kind]) : 0u;
-            localIslandCounters[2u * blocks + kind].store(firstJob);
-            if (jobs[kind] != 0u)
-            {
-                const uint end = firstJob + jobs[kind];
-                const uint4 grid = linearGroupDispatch(kind == 0u ? packedIslandGroups(end) : end);
-                islandDispatch[4u * kind].max(grid.x);
-                islandDispatch[4u * kind + 1u].max(grid.y);
-            }
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    const uint queueBase = islandWorldBase(worldCount, blocks);
-    const uint queueCapacity = worldCount * blocks;
-    const uint2 firstJob = uint2(localIslandCounters[2u * blocks].load(), localIslandCounters[2u * blocks + 1u].load());
-    for (uint root = lane; root < blocks; root += CgWidth)
-    {
-        const uint record = IslandWords * root;
-        const uint rowsInIsland = localIslandPlan[record + 1u];
-        if (rowsInIsland != 0u)
-        {
-            const uint job = world * blocks + root;
-            const uint localOrd = localIslandPlan[record + 4u];
-            if (packIsland(localIslandPlan[record + 3u], rowsInIsland))
-                islandWork[queueBase + firstJob.x + localOrd] = job;
-            else
-                islandWork[queueBase + queueCapacity - 1u - (firstJob.y + localOrd)] = job;
-        }
-    }
-
-    for (uint i = lane; i < count; i += CgWidth)
-    {
-        const uint root = localSceneRowRoot(world, rows[rowBase + i], roots);
-        const uint first = localIslandPlan[IslandWords * root];
-        const uint destination = first + localIslandCounters[root].add(1u);
-        islandWork[destination] = i;
-    }
-    for (uint block = lane; block < blocks; block += CgWidth)
-    {
-        const uint record = IslandWords * localIslandPlan[roots + block];
-        const bool constrained = localIslandPlan[record + 1u] != 0u;
-        if (constrained)
-        {
-            const uint slot = localIslandPlan[record + 2u] + localIslandPlan[blockSlots + block];
-            islandWork[slot] = block;
-            islandWork[blockMap + block] = slot;
-        }
-        const bool warm = (settings[1].w & DisableWarmstart) == 0u && constrained;
-        const uint dofBase = world * nv + SceneBlockDofs * block;
-        for (uint i = 0; i < SceneBlockDofs; ++i)
-            acceleration[dofBase + i] = warm ? islandWarmstart[dofBase + i] : islandSmoothAcceleration[dofBase + i];
-    }
-    syncConstraintRayStorage();
-    for (uint root = lane; root < blocks; root += CgWidth)
-    {
-        const uint record = IslandWords * root;
-        const uint rowsInIsland = localIslandPlan[record + 1u];
-        if (rowsInIsland != 0u)
-        {
-            const uint firstRow = localIslandPlan[record];
-            sortIslandIndices(firstRow, firstRow + rowsInIsland);
-            const uint firstBlk = localIslandPlan[record + 2u];
-            const uint members = localIslandPlan[record + 3u];
-            sortIslandIndices(firstBlk, firstBlk + members);
-            for (uint m = 0u; m < members; ++m)
-                islandWork[blockMap + islandWork[firstBlk + m]] = firstBlk + m;
-        }
-    }
-}
-
-struct IslandPrefix
-{
-    uint3 spans; // Constraint rows, free body blocks, transpose entries.
-    uint2 jobs;  // Tiny islands and cooperative islands.
-};
-
-groupshared IslandPrefix islandPrefixScan[2][CgWidth];
-
-IslandPrefix addIslandPrefix(IslandPrefix a, IslandPrefix b)
-{
-    return {a.spans + b.spans, a.jobs + b.jobs};
-}
-
-IslandPrefix subtractIslandPrefix(IslandPrefix a, IslandPrefix b)
-{
-    return {a.spans - b.spans, a.jobs - b.jobs};
-}
-
-IslandPrefix scanIslandPrefix(uint lane, IslandPrefix value, out IslandPrefix total)
-{
-    islandPrefixScan[0][lane] = value;
-    GroupMemoryBarrierWithGroupSync();
-    uint bank = 0u;
-    for (uint distance = 1u; distance < CgWidth; distance *= 2u)
-    {
-        if (lane >= distance)
-            value = addIslandPrefix(value, islandPrefixScan[bank][lane - distance]);
-        bank = 1u - bank;
-        islandPrefixScan[bank][lane] = value;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    total = islandPrefixScan[bank][CgWidth - 1u];
-    // A following scan may overwrite either bank.
-    GroupMemoryBarrierWithGroupSync();
-    return value;
-}
-
-struct LargeIslandLayout
-{
-    uint blocks;
-    uint base;   // Solver records, inverse block map, block list and row list.
-    uint plan;   // Exclusive offsets inside each tile, indexed by root.
-    uint roots;  // Island root for each original block.
-    uint tiles;  // Tile prefixes followed by the two reserved queue bases.
-    uint counts; // Atomic row, column and member counts for each root.
-};
-
-LargeIslandLayout largeIslandLayout(uint world)
-{
-    const uint blocks = cgOptions[3].x;
-    const uint plan = islandPlanBase(blocks) + cgOptions[3].w * world;
-    return {blocks, islandWorldBase(world, blocks), plan, plan + IslandWords * blocks,
-            plan + (IslandWords + 1u) * blocks, settings[1].z + 2u + 3u * world * blocks};
-}
-
-uint largeIslandConstraintCount(uint world)
-{
-    const uint4 limits = settings[0];
-    const uint count = rowCounts[2u * world].load();
-    return count > limits.z || rowCounts[2u * world + 1u].load() > limits.w ?
-        IslandConstraintOverflow : count;
-}
-
-uint largeIslandRowRoot(uint rootBase, uint rowBase, uint columnBase, uint index)
-{
-    const uint dof = columns[columnBase + rows[rowBase + index].layout.x].dof;
-    return islandWork[rootBase + dof / SceneBlockDofs];
-}
-
-void storeIslandPrefix(uint target, IslandPrefix value)
-{
-    islandWork[target] = value.spans.x;
-    islandWork[target + 1u] = value.spans.y;
-    islandWork[target + 2u] = value.spans.z;
-    islandWork[target + 3u] = value.jobs.x;
-    islandWork[target + 4u] = value.jobs.y;
-}
-
-IslandPrefix loadIslandPrefix(uint target)
-{
-    return {uint3(islandWork[target], islandWork[target + 1u], islandWork[target + 2u]),
-            uint2(islandWork[target + 3u], islandWork[target + 4u])};
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void reset_large_scene_island_counts(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    const uint world = id.y;
-    if (world == NoIndex)
-        return;
-    const uint count = fixedDispatchWorldEnabled(world) ? largeIslandConstraintCount(world) : 0u;
-    if (id.x == 0u)
-        remainingIslands[world].store(count == IslandConstraintOverflow ? count : 0u);
-    if (count == 0u || count == IslandConstraintOverflow)
-        return;
-    const LargeIslandLayout layout = largeIslandLayout(world);
-    const uint block = id.x;
-    if (block >= layout.blocks)
-        return;
-    islandWork[layout.roots + block] = sceneIslandRoot(world, block);
-    remainingIslands[layout.counts + block].store(0u);
-    remainingIslands[layout.counts + layout.blocks + block].store(0u);
-    remainingIslands[layout.counts + 2u * layout.blocks + block].store(0u);
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void count_large_scene_island_members(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    const uint world = id.y;
-    if (world == NoIndex || !fixedDispatchWorldEnabled(world))
-        return;
-    const uint count = largeIslandConstraintCount(world);
-    if (count == 0u || count == IslandConstraintOverflow)
-        return;
-    const LargeIslandLayout layout = largeIslandLayout(world);
-    if (id.x < layout.blocks)
-    {
-        const uint root = islandWork[layout.roots + id.x];
-        remainingIslands[layout.counts + 2u * layout.blocks + root].add(1u);
-    }
-    const uint4 limits = settings[0];
-    for (uint row = id.x; row < count; row += islandTileCount(layout.blocks) * CgWidth)
-    {
-        const uint4 entry = rows[world * limits.z + row].layout;
-        const uint dof = columns[world * limits.w + entry.x].dof;
-        const uint root = islandWork[layout.roots + dof / SceneBlockDofs];
-        remainingIslands[layout.counts + root].add(1u);
-        remainingIslands[layout.counts + layout.blocks + root].add(entry.y);
-    }
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void scan_large_scene_island_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    group = solverDispatchId(group);
-    const uint world = group.y;
-    if (world == NoIndex)
-        return;
-    const uint count = broadcastCg(fixedDispatchWorldEnabled(world) ? largeIslandConstraintCount(world) : 0u, lane);
-    if (count == 0u || count == IslandConstraintOverflow)
-        return;
-    const LargeIslandLayout layout = largeIslandLayout(world);
-    const uint root = group.x * CgWidth + lane;
-    IslandPrefix value = {uint3(0u), uint2(0u)};
-    if (root < layout.blocks)
-    {
-        const uint rowsInIsland = remainingIslands[layout.counts + root].exchange(0u);
-        const uint columnsInIsland = remainingIslands[layout.counts + layout.blocks + root].load();
-        const uint members = remainingIslands[layout.counts + 2u * layout.blocks + root].exchange(0u);
-        const bool packed = packIsland(members, rowsInIsland);
-        const bool superIsl = members * SceneBlockDofs > LocalCgDofLimit;
-        value = {uint3(rowsInIsland, members, columnsInIsland),
-                 uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed && !superIsl))};
-        const uint output = layout.base + IslandWords * root;
-        islandWork[output + 1u] = rowsInIsland;
-        islandWork[output + 3u] = members;
-    }
-    IslandPrefix total;
-    const IslandPrefix end = scanIslandPrefix(lane, value, total);
-    if (root < layout.blocks)
-        storeIslandPrefix(layout.plan + IslandWords * root, subtractIslandPrefix(end, value));
-    if (lane == 0u)
-        storeIslandPrefix(layout.tiles + IslandPrefixWords * group.x, total);
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void allocate_large_scene_island_ranges(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    const uint world = solverDispatchId(group).y;
-    if (world == NoIndex)
-        return;
-    const uint count = broadcastCg(fixedDispatchWorldEnabled(world) ? largeIslandConstraintCount(world) : 0u, lane);
-    if (count == 0u || count == IslandConstraintOverflow)
-        return;
-    const LargeIslandLayout layout = largeIslandLayout(world);
-    const uint tiles = islandTileCount(layout.blocks);
-    IslandPrefix prefix = {uint3(0u), uint2(0u)};
-    for (uint first = 0u; first < tiles; first += CgWidth)
-    {
-        const uint tile = first + lane;
-        const uint address = layout.tiles + IslandPrefixWords * tile;
-        IslandPrefix value = {uint3(0u), uint2(0u)};
-        if (tile < tiles)
-            value = loadIslandPrefix(address);
-        IslandPrefix total;
-        const IslandPrefix end = scanIslandPrefix(lane, value, total);
-        if (tile < tiles)
-            storeIslandPrefix(address, addIslandPrefix(prefix, subtractIslandPrefix(end, value)));
-        prefix = addIslandPrefix(prefix, total);
-    }
-    if (lane == 0u)
-    {
-        remainingIslands[world].store(prefix.jobs.x + prefix.jobs.y);
-        for (uint kind = 0u; kind < 2u; ++kind)
-        {
-            const uint jobs = prefix.jobs[kind];
-            if (jobs == 0u)
-                continue;
-            const uint begin = remainingIslands[settings[1].z + kind].add(jobs);
-            islandWork[layout.tiles + IslandPrefixWords * tiles + kind] = begin;
-            const uint4 grid = linearGroupDispatch(kind == 0u ? packedIslandGroups(begin + jobs) : begin + jobs);
-            islandDispatch[4u * kind].max(grid.x);
-            islandDispatch[4u * kind + 1u].max(grid.y);
-        }
-    }
-}
-
-IslandPrefix largeIslandOffset(LargeIslandLayout layout, uint root)
-{
-    return addIslandPrefix(loadIslandPrefix(layout.plan + IslandWords * root),
-                           loadIslandPrefix(layout.tiles + IslandPrefixWords * (root / CgWidth)));
-}
-
-void registerSuperIsland(uint world, uint rowsInIsland, uint memberCount, uint firstRow, uint firstBlock,
-                         uint blockMap, uint transposeOffset, uint packedBlockOffset);
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void scatter_large_scene_islands(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    const uint world = id.y;
-    if (world == NoIndex || !fixedDispatchWorldEnabled(world))
-        return;
-    const uint count = largeIslandConstraintCount(world);
-    if (count == IslandConstraintOverflow)
-        return;
-    const LargeIslandLayout layout = largeIslandLayout(world);
-    const uint blockMap = layout.base + IslandWords * layout.blocks;
-    const uint blocks = blockMap + layout.blocks;
-    const uint rowList = blocks + layout.blocks;
-    if (id.x < layout.blocks)
-    {
-        bool constrained = false;
-        if (count != 0u)
-        {
-            const uint output = layout.base + IslandWords * id.x;
-            const uint rowsInIsland = islandWork[output + 1u];
-            if (rowsInIsland != 0u)
-            {
-                const uint memberCount = islandWork[output + 3u];
-                const IslandPrefix offset = largeIslandOffset(layout, id.x);
-                const uint firstRow = rowList + offset.spans.x;
-                const uint firstBlock = blocks + offset.spans.y;
-                islandWork[output] = firstRow;
-                islandWork[output + 2u] = firstBlock;
-                islandWork[output + 4u] = offset.spans.z;
-                if (memberCount * SceneBlockDofs > LocalCgDofLimit)
-                {
-                    remainingIslands[world].add(1u);
-                    registerSuperIsland(world, rowsInIsland, memberCount, firstRow, firstBlock,
-                                        blockMap, offset.spans.z, offset.spans.y);
-                }
-                else
-                {
-                    const uint worlds = settings[1].z;
-                    const uint queue = islandWorldBase(worlds, layout.blocks);
-                    const uint kind = packIsland(memberCount, rowsInIsland) ? 0u : 1u;
-                    const uint first = islandWork[layout.tiles + IslandPrefixWords * islandTileCount(layout.blocks) + kind];
-                    const uint job = first + offset.jobs[kind];
-                    const uint slot = kind == 0u ? job : worlds * layout.blocks - 1u - job;
-                    islandWork[queue + slot] = world * layout.blocks + id.x;
-                }
-            }
-            const uint root = islandWork[layout.roots + id.x];
-            constrained = islandWork[layout.base + IslandWords * root + 1u] != 0u;
-            if (constrained)
-            {
-                const uint slot = remainingIslands[layout.counts + 2u * layout.blocks + root].add(1u);
-                const uint blockEntry = blocks + largeIslandOffset(layout, root).spans.y + slot;
-                islandWork[blockEntry] = id.x;
-                islandWork[blockMap + id.x] = blockEntry;
-            }
-        }
-        const bool warm = (settings[1].w & DisableWarmstart) == 0u && constrained;
-        const uint dof = world * settings[1].y + SceneBlockDofs * id.x;
-        for (uint i = 0u; i < SceneBlockDofs; ++i)
-            acceleration[dof + i] = warm ? islandWarmstart[dof + i] : islandSmoothAcceleration[dof + i];
-    }
-    const uint4 limits = settings[0];
-    for (uint row = id.x; row < count; row += islandTileCount(layout.blocks) * CgWidth)
-    {
-        const uint root = largeIslandRowRoot(layout.roots, world * limits.z, world * limits.w, row);
-        const uint slot = remainingIslands[layout.counts + root].add(1u);
-        islandWork[rowList + largeIslandOffset(layout, root).spans.x + slot] = row;
-    }
-}
-
-[shader("compute")]
-[numthreads(CgWidth, 1, 1)]
-void order_packed_scene_islands(uint3 id : SV_DispatchThreadID)
-{
-    id = solverDispatchId(id);
-    const uint world = id.y;
-    if (world == NoIndex || !fixedDispatchWorldEnabled(world))
-        return;
-    const uint count = largeIslandConstraintCount(world);
-    const uint blocks = cgOptions[3].x;
-    if (count == 0u || count == IslandConstraintOverflow || id.x >= blocks)
-        return;
-    const uint base = islandWorldBase(world, blocks);
-    const uint record = base + IslandWords * id.x;
-    const uint rowCount = islandWork[record + 1u];
-    const uint memberCount = islandWork[record + 3u];
-    if (rowCount == 0u || memberCount * SceneBlockDofs > LocalCgDofLimit)
-        return;
-    const uint row = islandWork[record];
-    const uint first = islandWork[record + 2u];
-    const uint end = first + memberCount;
-    // Restore authored index order after the parallel scatters so CG reductions are reproducible.
-    sortIslandIndices(row, row + rowCount);
-    sortIslandIndices(first, end);
-    for (uint pos = first; pos < end; ++pos)
-        islandWork[base + IslandWords * blocks + islandWork[pos]] = pos;
-}
-
-void sortIslandCooperatively(uint first, uint count, uint scratch, uint lane, uint width)
-{
-    if (count < 2u)
-        return;
-    const uint tileWidth = 1u << uint(firstbithigh(min(count, IslandSortTile) - 1u) + 1);
-    for (uint start = 0u; start < count; start += tileWidth)
-    {
-        for (uint i = lane; i < tileWidth; i += width)
-            islandSortTile[i] = start + i < count ? islandWork[first + start + i] : NoIndex;
-        GroupMemoryBarrierWithGroupSync();
-        for (uint run = 2u; run <= tileWidth; run *= 2u)
-            for (uint stride = run / 2u; stride != 0u; stride /= 2u)
-            {
-                for (uint i = lane; i < tileWidth / 2u; i += width)
-                {
-                    const uint left = 2u * i - (i & (stride - 1u));
-                    const uint right = left + stride;
-                    const uint a = islandSortTile[left];
-                    const uint b = islandSortTile[right];
-                    const bool ascending = (left & run) == 0u;
-                    islandSortTile[left] = ascending ? min(a, b) : max(a, b);
-                    islandSortTile[right] = ascending ? max(a, b) : min(a, b);
-                }
-                GroupMemoryBarrierWithGroupSync();
-            }
-        for (uint i = lane; i < min(tileWidth, count - start); i += width)
-            islandWork[first + start + i] = islandSortTile[i];
-        syncConstraintRayStorage();
-    }
-
-    // Each row and body index appears once. Its rank in the paired run
-    // gives it a unique destination without an atomic or a tie-break pass.
-    uint input = first;
-    uint output = scratch;
-    for (uint run = tileWidth; run < count; run *= 2u)
-    {
-        for (uint i = lane; i < count; i += width)
-        {
-            const uint value = islandWork[input + i];
-            const uint pair = i / (2u * run) * (2u * run);
-            const uint mid = min(pair + run, count);
-            const bool left = i < mid;
-            const uint other = left ? mid : pair;
-            uint lo = other;
-            uint hi = left ? min(mid + run, count) : mid;
-            while (lo < hi)
-            {
-                const uint probe = lo + (hi - lo) / 2u;
-                if (islandWork[input + probe] < value)
-                    lo = probe + 1u;
-                else
-                    hi = probe;
-            }
-            const uint rank = i - (left ? pair : mid) + lo - other;
-            islandWork[output + pair + rank] = value;
-        }
-        syncConstraintRayStorage();
-        const uint previous = input;
-        input = output;
-        output = previous;
-    }
-    if (input != first)
-    {
-        for (uint i = lane; i < count; i += width)
-            islandWork[first + i] = islandWork[input + i];
-        syncConstraintRayStorage();
-    }
-}
+#include "contact_island_plan.slang"
 
 uint lineSearchValue<let Serial : bool>(uint value, uint lane)
 {
     return Serial ? value : broadcastCg(value, lane);
 }
 
-void searchProjectedRay<let Island : bool, let Serial : bool>(
-    uint world, uint lane, CgRegion region, inout CgWorld state)
+// Register-resident cooperative line search when each lane holds at most one preloaded owner row.
+void searchProjectedRayPreloaded(
+    uint world, uint lane, uint width, CgWorld ray, float4 initial, PreloadedRowRay myRay, inout CgWorld state)
 {
-    // Equality is quadratic at every alpha, so its ray coefficients can be evaluated once.
-    CgWorld ray = state;
-    ray.gauss += equalityRayTerms<Island, Serial>(world, state.progress.z, lane, region);
-    const float4 initial = evaluateCgRay<Island, Serial>(ray, world, lane, 0.0, region);
     const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - ray.gauss.y)) +
                                      abs(ray.gauss.x));
     const float2 tolerances = asfloat(settings[2 + world].zw);
     const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
     RayPoint best = {0.0, float3(0.0)};
     bool finished = abs(initial.y) <= noise;
-    if (lineSearchValue<Serial>(finished ? 1u : 0u, lane) == 0u)
+    if (!finished)
     {
         const RayPoint origin = {0.0, initial.xyz};
         const float alpha = newtonAlpha(origin);
-        const RayPoint trial = {alpha, evaluateCgRay<Island, Serial>(ray, world, lane, alpha, region).xyz};
+        const float3 tPart = myRay.mode != PreloadRowSkipped ? evalPreloadedRowRay(myRay, alpha).xyz : float3(0.0);
+        const float3 tSum = reduceCg(float4(tPart, 0.0), lane, width).xyz +
+                            float3(alpha * (ray.gauss.x + 0.5 * alpha * ray.gauss.y),
+                                   ray.gauss.x + alpha * ray.gauss.y, ray.gauss.y);
+        const RayPoint trial = {alpha, tSum};
         finished = acceptRay(best, trial, tolerance);
         if (trial.value.x < best.value.x)
             best = trial;
         RayPoint lo = trial.value.y < origin.value.y ? trial : origin;
         RayPoint hi = trial.value.y < origin.value.y ? origin : trial;
-        const uint iterationLimit = lineSearchValue<Serial>(cgOptions[0].y, lane);
-        for (uint i = 0; i < iterationLimit; ++i)
+        const uint iterationLimit = cgOptions[0].y;
+        for (uint i = 0u; i < iterationLimit && !finished; ++i)
         {
-            if (lineSearchValue<Serial>(finished ? 1u : 0u, lane) != 0u)
-                break;
             const float left = newtonAlpha(lo);
             const float right = newtonAlpha(hi);
             const float mid = 0.5 * (lo.alpha + hi.alpha);
-            const RayPoint leftPoint = {left, evaluateCgRay<Island, Serial>(ray, world, lane, left, region).xyz};
-            const RayPoint rightPoint = {right, evaluateCgRay<Island, Serial>(ray, world, lane, right, region).xyz};
-            const RayPoint midPoint = {mid, evaluateCgRay<Island, Serial>(ray, world, lane, mid, region).xyz};
+            float3 p0 = float3(0.0), p1 = float3(0.0), p2 = float3(0.0);
+            if (myRay.mode != PreloadRowSkipped)
+            {
+                p0 = evalPreloadedRowRay(myRay, left).xyz;
+                p1 = evalPreloadedRowRay(myRay, right).xyz;
+                p2 = evalPreloadedRowRay(myRay, mid).xyz;
+            }
+            float3 s0, s1, s2;
+            reduceCgTriple(p0, p1, p2, lane, width, s0, s1, s2);
+            const RayPoint leftPoint = {left, s0 + float3(left * (ray.gauss.x + 0.5 * left * ray.gauss.y),
+                                                          ray.gauss.x + left * ray.gauss.y, ray.gauss.y)};
+            const RayPoint rightPoint = {right, s1 + float3(right * (ray.gauss.x + 0.5 * right * ray.gauss.y),
+                                                            ray.gauss.x + right * ray.gauss.y, ray.gauss.y)};
+            const RayPoint midPoint = {mid, s2 + float3(mid * (ray.gauss.x + 0.5 * mid * ray.gauss.y),
+                                                        ray.gauss.x + mid * ray.gauss.y, ray.gauss.y)};
             RayPoint accepted = {0.0, float3(0.0)};
             const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
             const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
@@ -1590,7 +1195,9 @@ void searchProjectedRay<let Island : bool, let Serial : bool>(
                     hi = rightPoint;
                 const bool hiMid = tightenRay(hi, midPoint);
                 const bool hiLeft = tightenRay(hi, leftPoint);
-                finished = !(loLeft || loMid || loRight || overshoot || hiRight || hiMid || hiLeft);
+                const bool bracketDone = lo.value.y < 0.0 && hi.value.y > 0.0 && hi.alpha > lo.alpha &&
+                                         (hi.alpha - lo.alpha) <= 1.0e-5 * max(1.0, hi.alpha);
+                finished = bracketDone || !(loLeft || loMid || loRight || overshoot || hiRight || hiMid || hiLeft);
                 if (lo.value.x < best.value.x)
                     best = lo;
                 if (hi.value.x < best.value.x)
@@ -1604,16 +1211,172 @@ void searchProjectedRay<let Island : bool, let Serial : bool>(
     state.search.xy = float2(best.alpha, -best.value.x);
 }
 
-void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region, inout CgWorld state)
+void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
+    uint world, uint lane, CgRegion region, uint ownerCount, CgWorld ray, float4 initial, inout CgWorld state)
 {
-    const uint base = world * settings[0].z;
-    for (uint i = lane; i < state.progress.z; i += region.width)
+    const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - ray.gauss.y)) +
+                                     abs(ray.gauss.x));
+    const float2 tolerances = asfloat(settings[2 + world].zw);
+    const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
+    RayPoint best = {0.0, float3(0.0)};
+    bool finished = abs(initial.y) <= noise;
+    if (!finished)
     {
-        const uint index = base + mappedRow<Island>(region, i);
-        writeConstraintRay(world, index, rows[index]);
+        const RayPoint origin = {0.0, initial.xyz};
+        const float alpha = newtonAlpha(origin);
+        const RayPoint trial = {alpha, evaluateCgRay<Island, Serial>(ray, world, lane, alpha, region, ownerCount).xyz};
+        finished = acceptRay(best, trial, tolerance);
+        if (trial.value.x < best.value.x)
+            best = trial;
+        RayPoint lo = trial.value.y < origin.value.y ? trial : origin;
+        RayPoint hi = trial.value.y < origin.value.y ? origin : trial;
+        const uint iterationLimit = cgOptions[0].y;
+        for (uint i = 0; i < iterationLimit && !finished; ++i)
+        {
+            const float left = newtonAlpha(lo);
+            const float right = newtonAlpha(hi);
+            const float mid = 0.5 * (lo.alpha + hi.alpha);
+            float3 evalLeft, evalRight, evalMid;
+            evaluateCgRayTriple<Island, Serial>(ray, world, lane, float3(left, right, mid), region, ownerCount,
+                                                evalLeft, evalRight, evalMid);
+            const RayPoint leftPoint = {left, evalLeft};
+            const RayPoint rightPoint = {right, evalRight};
+            const RayPoint midPoint = {mid, evalMid};
+            RayPoint accepted = {0.0, float3(0.0)};
+            const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
+            const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
+            const bool acceptMid = acceptRay(accepted, midPoint, tolerance);
+            if (acceptLeft || acceptRight || acceptMid)
+            {
+                best = accepted;
+                finished = true;
+            }
+            else
+            {
+                const bool loLeft = tightenRay(lo, leftPoint);
+                const bool loMid = tightenRay(lo, midPoint);
+                const bool loRight = tightenRay(lo, rightPoint);
+                const bool overshoot = hi.value.y < 0.0 && rightPoint.value.y > 0.0;
+                const bool hiRight = tightenRay(hi, rightPoint);
+                if (overshoot)
+                    hi = rightPoint;
+                const bool hiMid = tightenRay(hi, midPoint);
+                const bool hiLeft = tightenRay(hi, leftPoint);
+                const bool bracketDone = lo.value.y < 0.0 && hi.value.y > 0.0 && hi.alpha > lo.alpha &&
+                                         (hi.alpha - lo.alpha) <= 1.0e-5 * max(1.0, hi.alpha);
+                finished = bracketDone || !(loLeft || loMid || loRight || overshoot || hiRight || hiMid || hiLeft);
+                if (lo.value.x < best.value.x)
+                    best = lo;
+                if (hi.value.x < best.value.x)
+                    best = hi;
+            }
+        }
     }
-    syncConstraintRayStorage();
-    searchProjectedRay<Island, false>(world, lane, region, state);
+    state.progress.x += 1;
+    if (!finished)
+        state.progress.w |= LineSearchLimit;
+    state.search.xy = float2(best.alpha, -best.value.x);
+}
+
+void searchProjectedRay<let Island : bool, let Serial : bool>(
+    uint world, uint lane, CgRegion region, inout CgWorld state)
+{
+    CgWorld ray = state;
+    ray.gauss += equalityRayTerms<Island, Serial>(world, state.progress.z, lane, region);
+    const float4 initial = evaluateCgRay<Island, Serial>(ray, world, lane, 0.0, region);
+    searchProjectedRayFromOrigin<Island, Serial>(world, lane, region, NoIndex, ray, initial, state);
+}
+
+void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region, uint ownerCount, inout CgWorld state)
+{
+    const uint4 limit = settings[0];
+    const uint base = world * limit.z;
+    const uint contactBase = world * limit.y;
+    const bool elliptic = (settings[1].w & EllipticCone) != 0u;
+    const float ratio = asfloat(settings[2u + world].y);
+    const uint count = activeRowCount(state, ownerCount);
+
+    // Fast path: when all owner rows fit in one wave-wide pass per lane, preload each lane's
+    // ray struct once in registers so trial and all bisection rounds perform zero VRAM loads.
+    if (ownerCount <= region.width)
+    {
+        PreloadedRowRay myRay = {};
+        float2 eq = float2(0.0);
+        float4 val0 = float4(0.0);
+        if (lane < ownerCount)
+        {
+            const uint index = base + localOwnerRows[lane];
+            const ConstraintRow row = rows[index];
+            if (ownsContactBlock(row))
+            {
+                const Contact contact = contacts[contactBase + row.layout.z];
+                writeConstraintRay(world, index, row);
+                for (uint j = 1u; j < contact.geometry.z; ++j)
+                    writeConstraintRay(world, index + j, rows[index + j]);
+                myRay = preloadRowRay(index, contactBase, elliptic, ratio);
+                val0 = evalPreloadedRowRay(myRay, 0.0);
+            }
+            else if (row.kind != ContactFrictionRow)
+            {
+                writeConstraintRay(world, index, row);
+                if (row.kind == EqualityRow)
+                {
+                    const float dir = constraintState[index].ray;
+                    eq = (row.diagonal * dir) * float2(constraintState[index].residual, dir);
+                }
+                else
+                {
+                    myRay = preloadRowRay(index, contactBase, elliptic, ratio);
+                    val0 = evalPreloadedRowRay(myRay, 0.0);
+                }
+            }
+        }
+        float3 rowOrigXyz, eqXyz, unusedZ;
+        reduceCgTriple(val0.xyz, float3(val0.w, eq), float3(0.0), lane, region.width, rowOrigXyz, eqXyz, unusedZ);
+        CgWorld ray = state;
+        ray.gauss += eqXyz.yz;
+        const float4 initial = float4(rowOrigXyz.x, rowOrigXyz.y + ray.gauss.x, rowOrigXyz.z + ray.gauss.y, eqXyz.x);
+        searchProjectedRayPreloaded(world, lane, region.width, ray, initial, myRay, state);
+        return;
+    }
+
+    float2 eq = float2(0.0);
+    float4 val0 = float4(0.0);
+    for (uint i = lane; i < count; i += region.width)
+    {
+        const uint index = base + activeRowIndex<Island>(region, ownerCount, i);
+        const ConstraintRow row = rows[index];
+        if (ownsContactBlock(row))
+        {
+            if (row.layout.w == 0u)
+            {
+                const Contact contact = contacts[contactBase + row.layout.z];
+                writeConstraintRay(world, index, row);
+                for (uint j = 1u; j < contact.geometry.z; ++j)
+                    writeConstraintRay(world, index + j, rows[index + j]);
+                val0 += cgRowRay(index, contactBase, elliptic, ratio, 0.0);
+            }
+        }
+        else if (row.kind != ContactFrictionRow)
+        {
+            writeConstraintRay(world, index, row);
+            if (row.kind == EqualityRow)
+            {
+                const float dir = constraintState[index].ray;
+                eq += (row.diagonal * dir) * float2(constraintState[index].residual, dir);
+            }
+            else
+            {
+                val0 += cgRowRay(index, contactBase, elliptic, ratio, 0.0);
+            }
+        }
+    }
+    float3 rowOrigXyz, eqXyz, unusedZ;
+    reduceCgTriple(val0.xyz, float3(val0.w, eq), float3(0.0), lane, region.width, rowOrigXyz, eqXyz, unusedZ);
+    CgWorld ray = state;
+    ray.gauss += eqXyz.yz;
+    const float4 initial = float4(rowOrigXyz.x, rowOrigXyz.y + ray.gauss.x, rowOrigXyz.z + ray.gauss.y, eqXyz.x);
+    searchProjectedRayFromOrigin<Island, false>(world, lane, region, ownerCount, ray, initial, state);
 }
 
 [shader("compute")]
@@ -1624,7 +1387,7 @@ void cg_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     CgWorld state = worlds[group.y];
     if (broadcastCg(state.progress.y, lane) != Running)
         return;
-    searchContactRay<false>(group.y, lane, worldRegion(), state);
+    searchContactRay<false>(group.y, lane, worldRegion(), NoIndex, state);
     if (lane == 0)
         worlds[group.y] = state;
 }
@@ -1640,9 +1403,26 @@ ConstraintEvaluation evaluateScalarRow(ConstraintRow row, float residual)
     return residual >= 0.0 ? SatisfiedRow : evaluateQuadratic(residual, row.diagonal);
 }
 
-float rowResidual<let Initial : bool>(uint world, uint index, ConstraintRow row, float alpha)
+bool usesCoulombFriction()
 {
-    if (!Initial)
+    return (settings[1].w & CoulombFriction) != 0u;
+}
+
+// One invocation evaluates every row of a contact: the normal row owns its friction rows.
+bool ownsContactBlock(ConstraintRow row)
+{
+    return (settings[1].w & EllipticCone) != 0u && row.kind == ContactRow;
+}
+
+// Where a constraint residual J * a - aref is read from.
+static const uint ResidualFromAcceleration = 0; // Current acceleration (solve start).
+static const uint ResidualAlongRay = 1;         // Previous residual advanced along the search ray.
+static const uint ResidualFromSmooth = 2;       // Unconstrained acceleration (rejected warmstart).
+static const uint ResidualFromColdSmooth = 3;   // Unconstrained acceleration with no prior warmstart.
+
+float rowResidual<let Source : uint>(uint world, uint index, ConstraintRow row, float alpha)
+{
+    if (Source == ResidualAlongRay)
     {
         const ConstraintSolveState old = constraintState[index];
         return old.residual + alpha * old.ray;
@@ -1653,79 +1433,163 @@ float rowResidual<let Initial : bool>(uint world, uint index, ConstraintRow row,
     for (uint col = 0; col < row.layout.y; ++col)
     {
         const ConstraintColumn entry = columns[base + col];
-        residual += entry.value * acceleration[dofBase + entry.dof];
+        // Branch rather than select so kernels without the smooth binding never reference it.
+        float a;
+        if (Source == ResidualFromSmooth || Source == ResidualFromColdSmooth)
+            a = islandSmoothAcceleration[dofBase + entry.dof];
+        else
+            a = acceleration[dofBase + entry.dof];
+        residual += entry.value * a;
     }
     return residual;
 }
 
-void writeEvaluatedRow<let Initial : bool>(uint index, float residual, ConstraintEvaluation value)
+void writeEvaluatedRow<let Source : uint>(uint index, float residual, ConstraintEvaluation value,
+                                          float bound = 0.0, float weight = 0.0)
 {
-    const float ray = Initial ? 0.0 : constraintState[index].ray;
-    constraintState[index] = {residual, ray, value.force, value.state};
+    const float ray = Source == ResidualAlongRay ? constraintState[index].ray : 0.0;
+    constraintState[index] = {residual, ray, value.force, value.state, bound, weight};
 }
 
-void updateConstraintRows<let Initial : bool>(uint world, uint index, float alpha)
+// Decoupled Coulomb contact: a unilateral normal row plus friction rows bounded by their
+// coefficients times the normal force at this point of the solve. The two sliding rows share
+// one isotropic (circular) bound; spin and rolling rows are bounded independently.
+void evaluateCoulombContact<let Source : uint>(uint world, uint index, ConstraintRow row, uint count, float alpha)
 {
-    const ConstraintRow row = rows[index];
-    if (row.kind != ContactRow || (settings[1].w & EllipticCone) == 0)
-    {
-        const float residual = rowResidual<Initial>(world, index, row, alpha);
-        writeEvaluatedRow<Initial>(index, residual, evaluateScalarRow(row, residual));
-        return;
-    }
-    // One invocation owns all components of an elliptic cone. This avoids
-    // reading a neighbour's residual while it is advancing the same search ray.
-    if (row.layout.w != 0u)
-        return;
-    const Contact contact = contacts[world * settings[0].y + row.layout.z];
-    const uint count = contact.geometry.z;
-    const float first = rowResidual<Initial>(world, index, row, alpha);
-    if (count == 1u)
-    {
-        writeEvaluatedRow<Initial>(index, first, evaluateScalarRow(row, first));
-        return;
-    }
+    const float normalResidual = rowResidual<Source>(world, index, row, alpha);
+    const ConstraintEvaluation normal = evaluateScalarRow(row, normalResidual);
+    writeEvaluatedRow<Source>(index, normalResidual, normal, 0.0,
+                              normal.state == QuadraticConstraint ? row.diagonal : 0.0);
+    // On a cold unconstrained start (a_warm == a_smooth), resolve normal impact forces on
+    // iteration 0 before coupling them into tangential Coulomb bounds.
+    const float normalForce = Source == ResidualFromColdSmooth ? 0.0 : max(0.0, normal.force);
 
+    const ConstraintRow first = rows[index + 1u];
+    const bool pair = count > 2u;
+    const ConstraintRow second = rows[index + (pair ? 2u : 1u)];
+    const float2 slip = float2(rowResidual<Source>(world, index + 1u, first, alpha),
+                               pair ? rowResidual<Source>(world, index + 2u, second, alpha) : 0.0);
+    const float bound = first.frictionLoss * normalForce;
+    if (bound <= 0.0)
+    {
+        writeEvaluatedRow<Source>(index + 1u, slip.x, SatisfiedRow, 0.0, 0.0);
+        if (pair)
+            writeEvaluatedRow<Source>(index + 2u, slip.y, SatisfiedRow, 0.0, 0.0);
+    }
+    else
+    {
+        const float magnitude = length(slip);
+        const bool sticking = first.diagonal * magnitude <= bound;
+        // Sticking contacts resist with the full spring force; sliding contacts with the bound,
+        // directed against the slip, and use their isotropic Huber/IRLS secant weight.
+        const float2 force = sticking ? -first.diagonal * slip : -bound * slip / magnitude;
+        const uint slipState = sticking ? QuadraticConstraint : PositiveFrictionLimit;
+        const float slipWeight = sticking ? first.diagonal :
+                                            min(first.diagonal, bound / max(magnitude, CgMinValue));
+        writeEvaluatedRow<Source>(index + 1u, slip.x, {force.x, 0.0, slipState}, bound, slipWeight);
+        if (pair)
+            writeEvaluatedRow<Source>(index + 2u, slip.y, {force.y, 0.0, slipState}, bound, slipWeight);
+    }
+    for (uint ordinal = 3u; ordinal < count; ++ordinal)
+    {
+        const uint component = index + ordinal;
+        const ConstraintRow spin = rows[component];
+        const float residual = rowResidual<Source>(world, component, spin, alpha);
+        const float spinBound = spin.frictionLoss * normalForce;
+        const ConstraintEvaluation spinEval = evaluateFriction(residual, spin.diagonal, spinBound);
+        const float spinWeight = spinBound <= 0.0 ? 0.0 :
+                                 (spinEval.state == QuadraticConstraint ? spin.diagonal :
+                                  min(spin.diagonal, spinBound / max(abs(residual), CgMinValue)));
+        writeEvaluatedRow<Source>(component, residual, spinEval, spinBound, spinWeight);
+    }
+}
+
+// MuJoCo soft elliptic cone shared by the normal and friction rows of one contact.
+void evaluateEllipticContact<let Source : uint>(uint world, uint index, ConstraintRow row, Contact contact,
+                                                 uint count, float alpha)
+{
     float residuals[6];
-    residuals[0] = first;
+    residuals[0] = rowResidual<Source>(world, index, row, alpha);
     float tangentSquared = 0.0;
     for (uint ordinal = 1; ordinal < count; ++ordinal)
     {
         const uint component = index + ordinal;
-        const float residual = rowResidual<Initial>(world, component, rows[component], alpha);
+        const float residual = rowResidual<Source>(world, component, rows[component], alpha);
         residuals[ordinal] = residual;
         const float value = residual * contactFriction(contact, ordinal - 1u);
         tangentSquared += value * value;
     }
     const float mu = contact.friction.x * asfloat(settings[2 + world].y);
-    const float normal = first * mu;
+    const float normal = residuals[0] * mu;
     const float tangent = sqrt(tangentSquared);
     if (normal >= mu * tangent)
     {
         for (uint ordinal = 0; ordinal < count; ++ordinal)
-            writeEvaluatedRow<Initial>(index + ordinal, residuals[ordinal], SatisfiedRow);
+            writeEvaluatedRow<Source>(index + ordinal, residuals[ordinal], SatisfiedRow);
     }
     else if (mu * normal + tangent <= 0.0 || tangent == 0.0)
     {
         for (uint ordinal = 0; ordinal < count; ++ordinal)
-            writeEvaluatedRow<Initial>(index + ordinal, residuals[ordinal],
-                                       evaluateQuadratic(residuals[ordinal], rows[index + ordinal].diagonal));
+        {
+            const float diag = rows[index + ordinal].diagonal;
+            writeEvaluatedRow<Source>(index + ordinal, residuals[ordinal],
+                                      evaluateQuadratic(residuals[ordinal], diag), 0.0, diag);
+        }
     }
     else
     {
         const float dm = row.diagonal / max(CgMinValue, mu * mu * (1.0 + mu * mu));
         const float gap = normal - mu * tangent;
         const float force = -dm * gap * mu;
-        writeEvaluatedRow<Initial>(index, first, {force, 0.5 * dm * gap * gap, EllipticMiddleState});
+        writeEvaluatedRow<Source>(index, residuals[0], {force, 0.5 * dm * gap * gap, EllipticMiddleState});
         for (uint ordinal = 1; ordinal < count; ++ordinal)
         {
             const float friction = contactFriction(contact, ordinal - 1u);
-            const float componentForce =
-                -force * residuals[ordinal] * friction * friction / max(CgMinValue, tangent);
-            writeEvaluatedRow<Initial>(index + ordinal, residuals[ordinal],
-                                       {componentForce, 0.0, EllipticMiddleState});
+            const float componentForce = -force * residuals[ordinal] * friction * friction / max(CgMinValue, tangent);
+            writeEvaluatedRow<Source>(index + ordinal, residuals[ordinal], {componentForce, 0.0, EllipticMiddleState});
         }
     }
+}
+
+void evaluateConstraintBlock<let Source : uint>(uint world, uint index, float alpha)
+{
+    const ConstraintRow row = rows[index];
+    if (!ownsContactBlock(row))
+    {
+        // Friction rows of a contact are evaluated by the normal row that owns them.
+        if (row.kind == ContactFrictionRow)
+            return;
+        const float residual = rowResidual<Source>(world, index, row, alpha);
+        const ConstraintEvaluation eval = evaluateScalarRow(row, residual);
+        writeEvaluatedRow<Source>(index, residual, eval, 0.0,
+                                  eval.state == QuadraticConstraint ? row.diagonal : 0.0);
+        return;
+    }
+    // One invocation owns all rows of a contact. This avoids reading a neighbour's
+    // residual while it is advancing the same search ray.
+    if (row.layout.w != 0u)
+        return;
+    const Contact contact = contacts[world * settings[0].y + row.layout.z];
+    const uint count = contact.geometry.z;
+    if (usesCoulombFriction())
+        evaluateCoulombContact<Source>(world, index, row, count, alpha);
+    else if (count == 1u)
+    {
+        const float residual = rowResidual<Source>(world, index, row, alpha);
+        const ConstraintEvaluation eval = evaluateScalarRow(row, residual);
+        writeEvaluatedRow<Source>(index, residual, eval, 0.0,
+                                  eval.state == QuadraticConstraint ? row.diagonal : 0.0);
+    }
+    else
+        evaluateEllipticContact<Source>(world, index, row, contact, count, alpha);
+}
+
+void updateConstraintRows<let Initial : bool>(uint world, uint index, float alpha)
+{
+    if (Initial)
+        evaluateConstraintBlock<ResidualFromAcceleration>(world, index, alpha);
+    else
+        evaluateConstraintBlock<ResidualAlongRay>(world, index, alpha);
 }
 
 [shader("compute")]
@@ -1764,22 +1628,22 @@ void cg_apply_step(uint3 id : SV_DispatchThreadID)
 }
 
 void searchAndApply<let Compact : bool, let Island : bool>(
-    uint world, uint lane, CgDofCursor first, CgRegion region, inout CgWorld state)
+    uint world, uint lane, CgDofCursor first, CgRegion region, uint ownerCount, inout CgWorld state)
 {
-    searchContactRay<Island>(world, lane, region, state);
-    // End the search's shared constraint reads before advancing the same rows.
-    syncConstraintRayStorage();
+    searchContactRay<Island>(world, lane, region, ownerCount, state);
     const uint nv = settings[1].y;
     const uint rowCount = state.progress.z;
     if (Compact || Island)
     {
         for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
             applyDofStep(world * nv + mappedDof<Island>(region, dof.index), state.search.x);
-        for (uint row = lane; row < rowCount; row += region.width)
-            updateConstraintRows<false>(world, world * settings[0].z + mappedRow<Island>(region, row), state.search.x);
+        const uint count = activeRowCount(state, ownerCount);
+        for (uint row = lane; row < count; row += region.width)
+            updateConstraintRows<false>(world, world * settings[0].z + activeRowIndex<Island>(region, ownerCount, row), state.search.x);
     }
     else
     {
+        syncConstraintRayStorage();
         for (uint index = lane; index < max(nv, rowCount); index += CgWidth)
             applyContactStep(world, index, nv, rowCount, state.search.x);
     }
@@ -1792,7 +1656,7 @@ void searchApplyContactStep<let IncludeMass : bool>(uint world, uint lane)
         return;
     if (IncludeMass)
         state.gauss = computeMassRay<false, false>(world, lane, firstCgDof(lane), worldRegion());
-    searchAndApply<false, false>(world, lane, firstCgDof(lane), worldRegion(), state);
+    searchAndApply<false, false>(world, lane, firstCgDof(lane), worldRegion(), NoIndex, state);
     if (lane == 0)
         worlds[world] = state;
 }
@@ -1844,22 +1708,96 @@ void preconditionLocalGradient<let Compact : bool>(uint world, uint nv, uint lan
     }
 }
 
+#include "contact_preconditioner.slang"
+
+uint2 islandTransposeRange<let Local : bool>(uint world, uint dof, CgRegion region)
+{
+    const uint entryBase = world * settings[0].w + region.transpose;
+    if (Local)
+        return entryBase + uint2(localTransposeOffsets[dof], localTransposeOffsets[dof + 1u]);
+    const uint scratch = islandDofScratch(islandPackedDofBase(world, region) + dof);
+    return entryBase + uint2(islandWork[scratch], islandWork[scratch + 1u]);
+}
+
+void factorLocalSceneBlockHessians(uint world, uint lane)
+{
+    const uint blockCount = cgOptions[3].x;
+    const uint entryBase = world * settings[0].w;
+    for (uint block = lane; block < blockCount; block += CgWidth)
+    {
+        const uint first = SceneBlockDofs * block;
+        if (!localDofIsActive(first))
+            continue;
+        float hessian[BlockHessianWords];
+        for (uint i = 0u; i < BlockHessianWords; ++i)
+            hessian[i] = 0.0;
+        uint starts[SceneBlockDofs];
+        uint ends[SceneBlockDofs];
+        [ForceUnroll]
+        for (uint axis = 0u; axis < SceneBlockDofs; ++axis)
+        {
+            starts[axis] = entryBase + localTransposeOffsets[first + axis];
+            ends[axis] = entryBase + localTransposeOffsets[first + axis + 1u];
+        }
+        assembleBlockHessianFromTranspose(world, starts, ends, hessian);
+        storeBlockHessianFactor(world, block, hessian);
+    }
+}
+
+void preconditionLocalSceneGradient(uint world, uint lane)
+{
+    const uint blockCount = cgOptions[3].x;
+    for (uint block = lane; block < blockCount; block += CgWidth)
+    {
+        const uint first = SceneBlockDofs * block;
+        if (!localDofIsActive(first))
+            continue;
+        float values[SmallMassWidth];
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+            values[i] = localGradient[first + i];
+        solveSmallDenseMass(SceneBlockDofs, blockHessianFactorOffset(world, block), hessianFactors, values);
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+            localPreconditioned[first + i] = values[i];
+    }
+}
+
+// Each lane factors the Hessian blocks of the bodies it later preconditions.
+void factorIslandBlockHessians<let Local : bool>(uint world, uint lane, CgRegion region)
+{
+    const uint blockCount = region.dofs / SceneBlockDofs;
+    for (uint block = lane; block < blockCount; block += region.width)
+    {
+        const uint original = islandWork[region.blocks + block];
+        float hessian[BlockHessianWords];
+        for (uint i = 0u; i < BlockHessianWords; ++i)
+            hessian[i] = 0.0;
+        uint starts[SceneBlockDofs];
+        uint ends[SceneBlockDofs];
+        [ForceUnroll]
+        for (uint axis = 0u; axis < SceneBlockDofs; ++axis)
+        {
+            const uint2 range = islandTransposeRange<Local>(world, SceneBlockDofs * block + axis, region);
+            starts[axis] = range.x;
+            ends[axis] = range.y;
+        }
+        assembleBlockHessianFromTranspose(world, starts, ends, hessian);
+        storeBlockHessianFactor(world, original, hessian);
+    }
+}
+
 void preconditionIslandGradient<let Local : bool>(uint world, uint lane, CgRegion region)
 {
-    const uint4 layout = cgOptions[3];
-    const uint factorBase = world * layout.z;
     const uint blockCount = region.dofs / SceneBlockDofs;
     const uint packedDofBase = Local ? 0u : islandPackedDofBase(world, region);
     for (uint block = lane; block < blockCount; block += region.width)
     {
         const uint original = islandWork[region.blocks + block];
-        const uint factor = massTopology[layout.y + 4u * original + 2u];
         const uint first = SceneBlockDofs * block;
         float values[SmallMassWidth];
         for (uint i = 0; i < SceneBlockDofs; ++i)
             values[i] = Local ? localGradient[first + i] :
                                asfloat(islandWork[islandDofScratch(packedDofBase + first + i) + 2u]);
-        solveSmallDenseMass(SceneBlockDofs, factorBase + factor, smallMassFactors, values);
+        solveSmallDenseMass(SceneBlockDofs, blockHessianFactorOffset(world, original), hessianFactors, values);
         for (uint i = 0; i < SceneBlockDofs; ++i)
         {
             if (Local)
@@ -1890,6 +1828,8 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
     }
     if (Compact)
         localActiveDofs[lane] = active;
+    if (Local && lane == 0u)
+        localOwnerCount.store(0u);
     const CgDofCursor first = Compact ? firstCompactCgDof(lane, active) : firstCgDof(lane);
     syncCgScratch<Local>();
     for (uint i = lane; i < state.progress.z; i += region.width)
@@ -1902,6 +1842,17 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
         const uint row = mappedRow<Island>(region, i);
         distributeTransposeEntries<true, Local, Island>(world, row, region);
         updateConstraintRows<true>(world, rowBase + row, 0.0);
+        if (Local)
+        {
+            const ConstraintRow rv = rows[rowBase + row];
+            const bool isOwner = ownsContactBlock(rv) ? rv.layout.w == 0u : rv.kind != ContactFrictionRow;
+            if (isOwner)
+            {
+                const uint slot = localOwnerCount.add(1u);
+                if (slot < MaxLocalOwnerRows)
+                    localOwnerRows[slot] = row;
+            }
+        }
     }
     for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
     {
@@ -1910,8 +1861,85 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
         massProducts[base + i] = float2(ma, 0.0);
     }
     syncConstraintRayStorage();
+    const uint ownerCount = Local ? localOwnerCount.load() : NoIndex;
+    const uint ownerLoopCount = activeRowCount(state, ownerCount);
 
-    const uint iterationLimit = broadcastCg(cgOptions[0].x, lane);
+    // MuJoCo primal warmstart guard: keep warmstart only when C(a_warm) <= C(a_smooth).
+    if ((settings[1].w & DisableWarmstart) == 0u)
+    {
+        float gaussPart = 0.0;
+        for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
+        {
+            const uint i = mappedDof<Island>(region, dof.index);
+            const uint idx = base + i;
+            const float aWarm = acceleration[idx];
+            const float aSmooth = islandSmoothAcceleration[idx];
+            directionHistory[idx].z = aSmooth - aWarm;
+            gaussPart += 0.5 * (aWarm - aSmooth) * (massProducts[idx].x - smoothForce[idx]);
+        }
+        const float gaussWarm = max(0.0, reduceCg(float4(gaussPart, 0.0, 0.0, 0.0), lane, region.width).x);
+        syncConstraintRayStorage();
+        const uint contactBase = world * settings[0].y;
+        const bool elliptic = (settings[1].w & EllipticCone) != 0u;
+        const float ratio = asfloat(settings[2u + world].y);
+        float rowCostPart = 0.0;
+        for (uint r = lane; r < ownerLoopCount; r += region.width)
+        {
+            const uint rowIdx = rowBase + activeRowIndex<Island>(region, ownerCount, r);
+            const ConstraintRow rv = rows[rowIdx];
+            if (ownsContactBlock(rv))
+            {
+                if (rv.layout.w == 0u)
+                {
+                    const Contact contact = contacts[contactBase + rv.layout.z];
+                    writeConstraintRay(world, rowIdx, rv);
+                    for (uint j = 1u; j < contact.geometry.z; ++j)
+                        writeConstraintRay(world, rowIdx + j, rows[rowIdx + j]);
+                    rowCostPart += cgRowRay(rowIdx, contactBase, elliptic, ratio, 1.0).x;
+                }
+            }
+            else if (rv.kind != ContactFrictionRow)
+            {
+                writeConstraintRay(world, rowIdx, rv);
+                if (rv.kind == EqualityRow)
+                {
+                    const ConstraintSolveState cs = constraintState[rowIdx];
+                    rowCostPart += rv.diagonal * cs.ray * (cs.residual + 0.5 * cs.ray);
+                }
+                else
+                {
+                    rowCostPart += cgRowRay(rowIdx, contactBase, elliptic, ratio, 1.0).x;
+                }
+            }
+        }
+        const float deltaCost = reduceCg(float4(rowCostPart, 0.0, 0.0, 0.0), lane, region.width).x - gaussWarm;
+        if (gaussWarm == 0.0)
+        {
+            for (uint r = lane; r < ownerLoopCount; r += region.width)
+                evaluateConstraintBlock<ResidualFromColdSmooth>(world, rowBase + activeRowIndex<Island>(region, ownerCount, r), 0.0);
+            syncConstraintRayStorage();
+        }
+        else if (deltaCost < 0.0)
+        {
+            for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
+            {
+                const uint i = mappedDof<Island>(region, dof.index);
+                acceleration[base + i] = islandSmoothAcceleration[base + i];
+            }
+            syncConstraintRayStorage();
+            for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
+            {
+                const uint i = mappedDof<Island>(region, dof.index);
+                const float ma = Island ? multiplySceneMass<false>(world, i) : multiplyMass<false>(world, i);
+                massProducts[base + i] = float2(ma, 0.0);
+            }
+            for (uint r = lane; r < ownerLoopCount; r += region.width)
+                updateConstraintRows<true>(world, rowBase + activeRowIndex<Island>(region, ownerCount, r), 0.0);
+            syncConstraintRayStorage();
+        }
+    }
+
+    const uint iterationLimit = cgOptions[0].x;
     for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
     {
         for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
@@ -1924,17 +1952,28 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
         }
         syncCgScratch<Local>();
         if (Island)
+        {
+            // Each lane factors the exact same body blocks it preconditions below, so no
+            // cross-thread global memory barrier is needed around hessianFactors.
+            if (shouldRefactorHessian(iteration))
+                factorIslandBlockHessians<Local>(world, lane, region);
             preconditionIslandGradient<Local>(world, lane, region);
+        }
+        else if (Compact)
+        {
+            if (shouldRefactorHessian(iteration))
+                factorLocalSceneBlockHessians(world, lane);
+            preconditionLocalSceneGradient(world, lane);
+        }
         else
-            preconditionLocalGradient<Compact>(world, nv, lane);
+            preconditionLocalGradient<false>(world, nv, lane);
         syncCgScratch<Local>();
 
-        const bool keepSolving = selectCgDirection<Local, Compact, Island>(world, lane, first, region, state);
-        if (broadcastCg(keepSolving ? 1u : 0u, lane) == 0u)
+        if (!selectCgDirection<Local, Compact, Island>(world, lane, first, region, state))
             break;
         syncConstraintRayStorage();
         state.gauss = computeMassRay<Compact, Island>(world, lane, first, region);
-        searchAndApply<Compact, Island>(world, lane, first, region, state);
+        searchAndApply<Compact, Island>(world, lane, first, region, ownerCount, state);
         syncConstraintRayStorage();
     }
 }
@@ -1976,11 +2015,11 @@ void solveSceneIsland<let LargeScene : bool>(uint3 group, uint lane)
     if (scheduled == 0xffffffffu)
         return;
     uint world, rowCount;
-    const uint width = LargeScene ? LargeCgWidth : CgWidth;
+    const uint width = LargeCgWidth;
     const CgRegion region = sceneIslandRegion(scheduled, blocks, width, world, rowCount);
     const uint massBase = world * cgOptions[0].z;
     const uint nv = settings[1].y;
-    if (LargeScene && broadcastCg(cgOptions[3].w, lane) != 0u)
+    if (broadcastCg(cgOptions[3].w, lane) != 0u)
     {
         const uint blockList = region.blockMap + blocks;
         const uint rowList = blockList + blocks;
@@ -2011,7 +2050,7 @@ void solveSceneIsland<let LargeScene : bool>(uint3 group, uint lane)
 }
 
 [shader("compute")]
-[numthreads(CgWidth, 1, 1)]
+[numthreads(LargeCgWidth, 1, 1)]
 void cg_solve_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     solveSceneIsland<false>(group, lane);
@@ -2024,200 +2063,7 @@ void cg_solve_large_scene_islands(uint3 group : SV_GroupID, uint lane : SV_Group
     solveSceneIsland<true>(group, lane);
 }
 
-float multiplyPackedIslandMass<let Dofs : uint>(uint world, uint dof, uint localBlock, float values[Dofs])
-{
-    const uint nv = settings[1].y;
-    const uint massBase = world * cgOptions[0].z;
-    float result = 0.0;
-    for (uint i = massTopology[dof]; i < massTopology[dof + 1u]; ++i)
-    {
-        const uint index = nv + 1u + 2u * i;
-        const uint column = localBlock + massTopology[index] % SceneBlockDofs;
-        result += massMatrix[massBase + massTopology[index + 1u]] * values[column];
-    }
-    return result;
-}
-
-uint packedIslandDof<let Blocks : uint>(uint dof, uint firstDofs[Blocks])
-{
-    const uint first = dof - firstDofs[0];
-    if (Blocks == 1u)
-        return first;
-    return first < SceneBlockDofs ? first : SceneBlockDofs + dof - firstDofs[1];
-}
-
-void solvePackedSceneIsland<let Blocks : uint>(uint world, uint rowCount, CgRegion region)
-{
-    static const uint Dofs = Blocks * SceneBlockDofs;
-    const uint nv = settings[1].y;
-    const uint dofBase = world * nv;
-    const uint massBase = world * cgOptions[0].z;
-    const uint4 limits = settings[0];
-    const uint rowBase = world * limits.z;
-    const uint columnBase = world * limits.w;
-    const uint4 layout = cgOptions[3];
-    const uint factorBase = world * layout.z;
-
-    // Each packed block is a contiguous free body. Resolve its storage once
-    // so constraint columns can use local offsets throughout the CG solve.
-    uint firstDofs[Blocks];
-    uint factors[Blocks];
-    [ForceUnroll]
-    for (uint block = 0u; block < Blocks; ++block)
-    {
-        const uint original = islandWork[region.blocks + block];
-        firstDofs[block] = SceneBlockDofs * original;
-        factors[block] = factorBase + massTopology[layout.y + 4u * original + 2u];
-    }
-
-    // All rows and DOFs belong to this invocation for the entire solve.
-    float current[Dofs];
-    float smooth[Dofs];
-    float inertiaProduct[Dofs];
-    float direction[Dofs];
-    float2 gradientHistory[Dofs];
-    [ForceUnroll]
-    for (uint i = 0; i < Dofs; ++i)
-    {
-        const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
-        current[i] = acceleration[dofBase + dof];
-        smooth[i] = smoothForce[dofBase + dof];
-        direction[i] = 0.0;
-        gradientHistory[i] = float2(0.0);
-    }
-    float trace = 0.0;
-    for (uint i = 0; i < Dofs; ++i)
-    {
-        const uint segment = i - i % SceneBlockDofs;
-        const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
-        inertiaProduct[i] = multiplyPackedIslandMass<Dofs>(world, dof, segment, current);
-        trace += massMatrix[massBase + massTopology[nv + 2u + 2u * massTopology[dof]]];
-    }
-    for (uint r = 0; r < rowCount; ++r)
-        updateConstraintRows<true>(world, rowBase + mappedRow<true>(region, r), 0.0);
-    CgWorld state = sceneIslandState(rowCount, trace);
-
-    const uint iterationLimit = cgOptions[0].x;
-    for (uint iteration = 0; iteration <= iterationLimit; ++iteration)
-    {
-        precise float force[Dofs];
-        [ForceUnroll]
-        for (uint i = 0; i < Dofs; ++i)
-            force[i] = 0.0;
-        for (uint r = 0; r < rowCount; ++r)
-        {
-            const uint rowIndex = rowBase + mappedRow<true>(region, r);
-            const uint2 range = rows[rowIndex].layout.xy;
-            const float rowForce = constraintState[rowIndex].force;
-            for (uint k = 0; k < range.y; ++k)
-            {
-                const ConstraintColumn column = columns[columnBase + range.x + k];
-                const uint local = packedIslandDof<Blocks>(column.dof, firstDofs);
-                force[local] += column.value * rowForce;
-            }
-        }
-
-        float4 sums = float4(0.0);
-        [ForceUnroll]
-        for (uint block = 0; block < Blocks; ++block)
-        {
-            const uint first = SceneBlockDofs * block;
-            float values[SmallMassWidth];
-            [ForceUnroll]
-            for (uint i = 0; i < SceneBlockDofs; ++i)
-            {
-                const uint index = first + i;
-                const float g = inertiaProduct[index] - smooth[index] - force[index];
-                force[index] = g;
-                values[i] = g;
-            }
-            solveSmallDenseMass(SceneBlockDofs, factors[block], smallMassFactors, values);
-            [ForceUnroll]
-            for (uint i = 0; i < SceneBlockDofs; ++i)
-            {
-                const uint index = first + i;
-                const float g = force[index];
-                const float z = values[i];
-                const float2 previous = gradientHistory[index];
-                sums += float4(g * (z - previous.y), previous.x * previous.y, g * g, g * z);
-                gradientHistory[index] = float2(g, z);
-            }
-        }
-        if (cgStopStatus(world, state, sums) != Running)
-            break;
-        const float beta = cgDirectionBeta(state, sums);
-        float norm = 0.0;
-        [ForceUnroll]
-        for (uint i = 0; i < Dofs; ++i)
-        {
-            const float d = -gradientHistory[i].y + beta * direction[i];
-            direction[i] = d;
-            norm += d * d;
-        }
-        state.search.z = norm;
-        float rayMass[Dofs];
-        state.gauss = float2(0.0);
-        for (uint i = 0; i < Dofs; ++i)
-        {
-            const uint dof = firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs;
-            const float mv = multiplyPackedIslandMass<Dofs>(world, dof, i - i % SceneBlockDofs, direction);
-            rayMass[i] = mv;
-            state.gauss += direction[i] * float2(inertiaProduct[i] - smooth[i], mv);
-        }
-        for (uint r = 0; r < rowCount; ++r)
-        {
-            const uint rowIndex = rowBase + mappedRow<true>(region, r);
-            const uint2 range = rows[rowIndex].layout.xy;
-            float ray = 0.0;
-            for (uint k = 0; k < range.y; ++k)
-            {
-                const ConstraintColumn column = columns[columnBase + range.x + k];
-                ray += column.value * direction[packedIslandDof<Blocks>(column.dof, firstDofs)];
-            }
-            constraintState[rowIndex].ray = ray;
-        }
-        searchProjectedRay<true, true>(world, 0u, region, state);
-        const float alpha = state.search.x;
-        [ForceUnroll]
-        for (uint i = 0; i < Dofs; ++i)
-        {
-            current[i] += alpha * direction[i];
-            inertiaProduct[i] += alpha * rayMass[i];
-        }
-        for (uint r = 0; r < rowCount; ++r)
-            updateConstraintRows<false>(world, rowBase + mappedRow<true>(region, r), alpha);
-    }
-    [ForceUnroll]
-    for (uint i = 0; i < Dofs; ++i)
-        acceleration[dofBase + firstDofs[i / SceneBlockDofs] + i % SceneBlockDofs] = current[i];
-}
-
-[shader("compute")]
-[numthreads(PackedIslandWidth, 1, 1)]
-void cg_solve_packed_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
-{
-    const uint blocks = cgOptions[3].x;
-    const uint worldCount = settings[1].z;
-    const uint jobs = remainingIslands[worldCount].load();
-    const uint groups = packedIslandGroups(jobs);
-    const uint index = linearWorkIndex<1>(group);
-    if (index >= groups)
-        return;
-    // Spread modest batches across more compute units before filling every lane.
-    const uint perGroup = jobs / groups;
-    const uint extra = jobs % groups;
-    if (lane >= perGroup + uint(index < extra))
-        return;
-    const uint workIndex = index * perGroup + min(index, extra) + lane;
-    const uint scheduled = islandWork[islandWorldBase(worldCount, blocks) + workIndex];
-    uint world, rowCount;
-    const CgRegion region = sceneIslandRegion(scheduled, blocks, 1u, world, rowCount);
-    if (region.dofs == SceneBlockDofs)
-        solvePackedSceneIsland<1>(world, rowCount, region);
-    else
-        solvePackedSceneIsland<2>(world, rowCount, region);
-    remainingIslands[world].add(0xffffffffu);
-}
+#include "contact_packed_cg.slang"
 
 [shader("compute")]
 [numthreads(64, 1, 1)]

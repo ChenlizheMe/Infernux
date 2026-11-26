@@ -142,6 +142,7 @@ BoxManifold boxEdgeManifold(CartesianFrame first, float3 extentA, float3 extentB
     float best = 1.0e38;
     float3 bestA = float3(0.0);
     float3 bestB = float3(0.0);
+    float tieWeight = 0.0;
     for (uint i = 0; i < (ambA < 3 ? 2u : 1u); ++i)
     {
         float3 cornerA = supportA;
@@ -164,11 +165,19 @@ BoxManifold boxEdgeManifold(CartesianFrame first, float3 extentA, float3 extentB
             const float3 witnessB = cornerB + directionB * t;
             const float3 gap = witnessB - witnessA;
             const float gap2 = dot(gap, gap);
-            if (gap2 < best)
+            const float tieTol = 1.0e-7 * max(1.0, min(best, gap2));
+            if (gap2 + tieTol < best)
             {
                 best = gap2;
                 bestA = witnessA;
                 bestB = witnessB;
+                tieWeight = 1.0;
+            }
+            else if (abs(gap2 - best) <= tieTol)
+            {
+                tieWeight += 1.0;
+                bestA += (witnessA - bestA) / tieWeight;
+                bestB += (witnessB - bestB) / tieWeight;
             }
         }
     }
@@ -250,13 +259,17 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
     }
     if (edgeWon)
     {
-        // Prefer stable multi-point face manifolds over single-point edge contacts unless the
-        // cross-edge axis is genuinely non-parallel and significantly shallower than the best face.
+        // Any cross-edge axis aligned with ANY face normal of either box represents a face-edge or
+        // face-face contact and must use polygon clipping so both endpoints of the edge generate
+        // symmetric support points instead of a single off-center witness.
+        const float3 edgeAxisB = abs(mul(edgeAxis, axesB));
+        const float3 absEdgeA = abs(edgeAxis);
+        const float maxFaceAlignment = max(max(absEdgeA.x, max(absEdgeA.y, absEdgeA.z)),
+                                           max(edgeAxisB.x, max(edgeAxisB.y, edgeAxisB.z)));
         const float minExtent = min(min(extentA.x, extentA.y),
                                     min(extentA.z, min(extentB.x, min(extentB.y, extentB.z))));
-        const float facePreference = 0.015 * abs(faceSeparation) + 2.0e-4 * minExtent;
-        const float alignment = face < 3 ? abs(edgeAxis[face]) : abs(dot(edgeAxis, matrixColumn(axesB, face - 3)));
-        if (alignment <= 0.985 && best > faceSeparation + facePreference)
+        const float facePreference = 0.05 * abs(faceSeparation) + 0.01 * minExtent;
+        if (maxFaceAlignment <= 0.966 && best > faceSeparation + facePreference)
             return boxEdgeManifold(first, extentA, extentB, centerB, axesB, edge.x, edge.y, edgeAxis, tolerance);
     }
 

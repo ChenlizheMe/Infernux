@@ -7,6 +7,12 @@ static const uint UnclampedReference = 2;
 static const uint DisableWarmstart = 4;
 static const uint DiscreteConstraints = 8;
 static const uint ImplicitContactStabilization = 16;
+// Contact friction rows are bounded by mu times the contact's own normal force (decoupled
+// Coulomb friction) instead of sharing the soft elliptic cone with the normal row. The soft
+// cone converts tangential slip into normal force, which launches sliding bodies at large
+// timesteps; the decoupled bound keeps sliding contacts on the surface and sticking contacts
+// exactly still.
+static const uint CoulombFriction = 32;
 
 static const uint ContactRow = 0;
 static const uint EqualityRow = 1;
@@ -14,6 +20,9 @@ static const uint LimitRow = 2;
 static const uint FrictionRow = 3;
 static const uint TendonLimitRow = 4;
 static const uint TendonFrictionRow = 5;
+// Tangential or torsional row of a Coulomb contact. Its frictionLoss holds the friction
+// coefficient; the force bound is that coefficient times the normal row's current force.
+static const uint ContactFrictionRow = 6;
 
 bool isFrictionConstraint(uint kind)
 {
@@ -54,6 +63,8 @@ struct ConstraintSolveState
     float ray;
     float force;
     uint state;
+    float bound;  // Force bound of a Coulomb friction row, fixed for one line search.
+    float weight; // Effective SPD curvature weight for block-Hessian preconditioning.
 };
 
 ConstraintEvaluation evaluateQuadratic(float residual, float diagonal)
@@ -63,6 +74,8 @@ ConstraintEvaluation evaluateQuadratic(float residual, float diagonal)
 
 ConstraintEvaluation evaluateFriction(float residual, float diagonal, float friction)
 {
+    if (friction <= 0.0)
+        return {0.0, 0.0, SatisfiedConstraint};
     const float radius = friction / diagonal;
     if (residual <= -radius)
         return {friction, friction * (-0.5 * radius - residual), NegativeFrictionLimit};

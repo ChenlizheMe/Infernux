@@ -124,8 +124,7 @@ void InitializeWeights(StepBuilder &b, const InxPhyGpuModel &model, const Refere
 
 void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const ContactDynamics &dyn,
                       const SceneWakeWork &work, const ContactSlots *stream, ContactWorkSlots contactWork,
-                      uint32_t settings, uint32_t topology,
-                      uint32_t joints, bool compactContacts)
+                      uint32_t settings, uint32_t topology, uint32_t joints, bool compactContacts)
 {
     const auto nb = model.dimensions.state[2];
     const auto state = work.control->activity;
@@ -133,20 +132,20 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
     const auto jointCount = joints == NoModelIndex ? 0 : model.sceneJoints[0][0];
     // A bounded scene can resolve its complete wake graph in one workgroup.
     if (compactContacts || (!stream && nb <= CompactSceneActivityWidth && jointCount <= CompactSceneActivityWidth)) {
-        std::vector<Use> bindings{{34, state, RW}, {2, groups, RW}, {5, work.applied, R},
-                                  {27, dyn.motionModel, R}, {28, dyn.bodyModel, R},
-                                  {4, dyn.smoothAcceleration, RW}, {22, dyn.warmstart, RW}, {40, dyn.smoothForce, RW}};
+        std::vector<Use> bindings{{34, state, RW},          {2, groups, RW},          {5, work.applied, R},
+                                  {27, dyn.motionModel, R}, {28, dyn.bodyModel, R},   {4, dyn.smoothAcceleration, RW},
+                                  {22, dyn.warmstart, RW},  {40, dyn.smoothForce, RW}};
         if (compactContacts || jointCount != 0)
             bindings.insert(bindings.end(), {{29, work.control->fixedSteps, R}, {30, work.control->prescribed, R}});
         if (jointCount != 0)
             bindings.push_back({31, joints, R});
         if (compactContacts)
-            bindings.insert(bindings.end(), {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R},
-                                             {12, topology, R}});
-        const auto *entry = compactContacts ? (jointCount ? "propagate_compact_scene_contact_joint_wakes"
-                                                          : "propagate_compact_scene_contact_wakes")
-                                            : (jointCount ? "propagate_compact_scene_joint_wakes"
-                                                          : "propagate_compact_scene_wakes");
+            bindings.insert(bindings.end(),
+                            {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R}, {12, topology, R}});
+        const auto *entry =
+            compactContacts
+                ? (jointCount ? "propagate_compact_scene_contact_joint_wakes" : "propagate_compact_scene_contact_wakes")
+                : (jointCount ? "propagate_compact_scene_joint_wakes" : "propagate_compact_scene_wakes");
         b.dispatches.push_back(b.BindSelected("sleep", entry, 1, std::move(bindings), true));
         return;
     }
@@ -162,28 +161,30 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
                                {30, work.control->prescribed, R}};
         if (stream) {
             auto contactEdges = edges;
-            contactEdges.insert(contactEdges.end(), {{9, stream->records, R}, {10, stream->counts, R}, {11, settings, R},
-                                                     {12, topology, R}, {44, contactWork.offsets, R}});
+            contactEdges.insert(contactEdges.end(), {{9, stream->records, R},
+                                                     {10, stream->counts, R},
+                                                     {11, settings, R},
+                                                     {12, topology, R},
+                                                     {44, contactWork.offsets, R}});
             auto contacts = b.Bind("sleep", "link_scene_contact_wakes", 1, contactEdges);
             SetContactWorkGrid(contacts, contactWork, ContactWakeWork);
             b.dispatches.push_back(std::move(contacts));
         }
         if (jointCount != 0) {
             edges.push_back({31, joints, R});
-            b.dispatches.push_back(
-                b.BindSelected("sleep", "link_scene_joint_wakes", jointCount, std::move(edges)));
+            b.dispatches.push_back(b.BindSelected("sleep", "link_scene_joint_wakes", jointCount, std::move(edges)));
         }
     }
     b.dispatches.push_back(b.BindSelected("sleep", "collect_scene_wakes", nb,
-                                         {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}}));
+                                          {{34, state, R}, {2, groups, RW}, {27, dyn.motionModel, R}}));
     b.dispatches.push_back(b.BindSelected("sleep", "resolve_scene_wakes", nb,
-                                         {{34, state, RW},
-                                          {2, groups, RW},
-                                          {4, dyn.smoothAcceleration, RW},
-                                          {22, dyn.warmstart, RW},
-                                          {27, dyn.motionModel, R},
-                                          {28, dyn.bodyModel, R},
-                                          {40, dyn.smoothForce, RW}}));
+                                          {{34, state, RW},
+                                           {2, groups, RW},
+                                           {4, dyn.smoothAcceleration, RW},
+                                           {22, dyn.warmstart, RW},
+                                           {27, dyn.motionModel, R},
+                                           {28, dyn.bodyModel, R},
+                                           {40, dyn.smoothForce, RW}}));
 }
 
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
@@ -225,7 +226,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const auto sceneJointCount = sceneJoints == NoModelIndex ? 0u : model.sceneJoints[0][0];
     constexpr uint32_t CompactContactWakeBindings = 15; // Includes the active-world selector.
     const bool compactContactWake = wake.control && detectContacts && contacts <= 4 * ContactSortTileSize &&
-                                    nb <= 2 * CompactSceneActivityWidth && sceneJointCount <= CompactSceneActivityWidth &&
+                                    nb <= 2 * CompactSceneActivityWidth &&
+                                    sceneJointCount <= CompactSceneActivityWidth &&
                                     maxStorageBuffers >= CompactContactWakeBindings + (sceneJointCount != 0);
     const bool singleTileContactRows = wake.control && detectContacts && contacts <= ContactSortTileSize;
     const bool buildWithPrescribedMotion = dyn.prescribedMotion != NoModelIndex;
@@ -238,13 +240,16 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const uint32_t rowPhase = tiledContactRows ? ContactMergeWork + mergeLevels : 0;
     constexpr uint32_t ellipticCone = 1u;
     constexpr uint32_t implicitContactStabilization = 16u;
-    const uint32_t sceneContactFlags = ellipticCone | (wake.control ? implicitContactStabilization : 0u);
-    const ModelWords worldDefaults{FloatWord(timestep), FloatWord(1.0f), FloatWord(solver.tolerance),
-                                   FloatWord(solver.lineTolerance)};
+    constexpr uint32_t coulombFriction = 32u;
+    // Scene contacts use stabilized normal rows with decoupled Coulomb friction rows.
+    const uint32_t sceneContactFlags =
+        ellipticCone | (wake.control ? implicitContactStabilization | coulombFriction : 0u);
+    const ModelWords worldDefaults{FloatWord(timestep), FloatWord(1.0f / std::sqrt(solver.impedanceRatio)),
+                                   FloatWord(solver.tolerance), FloatWord(solver.lineTolerance)};
     std::vector<ModelWords> config(b.worlds + 3, worldDefaults);
     config[0] = {ng, contacts, rows, columns};
     config[1] = {nb, nv, b.worlds, sceneContactFlags};
-    config.back() = {swept.capacity, capacity.candidatesPerWorld, rowPhase, 0};
+    config.back() = {swept.capacity, capacity.candidatesPerWorld, rowPhase, FloatWord(solver.maxPenetrationRecovery)};
     const auto settings = b.Shared("constraintSettings", config);
 
     std::vector<ModelWords> topology(uint64_t{ng} + nb);
@@ -266,9 +271,12 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     }
     const auto contactTopology = b.Shared("contactTopology", topology);
     const auto across = [count = b.worlds](uint64_t words) { return words * count; };
-    constexpr uint32_t LocalCgDofLimit = 512; // contact_cg.slang workgroup scratch capacity
-    constexpr uint32_t CompactWorldCgDofLimit = 192; // <= 32 free bodies fit in one direct local workgroup without island indirects
-    constexpr uint32_t LocalCgStorageBindings = 16;
+    constexpr uint32_t LocalCgDofLimit = 1024; // contact_cg.slang workgroup scratch capacity (170 bodies)
+    constexpr uint32_t SuperIslandMaxLocalBlocks =
+        16384; // > 16,384 free bodies fan out across multi-workgroup super-CG
+    constexpr uint32_t CompactWorldCgDofLimit =
+        192; // <= 32 free bodies fit in one direct local workgroup without island indirects
+    constexpr uint32_t LocalCgStorageBindings = 18;
     const bool packedLocalCg = wake.control && b.worlds > 1 && model.sceneBodyMotion.empty();
     const auto &massFactors = model.massFactors;
     const bool smallMassBlocks = massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
@@ -280,20 +288,22 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                       maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg);
     const bool compactSceneCg = localCg && wake.control;
     const auto islandBlocks = static_cast<uint32_t>(massFactors.smallBlocks.size());
-    const uint32_t largeIslandDofs = nv > LocalCgDofLimit ? nv : 0;
-    constexpr uint32_t LocalIslandPlanBlocks = LocalCgDofLimit / 6; // <= 512 DOFs stay in local planner
-    const bool tiledIslandPlan = islandCg && (islandBlocks > LocalIslandPlanBlocks || largeIslandDofs != 0);
+    constexpr uint32_t LocalIslandPlanBlocks = 85;
+    const bool tiledIslandPlan = islandCg && (islandBlocks > LocalIslandPlanBlocks || nv > LocalCgDofLimit);
+    const uint32_t largeIslandDofs = (tiledIslandPlan || nv > LocalCgDofLimit) ? nv : 0;
     // Completion counters, row/column/member counts per root, then transpose cursors.
     const uint64_t globalIslandCounters = (tiledIslandPlan ? 3ull * islandBlocks : 0) + largeIslandDofs;
-    const auto remainingIslands = islandCg ? b.Zero("contactIslandCounts", b.worlds + 2ull + across(globalIslandCounters))
-                                           : NoModelIndex;
+    const auto remainingIslands =
+        islandCg ? b.Zero("contactIslandCounts", b.worlds + 2ull + across(globalIslandCounters)) : NoModelIndex;
     const auto islandDispatch = islandCg ? b.Slot(8, BufferUsageFlags::Indirect) : NoModelIndex;
     ContactWorkSlots contactWork{};
     if (detectContacts && (!singleTileContactRows || !compactContactWake)) {
         const auto phases = ContactMergeWork + mergeLevels + tiledContactRows;
         contactWork = {b.Slot(uint64_t{phases} * (uint64_t{b.worlds} + 1)),
                        b.Slot(4 * uint64_t{phases}, BufferUsageFlags::Indirect)};
-        std::vector<Use> plan{{0, settings, R}, {2, stream.counts, R}, {44, contactWork.offsets, W, true},
+        std::vector<Use> plan{{0, settings, R},
+                              {2, stream.counts, R},
+                              {44, contactWork.offsets, W, true},
                               {43, contactWork.grids, W, true}};
         if (islandCg)
             plan.insert(plan.end(), {{40, remainingIslands, W}, {41, islandDispatch, W, true}});
@@ -306,24 +316,25 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         b.dispatches.back().groupCountY = 1;
     }
     if (wake.control)
-        AddSceneWakeWork(b, model, dyn, wake, detectContacts ? &stream : nullptr, contactWork, settings, contactTopology,
-                         sceneJoints, compactContactWake);
-    const auto counters = detectContacts && wake.control ? b.AdmittedScratch("constraintCounts", across(2))
-                                                         : b.Slot(across(2));
+        AddSceneWakeWork(b, model, dyn, wake, detectContacts ? &stream : nullptr, contactWork, settings,
+                         contactTopology, sceneJoints, compactContactWake);
+    const auto counters =
+        detectContacts && wake.control ? b.AdmittedScratch("constraintCounts", across(2)) : b.Slot(across(2));
     auto reservations = NoModelIndex;
     const auto rowStore = b.Zero("constraintRows", across(12 * uint64_t{rows}));
     const auto columnStore = b.Zero("constraintColumns", across(2 * uint64_t{columns}));
     const auto transposeAddress =
         localCg ? NoModelIndex : b.Zero("constraintTransposeAddress", across(2 * uint64_t{nv} + 1));
     const auto transposeEntries = b.Zero("constraintTransposeEntries", across(2 * uint64_t{columns}));
-    const auto constraintState = b.Zero("constraintSolveState", across(4 * uint64_t{rows}));
+    // Residual, ray, force, state, Coulomb friction bound and Hessian curvature weight per row.
+    const auto constraintState = b.Zero("constraintSolveState", across(6 * uint64_t{rows}));
     const auto acceleration = b.Zero("contactAcceleration", across(nv));
 
     if (detectContacts) {
         reservations = b.Zero("contactReservations", across(4 * uint64_t{contacts}));
         auto order = NoModelIndex;
-        const bool filterActiveSceneContacts = tiledContactRows && wake.control && mergeLevels != 0 &&
-                                               maxStorageBuffers >= 12u;
+        const bool filterActiveSceneContacts =
+            tiledContactRows && wake.control && mergeLevels != 0 && maxStorageBuffers >= 12u;
         const auto activeCounts = filterActiveSceneContacts ? b.Zero("activeContactCounts", b.worlds) : stream.counts;
         if (filterActiveSceneContacts) {
             b.Add("contact_constraints", "reset_active_contact_counts", b.worlds,
@@ -342,11 +353,10 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                    {46, activeCounts, RW}});
             SetContactWorkGrid(b.dispatches.back(), contactWork, ContactWakeWork);
             const auto phases = ContactMergeWork + mergeLevels + tiledContactRows;
-            const std::array<Use, 4> filteredPlan{{{0, settings, R},
-                                                   {2, activeCounts, R},
-                                                   {44, contactWork.offsets, RW},
-                                                   {43, contactWork.grids, RW}}};
-            b.dispatches.push_back(b.Bind("contact_constraints", "plan_filtered_contact_work", phases, filteredPlan, true));
+            const std::array<Use, 4> filteredPlan{
+                {{0, settings, R}, {2, activeCounts, R}, {44, contactWork.offsets, RW}, {43, contactWork.grids, RW}}};
+            b.dispatches.push_back(
+                b.Bind("contact_constraints", "plan_filtered_contact_work", phases, filteredPlan, true));
             b.dispatches.back().groupCountY = 1;
         }
         if (!singleTileContactRows) {
@@ -372,47 +382,53 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                 SetContactWorkGrid(b.dispatches.back(), contactWork, ContactMergeWork + level);
             }
         }
-        const std::array<Use, 5> output{{{7, rowStore, W}, {8, columnStore, W},
-                                        {9, dyn.centeredDof, R}, {10, dyn.subtreeCom, R}, {11, dyn.velocities, R}}};
+        const std::array<Use, 5> output{{{7, rowStore, W},
+                                         {8, columnStore, W},
+                                         {9, dyn.centeredDof, R},
+                                         {10, dyn.subtreeCom, R},
+                                         {11, dyn.velocities, R}}};
         if (tiledContactRows) {
             const auto *measureEntry = wake.control ? "measure_scene_contact_tiles" : "measure_contact_tiles";
             const auto tileWidth = b.Resolve("contact_constraints", measureEntry).second.workgroupSize[0];
             const auto prefixes = b.Zero("contactRowPrefixes", across(2ull * ((contacts - 1) / tileWidth + 1)));
-            const std::vector<Use> common{{0, settings, R}, {1, stream.records, R}, {2, activeCounts, R},
-                                          {3, contactTopology, R}, {4, dyn.dofs, R}, {20, order, R},
-                                          {44, contactWork.offsets, R}};
+            const std::vector<Use> common{
+                {0, settings, R}, {1, stream.records, R}, {2, activeCounts, R},        {3, contactTopology, R},
+                {4, dyn.dofs, R}, {20, order, R},         {44, contactWork.offsets, R}};
             auto measure = common;
             measure.insert(measure.end(), {{6, reservations, filterActiveSceneContacts ? RW : W}, {45, prefixes, W}});
             if (wake.control)
                 measure.push_back({25, wake.control->activity, R});
             b.dispatches.push_back(b.Bind("contact_constraints", measureEntry, 1, measure));
             SetContactWorkGrid(b.dispatches.back(), contactWork, rowPhase);
-            const std::array<Use, 4> scan{{{0, settings, R}, {5, counters, W, true}, {44, contactWork.offsets, R},
-                                           {45, prefixes, RW}}};
+            const std::array<Use, 4> scan{
+                {{0, settings, R}, {5, counters, W, true}, {44, contactWork.offsets, R}, {45, prefixes, RW}}};
             b.dispatches.push_back(b.Bind("contact_constraints", "scan_contact_tiles", 1, scan, true));
             auto build = common;
             build.insert(build.end(), {{6, reservations, RW}, {45, prefixes, R}});
             build.insert(build.end(), output.begin(), output.end());
             if (buildWithPrescribedMotion)
                 build.insert(build.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
-            const auto *entry = buildWithPrescribedMotion ? "build_tiled_controlled_contact_rows" : "build_tiled_contact_rows";
+            const auto *entry =
+                buildWithPrescribedMotion ? "build_tiled_controlled_contact_rows" : "build_tiled_contact_rows";
             b.dispatches.push_back(b.Bind("contact_constraints", entry, 1, build));
             SetContactWorkGrid(b.dispatches.back(), contactWork, rowPhase);
         } else {
             // Include the packed world selector, prescribed motion and the row grid
             // for worlds that exceed one contact sort tile.
             constexpr uint32_t FusedContactRowBindings = 20;
-            const bool fuseLocalRows = compactContactWake && buildWithPrescribedMotion &&
-                                       maxStorageBuffers >= FusedContactRowBindings;
+            const bool fuseLocalRows =
+                compactContactWake && buildWithPrescribedMotion && maxStorageBuffers >= FusedContactRowBindings;
             const bool needsRowDispatch = !fuseLocalRows || !singleTileContactRows;
             const auto *buildEntry = buildWithPrescribedMotion ? "build_controlled_contact_rows" : "build_contact_rows";
             auto rowTiles = NoModelIndex;
-            std::vector<Use> reserve{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R}, {3, contactTopology, R},
-                                     {4, dyn.dofs, R}, {5, counters, W, true}, {6, reservations, W}};
+            std::vector<Use> reserve{{0, settings, R},        {1, stream.records, R}, {2, stream.counts, R},
+                                     {3, contactTopology, R}, {4, dyn.dofs, R},       {5, counters, W, true},
+                                     {6, reservations, W}};
             if (needsRowDispatch) {
                 const auto rowGroupSize = b.Resolve("contact_constraints", buildEntry).second.workgroupSize[0];
                 rowTiles = b.Zero("contactRowTiles", across((contacts - 1) / rowGroupSize + 1));
-                reserve.insert(reserve.end(), {{26, stream.rowGrid, RW}, {27, stream.rowTileCount, RW}, {28, rowTiles, W}});
+                reserve.insert(reserve.end(),
+                               {{26, stream.rowGrid, RW}, {27, stream.rowTileCount, RW}, {28, rowTiles, W}});
             }
             if (fuseLocalRows) {
                 reserve.insert(reserve.end(), output.begin(), output.end());
@@ -422,17 +438,18 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                 reserve.push_back({20, order, R});
             if (wake.control) {
                 reserve.push_back({25, wake.control->activity, R});
-                const auto *entry = fuseLocalRows
-                    ? (singleTileContactRows ? "make_compact_scene_contact_rows" : "make_scene_contact_rows")
-                    : (singleTileContactRows ? "reserve_compact_scene_contact_rows" : "reserve_scene_contact_rows");
+                const auto *entry =
+                    fuseLocalRows
+                        ? (singleTileContactRows ? "make_compact_scene_contact_rows" : "make_scene_contact_rows")
+                        : (singleTileContactRows ? "reserve_compact_scene_contact_rows" : "reserve_scene_contact_rows");
                 b.dispatches.push_back(b.BindAdmitted("contact_constraints", entry, 1, reserve));
             } else {
                 b.dispatches.push_back(b.Bind("contact_constraints", "reserve_contact_rows", 1, reserve));
             }
             if (needsRowDispatch) {
-                std::vector<Use> buildRows{{0, settings, R}, {1, stream.records, R}, {2, stream.counts, R},
-                                           {3, contactTopology, R}, {4, dyn.dofs, R}, {6, reservations, R},
-                                           {27, stream.rowTileCount, R}, {28, rowTiles, R}};
+                std::vector<Use> buildRows{
+                    {0, settings, R}, {1, stream.records, R}, {2, stream.counts, R},        {3, contactTopology, R},
+                    {4, dyn.dofs, R}, {6, reservations, R},   {27, stream.rowTileCount, R}, {28, rowTiles, R}};
                 buildRows.insert(buildRows.end(), output.begin(), output.end());
                 if (buildWithPrescribedMotion)
                     buildRows.insert(buildRows.end(), {{18, dyn.prescribedMotion, R}, {19, dyn.fixedSteps, R}});
@@ -455,26 +472,25 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     uint32_t jointParameters = NoModelIndex;
     if (!model.sceneJoints.empty()) {
         const auto jointCount = model.sceneJoints[0][0];
+        const auto parameterRows = model.sceneJoints[0][1];
         const auto sixCount = model.sceneJoints[0][2];
-        const auto &parameters = model.initialSceneJointParameters;
-        const auto parameterWords = sizeof(ModelWords) / sizeof(uint32_t);
-        jointParameters =
-            b.Seed("sceneJointParameters", parameterWords * parameters.size(), parameters.data(), b.worlds);
+        jointParameters = b.SeedWorlds("sceneJointParameters", parameterRows, model.initial,
+                                       &InxPhyGpuWorldInitialState::sceneJointParameters);
         auto &initial = b.initial.back().data;
         for (const auto &target : poseTargets) {
-            if (target.world >= b.worlds || target.offset >= parameters.size())
+            if (target.world >= b.worlds || target.offset >= parameterRows)
                 throw std::invalid_argument("inxphygpu pose target handoff exceeds its scene joint layout");
-            const auto offset = (target.world * parameters.size() + target.offset) * sizeof(ModelWords);
+            const auto offset = (uint64_t{target.world} * parameterRows + target.offset) * sizeof(ModelWords);
             std::memcpy(initial.data() + offset, target.orientation.data(), sizeof(ModelWords));
         }
         if (dyn.prescribedMotion != NoModelIndex)
             b.AddAdmitted("spatial_constraints", "write_scene_prescribed_velocities", nb,
-                  {{4, dyn.subtreeCom, R},
-                   {12, dyn.bodyModel, R},
-                   {13, dyn.prescribedMotion, R},
-                   {14, dyn.fixedSteps, R},
-                   {15, dyn.bodyVelocity, W},
-                   {16, dyn.motionModel, R}});
+                          {{4, dyn.subtreeCom, R},
+                           {12, dyn.bodyModel, R},
+                           {13, dyn.prescribedMotion, R},
+                           {14, dyn.fixedSteps, R},
+                           {15, dyn.bodyVelocity, W},
+                           {16, dyn.motionModel, R}});
         const auto addJoints = [&](std::string_view entry, uint32_t count) {
             if (count == 0)
                 return;
@@ -505,10 +521,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     }
     const auto history = b.Zero("contactSearchHistory", across(4 * uint64_t{nv}));
     constexpr uint32_t FusedLocalAdvanceStorageBindings = 32;
-    const bool fuseLocalSceneSolveAndAdvance =
-        !islandCg && localCg && compactSceneCg && dyn.allowFusedLocalAdvance &&
-        (!contactReports || !detectContacts) &&
-        maxStorageBuffers >= FusedLocalAdvanceStorageBindings;
+    const bool fuseLocalSceneSolveAndAdvance = !islandCg && localCg && compactSceneCg && dyn.allowFusedLocalAdvance &&
+                                               (!contactReports || !detectContacts) &&
+                                               maxStorageBuffers >= FusedLocalAdvanceStorageBindings;
     if (!islandCg && !fuseLocalSceneSolveAndAdvance) {
         std::vector<Use> seed{{0, settings, R},
                               {5, counters, R},
@@ -525,15 +540,13 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         b.dispatches.push_back(wake.control ? b.BindAdmitted("contact_constraints", seedEntry, nv, seed)
                                             : b.Bind("contact_constraints", seedEntry, nv, seed));
     }
-    std::array<ModelWords, 4> options{{{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0},
-                                       {0, substeps, 0, 0},
-                                       {},
-                                       {}}};
+    std::array<ModelWords, 4> options{
+        {{solver.iterations, solver.lineIterations, model.dimensions.layout[3], 0}, {0, substeps, 0, 0}, {}, {}}};
     const auto indirectSlot = localCg ? NoModelIndex : b.Slot(7 * 4, BufferUsageFlags::Indirect);
     const auto directionIndirect = localCg ? NoModelIndex : b.Slot(4, BufferUsageFlags::Indirect);
     const auto activeWorlds = localCg ? NoModelIndex : b.Zero("contactSolveWorlds", b.worlds);
-    const auto islandTileWidth = tiledIslandPlan
-        ? b.Resolve("contact_cg", "scan_large_scene_island_tiles").second.workgroupSize[0] : 1;
+    const auto islandTileWidth =
+        tiledIslandPlan ? b.Resolve("contact_cg", "scan_large_scene_island_tiles").second.workgroupSize[0] : 1;
     const uint64_t islandTiles = (uint64_t{islandBlocks} + islandTileWidth - 1) / islandTileWidth;
     // Per-root offsets, per-block roots, tile prefixes, world queue bases and transpose scratch.
     const uint64_t islandPlanWords = tiledIslandPlan ? 6ull * islandBlocks + 5ull * (islandTiles + 1) : 0;
@@ -581,16 +594,22 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         solve.indirectArguments = grid(FirstMassBlock + index);
         precondition.push_back(std::move(solve));
     }
+    // Controlled scene solves factor each body's 6x6 Hessian block into separate storage so the
+    // mass factors keep their meaning for the rest of the step.
+    const auto hessianFactors =
+        (islandCg || compactSceneCg) ? b.Zero("contactHessianFactors", across(massFactors.layout[0])) : NoModelIndex;
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (islandCg) {
+        const bool hasSuperIslands = tiledIslandPlan && islandBlocks > SuperIslandMaxLocalBlocks;
         uint32_t superHeader = NoModelIndex;
         uint32_t superState = NoModelIndex;
         uint32_t superPartials = NoModelIndex;
         uint32_t superDispatches = NoModelIndex;
         uint32_t superDotDispatch = NoModelIndex;
+        uint32_t superResetDispatch = NoModelIndex;
         uint32_t superSearchDispatch = NoModelIndex;
-        if (tiledIslandPlan && largeIslandDofs) {
-            constexpr uint32_t minSuperBlocks = LocalCgDofLimit / 6 + 1;
+        if (hasSuperIslands) {
+            constexpr uint32_t minSuperBlocks = SuperIslandMaxLocalBlocks + 1;
             const uint64_t maxSuperPerWorld = islandBlocks / minSuperBlocks + 1;
             const uint64_t maxSuperTotal = uint64_t{b.worlds} * maxSuperPerWorld;
             const uint64_t maxDofTilesPerWorld = (islandBlocks + 31ull) / 32ull + maxSuperPerWorld;
@@ -602,10 +621,12 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             superPartials = b.Zero("contactSuperIslandPartials", 4ull * partialFloat4s);
             superDispatches = b.Slot(4 * 7, BufferUsageFlags::Indirect);
             superDotDispatch = b.Slot(4, BufferUsageFlags::Indirect);
+            superResetDispatch = b.Slot(4, BufferUsageFlags::Indirect);
             superSearchDispatch = b.Slot(4, BufferUsageFlags::Indirect);
-            const std::array<Use, 4> resetUses{{{46, superHeader, W, true},
+            const std::array<Use, 5> resetUses{{{46, superHeader, W, true},
                                                 {49, superDispatches, W, true},
                                                 {42, superDotDispatch, W, true},
+                                                {44, superResetDispatch, W, true},
                                                 {45, superSearchDispatch, W, true}}};
             auto resetSuper = b.Bind("contact_cg", "reset_super_island_work", 1, resetUses, true);
             resetSuper.groupCountY = 1;
@@ -623,46 +644,59 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                  {{3, rowStore, R}, {4, columnStore, R}, {34, remainingIslands, RW}});
             plan("scan_large_scene_island_tiles", islandBlocks, {{34, remainingIslands, RW}});
             plan("allocate_large_scene_island_ranges", 1, {{34, remainingIslands, RW}, {41, islandDispatch, RW}});
-            std::vector<Use> scatterUses{{3, rowStore, R}, {4, columnStore, R}, {8, acceleration, W},
-                                         {34, remainingIslands, RW}, {38, dyn.warmstart, R},
-                                         {39, dyn.smoothAcceleration, R}};
-            if (largeIslandDofs) {
+            std::vector<Use> scatterUses{{3, rowStore, R},       {4, columnStore, R},
+                                         {8, acceleration, W},   {34, remainingIslands, RW},
+                                         {38, dyn.warmstart, R}, {39, dyn.smoothAcceleration, R}};
+            if (hasSuperIslands) {
                 scatterUses.insert(scatterUses.end(),
                                    {{46, superHeader, RW}, {47, superState, RW}, {49, superDispatches, RW}});
             }
-            plan("scatter_large_scene_islands", islandBlocks, std::move(scatterUses));
-            plan("order_packed_scene_islands", islandBlocks, {});
+            plan(hasSuperIslands ? "scatter_super_scene_islands" : "scatter_large_scene_islands", islandBlocks,
+                 std::move(scatterUses));
         } else {
             b.dispatches.push_back(b.BindSelected("contact_cg", "plan_scene_contact_islands", 1,
-                  {{0, settings, R}, {1, opt, R}, {2, counters, R}, {3, rowStore, R}, {4, columnStore, R},
-                   {8, acceleration, W}, {11, massTopology, R}, {33, islandWork, RW}, {34, remainingIslands, RW},
-                   {35, dyn.bodyModel, R}, {36, wake.groups, R}, {38, dyn.warmstart, R}, {39, dyn.smoothAcceleration, R},
-                   {41, islandDispatch, RW}}));
+                                                  {{0, settings, R},
+                                                   {1, opt, R},
+                                                   {2, counters, R},
+                                                   {3, rowStore, R},
+                                                   {4, columnStore, R},
+                                                   {8, acceleration, W},
+                                                   {11, massTopology, R},
+                                                   {33, islandWork, RW},
+                                                   {34, remainingIslands, RW},
+                                                   {35, dyn.bodyModel, R},
+                                                   {36, wake.groups, R},
+                                                   {38, dyn.warmstart, R},
+                                                   {39, dyn.smoothAcceleration, R},
+                                                   {41, islandDispatch, RW}}));
         }
-        std::vector<Use> solve{{0, settings, R},          {1, opt, R},
-                               {3, rowStore, R},          {4, columnStore, R},
-                               {5, stream.records, R},    {6, constraintState, RW},
-                               {8, acceleration, RW},     {9, dyn.smoothForce, R},
-                               {10, dyn.mass, R},         {11, massTopology, R},
-                               {18, factors, R},          {34, remainingIslands, RW},
+        std::vector<Use> solve{{0, settings, R},           {1, opt, R},
+                               {3, rowStore, R},           {4, columnStore, R},
+                               {5, stream.records, R},     {6, constraintState, RW},
+                               {8, acceleration, RW},      {9, dyn.smoothForce, R},
+                               {10, dyn.mass, R},          {11, massTopology, R},
+                               {34, remainingIslands, RW}, {39, dyn.smoothAcceleration, R},
                                {33, islandWork, R}};
         auto packed = b.Bind("contact_cg", "cg_solve_packed_scene_islands", 1, solve);
         packed.indirectArguments = ComputeWorkRange{islandDispatch, 0, ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(packed));
-        // Tier-1 medium islands (<= LocalCgDofLimit DOFs) always solve in workgroup shared memory.
-        solve.insert(solve.end(), {{15, history, RW}, {17, products, RW}, {24, transposeEntries, RW}});
-        auto cooperative = b.Bind("contact_cg", "cg_solve_scene_islands", 1, solve);
+        // Cooperative islands solve across 256 lanes in workgroup shared SRAM when <= LocalCgDofLimit DOFs
+        // (up to 170 bodies) and fall back to islandWork global scratch inside the same dispatch above that.
+        solve.back().access = RW;
+        solve.insert(solve.end(),
+                     {{15, history, RW}, {17, products, RW}, {19, hessianFactors, RW}, {24, transposeEntries, RW}});
+        const auto *coopEntry = largeIslandDofs ? "cg_solve_large_scene_islands" : "cg_solve_scene_islands";
+        auto cooperative = b.Bind("contact_cg", coopEntry, 1, solve);
         cooperative.indirectArguments =
             ComputeWorkRange{islandDispatch, sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(cooperative));
 
-        if (tiledIslandPlan && largeIslandDofs) {
+        if (hasSuperIslands) {
             const auto addSuper = [&](std::string_view entry, uint32_t gridSlot, std::vector<Use> uses) {
                 auto dispatch = b.Bind("contact_cg", entry, 1, std::move(uses), true);
                 dispatch.groupCountY = 1;
-                dispatch.indirectArguments =
-                    ComputeWorkRange{superDispatches, uint64_t{gridSlot} * sizeof(ModelWords),
-                                     ComputeIndirectArguments::ByteSize};
+                dispatch.indirectArguments = ComputeWorkRange{superDispatches, uint64_t{gridSlot} * sizeof(ModelWords),
+                                                              ComputeIndirectArguments::ByteSize};
                 b.dispatches.push_back(std::move(dispatch));
             };
             const auto addSuperCtrl = [&](std::string_view entry, uint32_t ctrlBuffer, std::vector<Use> uses) {
@@ -673,66 +707,173 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             };
 
             addSuper("super_zero_cursors", 1,
-                     {{0, settings, R}, {1, opt, R}, {8, acceleration, R}, {10, dyn.mass, R},
-                      {17, products, RW}, {33, islandWork, R}, {34, remainingIslands, RW},
-                      {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
+                     {{0, settings, R},
+                      {1, opt, R},
+                      {8, acceleration, R},
+                      {9, dyn.smoothForce, R},
+                      {10, dyn.mass, R},
+                      {15, history, W},
+                      {17, products, RW},
+                      {33, islandWork, R},
+                      {34, remainingIslands, RW},
+                      {39, dyn.smoothAcceleration, R},
+                      {46, superHeader, R},
+                      {47, superState, R},
+                      {48, superPartials, RW}});
             addSuper("super_count_and_init_rows", 4,
-                     {{0, settings, R}, {1, opt, R}, {3, rowStore, R}, {4, columnStore, R}, {5, stream.records, R},
-                      {6, constraintState, RW}, {8, acceleration, R}, {33, islandWork, R},
-                      {34, remainingIslands, RW}, {46, superHeader, R}, {47, superState, R}});
+                     {{0, settings, R},
+                      {1, opt, R},
+                      {3, rowStore, R},
+                      {4, columnStore, R},
+                      {5, stream.records, R},
+                      {6, constraintState, RW},
+                      {8, acceleration, R},
+                      {15, history, R},
+                      {33, islandWork, R},
+                      {34, remainingIslands, RW},
+                      {46, superHeader, R},
+                      {47, superState, R},
+                      {48, superPartials, W}});
             addSuper("super_scan_transpose_tiles", 1,
-                     {{0, settings, R}, {1, opt, R}, {33, islandWork, RW}, {34, remainingIslands, RW},
-                      {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
+                     {{0, settings, R},
+                      {1, opt, R},
+                      {33, islandWork, RW},
+                      {34, remainingIslands, RW},
+                      {46, superHeader, R},
+                      {47, superState, R},
+                      {48, superPartials, RW}});
             addSuper("super_finalize_transpose_prefix", 2,
-                     {{46, superHeader, R}, {47, superState, RW}, {48, superPartials, RW},
-                      {42, superDotDispatch, W}, {45, superSearchDispatch, W}});
+                     {{0, settings, R},
+                      {1, opt, R},
+                      {42, superDotDispatch, W},
+                      {44, superResetDispatch, RW},
+                      {45, superSearchDispatch, W},
+                      {46, superHeader, RW},
+                      {47, superState, RW},
+                      {48, superPartials, RW}});
             addSuper("super_scatter_transpose", 4,
-                     {{0, settings, R}, {1, opt, R}, {3, rowStore, R}, {4, columnStore, R},
-                      {24, transposeEntries, RW}, {33, islandWork, R}, {34, remainingIslands, RW},
-                      {46, superHeader, R}, {47, superState, R}, {48, superPartials, R}});
+                     {{0, settings, R},
+                      {1, opt, R},
+                      {3, rowStore, R},
+                      {4, columnStore, R},
+                      {24, transposeEntries, RW},
+                      {33, islandWork, R},
+                      {34, remainingIslands, RW},
+                      {46, superHeader, R},
+                      {47, superState, R},
+                      {48, superPartials, R}});
+            addSuperCtrl("super_reset_warmstart", superResetDispatch,
+                         {{0, settings, R},
+                          {1, opt, R},
+                          {3, rowStore, R},
+                          {4, columnStore, R},
+                          {5, stream.records, R},
+                          {6, constraintState, RW},
+                          {8, acceleration, RW},
+                          {10, dyn.mass, R},
+                          {17, products, RW},
+                          {33, islandWork, R},
+                          {39, dyn.smoothAcceleration, R},
+                          {46, superHeader, R},
+                          {47, superState, R}});
 
-            const uint32_t lineRounds = std::min<uint32_t>(2u, solver.lineIterations);
+            const uint32_t lineRounds = std::min<uint32_t>(4u, solver.lineIterations);
             const uint32_t superIterations = solver.iterations;
+            constexpr uint32_t hessianRefreshIterations = 3u;
             for (uint32_t iteration = 0; iteration <= superIterations; ++iteration) {
                 const bool first = iteration == 0;
-                addSuper(first ? "super_fused_first_grad_precond_dot" : "super_fused_grad_precond_dot", 3,
-                         {{0, settings, R}, {1, opt, R}, {6, constraintState, R}, {9, dyn.smoothForce, R},
-                          {11, massTopology, R}, {15, history, R}, {17, products, R}, {18, factors, R},
-                          {24, transposeEntries, first ? RW : R}, {33, islandWork, RW},
-                          {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
+                const bool refactor = iteration < hessianRefreshIterations;
+                std::vector<Use> gradient{{0, settings, R},
+                                          {1, opt, R},
+                                          {6, constraintState, R},
+                                          {9, dyn.smoothForce, R},
+                                          {11, massTopology, R},
+                                          {15, history, R},
+                                          {17, products, R},
+                                          {19, hessianFactors, refactor ? RW : R},
+                                          {24, transposeEntries, first ? RW : R},
+                                          {33, islandWork, RW},
+                                          {46, superHeader, R},
+                                          {47, superState, R},
+                                          {48, superPartials, RW}};
+                // Leading iterations assemble each body's 6x6 Hessian block from L1-cached transpose lists.
+                if (refactor)
+                    gradient.push_back({10, dyn.mass, R});
+                const char *gradEntry = first      ? "super_fused_first_grad_precond_dot"
+                                        : refactor ? "super_refactor_grad_precond_dot"
+                                                   : "super_fused_grad_precond_dot";
+                addSuper(gradEntry, 3, std::move(gradient));
                 addSuperCtrl("super_finalize_dot", superDotDispatch,
-                             {{0, settings, R}, {1, opt, R}, {34, remainingIslands, RW},
-                              {46, superHeader, RW}, {47, superState, RW}, {48, superPartials, R}});
+                             {{0, settings, R},
+                              {1, opt, R},
+                              {34, remainingIslands, RW},
+                              {45, superSearchDispatch, RW},
+                              {46, superHeader, RW},
+                              {47, superState, RW},
+                              {48, superPartials, R},
+                              {49, superDispatches, RW}});
                 if (iteration == superIterations)
                     break;
                 addSuper("super_update_dir_and_mass_ray", 3,
-                         {{0, settings, R}, {1, opt, R}, {9, dyn.smoothForce, R}, {10, dyn.mass, R},
-                          {15, history, RW}, {17, products, RW}, {33, islandWork, R},
-                          {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
-                addSuper("super_write_ray_and_eq", 4,
-                         {{0, settings, R}, {1, opt, R}, {3, rowStore, R}, {4, columnStore, R},
-                          {6, constraintState, RW}, {15, history, R}, {33, islandWork, R},
-                          {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
-                addSuper("super_eval_ray_origin", 4,
-                         {{0, settings, R}, {1, opt, R}, {3, rowStore, R}, {5, stream.records, R},
-                          {6, constraintState, R}, {33, islandWork, R},
-                          {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
+                         {{0, settings, R},
+                          {1, opt, R},
+                          {9, dyn.smoothForce, R},
+                          {10, dyn.mass, R},
+                          {15, history, RW},
+                          {17, products, RW},
+                          {33, islandWork, R},
+                          {46, superHeader, R},
+                          {47, superState, R},
+                          {48, superPartials, RW}});
+                addSuper("super_write_ray_and_eval_origin", 4,
+                         {{0, settings, R},
+                          {1, opt, R},
+                          {3, rowStore, R},
+                          {4, columnStore, R},
+                          {5, stream.records, R},
+                          {6, constraintState, RW},
+                          {15, history, R},
+                          {33, islandWork, R},
+                          {46, superHeader, R},
+                          {47, superState, R},
+                          {48, superPartials, RW}});
                 addSuperCtrl("super_begin_line_search", superSearchDispatch,
-                             {{0, settings, R}, {1, opt, R}, {46, superHeader, RW}, {47, superState, RW},
-                              {48, superPartials, R}});
+                             {{0, settings, R},
+                              {1, opt, R},
+                              {46, superHeader, RW},
+                              {47, superState, RW},
+                              {48, superPartials, R},
+                              {49, superDispatches, RW}});
                 for (uint32_t r = 0; r < lineRounds; ++r) {
                     addSuper("super_eval_ray_quad", 6,
-                             {{0, settings, R}, {1, opt, R}, {3, rowStore, R}, {5, stream.records, R},
-                              {6, constraintState, R}, {33, islandWork, R},
-                              {46, superHeader, R}, {47, superState, R}, {48, superPartials, RW}});
+                             {{0, settings, R},
+                              {1, opt, R},
+                              {3, rowStore, R},
+                              {5, stream.records, R},
+                              {6, constraintState, R},
+                              {33, islandWork, R},
+                              {46, superHeader, R},
+                              {47, superState, R},
+                              {48, superPartials, RW}});
                     addSuperCtrl("super_step_ray_quad", superSearchDispatch,
-                                 {{0, settings, R}, {1, opt, R}, {46, superHeader, RW}, {47, superState, RW},
-                                  {48, superPartials, R}});
+                                 {{0, settings, R},
+                                  {1, opt, R},
+                                  {46, superHeader, RW},
+                                  {47, superState, RW},
+                                  {48, superPartials, R},
+                                  {49, superDispatches, RW}});
                 }
                 addSuper("super_apply_step", 5,
-                         {{0, settings, R}, {3, rowStore, R}, {5, stream.records, R}, {6, constraintState, RW},
-                          {8, acceleration, RW}, {15, history, R}, {17, products, RW}, {33, islandWork, R},
-                          {46, superHeader, R}, {47, superState, RW}});
+                         {{0, settings, R},
+                          {3, rowStore, R},
+                          {5, stream.records, R},
+                          {6, constraintState, RW},
+                          {8, acceleration, RW},
+                          {15, history, R},
+                          {17, products, RW},
+                          {33, islandWork, R},
+                          {46, superHeader, R},
+                          {47, superState, RW}});
             }
         }
     } else if (fuseLocalSceneSolveAndAdvance) {
@@ -750,7 +891,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                   {11, massTopology, R},
                                   {15, history, RW},
                                   {17, products, RW},
-                                  {18, factors, R},
+                                  {19, hessianFactors, RW},
                                   {24, transposeEntries, RW},
                                   {25, stream.candidateCounts, R},
                                   {26, stream.counts, R},
@@ -774,22 +915,24 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
         b.dispatches.push_back(b.BindSelected("contact_cg", fusedEntry, 1, std::move(bindings), true));
     } else if (localCg) {
         const auto *entry = compactSceneCg ? "cg_solve_local_scene_blocks" : "cg_solve_local_blocks";
-        const std::initializer_list<Use> bindings{{0, settings, R},
-               {1, opt, R},
-               {2, counters, R},
-               {3, rowStore, R},
-               {4, columnStore, R},
-               {5, stream.records, R},
-               {6, constraintState, RW},
-               {8, acceleration, RW},
-               {9, dyn.smoothForce, R},
-               {10, dyn.mass, R},
-               {11, massTopology, R},
-               {15, history, RW},
-               {16, worldState, W, true},
-               {17, products, RW},
-               {18, factors, R},
-               {24, transposeEntries, RW}};
+        const std::initializer_list<Use> bindings{
+            {0, settings, R},
+            {1, opt, R},
+            {2, counters, R},
+            {3, rowStore, R},
+            {4, columnStore, R},
+            {5, stream.records, R},
+            {6, constraintState, RW},
+            {8, acceleration, RW},
+            {9, dyn.smoothForce, R},
+            {10, dyn.mass, R},
+            {11, massTopology, R},
+            {15, history, RW},
+            {16, worldState, W, true},
+            {17, products, RW},
+            {compactSceneCg ? 19u : 18u, compactSceneCg ? hessianFactors : factors, compactSceneCg ? RW : R},
+            {24, transposeEntries, RW},
+            {39, dyn.smoothAcceleration, R}};
         b.dispatches.push_back(wake.control ? b.BindAdmitted("contact_cg", entry, 1, bindings)
                                             : b.Bind("contact_cg", entry, 1, bindings));
     } else {
@@ -803,8 +946,8 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             dispatch.indirectArguments = grid(extent);
             b.dispatches.push_back(std::move(dispatch));
         };
-        std::vector<Use> begin{{0, settings, R}, {1, opt, R}, {2, counters, R}, {10, dyn.mass, R},
-                               {11, massTopology, R}, {16, worldState, W, true}};
+        std::vector<Use> begin{{0, settings, R},  {1, opt, R},           {2, counters, R},
+                               {10, dyn.mass, R}, {11, massTopology, R}, {16, worldState, W, true}};
         if (wake.control) {
             b.dispatches.push_back(b.BindSelected("contact_cg", "begin_contact_cg", 1, std::move(begin)));
         } else {
@@ -941,9 +1084,19 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             }
         }
     }
-    ContactResponse response{
-        acceleration, status, contactTopology, NoModelIndex, {}, jointParameters, settings, worldDefaults, {}, 0, {},
-        fuseLocalSceneSolveAndAdvance, contactWork};
+    ContactResponse response{acceleration,
+                             status,
+                             contactTopology,
+                             NoModelIndex,
+                             {},
+                             jointParameters,
+                             settings,
+                             worldDefaults,
+                             {},
+                             0,
+                             {},
+                             fuseLocalSceneSolveAndAdvance,
+                             contactWork};
     if (islandCg) {
         response.islands =
             SceneIslandCompletion{stream.candidateCounts, stream.counts, stream.narrowphaseStatus, remainingIslands};
@@ -954,9 +1107,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                               {26, stream.counts, R},
                               {27, status, wake.control ? RW : W, !wake.control && !contactReports},
                               {30, stream.narrowphaseStatus, R}};
-        b.dispatches.push_back(wake.control ? b.BindSelected("contact_cg", "finish_scene_contact_step", 1,
-                                                            std::move(uses))
-                                            : b.Bind("contact_cg", "finish_contact_step", 1, uses));
+        b.dispatches.push_back(wake.control
+                                   ? b.BindSelected("contact_cg", "finish_scene_contact_step", 1, std::move(uses))
+                                   : b.Bind("contact_cg", "finish_contact_step", 1, uses));
     }
     if (contactReports && detectContacts) {
         const auto reportCapacity = uint64_t{contacts} + swept.capacity;

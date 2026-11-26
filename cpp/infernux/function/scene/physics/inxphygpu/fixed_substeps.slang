@@ -121,7 +121,10 @@ void checkpointSceneFixed<let Motion : bool, let FirstTick : bool>(uint3 id)
             status[id.y] = 0u;
             fixedWindowStarts[id.y] = fixedSteps[id.y];
             if (id.y == 0u)
+            {
                 fixedSummary[0] = 0u;
+                fixedSummary[1] = 0u;
+            }
         }
     }
     else

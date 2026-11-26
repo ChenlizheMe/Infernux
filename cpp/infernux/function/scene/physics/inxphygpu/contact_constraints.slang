@@ -731,17 +731,32 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
             secondDof = dofs[dof].indices.y;
     }
 
+    const bool coulomb = (config.w & CoulombFriction) != 0u;
     for (uint row = 0; row < span.y; ++row)
     {
         const float velocity = velocities[row];
         float d = response.x;
-        float acceleration = constraintAcceleration(response, position, velocity, 0.0);
+        // Deep overlap (spawned bodies, tunnelling impacts) recovers at a bounded rate. The
+        // impedance above still sees the true depth; only the spring target is limited.
+        const float maxRecovery = asfloat(settings[2u + config.z].w);
+        float acceleration = constraintAcceleration(response, max(position, -maxRecovery), velocity, 0.0);
+        float frictionCoefficient = 0.0;
         if (elliptic && row > 0)
         {
             const float mu = contactFriction(contact, row - 1);
             const float scale = row == 1 ? ratio : ratio * friction * friction / (mu * mu);
             d /= scale;
-            acceleration = -tangentialDamping * velocity / tangentialFactor;
+            if (coulomb)
+            {
+                // Coulomb rows aim to arrest slip within this step. Their force stays bounded by
+                // mu times the normal force, so a large target cannot lift a sliding body.
+                frictionCoefficient = mu;
+                acceleration = -velocity / world.x;
+            }
+            else
+            {
+                acceleration = -tangentialDamping * velocity / tangentialFactor;
+            }
         }
         else if (elliptic && contact.extra.z > 0.0 && velocity < -contact.extra.w)
         {
@@ -758,8 +773,8 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
         result.state = float4(elliptic && row > 0 ? contact.normalMargin.w : contact.positionDistance.w,
                               contact.normalMargin.w, velocity, acceleration);
         result.diagonal = d;
-        result.frictionLoss = 0.0;
-        result.kind = ContactRow;
+        result.frictionLoss = frictionCoefficient;
+        result.kind = coulomb && row > 0 ? ContactFrictionRow : ContactRow;
         rows[worldIndex * limits.z + span.x + row] = result;
     }
 }
