@@ -8,7 +8,7 @@ from threading import Condition, Thread
 from time import monotonic
 
 from .context import configure
-from .operations import OperationError, OperationJobRegistry, OperationRegistry
+from .operations import AUTOMATION_CAPABILITIES, OperationError, OperationJobRegistry, OperationRegistry
 from .queries import QueryService, emit_signal
 
 
@@ -29,8 +29,9 @@ class AutomationBridge:
             "info": self.info, "operations": self.operations,
             "schema": lambda operation: self.registry.get(operation).schema.document(),
             "call": self.call,
-            "batch": lambda calls: self.registry.execute_batch(calls, capabilities=("*",)),
-            "job_submit": lambda operation, arguments=None: {"job_id": self.jobs.submit(operation, arguments, capabilities=("*",))},
+            "batch": lambda calls: self.registry.execute_batch(calls, capabilities=AUTOMATION_CAPABILITIES),
+            "job_submit": lambda operation, arguments=None: {
+                "job_id": self.jobs.submit(operation, arguments, capabilities=AUTOMATION_CAPABILITIES)},
             "job_status": self.jobs.status, "job_cancel": self.jobs.cancel,
             "query_start": self.queries.start, "query_snapshot": self.queries.snapshot,
             "query_wait": self.queries.wait, "query_stop": self.queries.stop,
@@ -137,7 +138,7 @@ class AutomationBridge:
         return {"revision": self.registry.revision, "operations": entries}
 
     def call(self, operation, arguments=None):
-        return self.registry.execute(operation, arguments, capabilities=("*",))
+        return self.registry.execute(operation, arguments, capabilities=AUTOMATION_CAPABILITIES)
 
     def attach_editor_signals(self):
         from infernux.debug import DebugConsole

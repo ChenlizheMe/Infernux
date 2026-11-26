@@ -5,7 +5,7 @@ from copy import deepcopy
 from threading import Condition
 import uuid
 
-from .operations import OperationError, OperationKind
+from .operations import AUTOMATION_READ_CAPABILITIES, OperationError, OperationKind
 
 
 _services = set()
@@ -92,7 +92,7 @@ class QueryService:
             try:
                 if self.registry.get(operation) is not query["provider"]:
                     raise OperationError("query.provider_changed", "The observed provider was retired; start a new observation")
-                value = deepcopy(self.registry.execute(operation, arguments, capabilities=("*",),
+                value = deepcopy(self.registry.execute(operation, arguments, capabilities=AUTOMATION_READ_CAPABILITIES,
                                  expected_kind=OperationKind.QUERY, expected_provider=query["provider"]))
                 if self.registry.get(operation) is not query["provider"]:
                     raise OperationError("query.provider_changed", "The observed provider was retired during evaluation")

@@ -116,6 +116,15 @@ def capability_granted(required: str, granted: Iterable[str]) -> bool:
     return False
 
 
+# Grant sets of the local automation Host. Operations declare
+# ``<domain>.read`` or ``<domain>.write``; plugin operations choose their own
+# domain, so the Host grants the two access tiers for every domain rather
+# than enumerating domains. Observations only evaluate queries and therefore
+# hold the read tier alone. Any other capability tier is never granted.
+AUTOMATION_READ_CAPABILITIES: tuple[str, ...] = ("*.read",)
+AUTOMATION_CAPABILITIES: tuple[str, ...] = ("*.read", "*.write")
+
+
 class OperationRegistry:
     _instance: "OperationRegistry | None" = None
 
@@ -537,6 +546,8 @@ def _validate_result(result: object, schema: Mapping[str, object]) -> None:
 
 
 __all__ = [
+    "AUTOMATION_CAPABILITIES",
+    "AUTOMATION_READ_CAPABILITIES",
     "OPERATION_SCHEMA_ID",
     "Operation",
     "OperationError",

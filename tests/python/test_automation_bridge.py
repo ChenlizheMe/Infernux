@@ -36,6 +36,30 @@ def test_batches_signal_queries_and_a_self_retiring_command_returns_its_result(e
         bridge.close()
 
 
+def test_bridge_grants_read_and_write_tiers_but_no_other_capability(engine, tmp_path):
+    from infernux.host.operations import AUTOMATION_CAPABILITIES, AUTOMATION_READ_CAPABILITIES
+    assert "*" not in AUTOMATION_CAPABILITIES and "*" not in AUTOMATION_READ_CAPABILITIES
+    registry = OperationRegistry()
+    registry.register(operation("test.tier.read", OperationKind.QUERY, "Read", lambda: {"ok": True},
+                                capability="plugin-domain.read"))
+    registry.register(operation("test.tier.write", OperationKind.COMMAND, "Write", lambda: {"ok": True},
+                                capability="plugin-domain.write"))
+    registry.register(operation("test.tier.admin", OperationKind.COMMAND, "Escalate", lambda: {"ok": True},
+                                capability="plugin-domain.admin"))
+    bridge = AutomationBridge(tmp_path, registry=registry)
+    try:
+        client = AutomationClient(tmp_path)
+        assert client.call("test.tier.read") == {"ok": True}
+        assert client.call("test.tier.write") == {"ok": True}
+        with pytest.raises(AutomationError) as denied:
+            client.call("test.tier.admin")
+        assert denied.value.code == "operation.permission_denied"
+        batch = client.request("batch", calls=[{"operation": "test.tier.admin", "arguments": {}}])
+        assert batch[0]["error"]["code"] == "operation.permission_denied"
+    finally:
+        bridge.close()
+
+
 def test_a_source_provider_is_unavailable_until_activation(engine):
     from infernux.engine.reload.owners import ReloadOwner
     from infernux.host.operations import OperationError
