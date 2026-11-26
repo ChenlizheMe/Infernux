@@ -22,10 +22,24 @@ from infernux.engine.runtime_dispatch import (
     RUNTIME_SCHEDULER_PHASES as _RUNTIME_SCHEDULER_PHASES,
 )
 _MISSING = object()
+_PHASE_INDEX = {phase: index for index, phase in enumerate(_RUNTIME_PHASE_NAMES)}
 _runtime_phase_presence_fn = None
 _structure_change_domains = None
 _runtime_change_types = None
 _runtime_phase_barriers = None
+_record_commands_fn = None
+_scene_manager_cls = None
+
+
+def _get_scene_manager(cached_manager=None):
+    if cached_manager is not None:
+        return cached_manager
+    global _scene_manager_cls
+    cls = _scene_manager_cls
+    if cls is None:
+        from infernux.lib import SceneManager
+        cls = _scene_manager_cls = SceneManager
+    return cls.instance()
 _NATIVE_RESULT_PHASES = {
     'FIXED_SCRIPT': 'fixed_update',
     'PHYSICS_SIMULATION': 'physics_pre_step',
@@ -718,7 +732,7 @@ class RuntimeExecutionScheduler:
         entries.sort(key=lambda item: self._sort_key(item[0]))
         plan: dict[str, tuple[Any, ...]] = {}
         for phase in _RUNTIME_SCHEDULER_PHASES:
-            index = _RUNTIME_PHASE_NAMES.index(phase)
+            index = _PHASE_INDEX[phase]
             plan[phase] = tuple(
                 component
                 for component, has_coroutines in entries
@@ -761,7 +775,7 @@ class RuntimeExecutionScheduler:
 
         dispatch_plan: dict[str, tuple[_DispatchEntry, ...]] = {}
         for phase, phase_components in self._phase_plan.items():
-            invoker_index = _RUNTIME_PHASE_NAMES.index(phase)
+            invoker_index = _PHASE_INDEX[phase]
             dispatch_plan[phase] = tuple(
                 _DispatchEntry(component, components[id(component)][1][invoker_index])
                 for component in phase_components
@@ -792,7 +806,7 @@ class RuntimeExecutionScheduler:
         """
         self.prepare_frame()
         frame = RuntimeExecutionFrame(self, self._execution_snapshot_for_frame())
-        from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
+        _, RuntimeFrameBarrier = _runtime_change_types
 
         safe_point = self._last_barrier_changes.get(RuntimeFrameBarrier.SAFE_POINT)
         if safe_point is not None:
@@ -811,7 +825,11 @@ class RuntimeExecutionScheduler:
         cursor=None,
         execution_epoch=None,
     ) -> None:
-        from infernux.compute import _record_commands
+        global _record_commands_fn
+        record_commands = _record_commands_fn
+        if record_commands is None:
+            from infernux.compute import _record_commands
+            record_commands = _record_commands_fn = _record_commands
 
         callbacks = () if editor_only else frame.update_callbacks.get(phase, ())
         if callbacks:
@@ -821,17 +839,21 @@ class RuntimeExecutionScheduler:
             else:
                 unscaled_delta = Time.unscaled_delta_time
         counters = self._counters
-        execution_epoch = frame.epoch if execution_epoch is None else execution_epoch
+        frame_epoch = frame.epoch
+        execution_epoch = frame_epoch if execution_epoch is None else execution_epoch
+        override_epoch = execution_epoch is not frame_epoch
+        phase_index = _PHASE_INDEX[phase] if override_epoch else 0
         tick_coroutines = (
             phase == "update" or phase == "fixed_update" or phase == "late_update"
         )
-        with _record_commands(), execution_phase():
+        can_continue = _get_scene_manager(self._native_scene_manager)._can_continue_runtime_frame
+        with record_commands(), execution_phase():
             admitted_state = simulation_state()
             cursor = [0, 0, 0, None] if cursor is None else cursor
             entries = frame.dispatch_plan[phase]
-            while cursor[0] < len(entries):
-                from infernux.lib import SceneManager
-                if not SceneManager.instance()._can_continue_runtime_frame():
+            entry_count = len(entries)
+            while cursor[0] < entry_count:
+                if not can_continue():
                     return
                 component, invoke = entries[cursor[0]]
                 if simulation_state() != admitted_state:
@@ -850,15 +872,13 @@ class RuntimeExecutionScheduler:
                     cursor[1] = 1
                     if component._enabled:
                         try:
-                            if execution_epoch is not frame.epoch:
+                            if override_epoch:
                                 descriptor = execution_epoch.require_descriptor(type(component))
-                                invoke = descriptor.phase_invokers[_RUNTIME_PHASE_NAMES.index(phase)]
+                                invoke = descriptor.phase_invokers[phase_index]
                             invoke(component, delta_time)
                         except Exception as exc:
                             self._report_phase_error(component, exc, phase)
-                if simulation_state() != admitted_state:
-                    return
-                if not SceneManager.instance()._can_continue_runtime_frame():
+                if simulation_state() != admitted_state or not can_continue():
                     return
                 if tick_coroutines and not component._is_destroyed and component._runtime_active_in_hierarchy:
                     scheduler = component.__dict__.get("_runtime_coroutine_scheduler")
@@ -879,9 +899,9 @@ class RuntimeExecutionScheduler:
                 cursor[1] = 0
                 cursor[3] = None
                 counters["phase_dispatches"] += 1
-            while cursor[2] < len(callbacks) and simulation_state() == admitted_state:
-                from infernux.lib import SceneManager
-                if not SceneManager.instance()._can_continue_runtime_frame():
+            callback_count = len(callbacks)
+            while cursor[2] < callback_count and simulation_state() == admitted_state:
+                if not can_continue():
                     return
                 registration = callbacks[cursor[2]]
                 cursor[2] += 1

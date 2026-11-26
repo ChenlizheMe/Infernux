@@ -234,10 +234,18 @@ class _MissingScriptRecoveryTransaction:
             f"restored script defines ambiguous component type '{type_name}'"
         )
 
+    @staticmethod
+    def _needs_lifecycle_reinit(member: _MissingScriptRecoveryMember) -> bool:
+        return (
+            member.missing_component.__dict__.get("_initialization_error") is not None
+            or not member.awake_called
+        )
+
     def _prepare_replacements(self) -> None:
         from infernux.components.script_loader import create_component_instance
 
         for member in self.members:
+            reinit = self._needs_lifecycle_reinit(member)
             component_type = self._candidate_type(member)
             instance = create_component_instance(component_type)
             instance._script_guid = member.script_guid
@@ -247,8 +255,8 @@ class _MissingScriptRecoveryTransaction:
                 member.missing_component,
                 instance,
                 enabled=member.enabled,
-                awake_called=False,
-                has_started=False,
+                awake_called=False if reinit else member.awake_called,
+                has_started=False if reinit else member.has_started,
                 execution_order=member.execution_order,
             )
             self._prepared.append((member, instance))
@@ -272,6 +280,7 @@ class _MissingScriptRecoveryTransaction:
             changed_by_type = self.body_transaction.commit()
             self._prepare_replacements()
             for member, instance in self._prepared:
+                reinit = self._needs_lifecycle_reinit(member)
                 obj = self.manager._find_runtime_object_for_script_reload(
                     member.object_id
                 )
@@ -288,8 +297,8 @@ class _MissingScriptRecoveryTransaction:
                     member.missing_component,
                     instance,
                     enabled=member.enabled,
-                    awake_called=False,
-                    has_started=False,
+                    awake_called=False if reinit else member.awake_called,
+                    has_started=False if reinit else member.has_started,
                     execution_order=member.execution_order,
                 )
                 self._replaced.append((member, instance))
@@ -359,7 +368,10 @@ class _MissingScriptRecoveryTransaction:
             member.missing_component._retire_lifecycle_diagnostics()
             native = instance._get_bound_native_component()
             if native is not None:
-                native._initialize_recovered_script(member.enabled)
+                if self._needs_lifecycle_reinit(member):
+                    native._initialize_recovered_script(member.enabled)
+                else:
+                    instance.enabled = member.enabled
         self._prepared.clear()
         self._replaced.clear()
         self._finalized = True
