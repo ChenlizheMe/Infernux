@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef> // size_t (MSVC headers leak it; GCC/Clang do not)
 #include <cstdint>
 #include <type_traits>
@@ -59,6 +60,7 @@ template <typename T> class InxContiguousPool
         }
 
         Slot &slot = m_slots[handle.index];
+        slot.value = T{};
         slot.alive = false;
         ++slot.generation;
         slot.nextFree = m_freeListHead;
@@ -78,11 +80,13 @@ template <typename T> class InxContiguousPool
 
     [[nodiscard]] T &Get(Handle handle)
     {
+        assert(IsAlive(handle));
         return m_slots[handle.index].value;
     }
 
     [[nodiscard]] const T &Get(Handle handle) const
     {
+        assert(IsAlive(handle));
         return m_slots[handle.index].value;
     }
 

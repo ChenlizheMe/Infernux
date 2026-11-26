@@ -1304,12 +1304,32 @@ if(INFERNUX_BUILD_TESTS)
         NAME infernux.compute_physics_exchange_gpu
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_physics_exchange_gpu_test.py
     )
+    add_test(
+        NAME infernux.compute_pose_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_pose_gpu_test.py
+    )
+    add_test(
+        NAME infernux.compute_dynamic_scalar_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/compute_dynamic_scalar_gpu_test.py
+    )
+    add_test(
+        NAME infernux.skinned_culling_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/skinned_culling_gpu_test.py
+    )
+    add_test(
+        NAME infernux.world_ray_geometry_gpu
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/gpu/world_ray_geometry_gpu_test.py
+    )
     set_tests_properties(
         infernux.compute_buffer_gpu
         infernux.compute_kernel_gpu
         infernux.compute_mesh_gpu
         infernux.compute_gizmo_gpu
         infernux.compute_physics_exchange_gpu
+        infernux.compute_pose_gpu
+        infernux.compute_dynamic_scalar_gpu
+        infernux.skinned_culling_gpu
+        infernux.world_ray_geometry_gpu
         PROPERTIES
         FAIL_REGULAR_EXPRESSION "Validation Error:"
         ENVIRONMENT "PYTHONPATH=${CMAKE_SOURCE_DIR}/python;INFERNUX_NATIVE_MODULE_DIR=$<TARGET_FILE_DIR:_Infernux>"

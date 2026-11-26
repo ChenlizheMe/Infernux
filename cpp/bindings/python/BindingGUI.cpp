@@ -255,11 +255,15 @@ void RegisterGUIBindings(py::module_ &m)
         if (!Py_IsInitialized())
             return;
         py::gil_scoped_acquire gil;
-        py::dict modules = py::module_::import("sys").attr("modules");
-        if (modules.contains("infernux.engine.ui.theme")) {
-            py::object mirror = modules["infernux.engine.ui.theme"];
-            if (py::hasattr(mirror, "_apply_native_theme_overrides"))
-                mirror.attr("_apply_native_theme_overrides")();
+        try {
+            py::dict modules = py::module_::import("sys").attr("modules");
+            if (modules.contains("infernux.engine.ui.theme")) {
+                py::object mirror = modules["infernux.engine.ui.theme"];
+                if (py::hasattr(mirror, "_apply_native_theme_overrides"))
+                    mirror.attr("_apply_native_theme_overrides")();
+            }
+        } catch (const py::error_already_set &error) {
+            INXLOG_ERROR("[EditorThemeRegistry] Python theme callback failed: ", error.what());
         }
     });
     // Use the compiled ImGui constants as the sole numeric authority. Export
