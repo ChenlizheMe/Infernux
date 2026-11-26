@@ -302,6 +302,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         // A submission can reuse a compiled block's bindings until it needs a different allocation.
         std::shared_ptr<const PreparedDispatch> work;
         bool barrierBefore = false;
+        bool indirectBarrier = false;
     };
 
     struct PreparedBatch

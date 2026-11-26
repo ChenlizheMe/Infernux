@@ -1469,6 +1469,7 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
         allocationInfo.flags =
             VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         break;
     case rhi::BufferMemory::Readback:
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -1487,6 +1488,8 @@ std::optional<rhi::BufferHandle> VulkanRhiDevice::CreateBufferInternal(const rhi
                                            : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         if (desc.memory == rhi::BufferMemory::Readback)
             allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        else if (desc.memory == rhi::BufferMemory::Upload)
+            allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         result = CreateManagedBuffer(
             m_allocator, m_device, bufferInfo, allocationInfo,
             [this](uint32_t type, VkDeviceSize bytes) { return AdmitAllocation(type, bytes); }, buffer, allocation,

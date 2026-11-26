@@ -62,15 +62,22 @@ class RayShadowChanges
     {
         while (budget && m_phase != Phase::Done) {
             switch (m_phase) {
-            case Phase::CopyStamps:
+            case Phase::CopyStamps: {
                 if (m_state.stamps.size() == m_stampCount) {
                     m_phase = Phase::Compare;
                     break;
                 }
-                m_state.stamps.push_back(m_previous && !m_resetSlots ? m_previous->stamps[m_state.stamps.size()]
-                                                                     : std::array<uint32_t, 4>{});
-                --budget;
+                const size_t remaining = m_stampCount - m_state.stamps.size();
+                const size_t chunk = std::min<size_t>(budget, remaining);
+                if (m_previous && !m_resetSlots) {
+                    const auto startIt = m_previous->stamps.begin() + static_cast<ptrdiff_t>(m_state.stamps.size());
+                    m_state.stamps.insert(m_state.stamps.end(), startIt, startIt + static_cast<ptrdiff_t>(chunk));
+                } else {
+                    m_state.stamps.resize(m_state.stamps.size() + chunk, std::array<uint32_t, 4>{});
+                }
+                budget -= static_cast<uint32_t>(chunk);
                 break;
+            }
             case Phase::Compare:
                 if (m_cursor == m_state.instances.size()) {
                     m_cursor = 0;
@@ -80,14 +87,18 @@ class RayShadowChanges
                 Compare(m_cursor++);
                 --budget;
                 break;
-            case Phase::ResetSlots:
+            case Phase::ResetSlots: {
                 if (m_cursor == m_stampCount) {
                     m_phase = Phase::Done;
                     break;
                 }
-                m_state.stamps[m_cursor++].fill(m_state.serial);
-                --budget;
+                const size_t chunk = std::min<size_t>(budget, m_stampCount - m_cursor);
+                const std::array<uint32_t, 4> stamp{m_state.serial, m_state.serial, m_state.serial, m_state.serial};
+                std::fill_n(m_state.stamps.begin() + static_cast<ptrdiff_t>(m_cursor), chunk, stamp);
+                m_cursor += chunk;
+                budget -= static_cast<uint32_t>(chunk);
                 break;
+            }
             case Phase::Lights:
                 if (m_cursor == m_lighting.lights.size()) {
                     m_cursor = 0;

@@ -69,7 +69,9 @@ struct WorldRevision
 };
 constexpr uint32_t FullBuild = UINT32_MAX;
 constexpr uint32_t InlineWorkWindow = 1024;
-constexpr uint64_t UploadWindow = 256 * 1024;
+// Allow multi-megabyte memcpy uploads per opportunity so static BLAS pages and animated TLAS
+// updates complete promptly without multi-frame slicing latency.
+constexpr uint64_t UploadWindow = 4 * 1024 * 1024;
 const RenderLightingSource kNoWorldLighting;
 
 WorldRevision GetRevision(const RenderWorldFrame &world)

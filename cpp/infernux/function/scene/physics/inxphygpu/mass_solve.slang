@@ -52,6 +52,20 @@ struct SparseMassRow
 [[vk::binding(27, 0)]] StructuredBuffer<SceneRigidMotion> sceneMotion;
 [[vk::binding(28, 0)]] RWStructuredBuffer<float> sceneForce;
 
+// Fused independent-scene dynamics preparation bindings (avoids altering readOnlyStorage on 0..28).
+[[vk::binding(30, 0)]] StructuredBuffer<uint> fusedBodyFactorOffsets;
+[[vk::binding(31, 0)]] RWStructuredBuffer<Pose> fusedBodyPose;
+[[vk::binding(32, 0)]] StructuredBuffer<JointModel> fusedJoints;
+[[vk::binding(33, 0)]] StructuredBuffer<float> fusedQpos;
+[[vk::binding(34, 0)]] RWStructuredBuffer<float4> fusedSubtreeCom;
+[[vk::binding(35, 0)]] RWStructuredBuffer<SpatialMotion> fusedCenteredDof;
+[[vk::binding(36, 0)]] RWStructuredBuffer<float> fusedMassMatrix;
+[[vk::binding(37, 0)]] RWStructuredBuffer<SpatialMotion> fusedBodyVelocity;
+[[vk::binding(38, 0)]] StructuredBuffer<float4> fusedGravity;
+[[vk::binding(39, 0)]] StructuredBuffer<float> fusedCommandedForce;
+[[vk::binding(40, 0)]] StructuredBuffer<float> fusedAppliedForce;
+[[vk::binding(41, 0)]] RWStructuredBuffer<CartesianFrame> fusedInertialFrame;
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void multiply_packed_mass(uint3 id : SV_DispatchThreadID)
@@ -266,12 +280,12 @@ void factor_and_solve_small_mass(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void factor_solve_and_damp_scene_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const uint4 layout = factorLayout[0];
-    if (id.x >= layout.z)
+    if (id.x >= layout.z || id.y == NoIndex)
         return;
     // A scene block is one independent free body. Keep the factors and each
     // substitution in the lane that consumes them, then publish for contacts.
@@ -520,4 +534,260 @@ void reference_contact_weights(uint3 id : SV_DispatchThreadID)
     }
     body.z = asuint(max(trace, 0.0) / 3.0);
     referenceContactTopology[slot] = body;
+}
+
+SpatialMotion fusedSpatialBiasForce(SpatialInertia inertia, SpatialMotion velocity, SpatialMotion acceleration)
+{
+    SpatialMotion f = inertiaTimesMotion(inertia, acceleration);
+    addMotion(f, motionCrossForce(velocity, inertiaTimesMotion(inertia, velocity)), 1.0);
+    return f;
+}
+
+void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bool, let WriteInvDiag : bool>(uint3 id)
+{
+    id = solverDispatchId(id);
+    const ModelDimensions size = model[0];
+    if (id.x >= size.state.z || id.y == NoIndex)
+        return;
+
+    const uint world = id.y;
+    const uint bodyIdx = id.x;
+    const uint row = world * size.state.z + bodyIdx;
+    const BodyModel body = sceneBodies[bodyIdx];
+    Pose pose;
+    if (WithKinematics)
+    {
+        if (body.hierarchy.z == 1u)
+        {
+            const JointModel joint = fusedJoints[body.hierarchy.y];
+            if (joint.indices.x == JointFree)
+            {
+                const uint qIdx = world * size.state.x + joint.indices.y;
+                pose.position = float4(fusedQpos[qIdx], fusedQpos[qIdx + 1u], fusedQpos[qIdx + 2u], 0.0);
+                pose.rotation = normalize(float4(fusedQpos[qIdx + 3u], fusedQpos[qIdx + 4u],
+                                                 fusedQpos[qIdx + 5u], fusedQpos[qIdx + 6u]));
+            }
+            else
+            {
+                pose.position = body.position;
+                pose.rotation = body.rotation;
+            }
+        }
+        else
+        {
+            pose.position = body.position;
+            pose.rotation = body.rotation;
+        }
+        fusedBodyPose[row] = pose;
+    }
+    else
+    {
+        pose = scenePoses[row];
+    }
+
+    const CartesianFrame frame = bodyInertialFrame(body, pose);
+    fusedInertialFrame[row] = frame;
+    const float totalMass = body.subtreeMass.x;
+    const float3 weighted = frame.position.xyz * body.inertiaMass.w;
+    const float3 center = bodyIdx == 0u || totalMass < 1.0e-15 ? frame.position.xyz : weighted / totalMass;
+    fusedSubtreeCom[row] = float4(center, 0.0);
+
+    const SpatialMotion zeroMotion = spatial(float3(0.0), float3(0.0));
+    if (body.dofs.y == 0u)
+    {
+        fusedBodyVelocity[row] = zeroMotion;
+        return;
+    }
+
+    const SpatialInertia inertia = centerInertia(body, frame, center);
+    const float3 x = float3(1.0, 0.0, 0.0);
+    const float3 y = float3(0.0, 1.0, 0.0);
+    const float3 z = float3(0.0, 0.0, 1.0);
+    const float3 rx = rotateVector(x, pose.rotation);
+    const float3 ry = rotateVector(y, pose.rotation);
+    const float3 rz = rotateVector(z, pose.rotation);
+    const float3 offset = center - pose.position.xyz;
+    const float3 zero3 = float3(0.0);
+    const SpatialMotion coordinates[6] = {
+        spatial(zero3, x), spatial(zero3, y), spatial(zero3, z),
+        spatial(rx, cross(rx, offset)), spatial(ry, cross(ry, offset)), spatial(rz, cross(rz, offset))};
+
+    const uint firstDofIdx = body.dofs.x;
+    const uint first = world * size.state.y + firstDofIdx;
+    const uint massBase = world * size.layout.w;
+    const uint firstMatrixOffset = dofs[firstDofIdx].indices.z;
+
+    float mLocal[21];
+    [ForceUnroll]
+    for (uint axis = 0u; axis < 6u; ++axis)
+    {
+        const SpatialMotion coordinate = coordinates[axis];
+        fusedCenteredDof[first + axis] = coordinate;
+        const DofModel dof = dofs[firstDofIdx + axis];
+        const uint rowStart = massBase + dof.indices.z;
+        const uint localRowBase = axis * (axis + 1u) / 2u;
+        const SpatialMotion response = inertiaTimesMotion(inertia, coordinate);
+        const float diagVal = dof.armature + spatialDot(coordinate, response);
+        uint column = dof.indices.w - 1u;
+        fusedMassMatrix[rowStart + column] = diagVal;
+        mLocal[localRowBase + axis] = diagVal;
+        uint parent = dof.indices.y;
+        while (column != 0u && parent != NoIndex)
+        {
+            --column;
+            const uint pLocal = parent - firstDofIdx;
+            const float offVal = spatialDot(coordinates[pLocal], response);
+            fusedMassMatrix[rowStart + column] = offVal;
+            mLocal[localRowBase + pLocal] = offVal;
+            parent = dofs[parent].indices.y;
+        }
+    }
+
+    float qv[6];
+    [ForceUnroll]
+    for (uint axis = 0u; axis < 6u; ++axis)
+        qv[axis] = sceneVelocity[first + axis];
+
+    SpatialMotion velocity = zeroMotion;
+    SpatialMotion accel = spatial(zero3, -fusedGravity[world].xyz);
+    [ForceUnroll]
+    for (uint axis = 0u; axis < 3u; ++axis)
+        addMotion(velocity, coordinates[axis], qv[axis]);
+    const SpatialMotion translation = velocity;
+    [ForceUnroll]
+    for (uint axis = 3u; axis < 6u; ++axis)
+    {
+        const SpatialMotion derivative = motionCross(translation, coordinates[axis]);
+        addMotion(velocity, coordinates[axis], qv[axis]);
+        addMotion(accel, derivative, qv[axis]);
+    }
+    fusedBodyVelocity[row] = velocity;
+
+    const SpatialMotion biasSpatial = fusedSpatialBiasForce(inertia, velocity, accel);
+    float fLocal[6];
+    [ForceUnroll]
+    for (uint axis = 0u; axis < 6u; ++axis)
+    {
+        const uint dof = first + axis;
+        const float bias = spatialDot(coordinates[axis], biasSpatial);
+        fLocal[axis] = -bias + fusedCommandedForce[dof] + fusedAppliedForce[dof];
+    }
+
+    const uint4 layout = factorLayout[0];
+    const uint factor = world * layout.x + fusedBodyFactorOffsets[bodyIdx];
+    float upper[21];
+    float solved[6];
+    [ForceUnroll]
+    for (uint i = 0u; i < 6u; ++i)
+    {
+        const uint diagonalIndex = tileEntry(i, i);
+        float diagonal = mLocal[diagonalIndex];
+        for (uint k = 0u; k < i; ++k)
+        {
+            const float v = upper[tileEntry(k, i)];
+            diagonal -= v * v;
+        }
+        const float root = sqrt(diagonal);
+        upper[diagonalIndex] = root;
+        factors[factor + i * 6u + i] = root;
+        const float reciprocal = 1.0 / root;
+        for (uint j = i + 1u; j < 6u; ++j)
+        {
+            const uint entry = tileEntry(i, j);
+            float v = mLocal[entry];
+            for (uint k = 0u; k < i; ++k)
+                v -= upper[tileEntry(k, i)] * upper[tileEntry(k, j)];
+            const float scaled = v * reciprocal;
+            upper[entry] = scaled;
+            factors[factor + i * 6u + j] = scaled;
+        }
+        float r = fLocal[i];
+        for (uint k = 0u; k < i; ++k)
+            r -= upper[tileEntry(k, i)] * solved[k];
+        solved[i] = r * reciprocal;
+    }
+    [ForceUnroll]
+    for (uint i = 6u; i != 0u; --i)
+    {
+        const uint column = i - 1u;
+        float v = solved[column];
+        for (uint k = i; k < 6u; ++k)
+            v -= upper[tileEntry(column, k)] * solved[k];
+        solved[column] = v / upper[tileEntry(column, column)];
+    }
+
+    if (WriteInvDiag)
+    {
+        // Compute diagonal of M^-1 = R^-1 * R^-T if non-local solver needs inverseDiagonal.
+        [ForceUnroll]
+        for (uint d = 0u; d < 6u; ++d)
+        {
+            float unitVec[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            unitVec[d] = 1.0 / upper[tileEntry(d, d)];
+            for (uint i = d + 1u; i < 6u; ++i)
+            {
+                float s = 0.0;
+                for (uint k = d; k < i; ++k)
+                    s -= upper[tileEntry(k, i)] * unitVec[k];
+                unitVec[i] = s / upper[tileEntry(i, i)];
+            }
+            float invD = 0.0;
+            for (uint i = d; i < 6u; ++i)
+                invD += unitVec[i] * unitVec[i];
+            inverseDiagonal[first + d] = invD;
+        }
+    }
+
+    if (WithDamping)
+    {
+        SceneDampingDelta delta;
+        if (sceneDampingDelta(body, sceneMotion[bodyIdx], pose.rotation, sceneTimestep[world],
+                              float3(qv[0], qv[1], qv[2]), float3(qv[3], qv[4], qv[5]),
+                              float3(solved[0], solved[1], solved[2]), float3(solved[3], solved[4], solved[5]), delta))
+        {
+            [ForceUnroll]
+            for (uint axis = 0u; axis < 3u; ++axis)
+            {
+                solved[axis] += delta.originAcceleration[axis];
+                solved[3u + axis] += delta.spinAcceleration[axis];
+                fLocal[axis] += delta.force[axis];
+                fLocal[3u + axis] += delta.torque[axis];
+            }
+        }
+    }
+
+    [ForceUnroll]
+    for (uint axis = 0u; axis < 6u; ++axis)
+    {
+        sceneForce[first + axis] = fLocal[axis];
+        solution[first + axis] = solved[axis];
+    }
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void prepare_fused_independent_dynamics(uint3 id : SV_DispatchThreadID)
+{
+    runFusedIndependentDynamics<false, false, false>(id);
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void prepare_fused_damped_independent_dynamics(uint3 id : SV_DispatchThreadID)
+{
+    runFusedIndependentDynamics<false, true, false>(id);
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void prepare_fused_kinematics_independent_dynamics(uint3 id : SV_DispatchThreadID)
+{
+    runFusedIndependentDynamics<true, false, false>(id);
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void prepare_fused_kinematics_damped_independent_dynamics(uint3 id : SV_DispatchThreadID)
+{
+    runFusedIndependentDynamics<true, true, false>(id);
 }

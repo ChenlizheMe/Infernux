@@ -39,6 +39,18 @@ struct alignas(16) BvhNode
 static_assert(sizeof(BvhNode) == 32);
 static_assert(offsetof(BvhNode, first) == 12 && offsetof(BvhNode, second) == 28);
 
+/// Relocate a tree into a node page and its reordered primitives into a primitive page.
+[[nodiscard]] inline BvhNode RelocateBvhNode(BvhNode node, uint32_t nodeBase, uint32_t primitiveBase) noexcept
+{
+    if ((node.second & kBvhLeafBit) != 0) {
+        node.first += primitiveBase;
+    } else {
+        node.first += nodeBase;
+        node.second += nodeBase;
+    }
+    return node;
+}
+
 struct Bvh
 {
     std::vector<BvhNode> nodes;
@@ -57,6 +69,12 @@ struct BvhTopology
 /// Accumulate a surface-area estimate while visiting the tree.
 INFERNUX_FOUNDATION_API double BvhNodeCost(const BvhNode &node) noexcept;
 INFERNUX_FOUNDATION_API double NormalizeBvhCost(double cost, const std::vector<BvhNode> &nodes) noexcept;
+
+/// Consume one parent-before-children node. Refit leaves first, then the
+/// internal levels from deepest to shallowest.
+INFERNUX_FOUNDATION_API void CollectBvhRefitNode(const BvhNode &node, uint32_t index, std::vector<uint32_t> &depths,
+                                               std::vector<uint32_t> &leaves,
+                                               std::vector<std::vector<uint32_t>> &levels);
 
 /// Refit an immutable topology in reverse node order. Each visit touches at
 /// most one leaf's primitives or two already refitted child nodes.

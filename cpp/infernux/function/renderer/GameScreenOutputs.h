@@ -318,9 +318,9 @@ class GameScreenOutputs final
                 return true;
             }
         }
-        // Bounded outstanding samples; pinned training/capture consumers apply
-        // local backpressure instead of unbounded image allocation.
-        const size_t limit = static_cast<size_t>(m_core.GetMaxFramesInFlight()) + 2;
+        // Bounded outstanding samples; allow enough slots for front, lastAccepted,
+        // and all in-flight retained frames without artificial slot starvation at high FPS.
+        const size_t limit = static_cast<size_t>(m_core.GetMaxFramesInFlight()) * 2 + 2;
         if (output->slots.size() >= limit) {
             ++output->slotStalls;
             output->workWithheld = true;

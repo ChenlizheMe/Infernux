@@ -168,6 +168,7 @@ TransformECSStore::Handle TransformECSStore::Allocate(Transform *owner)
         m_localPositions.emplace_back(0.0f, 0.0f, 0.0f);
         m_rectLayouts.emplace_back();
         m_localEulerAngles.emplace_back(0.0f, 0.0f, 0.0f);
+        m_localEulerFromRotation.push_back(0);
         m_localRotations.emplace_back(1.0f, 0.0f, 0.0f, 0.0f);
         m_cachedWorldEulerAngles.emplace_back(0.0f, 0.0f, 0.0f);
         m_hasCachedWorldEulerAngles.push_back(0);
@@ -198,6 +199,7 @@ TransformECSStore::Handle TransformECSStore::Allocate(Transform *owner)
     m_localPositions[index] = glm::vec3(0.0f);
     m_rectLayouts[index].reset();
     m_localEulerAngles[index] = glm::vec3(0.0f);
+    m_localEulerFromRotation[index] = 0;
     m_localRotations[index] = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
     m_cachedWorldEulerAngles[index] = glm::vec3(0.0f);
     m_hasCachedWorldEulerAngles[index] = 0;
@@ -270,6 +272,7 @@ void TransformECSStore::Reserve(size_t capacity)
     m_localPositions.reserve(capacity);
     m_rectLayouts.reserve(capacity);
     m_localEulerAngles.reserve(capacity);
+    m_localEulerFromRotation.reserve(capacity);
     m_localRotations.reserve(capacity);
     m_cachedWorldEulerAngles.reserve(capacity);
     m_hasCachedWorldEulerAngles.reserve(capacity);
@@ -295,12 +298,17 @@ void TransformECSStore::Reserve(size_t capacity)
     m_fcStamp.reserve(capacity);
 }
 
+glm::vec3 TransformECSStore::GetLocalEulerAngles(Handle h) const
+{
+    return m_localEulerFromRotation[h.index] ? QuatToEulerYXZ(m_localRotations[h.index]) : m_localEulerAngles[h.index];
+}
+
 TransformECSData TransformECSStore::GetSnapshot(Handle h) const
 {
     uint32_t i = h.index;
     TransformECSData d;
     d.localPosition = m_localPositions[i];
-    d.localEulerAngles = m_localEulerAngles[i];
+    d.localEulerAngles = GetLocalEulerAngles(h);
     d.localRotation = m_localRotations[i];
     d.cachedWorldEulerAngles = m_cachedWorldEulerAngles[i];
     d.hasCachedWorldEulerAngles = m_hasCachedWorldEulerAngles[i] != 0;
@@ -317,7 +325,7 @@ void TransformECSStore::SetSnapshot(Handle h, const TransformECSData &d)
 {
     uint32_t i = h.index;
     SetLocalPosition(h, d.localPosition);
-    m_localEulerAngles[i] = d.localEulerAngles;
+    SetLocalEulerAngles(h, d.localEulerAngles);
     m_localRotations[i] = d.localRotation;
     m_cachedWorldEulerAngles[i] = d.cachedWorldEulerAngles;
     m_hasCachedWorldEulerAngles[i] = d.hasCachedWorldEulerAngles ? 1 : 0;
@@ -534,7 +542,7 @@ void TransformECSStore::ScatterLocalRotations(Transform *const *transforms, cons
         uint32_t idx = h.index;
         glm::quat q(in[i * 4 + 3], in[i * 4], in[i * 4 + 1], in[i * 4 + 2]); // glm: (w,x,y,z)
         m_localRotations[idx] = q;
-        m_localEulerAngles[idx] = QuatToEulerYXZ(q);
+        m_localEulerFromRotation[idx] = 1;
         RecordLocalPoseWrite(h, false, true);
         m_hasCachedWorldEulerAngles[idx] = 0;
         m_fcRotationValid[idx] = 0;
@@ -566,6 +574,7 @@ void TransformECSStore::ScatterLocalEulerAngles(Transform *const *transforms, co
         uint32_t idx = h.index;
         glm::vec3 euler(in[i * 3], in[i * 3 + 1], in[i * 3 + 2]);
         m_localEulerAngles[idx] = euler;
+        m_localEulerFromRotation[idx] = 0;
         m_localRotations[idx] = EulerYXZToQuat(euler);
         RecordLocalPoseWrite(h, false, true);
         m_hasCachedWorldEulerAngles[idx] = 0;
@@ -716,10 +725,14 @@ void TransformECSStore::BeginFrameCache()
 
 bool TransformECSStore::EndFrameCache()
 {
-    PhysicsPoseReadScope maintenance(*this);
     if (!m_frameCacheActive) {
         return false;
     }
+    if (m_fcDirtyIndices.empty()) {
+        m_frameCacheActive = false;
+        return false;
+    }
+    PhysicsPoseReadScope maintenance(*this);
 
     m_frameCacheActive = false;
     bool requiresFullSync = false;
@@ -753,6 +766,8 @@ bool TransformECSStore::EndFrameCache()
         const bool notifyOwner = (d & 0x40) != 0;
         bool changed = (d & 0x3C) != 0;
 
+        const bool leafNonRect = !parent && !hasChildren && !m_rectLayouts[i];
+
         // Physics world position dirty → resolve against the committed parent.
         if (d & 0x01) {
             const glm::vec3 local =
@@ -760,21 +775,23 @@ bool TransformECSStore::EndFrameCache()
             if (m_localPositions[i] != local) {
                 SetLocalPosition({i, m_generations[i]}, local);
                 m_dirty[i] = 1;
-                MarkWorldMatrixDirty(i);
+                if (!leafNonRect)
+                    MarkWorldMatrixDirty(i);
                 changed = true;
             }
         }
 
         // World rotation dirty → compute local rotation from inverse parent.
         if (d & 0x02) {
-            const glm::quat local = owner->WorldRotationToLocal(m_fcWorldRotations[i]);
+            const glm::quat local = parent ? owner->WorldRotationToLocal(m_fcWorldRotations[i]) : m_fcWorldRotations[i];
             if (m_localRotations[i] != local) {
                 m_localRotations[i] = local;
-                m_localEulerAngles[i] = QuatToEulerYXZ(local);
+                m_localEulerFromRotation[i] = 1;
                 m_hasCachedWorldEulerAngles[i] = 0;
                 m_fcRotationValid[i] = 1;
                 m_dirty[i] = 1;
-                MarkWorldMatrixDirty(i);
+                if (!leafNonRect)
+                    MarkWorldMatrixDirty(i);
                 changed = true;
             }
         }
@@ -791,10 +808,25 @@ bool TransformECSStore::EndFrameCache()
         // Just ensure subtree invalidation.
         if (d & 0x3C) { // bits 2-5
             m_dirty[i] = 1;
-            MarkWorldMatrixDirty(i);
+            if (!leafNonRect)
+                MarkWorldMatrixDirty(i);
         }
 
         const bool positionOnlyDirty = ((d & ~static_cast<uint8_t>(0x45)) == 0);
+        if (!parent && !hasChildren && !m_rectLayouts[i]) {
+            if (positionOnlyDirty && !m_worldMatrixDirty[i]) {
+                m_cachedWorldMatrices[i][3] = glm::vec4(m_localPositions[i], 1.0f);
+            } else {
+                const glm::mat3 r = glm::mat3_cast(m_localRotations[i]);
+                const glm::vec3 &s = m_localScales[i];
+                m_cachedWorldMatrices[i] = glm::mat4(glm::vec4(r[0] * s.x, 0.0f), glm::vec4(r[1] * s.y, 0.0f),
+                                                     glm::vec4(r[2] * s.z, 0.0f), glm::vec4(m_localPositions[i], 1.0f));
+                m_worldMatrixDirty[i] = 0;
+            }
+            if (notifyOwner && m_invalidationObserver)
+                m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
+            return;
+        }
         if (positionOnlyDirty && !parent && !hasChildren) {
             m_cachedWorldMatrices[i][3] = glm::vec4(m_localPositions[i], 1.0f);
             m_worldMatrixDirty[i] = 0;
@@ -842,7 +874,7 @@ bool TransformECSStore::EndFrameCache()
             m_worldEulerExact[handle.index] = 1;
             const Transform *owner = m_owners[handle.index];
             if (owner && !owner->GetParent())
-                m_localEulerAngles[handle.index] = euler;
+                SetLocalEulerAngles(handle, euler);
         }
     }
     m_fcExactEulerCommits.clear();
@@ -860,17 +892,19 @@ bool TransformECSStore::EndFrameCache()
     return publishedPhysicsPose;
 }
 
-void TransformECSStore::EnsureFrameCacheSlot(uint32_t slotIndex)
+void TransformECSStore::EnsureFrameCacheSlot(uint32_t slotIndex, bool replacingWorldPose)
 {
     if (slotIndex >= m_fcStamp.size() || m_fcStamp[slotIndex] == m_frameCacheSerial)
         return;
 
     m_fcDerivedLocalValid[slotIndex] = 0;
-    const glm::mat4 &world = m_cachedWorldMatrices[slotIndex];
-    m_fcWorldPositions[slotIndex] = glm::vec3(world[3]);
-    if (!m_fcRotationValid[slotIndex]) {
-        m_fcWorldRotations[slotIndex] = RotationFromAffine(world);
-        m_fcRotationValid[slotIndex] = 1;
+    if (!replacingWorldPose) {
+        const glm::mat4 &world = m_cachedWorldMatrices[slotIndex];
+        m_fcWorldPositions[slotIndex] = glm::vec3(world[3]);
+        if (!m_fcRotationValid[slotIndex]) {
+            m_fcWorldRotations[slotIndex] = RotationFromAffine(world);
+            m_fcRotationValid[slotIndex] = 1;
+        }
     }
     m_fcStamp[slotIndex] = m_frameCacheSerial;
 }
@@ -1001,7 +1035,7 @@ void TransformECSStore::SetCachedAuthoredWorldPosition(uint32_t slotIndex, const
 void TransformECSStore::SetCachedWorldPoseFromPhysics(uint32_t slotIndex, const glm::vec3 &position,
                                                       const glm::quat &rotation, bool applyRotation)
 {
-    EnsureFrameCacheSlot(slotIndex);
+    EnsureFrameCacheSlot(slotIndex, applyRotation);
     m_fcPublishedPhysicsPose = true;
     m_fcWorldPositions[slotIndex] = position;
     MarkFrameCacheDirty(slotIndex, 0x01);
@@ -1056,7 +1090,7 @@ void TransformECSStore::SetCachedLocalRotation(uint32_t slotIndex, const glm::qu
 {
     ++m_authoredPoseRevisions[slotIndex][1];
     m_localRotations[slotIndex] = q;
-    m_localEulerAngles[slotIndex] = QuatToEulerYXZ(q);
+    m_localEulerFromRotation[slotIndex] = 1;
     m_hasCachedWorldEulerAngles[slotIndex] = 0;
     m_fcRotationValid[slotIndex] = 0;
     MarkFrameCacheDirty(slotIndex, 0x50);
@@ -1069,6 +1103,7 @@ void TransformECSStore::SetCachedLocalEulerAngles(uint32_t slotIndex, const glm:
 {
     ++m_authoredPoseRevisions[slotIndex][1];
     m_localEulerAngles[slotIndex] = v;
+    m_localEulerFromRotation[slotIndex] = 0;
     m_localRotations[slotIndex] = EulerYXZToQuat(v);
     m_hasCachedWorldEulerAngles[slotIndex] = 0;
     m_fcRotationValid[slotIndex] = 0;

@@ -351,12 +351,12 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
   private:
     const JoltCpuScene::BodyRecord &Record(const JPH::Body &body) const
     {
-        return m_scene->m_bodies.at(static_cast<uint32_t>(body.GetUserData()));
+        return m_scene->NativeRecord(body.GetID());
     }
 
     const JoltCpuScene::Surface &Surface(const JPH::Body &body, JPH::SubShapeID subshape) const
     {
-        return m_scene->GetSurface(static_cast<uint32_t>(body.GetUserData()), subshape);
+        return Record(body).GetSurface(subshape);
     }
 
     static Reports::Surface SurfaceKey(const JoltCpuScene::Surface &surface)

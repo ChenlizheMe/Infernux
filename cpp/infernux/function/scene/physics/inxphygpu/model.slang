@@ -148,6 +148,25 @@ CartesianFrame bodyInertialFrame(BodyModel body, Pose pose)
                           mulQuat(pose.rotation, body.inertialRotation));
 }
 
+SpatialInertia centerInertia(BodyModel body, CartesianFrame frame, float3 center)
+{
+    const float3 inertia = body.inertiaMass.xyz;
+    const float mass = body.inertiaMass.w;
+    const float3 offset = frame.position.xyz - center;
+    const float3 row0 = frame.row0.xyz * inertia;
+    const float3 row1 = frame.row1.xyz * inertia;
+    const float3 row2 = frame.row2.xyz * inertia;
+    SpatialInertia value;
+    value.rotation = float4(dot(row0, frame.row0.xyz), dot(row1, frame.row1.xyz), dot(row2, frame.row2.xyz),
+                            dot(row0, frame.row1.xyz));
+    value.rotation.xyz += mass * (offset.yzx * offset.yzx + offset.zxy * offset.zxy);
+    value.rotation.w -= mass * offset.x * offset.y;
+    value.products = float4(dot(row0, frame.row2.xyz) - mass * offset.x * offset.z,
+                            dot(row1, frame.row2.xyz) - mass * offset.y * offset.z, 0.0, 0.0);
+    value.firstMomentMass = float4(mass * offset, mass);
+    return value;
+}
+
 SpatialMotion spatial(float3 angular, float3 linear)
 {
     SpatialMotion result;

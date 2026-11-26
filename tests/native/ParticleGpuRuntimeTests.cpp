@@ -1482,7 +1482,10 @@ int main()
         assert(topologyTransferTrace.updates.size() == 8);
         assert(topologyTransferTrace.updates[5].bytes.size() == 3u * sizeof(std::array<float, 4>));
         assert(topologyTransferTrace.updates[6].bytes.size() == 3u * sizeof(uint32_t));
-        assert(topologyTransferTrace.updates[7].bytes.size() == sizeof(particle::GpuParticleCollisionBvhNode));
+        assert(topologyTransferTrace.updates[7].bytes.size() == sizeof(spatial::BvhNode));
+        spatial::BvhNode triangleNode;
+        std::memcpy(&triangleNode, topologyTransferTrace.updates[7].bytes.data(), sizeof(triangleNode));
+        assert(triangleNode.first == 0 && triangleNode.second == (spatial::kBvhLeafBit | 1u));
         assert(collisionScene.PublishedTopologyRevision() == 2 && collisionScene.PublishedMeshVertexCount() == 3 &&
                collisionScene.PublishedMeshIndexCount() == 3 && collisionScene.PublishedMeshBvhNodeCount() == 1);
         collisionSnapshot.replaceMeshTopology = false;

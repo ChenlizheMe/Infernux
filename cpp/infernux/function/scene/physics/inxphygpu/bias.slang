@@ -31,7 +31,7 @@ SpatialMotion spatialBiasForce(SpatialInertia inertia, SpatialMotion velocity, S
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void prepare_independent_smooth_force(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);

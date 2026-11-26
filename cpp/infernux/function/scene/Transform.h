@@ -369,9 +369,9 @@ class Transform : public Component
         auto &store = TransformECSStore::Instance();
         glm::quat deltaRotation = EulerYXZToQuat(euler);
         glm::quat newRot = GetLocalRotation() * deltaRotation;
+        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetLocalRotation(m_ecsHandle, newRot);
         store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
@@ -383,9 +383,9 @@ class Transform : public Component
         auto &store = TransformECSStore::Instance();
         glm::quat deltaRotation = glm::angleAxis(glm::radians(angle), glm::normalize(axis));
         glm::quat newRot = GetLocalRotation() * deltaRotation;
+        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetLocalRotation(m_ecsHandle, newRot);
         store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-        store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newRot, store.GetLocalEulerAngles(m_ecsHandle)));
         store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
@@ -430,10 +430,11 @@ class Transform : public Component
     [[nodiscard]] glm::mat4 GetLocalMatrix() const
     {
         const auto &store = TransformECSStore::Instance();
-        glm::mat4 translation = glm::translate(glm::mat4(1.0f), GetLocalPosition());
-        glm::mat4 rotation = glm::mat4_cast(GetLocalRotation());
-        glm::mat4 scale = glm::scale(glm::mat4(1.0f), store.GetLocalScale(m_ecsHandle));
-        return translation * rotation * scale;
+        const glm::mat3 r = glm::mat3_cast(GetLocalRotation());
+        const glm::vec3 &s = store.GetLocalScale(m_ecsHandle);
+        const glm::vec3 p = GetLocalPosition();
+        return glm::mat4(glm::vec4(r[0] * s.x, 0.0f), glm::vec4(r[1] * s.y, 0.0f), glm::vec4(r[2] * s.z, 0.0f),
+                         glm::vec4(p, 1.0f));
     }
 
     /// @brief Get world transformation matrix (considering parent hierarchy). Unity: transform.localToWorldMatrix

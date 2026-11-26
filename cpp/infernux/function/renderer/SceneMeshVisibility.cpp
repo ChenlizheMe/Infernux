@@ -163,15 +163,15 @@ SceneMeshVisibilityPlan::BatchLocation SceneMeshVisibilityPlan::Add(const DrawCa
     return {static_cast<uint32_t>(batches.size() - 1), head};
 }
 
-SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const RenderInstanceHistory *history)
+SceneMeshInstanceSeed MakeSceneMeshInstanceSeedFromPrevious(const DrawCall &draw, const void *resolvedPreviousPose)
 {
+    const auto *previous = static_cast<const RenderInstanceHistory::Pose *>(resolvedPreviousPose);
     const auto pack = [](const glm::mat4 &matrix) {
         std::array<glm::vec4, 3> rows;
         for (size_t row = 0; row < rows.size(); ++row)
             rows[row] = {matrix[0][row], matrix[1][row], matrix[2][row], matrix[3][row]};
         return rows;
     };
-    const auto *previous = history ? history->Previous(draw.identity, draw.skinContinuity, draw.devicePose) : nullptr;
     const auto id = PackGPUObjectId(draw.pickingObjectId ? draw.pickingObjectId : draw.objectId);
     GPUInstanceAuxData auxiliary{};
     auxiliary.flags = (previous ? kGPUInstanceAuxFlagValidHistory : 0u) |
@@ -180,6 +180,12 @@ SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const Rend
     ApplyDevicePose(auxiliary, draw.devicePose, previous ? &previous->devicePose : nullptr);
     return {pack(draw.worldMatrix), pack(previous ? previous->model : draw.worldMatrix),
             {id.x, id.y, auxiliary.flags, draw.layerMask}, auxiliary.poseIndices};
+}
+
+SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const RenderInstanceHistory *history)
+{
+    const auto *previous = history ? history->Previous(draw.identity, draw.skinContinuity, draw.devicePose) : nullptr;
+    return MakeSceneMeshInstanceSeedFromPrevious(draw, previous);
 }
 
 bool SceneMeshVisibilityPlan::FitsDevice(const rhi::DeviceCaps &caps) const noexcept

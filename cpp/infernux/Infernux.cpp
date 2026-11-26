@@ -708,7 +708,7 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     const auto lateStart = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
     auto &sceneManager = SceneManager::Instance();
     sceneManager.ContinueRuntimeFrames(m_frameWork, m_renderer ? m_renderer->GetPlayFrameDeadline() : Clock::time_point{},
-                                       m_renderer && !result.submitted);
+                                       !m_renderer || !result.submitted);
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });
     if (pending && m_renderer)

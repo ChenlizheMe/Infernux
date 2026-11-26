@@ -536,7 +536,7 @@ void JobSystem::AcquirePermitLocked(JobDomain domain)
     ++m_domainActive[DomainKey(domain)];
 }
 
-void JobSystem::ReleasePermit(JobDomain domain) noexcept
+void JobSystem::ReleasePermit(JobDomain domain, uint32_t count) noexcept
 {
     bool limited;
     {
@@ -544,8 +544,8 @@ void JobSystem::ReleasePermit(JobDomain domain) noexcept
         const auto key = DomainKey(domain);
         const auto it = m_domainActive.find(key);
         if (it != m_domainActive.end()) {
-            if (it->second > 1) {
-                --it->second;
+            if (it->second > count) {
+                it->second -= count;
             } else {
                 m_domainActive.erase(it);
             }
@@ -556,7 +556,10 @@ void JobSystem::ReleasePermit(JobDomain domain) noexcept
     if (limited) {
         // One returned permit admits one queued task. Waking the entire pool
         // for each short physics job creates contention on the shared queue.
-        m_queueCv.notify_one();
+        if (count == 1)
+            m_queueCv.notify_one();
+        else
+            m_queueCv.notify_all();
         m_permitCv.notify_all();
     }
 }
@@ -946,6 +949,31 @@ void JobSystem::RunInDomain(JobDomain domain, const JobFn &job)
         throw;
     }
     finish();
+}
+
+void JobSystem::RunInDomainWithWorkers(JobDomain domain, uint32_t workers, const std::function<void(bool)> &job)
+{
+    RunInDomain(domain, [&] {
+        bool reserved;
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            const auto key = DomainKey(domain);
+            const auto limit = m_domainLimits.find(key);
+            auto &active = m_domainActive.at(key);
+            reserved = limit == m_domainLimits.end() || (active < limit->second && workers <= limit->second - active);
+            if (reserved)
+                active += workers;
+        }
+        try {
+            job(reserved);
+        } catch (...) {
+            if (reserved)
+                ReleasePermit(domain, workers);
+            throw;
+        }
+        if (reserved)
+            ReleasePermit(domain, workers);
+    });
 }
 
 size_t JobSystem::GetQueuedTaskCount() const

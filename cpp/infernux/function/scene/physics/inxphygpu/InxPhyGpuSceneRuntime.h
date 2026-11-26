@@ -267,8 +267,13 @@ class InxPhyGpuSceneRuntime final
     {
         return m_step->Substeps();
     }
-    [[nodiscard]] bool CanReuseFixedBatch(const std::vector<ContactStreamIdentity> &identities,
-                                           uint32_t substeps) const noexcept;
+    struct FixedMember
+    {
+        ContactStreamIdentity identity;
+        PhysicsFixedInputs input;
+        uint32_t row = UINT32_MAX;
+    };
+    [[nodiscard]] bool ResolveReusableFixedMembers(std::vector<FixedMember> &members, uint32_t substeps) const noexcept;
     void WithdrawWorld(uint64_t worldId) noexcept;
     [[nodiscard]] uint32_t EnrolledRow(uint64_t worldId) const;
     [[nodiscard]] bool IsRetiring() const noexcept { return m_retiring; }
@@ -320,12 +325,11 @@ class InxPhyGpuSceneRuntime final
     /// effect until changed again. They do not rewind with simulated motion.
     /// Device outputs run after integration in the same submission. They are
     /// sealed after the receipt and only accepted worlds can publish them.
-    /// Fixed input rows follow the enrolled world order and are captured at admission.
-    void BeginFixed(std::vector<ContactStreamIdentity> identities, const std::vector<PhysicsSceneBodyCommand> &commands,
+    /// Members carry their stable layout row and the input captured at admission.
+    void BeginFixed(const std::vector<FixedMember> &members, const std::vector<PhysicsSceneBodyCommand> &commands,
                     bool host, bool captureContacts = false,
                     const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates = {},
                     FixedOutputPreparation prepareOutput = {},
-                    std::vector<PhysicsFixedInputs> fixedInputs = {},
                     const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses = {},
                     const std::vector<InxPhyGpuSceneParticipants> &participants = {}, uint32_t fixedTicks = 1);
     [[nodiscard]] uint32_t ResidentFixedTickLimit(uint32_t requested, float fixedDuration) const noexcept;
@@ -410,10 +414,10 @@ class InxPhyGpuSceneRuntime final
         bool captureContacts;
         PublicationConsumer consumer;
         bool integrate;
-        std::vector<PhysicsFixedInputs> fixedInputs;
+        std::vector<InxPhyGpuFixedInputUpdate> fixedInputs;
         uint32_t fixedTicks = 1;
         uint32_t activeWorlds = 0;
-        std::vector<uint32_t> enabledWorlds{};
+        std::vector<uint32_t> enabledWorldUpdate{};
         std::shared_ptr<const InxPhyGpuScenePoseTargets> poseTargets{};
         std::vector<std::pair<uint32_t, uint32_t>> pendingWrenchRows{};
         std::shared_ptr<const InxPhyGpuSceneKinematicTargets> kinematicTargets{};
@@ -442,8 +446,7 @@ class InxPhyGpuSceneRuntime final
     };
 
     [[nodiscard]] FrameWorkFacts Describe() const;
-    [[nodiscard]] bool OwnsFixedIdentities(const std::vector<ContactStreamIdentity> &identities,
-                                          bool sealed = false) const noexcept;
+    [[nodiscard]] const std::vector<uint32_t> &FixedEnabledWorlds() const noexcept;
     void EncodeBodyCommand(uint32_t world, const PhysicsBodyCommand &command,
                            std::vector<InxPhyGpuBodyCommand> &out) const;
     void EncodeSceneBodyCommands(const std::vector<PhysicsSceneBodyCommand> &commands, Operation &operation) const;
@@ -503,6 +506,7 @@ class InxPhyGpuSceneRuntime final
     bool m_projectStepFailed = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
     std::vector<uint32_t> m_enabledWorlds;
+    size_t m_enabledWorldCount = 0;
     std::vector<bool> m_enrolledWorlds;
     size_t m_enrolledWorldCount = 0;
 };

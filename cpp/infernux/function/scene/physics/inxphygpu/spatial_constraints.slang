@@ -830,7 +830,7 @@ void emit_scene_joint_rows(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void emit_controlled_scene_joint_rows(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
@@ -1058,7 +1058,7 @@ void emit_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void emit_controlled_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
@@ -1067,7 +1067,7 @@ void emit_controlled_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void write_scene_prescribed_velocities(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);

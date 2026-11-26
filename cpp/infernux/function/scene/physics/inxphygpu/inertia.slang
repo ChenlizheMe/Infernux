@@ -52,25 +52,6 @@ void subtree_com_world(uint3 id : SV_DispatchThreadID)
     subtreeCom[base] = float4(result, 0.0);
 }
 
-SpatialInertia centerInertia(BodyModel body, CartesianFrame frame, float3 center)
-{
-    const float3 inertia = body.inertiaMass.xyz;
-    const float mass = body.inertiaMass.w;
-    const float3 offset = frame.position.xyz - center;
-    const float3 row0 = frame.row0.xyz * inertia;
-    const float3 row1 = frame.row1.xyz * inertia;
-    const float3 row2 = frame.row2.xyz * inertia;
-    SpatialInertia value;
-    value.rotation = float4(dot(row0, frame.row0.xyz), dot(row1, frame.row1.xyz), dot(row2, frame.row2.xyz),
-                            dot(row0, frame.row1.xyz));
-    value.rotation.xyz += mass * (offset.yzx * offset.yzx + offset.zxy * offset.zxy);
-    value.rotation.w -= mass * offset.x * offset.y;
-    value.products = float4(dot(row0, frame.row2.xyz) - mass * offset.x * offset.z,
-                            dot(row1, frame.row2.xyz) - mass * offset.y * offset.z, 0.0, 0.0);
-    value.firstMomentMass = float4(mass * offset, mass);
-    return value;
-}
-
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cinert(uint3 id : SV_DispatchThreadID)
@@ -102,12 +83,12 @@ void writeRotatingDofs(uint first, float4 rotation, float3 offset)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void prepare_independent_body_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || id.y == NoIndex)
         return;
     const uint row = id.y * size.state.z + id.x;
     const BodyModel body = bodies[id.x];

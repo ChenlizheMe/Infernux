@@ -230,11 +230,15 @@ JPH::BodyID JoltCpuScene::ReplaceBody(uint32_t bodyId, const PreparedCpuActor &a
     JPH_ASSERT(assigned);
     (void)assigned;
     next.native = replacement->GetID();
+    // The native free list returns the slot just released above, keeping
+    // the same directory entry for this engine record.
+    JPH_ASSERT(next.native.GetIndex() == previousId.GetIndex());
     next.awakeWhenDetached = true;
     next.shapeRevision = actor.publication.sharedGeometryRevision.value_or(current.shapeRevision + 1);
     next.poseUpdateIndex = current.poseUpdateIndex;
     const auto native = next.native;
     current = std::move(next);
+    SyncFastNativeBody(native, current);
     bodies.DestroyBodyWithoutID(previous);
     MarkPoseUpdate(bodyId, current);
     if (previousBounds) {
@@ -294,6 +298,7 @@ std::optional<JPH::AABox> JoltCpuScene::StartTemporaryStaticDrive(uint32_t bodyI
             JPH_ASSERT(assigned);
             (void)assigned;
             record.native = replacement->GetID();
+            JPH_ASSERT(record.native.GetIndex() == native.GetIndex());
             bodies.DestroyBodyWithoutID(previous);
             bodies.AddBody(record.native, JPH::EActivation::DontActivate);
         } else {
@@ -409,6 +414,7 @@ JPH::Vec3 JoltCpuScene::UpdateBody(uint32_t bodyId, const PreparedCpuActor &acto
     const bool scaleChanged = next.rootScale != record.rootScale;
     next.poseUpdateIndex = record.poseUpdateIndex;
     record = std::move(next);
+    SyncFastNativeBody(native, record);
     // COM/scale edits normally preserve the body origin and leave the
     // Transform's authored scale alone. Track actual origin or sleep changes.
     if (poseChanged)

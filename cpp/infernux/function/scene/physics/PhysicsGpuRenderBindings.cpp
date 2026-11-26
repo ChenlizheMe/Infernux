@@ -455,6 +455,44 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
     const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
     if (renderers.empty() && m_impl->entries.empty())
         return {};
+    // Fast linear verification before allocating hash maps: camera/UI transform edits bump
+    // global renderTransformRevision without touching any physics-driven renderer hierarchy.
+    if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&
+        m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity &&
+        !TransformECSStore::Instance().IsFrameCacheActive()) {
+        const auto &pub = *m_impl->published;
+        const auto validHierarchy = CurrentHierarchy(pub);
+        bool hierarchyIntact = std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
+        if (hierarchyIntact) {
+            size_t matchedRenderers = 0;
+            ActiveHierarchy activeCheck;
+            for (auto *renderer : renderers) {
+                if (!renderer || !renderer->IsEnabled())
+                    continue;
+                auto *object = renderer->GetGameObject();
+                if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
+                    !activeCheck.IsActive(object) || renderer->RequiresCpuPoseForGeometry())
+                    continue;
+                const auto &pose = renderer->GetPoseBuffer();
+                if (pose && pose != m_impl->source)
+                    continue;
+                if (matchedRenderers >= pub.renderers.size()) {
+                    hierarchyIntact = false;
+                    break;
+                }
+                const auto &r = pub.renderers[matchedRenderers];
+                const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
+                if (r.identity != renderer || r.reference.GetComponent() != renderer || r.pivot != pivot ||
+                    r.boundsMin != renderer->GetLocalBoundsMin() || r.boundsMax != renderer->GetLocalBoundsMax()) {
+                    hierarchyIntact = false;
+                    break;
+                }
+                ++matchedRenderers;
+            }
+            if (hierarchyIntact && matchedRenderers == pub.renderers.size())
+                return m_impl->published;
+        }
+    }
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->continuity = m_impl->continuity;
     snapshot->bodyIdentityRevision = bodyIdentityRevision;

@@ -1055,6 +1055,7 @@ def test_scene_collision_uses_shared_grid_abi_and_compiles_to_spirv():
         assert {
             field["name"]: field["offset"] for field in colliders["value"]["fields"]
         } == collider_offsets
+        assert resources[6, 6]["element_stride"] == 16  # Two uint4 words per core BVH node.
 
     payload = compile_gpu_particle_spirv(source)
     assert validate_gpu_particle_spirv(payload, source) is payload

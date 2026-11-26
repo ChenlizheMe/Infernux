@@ -38,6 +38,7 @@ static const uint MaxContactRows = 10; // Six contact axes in a pyramidal cone.
 [[vk::binding(41, 0)]] RWStructuredBuffer<uint4> contactIslandDispatch;
 [[vk::binding(43, 0)]] RWStructuredBuffer<uint4> contactWorkGrids;
 [[vk::binding(45, 0)]] RWStructuredBuffer<uint2> contactRowPrefixes;
+[[vk::binding(46, 0)]] RWStructuredBuffer<Atomic<uint>> activeContactCounts;
 
 struct ContactOrderKey
 {
@@ -104,9 +105,8 @@ void planContactWork(uint3 group, uint lane)
     const uint rowPhase = settings[2u + worlds].z;
     const uint width = phase == ContactSortWork ? ContactSortTileSize : ContactWorkGroupSize;
     // Tiled reservation shares the device-sorted order for all contact counts.
-    const uint minimum = phase == ContactWakeWork || (rowPhase != 0u && phase == rowPhase) ? 0u :
-        (phase == ContactSortWork && rowPhase != 0u ? 1u :
-            ContactSortTileSize << (phase < ContactMergeWork ? 0u : phase - ContactMergeWork));
+    const uint minimum = phase == ContactWakeWork || (rowPhase != 0u && (phase == rowPhase || phase == ContactSortWork)) ? 0u :
+        (ContactSortTileSize << (phase < ContactMergeWork ? 0u : phase - ContactMergeWork));
     const uint block = (worlds - 1) / ContactWorkGroupSize + 1;
     const uint first = lane * block;
     const uint end = min(first + block, worlds);
@@ -146,6 +146,14 @@ void planContactWork(uint3 group, uint lane)
 void plan_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     planContactWork(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void plan_filtered_contact_work(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (group.x != ContactWakeWork)
+        planContactWork(group, lane);
 }
 
 void resetIslandWork(uint worlds)
@@ -206,14 +214,17 @@ uint3 resolveSortTile(uint3 group, uint capacity)
     return uint3(tile, count);
 }
 
-void sortContactTile(uint base, uint first, uint size, uint lane)
+void sortContactTile<let PreFiltered : bool>(uint base, uint planeOffset, uint first, uint size, uint lane)
 {
     uint length = 1u;
     while (length < size)
         length *= 2;
     const ContactOrderKey empty = {uint4(NoIndex), NoIndex, NoIndex};
     for (uint i = lane; i < length; i += ContactWorkGroupSize)
-        contactKeys[i] = i < size ? readContactKey(base, first + i) : empty;
+    {
+        const uint src = i < size ? (PreFiltered ? contactOrder[base + planeOffset + first + i] : (first + i)) : 0u;
+        contactKeys[i] = i < size ? readContactKey(base, src) : empty;
+    }
     GroupMemoryBarrierWithGroupSync();
     for (uint span = 2; span <= length; span *= 2)
     {
@@ -235,11 +246,10 @@ void sortContactTile(uint base, uint first, uint size, uint lane)
     }
 }
 
-[shader("compute")]
-[numthreads(ContactWorkGroupSize, 1, 1)]
-void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void runSortContactTiles<let PreFiltered : bool>(uint3 group, uint lane)
 {
     const uint capacity = settings[0].y;
+    const uint worlds = settings[1].z;
     uint3 tile;
     __target_switch
     {
@@ -257,9 +267,23 @@ void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     const uint first = tile.y;
     const uint size = min(tile.z - first, ContactSortTileSize);
     const uint base = tile.x * capacity;
-    sortContactTile(base, first, size, lane);
+    sortContactTile<PreFiltered>(base, worlds * capacity, first, size, lane);
     for (uint i = lane; i < size; i += ContactWorkGroupSize)
         contactOrder[base + first + i] = contactKeys[i].source;
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void sort_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    runSortContactTiles<false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void sort_filtered_contact_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    runSortContactTiles<true>(group, lane);
 }
 
 [shader("compute")]
@@ -366,7 +390,7 @@ void reserveContactRows<let Controlled : bool, let SingleTile : bool, let EmitLo
     const bool localOrder = SingleTile || count <= ContactSortTileSize;
     const bool emitLocal = EmitLocal && localOrder;
     if (localOrder && count > 1u)
-        sortContactTile(base, 0u, count, lane);
+        sortContactTile<false>(base, 0u, 0u, count, lane);
     uint merges = 0;
     if (!SingleTile)
         for (uint width = ContactSortTileSize; width < count; width *= 2)
@@ -474,11 +498,42 @@ uint contactRowPhase(uint worlds)
     return settings[2u + worlds].z;
 }
 
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void reset_active_contact_counts(uint3 id : SV_DispatchThreadID)
+{
+    const uint world = linearWorkIndex<64>(id);
+    if (world < settings[1].z)
+        activeContactCounts[world].store(0u);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void filter_active_scene_contacts(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint worlds = settings[1].z;
+    const uint capacity = settings[0].y;
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, worlds, ContactWorkGroupSize);
+    if (tile.x == NoIndex)
+        return;
+    const uint count = min(contactCount[tile.x].load(), capacity);
+    const uint pos = tile.y + lane;
+    if (pos >= count)
+        return;
+    const uint base = tile.x * capacity;
+    const uint index = base + pos;
+    reservations[index] = uint4(0u);
+    const bool elliptic = (settings[1].w & EllipticCone) != 0u;
+    if (measureContactRows<true>(tile.x, contacts[index], elliptic).x != 0u)
+    {
+        const uint slot = activeContactCounts[tile.x].add(1u);
+        contactOrder[base + worlds * capacity + slot] = pos;
+    }
+}
+
 uint sortedContactIndex(uint world, uint position, uint count, uint capacity, uint worlds)
 {
     const uint base = world * capacity;
-    if (count == 1u)
-        return base;
     const uint merges = count <= ContactSortTileSize ? 0u :
         uint(firstbithigh(count - 1u) - firstbithigh(ContactSortTileSize - 1u));
     return base + contactOrder[base + (merges & 1u) * worlds * capacity + position];
@@ -613,6 +668,7 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
     const uint4 config = settings[1];
     const float2 world = asfloat(settings[2 + worldIndex].xy);
     const bool elliptic = (config.w & EllipticCone) != 0;
+    const bool implicitContact = (config.w & (DiscreteConstraints | ImplicitContactStabilization)) != 0;
     const bool unclamped = (config.w & (UnclampedReference | DiscreteConstraints)) != 0;
     const uint4 bodyA = contactBody(contact.geometry.x);
     const uint4 bodyB = contactBody(contact.geometry.y);
@@ -625,12 +681,13 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
     const float position = contact.positionDistance.w - contact.normalMargin.w;
     const float3 kbi = impedanceParameters(contact.reference.xy, contact.impedance, contact.extra.x, position,
                                            world.x, unclamped);
-    const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, config.w, contact.reference.x);
+    const uint contactFlags = implicitContact ? (config.w | DiscreteConstraints) : config.w;
+    const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, contactFlags, contact.reference.x);
     const float2 frictionReference = any(contact.reference.zw != float2(0.0)) ?
                                         contact.reference.zw : contact.reference.xy;
     const float tangentialDamping = impedanceParameters(frictionReference, contact.impedance, contact.extra.x,
                                                         position, world.x, unclamped).y;
-    const float tangentialFactor = (config.w & DiscreteConstraints) != 0 ? 1.0 + world.x * tangentialDamping : 1.0;
+    const float tangentialFactor = implicitContact ? 1.0 + world.x * tangentialDamping : 1.0;
     const uint base = worldIndex * limits.w + span.z;
     const uint dofBase = worldIndex * config.y;
     float3 prescribedLinear = float3(0.0);

@@ -6,6 +6,7 @@
 #include "RhiSubmission.h"
 #include <core/math/Intervals.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -131,7 +132,7 @@ class ComputeBufferState final
     std::shared_ptr<ComputeBufferAllocation> m_allocation;
     bool m_frozen;
     bool m_reuseOverwrites = false;
-    std::shared_ptr<ComputeBufferAllocation> m_previousAllocation;
+    std::array<std::shared_ptr<ComputeBufferAllocation>, 2> m_overwriteSpares;
 };
 
 /// Engine-owned, device-local storage used by public compute buffers. Upload

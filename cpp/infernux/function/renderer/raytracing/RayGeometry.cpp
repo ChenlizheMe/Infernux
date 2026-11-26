@@ -78,17 +78,6 @@ RayInstance EncodeInstance(const RayMeshInstance &instance)
             instance.mesh.wideRoot | orientation, forward(0), forward(1), forward(2)};
 }
 
-BvhNode RelocateNode(BvhNode node, uint32_t root, uint32_t leafOffset)
-{
-    if ((node.second & kBvhLeafBit) != 0) {
-        node.first += leafOffset;
-    } else {
-        node.first += root;
-        node.second += root;
-    }
-    return node;
-}
-
 template <typename Visit> void VisitWindow(size_t &cursor, size_t count, uint32_t &budget, Visit visit)
 {
     const auto visits = std::min<size_t>(count - cursor, budget);
@@ -134,6 +123,7 @@ struct RayMeshBuild::State
         mesh.positions.reserve(vertexCapacity);
         mesh.attributes.reserve(vertexCapacity);
         mesh.gpuRefit = captureSources;
+        positionPages.resize((vertices.size() + RemapPageSize - 1) / RemapPageSize);
     }
 
     void AppendVertex(const Vertex &vertex)
@@ -163,10 +153,12 @@ struct RayMeshBuild::State
             if (vertex < 0 || static_cast<uint64_t>(vertex) >= vertices.size() || vertex > UINT32_MAX)
                 throw std::invalid_argument("Ray mesh index falls outside its vertex stream");
             const auto source = static_cast<uint32_t>(vertex);
-            auto [page, inserted] = positionIndices.try_emplace(source / RemapPageSize);
-            if (inserted)
-                page->second.fill(kInvalidRayIndex);
-            auto &mapped = page->second[source % RemapPageSize];
+            auto &page = positionPages[source / RemapPageSize];
+            if (!page) {
+                page = std::make_unique<std::array<uint32_t, RemapPageSize>>();
+                page->fill(kInvalidRayIndex);
+            }
+            auto &mapped = (*page)[source % RemapPageSize];
             if (mapped == kInvalidRayIndex) {
                 mapped = static_cast<uint32_t>(mesh.positions.size());
                 if (captureSources)
@@ -200,8 +192,8 @@ struct RayMeshBuild::State
     RayMesh mesh;
     std::vector<Bounds> bounds;
     std::vector<RayTriangle> triangles;
-    static constexpr uint32_t RemapPageSize = 32;
-    std::map<uint32_t, std::array<uint32_t, RemapPageSize>> positionIndices;
+    static constexpr uint32_t RemapPageSize = 256;
+    std::vector<std::unique_ptr<std::array<uint32_t, RemapPageSize>>> positionPages;
     std::optional<BvhBuild> builder;
     std::optional<spatial::BvhRefit> refit;
     std::vector<uint32_t> order;
@@ -296,18 +288,9 @@ bool RayMeshBuild::Advance(uint32_t budget)
             const auto &node = state.mesh.nodes[index];
             state.captured->links.push_back({node.first, node.second});
             state.buildCost += spatial::BvhNodeCost(node);
-            if (state.captureSources) {
-                if (node.second & kBvhLeafBit) {
-                    state.mesh.refitLeaves.push_back(static_cast<uint32_t>(index));
-                } else {
-                    const auto depth = state.nodeDepths[index];
-                    if (state.mesh.refitLevels.size() <= depth)
-                        state.mesh.refitLevels.resize(depth + 1);
-                    state.mesh.refitLevels[depth].push_back(static_cast<uint32_t>(index));
-                    state.nodeDepths[node.first] = depth + 1;
-                    state.nodeDepths[node.second] = depth + 1;
-                }
-            }
+            if (state.captureSources)
+                spatial::CollectBvhRefitNode(node, static_cast<uint32_t>(index), state.nodeDepths,
+                                            state.mesh.refitLeaves, state.mesh.refitLevels);
         });
         if (state.cursor == state.mesh.nodes.size()) {
             state.captured->buildCost = spatial::NormalizeBvhCost(state.buildCost, state.mesh.nodes);
@@ -406,7 +389,7 @@ bool RayMeshPageBuild::Advance(uint32_t budget)
             VisitWindow(s.cursor, nodes, budget, [&](size_t i) {
                 auto node = mesh.nodes[i];
                 if (mesh.gpuRefit)
-                    node = RelocateNode(node, s.root, s.triangleBase);
+                    node = spatial::RelocateBvhNode(node, s.root, s.triangleBase);
                 else
                     node.first = node.second = 0;
                 s.page.nodes.push_back(node);

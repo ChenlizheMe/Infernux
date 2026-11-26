@@ -1095,12 +1095,13 @@ bool Rigidbody::PublishPhysicsPose(const glm::vec3 &presentedPos, const glm::qua
         tf->ApplyWorldPoseFromPhysics(applyPosition ? presentedPos : worldPosition,
                                       applyRotation ? presentedRot : worldRotation, applyRotation);
     const auto revision = TransformECSStore::Instance().GetAuthoredPoseRevision(tf->GetECSHandle());
+    const bool hasParent = GetGameObject()->GetParent() != nullptr;
     if (applyPosition) {
-        d.lastSyncedPosition = tf->GetWorldPosition();
+        d.lastSyncedPosition = (!moved || hasParent) ? tf->GetWorldPosition() : presentedPos;
         d.lastAuthoredPoseRevision[0] = revision[0];
     }
     if (applyRotation) {
-        d.lastSyncedRotation = tf->GetWorldRotation();
+        d.lastSyncedRotation = (!moved || hasParent) ? tf->GetWorldRotation() : glm::normalize(presentedRot);
         d.lastAuthoredPoseRevision[1] = revision[1];
     }
     d.hasSyncedOnce = true;

@@ -242,6 +242,13 @@ enum class InxPhyGpuPoseCommandFlags : uint32_t
     TemporaryStatic,
 };
 
+struct InxPhyGpuFixedInputUpdate
+{
+    uint32_t world;
+    PhysicsFixedInputs value;
+    bool durationChanged, gravityChanged;
+};
+
 struct InxPhyGpuBodyCommand
 {
     uint32_t world;
@@ -349,12 +356,12 @@ class InxPhyGpuStep
 
     /// Commands for one body retain their submitted order. A rejected world
     /// restores its previous motions along with its fixed clock.
-    /// A supplied input row per world applies to this step and remains until replaced.
+    /// Changed fields of selected input rows apply to this step and remain until replaced.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareControlled(std::vector<InxPhyGpuBodyCommand> commands, InxPhyGpuBodyPublication publication,
                       std::vector<rhi::ComputeBufferUpdate> updates = {}, bool captureContacts = false,
                       std::vector<InxPhyGpuJointParameterUpdate> jointUpdates = {},
-                      const std::vector<PhysicsFixedInputs> &fixedInputs = {},
+                      const std::vector<InxPhyGpuFixedInputUpdate> &fixedInputs = {},
                       std::vector<InxPhyGpuFixedStageWork> projectStages = {},
                       std::vector<rhi::ComputeDispatchDesc> outputDispatches = {}, uint32_t fixedTicks = 1,
                       std::vector<rhi::ComputeBufferRead> outputReads = {},
@@ -489,7 +496,7 @@ class InxPhyGpuStep
         std::shared_ptr<rhi::ComputeBuffer> timestep, substep, gravity, constraints;
         ModelWords constraintDefaults{};
 
-        void Append(std::vector<rhi::ComputeBufferUpdate> &updates, const std::vector<PhysicsFixedInputs> &values,
+        void Append(std::vector<rhi::ComputeBufferUpdate> &updates, const std::vector<InxPhyGpuFixedInputUpdate> &values,
                     uint32_t substeps) const;
     };
 

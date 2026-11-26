@@ -126,7 +126,8 @@ PhysicsRayIndex BuildPhysicsRayIndex(const std::vector<spatial::Bounds> &finiteB
     return result;
 }
 
-PhysicsRayIndex BuildInxPhyGpuRayIndex(const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision)
+PhysicsRayIndex BuildInxPhyGpuRayIndex(const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                                       const InxPhyGpuWorldInitialState *reference)
 {
     struct Frame
     {
@@ -143,7 +144,21 @@ PhysicsRayIndex BuildInxPhyGpuRayIndex(const InxPhyGpuModel &model, const InxPhy
     std::vector<Frame> bodies(model.bodies.size());
     for (uint32_t index = 1; index < model.bodies.size(); ++index) {
         const auto &body = model.bodies[index];
-        bodies[index] = bodies[body.hierarchy[0]].Append(body.pose);
+        auto pose = body.pose;
+        if (reference) {
+            if (body.hierarchy[3] != NoModelIndex) {
+                pose = reference->kinematicPoses[body.hierarchy[3]];
+            } else if (body.dofs[2] != 0) {
+                pose = reference->staticPoses[body.dofs[2] - 1];
+            } else if (body.hierarchy[2] != 0) {
+                const auto &joint = model.joints[body.hierarchy[1]];
+                if (joint.indices[0] == static_cast<uint32_t>(ModelJointType::Free)) {
+                    const auto *state = reference->positions.data() + joint.indices[1];
+                    pose = {{state[0], state[1], state[2], 0.0f}, {state[3], state[4], state[5], state[6]}};
+                }
+            }
+        }
+        bodies[index] = bodies[body.hierarchy[0]].Append(pose);
     }
 
     std::vector<spatial::Bounds> bounds;

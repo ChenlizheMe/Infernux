@@ -48,17 +48,36 @@ groupshared uint uniformStatus;
 
 float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
 {
-    cgReduction[lane] = partial;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = width / 2; stride > 0; stride >>= 1)
+    __target_switch
     {
-        if (lane < stride)
-            cgReduction[lane] += cgReduction[lane + stride];
+    case spirv:
+        const float4 waveSum = WaveActiveSum(partial);
+        const uint waveSize = WaveGetLaneCount();
+        if (waveSize >= width)
+            return waveSum;
+        if (WaveIsFirstLane())
+            cgReduction[lane / waveSize] = waveSum;
         GroupMemoryBarrierWithGroupSync();
+        const uint waves = (width + waveSize - 1u) / waveSize;
+        const float4 total = lane < waves ? cgReduction[lane] : float4(0.0);
+        const float4 reduced = WaveActiveSum(total);
+        if (lane == 0u)
+            cgReduction[0] = reduced;
+        GroupMemoryBarrierWithGroupSync();
+        return cgReduction[0];
+    default:
+        cgReduction[lane] = partial;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint stride = width / 2; stride > 0; stride >>= 1)
+        {
+            if (lane < stride)
+                cgReduction[lane] += cgReduction[lane + stride];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        const float4 sum = cgReduction[0];
+        GroupMemoryBarrierWithGroupSync();
+        return sum;
     }
-    const float4 sum = cgReduction[0];
-    GroupMemoryBarrierWithGroupSync();
-    return sum;
 }
 
 uint broadcastCg(uint value, uint lane)

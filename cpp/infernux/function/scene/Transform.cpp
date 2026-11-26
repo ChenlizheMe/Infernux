@@ -140,6 +140,12 @@ void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
 
     auto &physics = PhysicsECSStore::Instance();
     auto *object = GetGameObject();
+    if (!release && object) {
+        const auto *scene = object->GetScene();
+        const auto *owner = scene ? scene->GetRuntimeWorld() : nullptr;
+        if (owner && owner->GetPhysicsBackend() == PhysicsBackend::CPU)
+            return; // CPU Fixed publishes Transform before this pose can be consumed.
+    }
     auto actorHandle = physics.FindActor(object);
     while (object && !physics.IsValid(actorHandle)) {
         object = object->GetParent();
@@ -176,11 +182,6 @@ void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
 
     if (!entry || entry->rigidbody != bodyHandle)
         return;
-    if (nativeCpu && !release) {
-        if (target->GetParentTransformSafe())
-            body->RebaseCpuPhysicsPose();
-        return;
-    }
     if (nativeCpu) {
         // A detach can precede Transform publication. Sample the accepted
         // pose after any sealed Fixed, without admitting the next CPU prefix.
@@ -289,9 +290,9 @@ void Transform::SetLocalRotation(const glm::quat &rotation)
     if (!store.HasFrameCacheWorldRotationOverride(m_ecsHandle) && store.GetLocalRotation(m_ecsHandle) == normalized &&
         !HasSimulatedLocalPose())
         return;
+    store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(normalized, store.GetLocalEulerAngles(m_ecsHandle)));
     store.SetLocalRotation(m_ecsHandle, normalized);
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
-    store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(normalized, store.GetLocalEulerAngles(m_ecsHandle)));
     store.SetHasCachedWorldEulerAngles(m_ecsHandle, false);
     store.SetDirty(m_ecsHandle, true);
     InvalidateWorldMatrix(true);
@@ -367,9 +368,9 @@ void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::
     if (applyRotation) {
         const glm::quat safeWorldRot = glm::normalize(worldRot);
         const glm::quat localRot = WorldRotationToLocal(safeWorldRot);
-        store.SetLocalRotation(m_ecsHandle, localRot);
         store.SetLocalEulerAngles(m_ecsHandle,
                                   ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)));
+        store.SetLocalRotation(m_ecsHandle, localRot);
         if (store.GetHasCachedWorldEulerAngles(m_ecsHandle)) {
             store.SetCachedWorldEulerAngles(
                 m_ecsHandle, ExtractEulerAnglesNear(safeWorldRot, store.GetCachedWorldEulerAngles(m_ecsHandle)));
@@ -472,8 +473,8 @@ void Transform::SetWorldRotation(const glm::quat &worldRot)
 
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
 
-    store.SetLocalRotation(m_ecsHandle, newLocalRot);
     store.SetLocalEulerAngles(m_ecsHandle, ExtractEulerAnglesNear(newLocalRot, store.GetLocalEulerAngles(m_ecsHandle)));
+    store.SetLocalRotation(m_ecsHandle, newLocalRot);
     if (store.GetHasCachedWorldEulerAngles(m_ecsHandle)) {
         store.SetCachedWorldEulerAngles(m_ecsHandle,
                                         ExtractEulerAnglesNear(worldRot, store.GetCachedWorldEulerAngles(m_ecsHandle)));
@@ -513,6 +514,8 @@ void Transform::SetWorldEulerAngles(const glm::vec3 &euler)
     auto &store = TransformECSStore::Instance();
 
     Transform *parentTransform = GetParentTransformSafe();
+    const auto localEuler =
+        parentTransform ? ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)) : euler;
 
     // Stored equality is sufficient only for a CPU-authored pose. A simulated
     // body may already have rotated away from that stored value on the device.
@@ -523,12 +526,7 @@ void Transform::SetWorldEulerAngles(const glm::vec3 &euler)
         store.SetDirty(m_ecsHandle, true);
         InvalidateWorldMatrix(true);
     }
-    if (!parentTransform) {
-        store.SetLocalEulerAngles(m_ecsHandle, euler); // root: local == world, store exact
-    } else {
-        store.SetLocalEulerAngles(m_ecsHandle,
-                                  ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)));
-    }
+    store.SetLocalEulerAngles(m_ecsHandle, localEuler);
 
     // Set exact world euler AFTER InvalidateWorldMatrix so the cascade doesn't clear it
     store.SetCachedWorldEulerAngles(m_ecsHandle, euler);

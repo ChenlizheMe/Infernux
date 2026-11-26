@@ -187,8 +187,9 @@ const ComputeHost &ComputeBuffer::GetHost() const noexcept
 void ComputeBuffer::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const
 {
     GetAllocation()->AppendRetainedStorage(blocks);
-    if (const auto &previous = m_state->m_previousAllocation)
-        previous->AppendRetainedStorage(blocks);
+    for (const auto &spare : m_state->m_overwriteSpares)
+        if (spare)
+            spare->AppendRetainedStorage(blocks);
 }
 
 void ComputeBufferAllocation::AppendRetainedStorage(std::vector<ComputeStorageBlock> &blocks) const

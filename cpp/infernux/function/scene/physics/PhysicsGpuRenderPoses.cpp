@@ -341,9 +341,11 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
     // readers then retain the frozen generation through ordinary RHI COW.
     const bool reusableOutputs = m_pendingOutput.expired();
     const auto outputBuffer = [&](std::shared_ptr<rhi::ComputeBuffer> &cache, uint64_t records) {
-        if (!reusableOutputs || !cache || cache->GetByteSize() != records * sizeof(Float4))
+        if (!reusableOutputs || !cache || cache->GetByteSize() != records * sizeof(Float4)) {
             cache = std::make_shared<rhi::ComputeBuffer>(
                 host, rhi::ComputeBufferDesc{records, rhi::ComputeScalarType::Float32, 4});
+            cache->EnableOverwriteStorageReuse();
+        }
         return cache;
     };
     buffers[NodeModels] = outputBuffer(m_nodeModels, uint64_t(nodeCount) * 8);

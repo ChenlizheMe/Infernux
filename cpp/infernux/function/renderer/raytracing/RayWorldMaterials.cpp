@@ -18,8 +18,8 @@ namespace infernux::raytracing
 namespace
 {
 
-constexpr uint64_t TransferWindow = 256 * 1024;
-constexpr uint64_t RasterWriteWindow = 256 * 1024;
+constexpr uint64_t TransferWindow = 4 * 1024 * 1024;
+constexpr uint64_t RasterWriteWindow = 1024 * 1024;
 // Conservative starting estimate per normalized RGBA8 texel until backend timings are available.
 constexpr uint64_t NanosecondsPerPagePixel = 4;
 constexpr uint32_t StripeLimit = 16;
@@ -52,6 +52,8 @@ bool SameMaterialRecords(const ShaderTargetCode &a, const ShaderTargetCode &b)
         if (left[i]->name != right[i]->name || left[i]->elementStride != right[i]->elementStride ||
             !(left[i]->value == right[i]->value))
             return false;
+    if (a.reflection == b.reflection)
+        return true;
     return nlohmann::json::parse(a.reflection).value("infernux_ray_surfaces", nlohmann::json::array()) ==
            nlohmann::json::parse(b.reflection).value("infernux_ray_surfaces", nlohmann::json::array());
 }

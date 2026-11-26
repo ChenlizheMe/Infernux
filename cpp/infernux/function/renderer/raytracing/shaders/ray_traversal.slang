@@ -4,7 +4,8 @@ import inx_ray_layout;
 // deformed BVH2 nodes. Static traversal reads the wide hierarchy in the mesh page.
 static const uint ray_leaf_bit = 0x80000000u;
 static const uint ray_invalid_index = 0xffffffffu;
-static const uint ray_stack_capacity = 48u;
+// Near-first BVH2 traversal stack capacity; 32 entries bound depth while reducing per-lane VGPR/scratch spill.
+static const uint ray_stack_capacity = 32u;
 static const uint ray_page_ready = 1u;
 
 StructuredBuffer<uint4> world_ray_geometry;
@@ -360,7 +361,8 @@ void trace_deformed_instance<Policy : RayHitPolicy>(
     }
 }
 
-static const uint ray_wide_stack_capacity = 48u;
+// Wide 8-ary BVH pushes at most one sibling-mask word per tree level (8^24 > 10^21 leaves).
+static const uint ray_wide_stack_capacity = 24u;
 
 // Hit bits of one compressed node: inner children in bits 24-31, permuted by the
 // ray octant so the highest bit is the nearest child; leaf triangles in 0-23.
@@ -607,9 +609,9 @@ float3 ray_interpolate_direction<let Dynamic : bool>(uint3 offsets, float3 weigh
     return ray_surface_normalize(a * weights.x + b * weights.y + c * weights.z, fallback);
 }
 
-// Only called on a valid hit.
-RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool>(RayPage page, TraceRay ray, RayHit hit,
-                                                          uint offset, RayInstance instance)
+// Only called on a valid hit. ComputeErrorBounds can be disabled for alpha-cutout acceptance tests.
+RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds : bool>(
+    RayPage page, TraceRay ray, RayHit hit, uint offset, RayInstance instance)
 {
     if (Dynamic)
         page = ray_deformed_page(page, instance.root);
@@ -653,40 +655,44 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool>(RayPage page, TraceRay
     float4 uv_c = asfloat(ray_mesh_word<Dynamic>(attributes.z));
     float4 uv = uv_a * weights.x + uv_b * weights.y + uv_c * weights.z;
     RaySurfaceHit surface;
-    float3 local_position = a + hit.barycentrics.x * (b - a) + hit.barycentrics.y * (c - a);
     float3 edge_u = b - a;
     float3 edge_v = c - a;
-    float3 local_error = ray_gamma(5.0f) * (abs(a) + abs(hit.barycentrics.x * edge_u) +
-                                            abs(hit.barycentrics.y * edge_v)) +
-                         ray_gamma(2.0f) * (abs(hit.barycentrics.x) * (abs(a) + abs(b)) +
-                                            abs(hit.barycentrics.y) * (abs(a) + abs(c)));
+    float3 local_position = a + hit.barycentrics.x * edge_u + hit.barycentrics.y * edge_v;
     float4 homogeneous = float4(local_position, 1.0f);
     surface.position_ws = float3(dot(forward_x, homogeneous), dot(forward_y, homogeneous), dot(forward_z, homogeneous));
-    float3 propagated = abs(c0) * local_error.x + abs(c1) * local_error.y + abs(c2) * local_error.z;
-    float3 forward_magnitude = abs(c0) * abs(local_position.x) + abs(c1) * abs(local_position.y) +
-                                abs(c2) * abs(local_position.z) + abs(float3(forward_x.w, forward_y.w, forward_z.w));
-    float3 world_error = (1.0f + ray_gamma(5.0f)) * propagated + ray_gamma(5.0f) * forward_magnitude;
-    // The stored forward/inverse matrices are independently rounded binary32
-    // values. Their actual round trip and its arithmetic bound cover that
-    // mismatch before a secondary ray is transformed back to object space.
-    float4 world_position = float4(surface.position_ws, 1.0f);
-    float3 round_trip = float3(dot(inverse.x, world_position), dot(inverse.y, world_position),
-                                dot(inverse.z, world_position));
-    float3 inverse_magnitude = float3(dot(abs(inverse.x), abs(world_position)),
-                                       dot(abs(inverse.y), abs(world_position)),
-                                       dot(abs(inverse.z), abs(world_position)));
-    float3 inverse_error = (1.0f + ray_gamma(1.0f)) * abs(round_trip - local_position) +
-                            ray_gamma(5.0f) * inverse_magnitude;
-    float inverse_plane_error = dot(abs(local_geometric), inverse_error) * inverse_normal_length;
-    surface.position_error_ws = world_error + abs(geometric) * inverse_plane_error;
+    if (ComputeErrorBounds)
+    {
+        float3 local_error = ray_gamma(5.0f) * (abs(a) + abs(hit.barycentrics.x * edge_u) +
+                                                abs(hit.barycentrics.y * edge_v)) +
+                             ray_gamma(2.0f) * (abs(hit.barycentrics.x) * (abs(a) + abs(b)) +
+                                                abs(hit.barycentrics.y) * (abs(a) + abs(c)));
+        float3 propagated = abs(c0) * local_error.x + abs(c1) * local_error.y + abs(c2) * local_error.z;
+        float3 forward_magnitude = abs(c0) * abs(local_position.x) + abs(c1) * abs(local_position.y) +
+                                    abs(c2) * abs(local_position.z) + abs(float3(forward_x.w, forward_y.w, forward_z.w));
+        float3 world_error = (1.0f + ray_gamma(5.0f)) * propagated + ray_gamma(5.0f) * forward_magnitude;
+        float4 world_position = float4(surface.position_ws, 1.0f);
+        float3 round_trip = float3(dot(inverse.x, world_position), dot(inverse.y, world_position),
+                                    dot(inverse.z, world_position));
+        float3 inverse_magnitude = float3(dot(abs(inverse.x), abs(world_position)),
+                                           dot(abs(inverse.y), abs(world_position)),
+                                           dot(abs(inverse.z), abs(world_position)));
+        float3 inverse_error = (1.0f + ray_gamma(1.0f)) * abs(round_trip - local_position) +
+                                ray_gamma(5.0f) * inverse_magnitude;
+        float inverse_plane_error = dot(abs(local_geometric), inverse_error) * inverse_normal_length;
+        surface.position_error_ws = world_error + abs(geometric) * inverse_plane_error;
+    }
+    else
+    {
+        surface.position_error_ws = float3(0.0f);
+    }
     surface.geometric_normal_ws = geometric;
     surface.normal_ws = normal;
     surface.tangent_ws = float4(tangent_ws, sign);
     surface.color = ray_interpolate_attribute<Dynamic>(page, vertices, 3u, weights);
     surface.uv0 = uv.xy;
     surface.uv1 = uv.zw;
-    surface.edge_u_ws = ray_transform_columns(b - a, c0, c1, c2);
-    surface.edge_v_ws = ray_transform_columns(c - a, c0, c1, c2);
+    surface.edge_u_ws = ray_transform_columns(edge_u, c0, c1, c2);
+    surface.edge_v_ws = ray_transform_columns(edge_v, c0, c1, c2);
     surface.edge_u_uv1 = uv_b.zw - uv_a.zw;
     surface.edge_v_uv1 = uv_c.zw - uv_a.zw;
     surface.front_face = dot(ray.direction, geometric) < 0.0f;
@@ -698,8 +704,17 @@ RaySurfaceHit ray_surface_at_hit(RayPage page, TraceRay ray, RayHit hit)
     uint offset = ray_instance_offset(page, hit.instance_index);
     RayInstance instance = ray_instance(offset);
     if ((instance.root & ray_leaf_bit) != 0u)
-        return ray_surface_at_hit_impl<true>(page, ray, hit, offset, instance);
-    return ray_surface_at_hit_impl<false>(page, ray, hit, offset, instance);
+        return ray_surface_at_hit_impl<true, true>(page, ray, hit, offset, instance);
+    return ray_surface_at_hit_impl<false, true>(page, ray, hit, offset, instance);
+}
+
+RaySurfaceHit ray_surface_at_hit_fast(RayPage page, TraceRay ray, RayHit hit)
+{
+    uint offset = ray_instance_offset(page, hit.instance_index);
+    RayInstance instance = ray_instance(offset);
+    if ((instance.root & ray_leaf_bit) != 0u)
+        return ray_surface_at_hit_impl<true, false>(page, ray, hit, offset, instance);
+    return ray_surface_at_hit_impl<false, false>(page, ray, hit, offset, instance);
 }
 
 struct RayEmissiveSelection

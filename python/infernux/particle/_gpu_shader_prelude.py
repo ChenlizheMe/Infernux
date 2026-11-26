@@ -267,11 +267,6 @@ struct InxParticleCollider {{
     uint4 identity;
     uint4 lifetime;
 }};
-struct InxParticleCollisionBvhNode {{
-    float4 bounds_min;
-    float4 bounds_max;
-    uint4 metadata;
-}};
 struct ParticleCollisionSceneHeader {{
     uint collider_count;
     uint static_collider_count;
@@ -287,7 +282,8 @@ struct ParticleCollisionSceneHeader {{
 [[vk::binding(3, 6)]] StructuredBuffer<uint> particle_collision_grid_collider_indices;
 [[vk::binding(4, 6)]] StructuredBuffer<uint4> particle_collision_mesh_vertices;
 [[vk::binding(5, 6)]] StructuredBuffer<uint> particle_collision_mesh_indices;
-[[vk::binding(6, 6)]] StructuredBuffer<InxParticleCollisionBvhNode> particle_collision_mesh_bvh;
+// spatial::BvhNode, two uint4 words per node, shared with the ray geometry page.
+[[vk::binding(6, 6)]] StructuredBuffer<uint4> particle_collision_mesh_bvh;
 struct ParticleSimulationControl {{
     uint any_view_visible;
     uint simulation_allowed;
@@ -856,13 +852,7 @@ bool inx_sweep_triangle(float3 start_position, float3 end_position, float radius
     return true;
 }}
 
-bool inx_mesh_node_overlaps_sweep(InxParticleCollisionBvhNode node, float3 start_position,
-                                  float3 end_position, float radius) {{
-    float3 swept_min = min(start_position, end_position) - float3(radius);
-    float3 swept_max = max(start_position, end_position) + float3(radius);
-    return !any((swept_max < node.bounds_min.xyz)) &&
-           !any((swept_min > node.bounds_max.xyz));
-}}
+static const uint inx_bvh_leaf_bit = 0x80000000u;
 
 bool inx_collision_mesh(InxParticleCollider collider, float3 previous_world_position,
                         float3 world_position, float world_radius,
@@ -879,9 +869,10 @@ bool inx_collision_mesh(InxParticleCollider collider, float3 previous_world_posi
     // Its COM is inside every outward face; find the nearest separating plane
     // for particles starting inside, including points far from the surface BVH.
     if ((collider.metadata.z & 4u) != 0u) {{
-        InxParticleCollisionBvhNode root = particle_collision_mesh_bvh[collider.geometry.z];
-        if (all((local_previous >= root.bounds_min.xyz)) &&
-            all((local_previous <= root.bounds_max.xyz))) {{
+        uint root_word = collider.geometry.z * 2u;
+        float3 root_min = asfloat(particle_collision_mesh_bvh[root_word].xyz);
+        float3 root_max = asfloat(particle_collision_mesh_bvh[root_word + 1u].xyz);
+        if (all((local_previous >= root_min)) && all((local_previous <= root_max))) {{
             bool start_inside = true;
             bool end_inside = true;
             float nearest_plane = -3.402823e38;
@@ -916,19 +907,23 @@ bool inx_collision_mesh(InxParticleCollider collider, float3 previous_world_posi
     float closest_distance_squared = local_radius * local_radius;
     float3 closest_normal = float3(0.0);
     float3 closest_surface = float3(0.0);
+    float3 swept_min = min(local_previous, local_position) - float3(local_radius);
+    float3 swept_max = max(local_previous, local_position) + float3(local_radius);
     while (stack_size > 0u) {{
         uint node_index = stack[--stack_size];
         if (node_index >= inx_collision_scene[0].topology.z) continue;
-        InxParticleCollisionBvhNode node = particle_collision_mesh_bvh[node_index];
-        if (!inx_mesh_node_overlaps_sweep(node, local_previous, local_position, local_radius)) continue;
-        if (node.metadata.w == 0u) {{
+        uint4 low = particle_collision_mesh_bvh[node_index * 2u];
+        uint4 high = particle_collision_mesh_bvh[node_index * 2u + 1u];
+        if (any(swept_max < asfloat(low.xyz)) || any(swept_min > asfloat(high.xyz))) continue;
+        if ((high.w & inx_bvh_leaf_bit) == 0u) {{
             if (stack_size + 2u > 64u) continue;
-            stack[stack_size++] = node.metadata.x;
-            stack[stack_size++] = node.metadata.y;
+            stack[stack_size++] = low.w;
+            stack[stack_size++] = high.w;
             continue;
         }}
-        for (uint triangle = 0u; triangle < node.metadata.w; ++triangle) {{
-            uint first_index = node.metadata.z + triangle * 3u;
+        uint end_triangle = low.w + (high.w & ~inx_bvh_leaf_bit);
+        for (uint triangle = low.w; triangle < end_triangle; ++triangle) {{
+            uint first_index = triangle * 3u;
             if (first_index + 2u >= inx_collision_scene[0].topology.y) continue;
             uint ia = particle_collision_mesh_indices[first_index];
             uint ib = particle_collision_mesh_indices[first_index + 1u];

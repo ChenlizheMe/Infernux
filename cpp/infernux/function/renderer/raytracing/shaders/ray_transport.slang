@@ -55,7 +55,7 @@ struct InxRayLitHitPolicy : RayHitPolicy
         if (!(asfloat(header.w) > 0.0))
             return true;
         InxSurfaceData surface;
-        return inx_evaluate_ray_lit_hit(ray_surface_at_hit(page, ray, candidate), candidate.surface_id, header, lod, surface);
+        return inx_evaluate_ray_lit_hit(ray_surface_at_hit_fast(page, ray, candidate), candidate.surface_id, header, lod, surface);
     }
 };
 

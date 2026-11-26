@@ -128,17 +128,47 @@ class RenderWorldFrame final
   public:
     [[nodiscard]] const std::vector<RenderProxy> &Proxies() const noexcept
     {
-        return m_sourceFrame ? m_sourceFrame->Proxies() : m_proxies;
+        if (m_sourceFrame)
+            return m_sourceFrame->Proxies();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->Proxies();
+        return m_proxies;
     }
 
     [[nodiscard]] const DrawCallResult &DrawCalls() const noexcept
     {
-        return m_sourceFrame ? m_sourceFrame->DrawCalls() : m_drawCalls;
+        if (m_sourceFrame)
+            return m_sourceFrame->DrawCalls();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->DrawCalls();
+        return m_drawCalls;
     }
 
     [[nodiscard]] const std::shared_ptr<const RenderSurfaceRecords> &SurfaceRecords() const noexcept
     {
-        return m_sourceFrame ? m_sourceFrame->SurfaceRecords() : m_surfaceRecords;
+        if (m_sourceFrame)
+            return m_sourceFrame->SurfaceRecords();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->SurfaceRecords();
+        return m_surfaceRecords;
+    }
+
+    [[nodiscard]] uint64_t MeshBufferIdentity() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->MeshBufferIdentity();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->MeshBufferIdentity();
+        return m_meshBufferIdentity;
+    }
+
+    [[nodiscard]] bool HasForcedBufferUpdate() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->HasForcedBufferUpdate();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->HasForcedBufferUpdate();
+        return m_hasForcedBufferUpdate;
     }
 
     [[nodiscard]] const RenderViewData &PrimaryView() const noexcept
@@ -207,7 +237,11 @@ class RenderWorldFrame final
     /// The ray instances change only when the captured transforms change.
     [[nodiscard]] uint64_t RayTransformRevision() const noexcept
     {
-        return m_sourceFrame ? m_sourceFrame->RayTransformRevision() : m_rayTransformRevision;
+        if (m_sourceFrame)
+            return m_sourceFrame->RayTransformRevision();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->RayTransformRevision();
+        return m_rayTransformRevision;
     }
 
     [[nodiscard]] uint64_t ContentRevision() const noexcept
@@ -238,6 +272,11 @@ class RenderWorldFrame final
     // A Scene camera changes its view without copying a completed World's
     // geometry or replacing the device-pose/storage owners of that value.
     std::shared_ptr<const RenderWorldFrame> m_sourceFrame;
+    // Non-physics render frames share immutable proxies and DrawCalls from the
+    // latest geometry-producing frame instead of rescanning recycled pool slots.
+    std::shared_ptr<const RenderWorldFrame> m_unchangedGeometryOwner;
+    uint64_t m_meshBufferIdentity = 0;
+    bool m_hasForcedBufferUpdate = false;
 
     std::vector<RenderProxy> m_proxies;
     DrawCallResult m_drawCalls;
@@ -278,6 +317,9 @@ class RenderWorldSnapshot final
     void Clear()
     {
         RenderWorldFrame &frame = BeginFrame(0, 0);
+        frame.m_unchangedGeometryOwner.reset();
+        frame.m_meshBufferIdentity = 0;
+        frame.m_hasForcedBufferUpdate = false;
         frame.m_proxies.clear();
         frame.m_drawCalls = {};
         frame.m_surfaceRecords.reset();

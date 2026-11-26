@@ -672,6 +672,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     m_layout = std::move(layout);
     m_activeFixedInputs.assign(m_layout->worlds.size(), {timestep, {gravity[0], gravity[1], gravity[2]}});
     m_enabledWorlds.assign(m_layout->worlds.size(), 1u);
+    m_enabledWorldCount = m_enabledWorlds.size();
     m_enrolledWorlds.assign(m_layout->worlds.size(), true);
     m_enrolledWorldCount = m_enrolledWorlds.size();
     const auto &config = EngineConfig::Get();
@@ -715,13 +716,24 @@ std::optional<InxPhyGpuFixedPublication> InxPhyGpuSceneRuntime::TakeInitial()
     return std::exchange(m_initialPublication, std::nullopt);
 }
 
-bool InxPhyGpuSceneRuntime::CanReuseFixedBatch(const std::vector<ContactStreamIdentity> &identities,
-                                               uint32_t substeps) const noexcept
+bool InxPhyGpuSceneRuntime::ResolveReusableFixedMembers(std::vector<FixedMember> &members,
+                                                        uint32_t substeps) const noexcept
 {
     // Leave vacant rows in place while at least half the allocation is in use.
     // The next layout handoff compacts a mostly vacant allocation on the device.
-    return m_enrolledWorldCount * 2 >= m_enrolledWorlds.size() && Substeps() == substeps &&
-           OwnsFixedIdentities(identities);
+    if (m_projectStepFailed || m_enrolledWorldCount * 2 < m_enrolledWorlds.size() || Substeps() != substeps)
+        return false;
+    for (auto &member : members) {
+        const auto row = m_layout->worldRows.find(member.identity.worldId);
+        if (row == m_layout->worldRows.end() || !m_enrolledWorlds[row->second])
+            return false;
+        const auto &accepted = m_acceptedWorlds[row->second].identity;
+        if (member.identity.simulationEpoch != accepted.simulationEpoch ||
+            member.identity.fixedStepIndex <= accepted.fixedStepIndex)
+            return false;
+        member.row = row->second;
+    }
+    return true;
 }
 
 void InxPhyGpuSceneRuntime::WithdrawWorld(uint64_t worldId) noexcept
@@ -734,19 +746,10 @@ void InxPhyGpuSceneRuntime::WithdrawWorld(uint64_t worldId) noexcept
     }
 }
 
-bool InxPhyGpuSceneRuntime::OwnsFixedIdentities(const std::vector<ContactStreamIdentity> &identities,
-                                               bool sealed) const noexcept
+const std::vector<uint32_t> &InxPhyGpuSceneRuntime::FixedEnabledWorlds() const noexcept
 {
-    if (m_projectStepFailed)
-        return false;
-    return std::all_of(identities.begin(), identities.end(), [&](const auto &identity) {
-        const auto row = m_layout->worldRows.find(identity.worldId);
-        if (row == m_layout->worldRows.end() || (!sealed && !m_enrolledWorlds[row->second]))
-            return false;
-        const auto &accepted = m_acceptedWorlds[row->second].identity;
-        return identity.simulationEpoch == accepted.simulationEpoch &&
-               identity.fixedStepIndex > accepted.fixedStepIndex;
-    });
+    const auto &update = m_operation->enabledWorldUpdate;
+    return update.empty() ? m_enabledWorlds : update;
 }
 
 uint32_t InxPhyGpuSceneRuntime::EnrolledRow(uint64_t worldId) const
@@ -804,10 +807,10 @@ uint32_t InxPhyGpuSceneRuntime::ResidentFixedTickLimit(uint32_t requested, float
     return static_cast<uint32_t>(std::clamp<uint64_t>(window / m_fixedGpuNanoseconds, 1, requested));
 }
 
-void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identities,
+void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
                                        const std::vector<PhysicsSceneBodyCommand> &commands, bool host,
                                        bool captureContacts, const std::vector<InxPhyGpuSceneJointUpdate> &jointUpdates,
-                                       FixedOutputPreparation prepareOutput, std::vector<PhysicsFixedInputs> fixedInputs,
+                                       FixedOutputPreparation prepareOutput,
                                        const std::vector<InxPhyGpuSceneImpulseBatch> &deviceImpulses,
                                        const std::vector<InxPhyGpuSceneParticipants> &participants, uint32_t fixedTicks)
 {
@@ -816,26 +819,36 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
     if (captureContacts && !m_contactReportsConfigured)
         throw std::logic_error("inxphygpu scene was prepared without contact report storage");
     const auto &worlds = m_layout->worlds;
-    if (identities.empty() || !OwnsFixedIdentities(identities, true) ||
-        (!fixedInputs.empty() && fixedInputs.size() != identities.size()))
+    if (members.empty())
         throw std::invalid_argument("inxphygpu fixed step requires the next identities and inputs of its active worlds");
-    std::vector<ContactStreamIdentity> enrolled(worlds.size());
-    std::vector<uint32_t> enabled(worlds.size());
-    auto inputs = m_activeFixedInputs;
-    for (size_t index = 0; index < identities.size(); ++index) {
-        const auto row = EnrolledRow(identities[index].worldId);
-        if (enabled[row] != 0u)
+    Operation operation{std::vector<ContactStreamIdentity>(worlds.size()), {}, {}, host, captureContacts, {}, true, {}};
+    bool selectionChanged = members.size() != m_enabledWorldCount;
+    for (const auto &member : members) {
+        const auto row = member.row;
+        const auto &accepted = m_acceptedWorlds.at(row).identity;
+        if (member.identity.worldId != accepted.worldId || member.identity.simulationEpoch != accepted.simulationEpoch ||
+            member.identity.fixedStepIndex <= accepted.fixedStepIndex)
+            throw std::invalid_argument("inxphygpu fixed step requires the next identity of its admitted world");
+        if (operation.identities[row].fixedStepIndex != 0)
             throw std::invalid_argument("inxphygpu fixed step cannot admit a world twice");
-        enrolled[row] = identities[index];
-        enabled[row] = 1u;
-        if (!fixedInputs.empty())
-            inputs[row] = fixedInputs[index];
+        operation.identities[row] = member.identity;
+        selectionChanged |= m_enabledWorlds[row] == 0u;
+        const auto &previous = m_activeFixedInputs[row];
+        const bool duration = previous.duration != member.input.duration;
+        const bool gravity = previous.gravity != member.input.gravity;
+        if (duration || gravity)
+            operation.fixedInputs.push_back({row, member.input, duration, gravity});
     }
-    if (inputs == m_activeFixedInputs)
-        inputs.clear();
-    Operation operation{std::move(enrolled), {}, {}, host, captureContacts, {}, true, std::move(inputs)};
+    if (selectionChanged) {
+        operation.enabledWorldUpdate.resize(worlds.size());
+        for (const auto &member : members)
+            operation.enabledWorldUpdate[member.row] = 1u;
+    }
+    const auto &enabled = selectionChanged ? operation.enabledWorldUpdate : m_enabledWorlds;
+    auto &inputs = operation.fixedInputs;
+    std::sort(inputs.begin(), inputs.end(), [](const auto &a, const auto &b) { return a.world < b.world; });
     operation.fixedTicks = fixedTicks;
-    operation.activeWorlds = static_cast<uint32_t>(identities.size());
+    operation.activeWorlds = static_cast<uint32_t>(members.size());
     operation.prepareFixedOutput = std::move(prepareOutput);
     auto &actions = operation.commands;
     if (m_kinematicTargets)
@@ -869,7 +882,6 @@ void InxPhyGpuSceneRuntime::BeginFixed(std::vector<ContactStreamIdentity> identi
         operation.projectStages.push_back({batch.substep, PhysicsParticipantStage::Exchange, {}, {}, std::move(rows)});
     }
     EncodeFixedParticipants(operation, participants);
-    operation.enabledWorlds = std::move(enabled);
     BeginOperation(std::move(operation));
 }
 
@@ -879,11 +891,14 @@ void InxPhyGpuSceneRuntime::EncodeFixedParticipants(Operation &operation,
     using Stage = PhysicsParticipantStage;
     constexpr std::array phases{Stage::Predict, Stage::Prepare, Stage::Exchange, Stage::Accept};
     const auto substeps = m_step->Substeps();
-    const auto &inputs = operation.fixedInputs.empty() ? m_activeFixedInputs : operation.fixedInputs;
+    const auto &inputs = operation.fixedInputs;
     for (const auto &group : groups) {
         const auto world = m_layout->WorldRow(group.worldId);
         const auto before = operation.projectStages.size();
-        const auto fixed = inputs[world].duration;
+        const auto input = std::lower_bound(inputs.begin(), inputs.end(), world,
+                                            [](const auto &entry, uint32_t row) { return entry.world < row; });
+        const auto fixed = (input != inputs.end() && input->world == world ? input->value : m_activeFixedInputs[world])
+                               .duration;
         for (const auto &entry : group.owners) {
             const auto owner = entry.lock();
             if (!owner)
@@ -1589,8 +1604,7 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
                                              std::move(m_operation->jointUpdates), m_operation->fixedInputs,
                                              std::move(m_operation->projectStages), std::move(outputWork.dispatches),
                                              m_operation->fixedTicks, std::move(outputWork.reads),
-                                             m_operation->enabledWorlds == m_enabledWorlds
-                                                 ? std::vector<uint32_t>{} : m_operation->enabledWorlds,
+                                             m_operation->enabledWorldUpdate,
                                              m_operation->activeWorlds, packedStatus);
         m_operation->sealFixedOutput = std::move(outputWork.seal);
         m_packetKind = Packet::Fixed;
@@ -1769,8 +1783,9 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                                                 const rhi::PreparedComputeBatch &packet)
 {
     const auto worldCount = m_layout->worlds.size();
+    const auto &enabled = FixedEnabledWorlds();
     for (size_t world = 0; world < worldCount; ++world) {
-        if (!m_operation->enabledWorlds[world]) {
+        if (!enabled[world]) {
             result.m_unadvancedWorlds = true;
             const auto identity = m_acceptedWorlds[world].identity;
             result.worlds.push_back({identity, 0, identity.fixedStepIndex, false, 0});
@@ -1918,14 +1933,18 @@ void InxPhyGpuSceneRuntime::PublishCompleted(InxPhyGpuFixedPublication publicati
             if (publication.worlds[key.first].completedTicks != 0)
                 for (size_t channel = 0; channel < target.targets.size(); ++channel)
                     CompleteAuthoredTarget(target.targets[channel], static_cast<uint8_t>(1u << channel));
-    if (m_operation->integrate)
+    if (m_operation->integrate) {
+        const auto &enabled = FixedEnabledWorlds();
         for (size_t i = 0; i < publication.worlds.size(); ++i)
-            if (m_operation->enabledWorlds[i] && publication.worlds[i].status == 0)
+            if (enabled[i] && publication.worlds[i].status == 0)
                 m_acceptedWorlds[i] = publication.worlds[i];
-    if (m_operation->integrate)
-        m_enabledWorlds = std::move(m_operation->enabledWorlds);
-    if (!m_operation->fixedInputs.empty())
-        m_activeFixedInputs = std::move(m_operation->fixedInputs);
+        if (!m_operation->enabledWorldUpdate.empty()) {
+            m_enabledWorlds = std::move(m_operation->enabledWorldUpdate);
+            m_enabledWorldCount = m_operation->activeWorlds;
+        }
+    }
+    for (const auto &input : m_operation->fixedInputs)
+        m_activeFixedInputs[input.world] = input.value;
     m_poseTargets = publication.m_poseTargets;
     m_kinematicTargets = publication.m_kinematicTargets;
     m_pendingWrenchRows = publication.m_pendingWrenchRows;

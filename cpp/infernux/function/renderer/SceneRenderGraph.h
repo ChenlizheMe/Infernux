@@ -478,6 +478,13 @@ class SceneRenderGraph : public NativeLifetimeOwner
         m_hasCachedDrawCalls = true;
     }
 
+    /// @brief Extract previously owned draw-call storage so SubmitNativeCulling can update poses in place.
+    [[nodiscard]] std::vector<DrawCall> TakeReusableOwnedDrawCalls() noexcept
+    {
+        m_hasCachedDrawCalls = false;
+        return m_cachedRenderers.TakeOwned();
+    }
+
     struct MaterialBufferRead
     {
         std::string passName;

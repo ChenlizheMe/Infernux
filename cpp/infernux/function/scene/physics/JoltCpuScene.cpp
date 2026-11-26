@@ -10,17 +10,20 @@
 #include <algorithm>
 #include <cmath>
 #include <core/config/EngineConfig.h>
+#include <core/threading/JobSystem.h>
 #include <iterator>
 #include <set>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 
 namespace infernux
 {
 JoltCpuExecution::JoltCpuExecution(const EngineConfig &config)
     : m_scratch(config.physicsTempAllocatorSize), m_inlineJobs(config.physicsMaxJobs),
-      m_workerJobs(config.physicsMaxJobs, config.physicsMaxBarriers, config.physicsMaxConcurrency)
+      m_maxJobs(config.physicsMaxJobs), m_maxBarriers(config.physicsMaxBarriers),
+      m_configuredConcurrency(config.physicsMaxConcurrency)
 {
 }
 
@@ -29,27 +32,31 @@ JPH::EPhysicsUpdateError JoltCpuExecution::Step(JPH::PhysicsSystem &system, floa
     JPH_ASSERT(m_scratch.IsEmpty());
     auto &jobs = JobSystem::Get();
     JPH::EPhysicsUpdateError result;
-    // Tiny rigid scenes have no useful range parallelism. Execute the same
-    // Jolt job graph locally instead of paying shared-pool submission per job.
-    // Soft-body work is not estimated by rigid body count.
+    const auto domainLimit = jobs.GetDomainConcurrency(JobDomain::Physics);
+    const auto concurrency = domainLimit ? domainLimit : (m_configuredConcurrency ? m_configuredConcurrency :
+                                                          jobs.GetWorkerCount() + 1);
+    // Tiny rigid scenes do not have enough range work to amortize queueing.
     constexpr uint32_t inlineRigidBodyLimit = 128;
-    const bool inlineStep = m_workerJobs.GetMaxConcurrency() == 1 ||
+    const bool inlineStep = jobs.IsInline() || concurrency <= 1 ||
                             (system.GetNumActiveBodies(JPH::EBodyType::RigidBody) <= inlineRigidBodyLimit &&
                              system.GetNumActiveBodies(JPH::EBodyType::SoftBody) == 0);
     if (inlineStep) {
         jobs.RunInDomain(JobDomain::Physics,
                          [&] { result = system.Update(deltaTime, collisionSteps, &m_scratch, &m_inlineJobs); });
-        JPH_ASSERT(m_scratch.IsEmpty());
-        return result;
+    } else {
+        const auto workers = concurrency - 1;
+        jobs.RunInDomainWithWorkers(JobDomain::Physics, workers, [&](bool reserved) {
+            JPH::JobSystem *execution = &m_inlineJobs;
+            if (reserved) {
+                if (!m_workerJobs)
+                    m_workerJobs = std::make_unique<JPH::JobSystemThreadPool>(m_maxJobs, m_maxBarriers, workers);
+                else if (m_workerJobs->GetMaxConcurrency() != static_cast<int>(concurrency))
+                    m_workerJobs->SetNumThreads(workers);
+                execution = m_workerJobs.get();
+            }
+            result = system.Update(deltaTime, collisionSteps, &m_scratch, execution);
+        });
     }
-
-    auto group = jobs.CreateTaskGroup(JobDomain::Physics, JobPriority::Critical);
-    m_workerJobs.BeginFrame(group);
-    jobs.RunInDomain(JobDomain::Physics,
-                     [&] { result = system.Update(deltaTime, collisionSteps, &m_scratch, &m_workerJobs); });
-    m_workerJobs.EndFrame();
-    group.Close();
-    jobs.Wait(group);
     JPH_ASSERT(m_scratch.IsEmpty());
     return result;
 }
@@ -103,9 +110,24 @@ JPH::BodyID JoltCpuScene::CreateBody(uint32_t bodyId, const JPH::BodyCreationSet
         throw std::length_error("CPU physics body capacity exhausted");
     }
     body->SetUserData(bodyId);
-    entry->second.native = body->GetID();
-    MarkPoseUpdate(bodyId, entry->second);
-    return entry->second.native;
+    const auto native = body->GetID();
+    auto &recordSlot = entry->second;
+    recordSlot.native = native;
+    try {
+        if (native.GetIndex() >= m_nativeRecords.size()) {
+            const size_t newSize = static_cast<size_t>(native.GetIndex()) + 1;
+            m_nativeRecords.resize(newSize, nullptr);
+            m_fastBodies.resize(newSize);
+        }
+        MarkPoseUpdate(bodyId, recordSlot);
+    } catch (...) {
+        m_system.GetBodyInterface().DestroyBody(native);
+        m_bodies.erase(entry);
+        throw;
+    }
+    m_nativeRecords[native.GetIndex()] = &recordSlot;
+    SyncFastNativeBody(native, recordSlot);
+    return native;
 }
 
 void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
@@ -138,7 +160,7 @@ void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
             id = static_cast<uint32_t>(body.GetUserData());
             bounds = body.GetWorldSpaceBounds();
         }
-        MarkPoseUpdate(id, m_bodies.at(id));
+        MarkPoseUpdate(id, NativeRecord(native));
         m_constraints.OnBodyResidenceChanged(id);
         WakeBodiesInBounds(bounds, native);
     }
@@ -199,6 +221,8 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
     if (added)
         bodies.RemoveBody(native);
     bodies.DestroyBody(native);
+    m_nativeRecords[native.GetIndex()] = nullptr;
+    m_fastBodies[native.GetIndex()] = {};
     if (record.poseUpdateIndex != UINT32_MAX) {
         const auto tail = m_poseUpdates.back();
         m_poseUpdates[record.poseUpdateIndex] = tail;
@@ -222,7 +246,7 @@ void JoltCpuScene::WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude)
                                   if (native == exclude || !lock.SucceededAndIsInBroadPhase())
                                       return true;
                                   const auto id = static_cast<uint32_t>(lock.GetBody().GetUserData());
-                                  auto &record = m_bodies.at(id);
+                                  auto &record = NativeRecord(native);
                                   if (!record.authoredDynamic)
                                       return true;
                                   if (!lock.GetBody().IsActive())
@@ -554,10 +578,47 @@ uint32_t JoltCpuScene::BodyRecord::MemberIndex(JPH::SubShapeID subshape) const
     return memberCompound->GetCompoundUserData(index);
 }
 
+void JoltCpuScene::SyncFastNativeBody(JPH::BodyID native, const BodyRecord &record)
+{
+    FastNativeBody fast{};
+    fast.authoredDynamic = record.authoredDynamic ? 1u : 0u;
+    fast.collisionDetectionMode = static_cast<int8_t>(record.collisionDetectionMode);
+    if (!record.memberCompound && record.surfaces.size() == 1) {
+        const auto &s = record.surfaces.front();
+        fast.colliderId = s.colliderId;
+        fast.generation = s.generation;
+        fast.layer = s.layer;
+        fast.collisionMask = s.collisionMask;
+        fast.friction = s.friction;
+        fast.restitution = s.restitution;
+        fast.frictionCombine = s.frictionCombine;
+        fast.bounceCombine = s.bounceCombine;
+        fast.sensor = s.sensor ? 1u : 0u;
+        fast.singleSurface = 1u;
+    }
+    m_fastBodies[native.GetIndex()] = fast;
+}
+
+JoltCpuScene::BodyRecord &JoltCpuScene::NativeRecord(JPH::BodyID native) noexcept
+{
+    return const_cast<BodyRecord &>(std::as_const(*this).NativeRecord(native));
+}
+
+const JoltCpuScene::BodyRecord &JoltCpuScene::NativeRecord(JPH::BodyID native) const noexcept
+{
+    const auto *record = m_nativeRecords[native.GetIndex()];
+    JPH_ASSERT(record && record->native == native);
+    return *record;
+}
+
+const JoltCpuScene::Surface &JoltCpuScene::BodyRecord::GetSurface(JPH::SubShapeID subshape) const
+{
+    return surfaces[MemberIndex(subshape)];
+}
+
 const JoltCpuScene::Surface &JoltCpuScene::GetSurface(uint32_t bodyId, JPH::SubShapeID subshape) const
 {
-    const auto &record = m_bodies.at(bodyId);
-    return record.surfaces[record.MemberIndex(subshape)];
+    return m_bodies.at(bodyId).GetSurface(subshape);
 }
 
 bool JoltCpuScene::SetIgnoredPairs(std::shared_ptr<const PhysicsColliderPairs> pairs)
@@ -617,9 +678,7 @@ void JoltCpuScene::MarkActivePoseUpdates()
         const auto native = active[i];
         const auto *body = bodies.TryGetBody(native);
         const auto id = static_cast<uint32_t>(body->GetUserData());
-        const auto found = m_bodies.find(id);
-        if (found != m_bodies.end() && found->second.native == native)
-            MarkPoseUpdate(id, found->second);
+        MarkPoseUpdate(id, NativeRecord(native));
     }
 }
 
@@ -645,12 +704,14 @@ void JoltCpuScene::TakePoseUpdates(std::vector<PoseUpdate> &updates)
         if (m_deactivatedPoseError)
             std::rethrow_exception(m_deactivatedPoseError);
         for (const auto &event : m_deactivatedPoses) {
-            const auto found = m_bodies.find(event.bodyId);
+            auto *record = m_nativeRecords[event.native.GetIndex()];
             // Removal from broadphase also invokes Jolt's deactivation
             // listener. A detached body only publishes actual pose changes.
-            if (found != m_bodies.end() && found->second.native == event.native &&
-                bodies.TryGetBody(event.native)->IsInBroadPhase())
-                MarkPoseUpdate(event.bodyId, found->second);
+            if (record && record->native == event.native) {
+                const auto *body = bodies.TryGetBody(event.native);
+                if (body->GetUserData() == event.bodyId && body->IsInBroadPhase())
+                    MarkPoseUpdate(event.bodyId, *record);
+            }
         }
         m_deactivatedPoses.clear();
     }
@@ -674,15 +735,38 @@ void JoltCpuScene::TakePoseUpdates(std::vector<PoseUpdate> &updates)
 JPH::ValidateResult JoltCpuScene::OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg,
                                                     const JPH::CollideShapeResult &hit)
 {
-    const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
-    if (m_constraints.SuppressesCollision(idA, idB))
-        return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
-    const auto &surfaceA = GetSurface(idA, hit.mSubShapeID1);
-    const auto &surfaceB = GetSurface(idB, hit.mSubShapeID2);
+    if (m_constraints.HasSuppressedPairs()) {
+        const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
+        if (m_constraints.SuppressesCollision(idA, idB))
+            return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+    }
+    const auto &fastA = m_fastBodies[a.GetID().GetIndex()];
+    const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
+    if (fastA.singleSurface && fastB.singleSurface) {
+        return FastSurfacesCollide(fastA, fastB) ? JPH::ValidateResult::AcceptContact
+                                                 : JPH::ValidateResult::RejectContact;
+    }
+    const auto &surfaceA = NativeRecord(a.GetID()).GetSurface(hit.mSubShapeID1);
+    const auto &surfaceB = NativeRecord(b.GetID()).GetSurface(hit.mSubShapeID2);
     // Acceptance is per leaf: accepting the whole body pair bypasses filters
     // on the other Colliders of a compound.
     return SurfacesCollide(surfaceA, surfaceB) ? JPH::ValidateResult::AcceptContact
                                                : JPH::ValidateResult::RejectContact;
+}
+
+bool JoltCpuScene::FastSurfacesCollide(const FastNativeBody &a, const FastNativeBody &b) const
+{
+    if ((a.collisionMask & (1u << b.layer)) == 0 || (b.collisionMask & (1u << a.layer)) == 0)
+        return false;
+    if (m_ignoredPairs) {
+        std::array<uint64_t, 2> first{a.colliderId, a.generation}, second{b.colliderId, b.generation};
+        if (second < first)
+            std::swap(first, second);
+        const PhysicsColliderPair key{first[0], first[1], second[0], second[1]};
+        if (std::binary_search(m_ignoredPairs->begin(), m_ignoredPairs->end(), key))
+            return false;
+    }
+    return true;
 }
 
 bool JoltCpuScene::SurfacesCollide(const Surface &a, const Surface &b) const
@@ -705,36 +789,66 @@ bool JoltCpuScene::ShouldCollide(const JPH::Body &a, const JPH::Shape *shapeA, c
 {
     if (shapeA->GetSubType() == JPH::EShapeSubType::Empty || shapeB->GetSubType() == JPH::EShapeSubType::Empty)
         return false;
-    const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
-    if (m_constraints.SuppressesCollision(idA, idB))
-        return false;
+    if (m_constraints.HasSuppressedPairs()) {
+        const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
+        if (m_constraints.SuppressesCollision(idA, idB))
+            return false;
+    }
     const auto container = [](const JPH::Shape &shape) {
         return shape.GetType() == JPH::EShapeType::Compound || shape.GetType() == JPH::EShapeType::Decorated;
     };
     if (container(*shapeA) || container(*shapeB))
         return true;
+    const auto &fastA = m_fastBodies[a.GetID().GetIndex()];
+    const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
+    if (fastA.singleSurface && fastB.singleSurface) {
+        return (fastA.authoredDynamic || fastB.authoredDynamic || fastA.sensor || fastB.sensor) &&
+               FastSurfacesCollide(fastA, fastB);
+    }
     // Match the common component contract before native narrowphase dispatch:
     // two prescribed/static solid surfaces do not create response or events.
-    const auto &surfaceA = GetSurface(idA, subshapeA), &surfaceB = GetSurface(idB, subshapeB);
-    return (m_bodies.at(idA).authoredDynamic || m_bodies.at(idB).authoredDynamic || surfaceA.sensor ||
-            surfaceB.sensor) &&
+    const auto &recordA = NativeRecord(a.GetID()), &recordB = NativeRecord(b.GetID());
+    const auto &surfaceA = recordA.GetSurface(subshapeA), &surfaceB = recordB.GetSurface(subshapeB);
+    return (recordA.authoredDynamic || recordB.authoredDynamic || surfaceA.sensor || surfaceB.sensor) &&
            SurfacesCollide(surfaceA, surfaceB);
 }
 
-JPH::ValidateResult JoltCpuScene::OnCCDContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg origin,
+JPH::ValidateResult JoltCpuScene::OnCCDContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg,
                                                        const JPH::CollideShapeResult &hit, bool fromEarlierImpact)
 {
-    if (!fromEarlierImpact && a.IsDynamic() && b.IsDynamic() &&
-        m_bodies.at(static_cast<uint32_t>(a.GetUserData())).collisionDetectionMode !=
-            static_cast<int>(CollisionDetectionMode::ContinuousDynamic) &&
-        m_bodies.at(static_cast<uint32_t>(b.GetUserData())).collisionDetectionMode !=
-            static_cast<int>(CollisionDetectionMode::ContinuousDynamic))
+    const auto &fastA = m_fastBodies[a.GetID().GetIndex()];
+    const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
+    if (fastA.singleSurface && fastB.singleSurface) {
+        constexpr auto continuousDynamic = static_cast<int8_t>(CollisionDetectionMode::ContinuousDynamic);
+        if (!fromEarlierImpact && a.IsDynamic() && b.IsDynamic() && fastA.collisionDetectionMode != continuousDynamic &&
+            fastB.collisionDetectionMode != continuousDynamic)
+            return JPH::ValidateResult::RejectContact;
+        if (fastA.sensor || fastB.sensor)
+            return JPH::ValidateResult::RejectContact;
+        if (m_constraints.HasSuppressedPairs()) {
+            const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
+            if (m_constraints.SuppressesCollision(idA, idB))
+                return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+        }
+        return FastSurfacesCollide(fastA, fastB) ? JPH::ValidateResult::AcceptContact
+                                                 : JPH::ValidateResult::RejectContact;
+    }
+    const auto &recordA = NativeRecord(a.GetID()), &recordB = NativeRecord(b.GetID());
+    constexpr auto continuousDynamic = static_cast<int>(CollisionDetectionMode::ContinuousDynamic);
+    if (!fromEarlierImpact && a.IsDynamic() && b.IsDynamic() && recordA.collisionDetectionMode != continuousDynamic &&
+        recordB.collisionDetectionMode != continuousDynamic)
         return JPH::ValidateResult::RejectContact;
-    const auto &surfaceA = GetSurface(static_cast<uint32_t>(a.GetUserData()), hit.mSubShapeID1);
-    const auto &surfaceB = GetSurface(static_cast<uint32_t>(b.GetUserData()), hit.mSubShapeID2);
+    const auto &surfaceA = recordA.GetSurface(hit.mSubShapeID1);
+    const auto &surfaceB = recordB.GetSurface(hit.mSubShapeID2);
     if (surfaceA.sensor || surfaceB.sensor)
         return JPH::ValidateResult::RejectContact;
-    return OnContactValidate(a, b, origin, hit);
+    if (m_constraints.HasSuppressedPairs()) {
+        const auto idA = static_cast<uint32_t>(a.GetUserData()), idB = static_cast<uint32_t>(b.GetUserData());
+        if (m_constraints.SuppressesCollision(idA, idB))
+            return JPH::ValidateResult::RejectAllContactsForThisBodyPair;
+    }
+    return SurfacesCollide(surfaceA, surfaceB) ? JPH::ValidateResult::AcceptContact
+                                               : JPH::ValidateResult::RejectContact;
 }
 
 float JoltCpuScene::CombineSurface(float a, float b, PhysicsMaterialCombine modeA, PhysicsMaterialCombine modeB)
@@ -755,8 +869,16 @@ float JoltCpuScene::CombineSurface(float a, float b, PhysicsMaterialCombine mode
 void JoltCpuScene::OnContactAdded(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
                                   JPH::ContactSettings &settings)
 {
-    const auto &surfaceA = GetSurface(static_cast<uint32_t>(a.GetUserData()), manifold.mSubShapeID1);
-    const auto &surfaceB = GetSurface(static_cast<uint32_t>(b.GetUserData()), manifold.mSubShapeID2);
+    const auto &fastA = m_fastBodies[a.GetID().GetIndex()];
+    const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
+    if (fastA.singleSurface && fastB.singleSurface) {
+        settings.mIsSensor = (fastA.sensor | fastB.sensor) != 0;
+        settings.mCombinedFriction = CombineSurface(fastA.friction, fastB.friction, fastA.frictionCombine, fastB.frictionCombine);
+        settings.mCombinedRestitution = CombineSurface(fastA.restitution, fastB.restitution, fastA.bounceCombine, fastB.bounceCombine);
+        return;
+    }
+    const auto &surfaceA = NativeRecord(a.GetID()).GetSurface(manifold.mSubShapeID1);
+    const auto &surfaceB = NativeRecord(b.GetID()).GetSurface(manifold.mSubShapeID2);
     settings.mIsSensor = surfaceA.sensor || surfaceB.sensor;
     settings.mCombinedFriction =
         CombineSurface(surfaceA.friction, surfaceB.friction, surfaceA.frictionCombine, surfaceB.frictionCombine);

@@ -1004,11 +1004,16 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     for (uint block = lane; block < blocks; block += CgWidth)
     {
         localIslandPlan[roots + block] = sceneIslandRoot(world, block);
-        localIslandPlan[IslandWords * block + 3u] = 0u;
         localIslandCounters[block].store(0u);
         localIslandCounters[blocks + block].store(0u);
+        localIslandCounters[2u * blocks + block].store(0u);
     }
     GroupMemoryBarrierWithGroupSync();
+    for (uint block = lane; block < blocks; block += CgWidth)
+    {
+        const uint root = localIslandPlan[roots + block];
+        localIslandPlan[blockSlots + block] = localIslandCounters[2u * blocks + root].add(1u);
+    }
     for (uint i = lane; i < count; i += CgWidth)
     {
         const ConstraintRow row = rows[rowBase + i];
@@ -1018,70 +1023,82 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (lane == 0u)
+    IslandPrefix runningPrefix = {uint3(rowList, blockList, 0u), uint2(0u)};
+    for (uint baseRoot = 0u; baseRoot < blocks; baseRoot += CgWidth)
     {
-        for (uint block = 0; block < blocks; ++block)
+        const uint root = baseRoot + lane;
+        IslandPrefix item = {uint3(0u), uint2(0u)};
+        uint rowsInIsland = 0u;
+        uint memberCount = 0u;
+        if (root < blocks)
         {
-            const uint record = IslandWords * localIslandPlan[roots + block];
-            const uint member = localIslandPlan[record + 3u];
-            localIslandPlan[blockSlots + block] = member;
-            localIslandPlan[record + 3u] = member + 1u;
+            rowsInIsland = localIslandCounters[root].exchange(0u);
+            memberCount = localIslandCounters[2u * blocks + root].load();
+            const uint colsInIsland = localIslandCounters[blocks + root].load();
+            const bool packed = packIsland(memberCount, rowsInIsland);
+            item = {uint3(rowsInIsland, memberCount, colsInIsland),
+                    uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed))};
         }
-        uint3 start = uint3(rowList, blockList, 0u);
-        uint2 jobs = uint2(0u);
-        for (uint root = 0; root < blocks; ++root)
+        IslandPrefix chunkTotal;
+        const IslandPrefix inclusive = scanIslandPrefix(lane, item, chunkTotal);
+        if (root < blocks)
         {
+            const IslandPrefix excl = addIslandPrefix(runningPrefix, subtractIslandPrefix(inclusive, item));
             const uint record = IslandWords * root;
-            const uint rowsInIsland = localIslandCounters[root].exchange(0u);
-            const uint memberCount = localIslandPlan[record + 3u];
-            localIslandPlan[record] = start.x;
+            localIslandPlan[record + 0u] = excl.spans.x;
             localIslandPlan[record + 1u] = rowsInIsland;
-            localIslandPlan[record + 2u] = start.y;
+            localIslandPlan[record + 2u] = excl.spans.y;
+            localIslandPlan[record + 3u] = memberCount;
+            localIslandPlan[record + 4u] = packIsland(memberCount, rowsInIsland) ? excl.jobs.x : excl.jobs.y;
             if (rowsInIsland != 0u)
             {
                 const uint output = base + record;
-                islandWork[output + 0u] = start.x;
+                islandWork[output + 0u] = excl.spans.x;
                 islandWork[output + 1u] = rowsInIsland;
-                islandWork[output + 2u] = start.y;
+                islandWork[output + 2u] = excl.spans.y;
                 islandWork[output + 3u] = memberCount;
-                islandWork[output + 4u] = start.z;
-                if (packIsland(memberCount, rowsInIsland))
-                    ++jobs.x;
-                else
-                    ++jobs.y;
+                islandWork[output + 4u] = excl.spans.z;
             }
-            start += uint3(rowsInIsland, memberCount, localIslandCounters[blocks + root].load());
         }
+        runningPrefix = addIslandPrefix(runningPrefix, chunkTotal);
+    }
+
+    if (lane == 0u)
+    {
+        const uint2 jobs = runningPrefix.jobs;
         remainingIslands[world].store(jobs.x + jobs.y);
-        const uint queueBase = islandWorldBase(worldCount, blocks);
-        const uint queueCapacity = worldCount * blocks;
-        uint2 firstJob = uint2(0u);
-        for (uint kind = 0; kind < 2u; ++kind)
+        for (uint kind = 0u; kind < 2u; ++kind)
         {
-            if (jobs[kind] == 0u)
-                continue;
-            firstJob[kind] = remainingIslands[worldCount + kind].add(jobs[kind]);
-            const uint end = firstJob[kind] + jobs[kind];
-            const uint4 grid = linearGroupDispatch(kind == 0u ? packedIslandGroups(end) : end);
-            islandDispatch[4u * kind].max(grid.x);
-            islandDispatch[4u * kind + 1u].max(grid.y);
-        }
-        // Both queues share the same arena and grow inward.
-        for (uint root = 0; root < blocks; ++root)
-        {
-            const uint record = IslandWords * root;
-            const uint rowsInIsland = localIslandPlan[record + 1u];
-            if (rowsInIsland != 0u)
+            const uint firstJob = jobs[kind] != 0u ? remainingIslands[worldCount + kind].add(jobs[kind]) : 0u;
+            localIslandCounters[2u * blocks + kind].store(firstJob);
+            if (jobs[kind] != 0u)
             {
-                const uint job = world * blocks + root;
-                if (packIsland(localIslandPlan[record + 3u], rowsInIsland))
-                    islandWork[queueBase + firstJob.x++] = job;
-                else
-                    islandWork[queueBase + queueCapacity - 1u - firstJob.y++] = job;
+                const uint end = firstJob + jobs[kind];
+                const uint4 grid = linearGroupDispatch(kind == 0u ? packedIslandGroups(end) : end);
+                islandDispatch[4u * kind].max(grid.x);
+                islandDispatch[4u * kind + 1u].max(grid.y);
             }
         }
     }
     GroupMemoryBarrierWithGroupSync();
+
+    const uint queueBase = islandWorldBase(worldCount, blocks);
+    const uint queueCapacity = worldCount * blocks;
+    const uint2 firstJob = uint2(localIslandCounters[2u * blocks].load(), localIslandCounters[2u * blocks + 1u].load());
+    for (uint root = lane; root < blocks; root += CgWidth)
+    {
+        const uint record = IslandWords * root;
+        const uint rowsInIsland = localIslandPlan[record + 1u];
+        if (rowsInIsland != 0u)
+        {
+            const uint job = world * blocks + root;
+            const uint localOrd = localIslandPlan[record + 4u];
+            if (packIsland(localIslandPlan[record + 3u], rowsInIsland))
+                islandWork[queueBase + firstJob.x + localOrd] = job;
+            else
+                islandWork[queueBase + queueCapacity - 1u - (firstJob.y + localOrd)] = job;
+        }
+    }
 
     for (uint i = lane; i < count; i += CgWidth)
     {
@@ -1109,8 +1126,17 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     for (uint root = lane; root < blocks; root += CgWidth)
     {
         const uint record = IslandWords * root;
-        const uint first = localIslandPlan[record];
-        sortIslandIndices(first, first + localIslandPlan[record + 1u]);
+        const uint rowsInIsland = localIslandPlan[record + 1u];
+        if (rowsInIsland != 0u)
+        {
+            const uint firstRow = localIslandPlan[record];
+            sortIslandIndices(firstRow, firstRow + rowsInIsland);
+            const uint firstBlk = localIslandPlan[record + 2u];
+            const uint members = localIslandPlan[record + 3u];
+            sortIslandIndices(firstBlk, firstBlk + members);
+            for (uint m = 0u; m < members; ++m)
+                islandWork[blockMap + islandWork[firstBlk + m]] = firstBlk + m;
+        }
     }
 }
 
@@ -1269,8 +1295,9 @@ void scan_large_scene_island_tiles(uint3 group : SV_GroupID, uint lane : SV_Grou
         const uint columnsInIsland = remainingIslands[layout.counts + layout.blocks + root].load();
         const uint members = remainingIslands[layout.counts + 2u * layout.blocks + root].exchange(0u);
         const bool packed = packIsland(members, rowsInIsland);
+        const bool superIsl = members * SceneBlockDofs > LocalCgDofLimit;
         value = {uint3(rowsInIsland, members, columnsInIsland),
-                 uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed))};
+                 uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed && !superIsl))};
         const uint output = layout.base + IslandWords * root;
         islandWork[output + 1u] = rowsInIsland;
         islandWork[output + 3u] = members;
@@ -1332,6 +1359,9 @@ IslandPrefix largeIslandOffset(LargeIslandLayout layout, uint root)
                            loadIslandPrefix(layout.tiles + IslandPrefixWords * (root / CgWidth)));
 }
 
+void registerSuperIsland(uint world, uint rowsInIsland, uint memberCount, uint firstRow, uint firstBlock,
+                         uint blockMap, uint transposeOffset, uint packedBlockOffset);
+
 [shader("compute")]
 [numthreads(CgWidth, 1, 1)]
 void scatter_large_scene_islands(uint3 id : SV_DispatchThreadID)
@@ -1356,24 +1386,38 @@ void scatter_large_scene_islands(uint3 id : SV_DispatchThreadID)
             const uint rowsInIsland = islandWork[output + 1u];
             if (rowsInIsland != 0u)
             {
+                const uint memberCount = islandWork[output + 3u];
                 const IslandPrefix offset = largeIslandOffset(layout, id.x);
-                islandWork[output] = rowList + offset.spans.x;
-                islandWork[output + 2u] = blocks + offset.spans.y;
+                const uint firstRow = rowList + offset.spans.x;
+                const uint firstBlock = blocks + offset.spans.y;
+                islandWork[output] = firstRow;
+                islandWork[output + 2u] = firstBlock;
                 islandWork[output + 4u] = offset.spans.z;
-                const uint worlds = settings[1].z;
-                const uint queue = islandWorldBase(worlds, layout.blocks);
-                const uint kind = packIsland(islandWork[output + 3u], rowsInIsland) ? 0u : 1u;
-                const uint first = islandWork[layout.tiles + IslandPrefixWords * islandTileCount(layout.blocks) + kind];
-                const uint job = first + offset.jobs[kind];
-                const uint slot = kind == 0u ? job : worlds * layout.blocks - 1u - job;
-                islandWork[queue + slot] = world * layout.blocks + id.x;
+                if (memberCount * SceneBlockDofs > LocalCgDofLimit)
+                {
+                    remainingIslands[world].add(1u);
+                    registerSuperIsland(world, rowsInIsland, memberCount, firstRow, firstBlock,
+                                        blockMap, offset.spans.z, offset.spans.y);
+                }
+                else
+                {
+                    const uint worlds = settings[1].z;
+                    const uint queue = islandWorldBase(worlds, layout.blocks);
+                    const uint kind = packIsland(memberCount, rowsInIsland) ? 0u : 1u;
+                    const uint first = islandWork[layout.tiles + IslandPrefixWords * islandTileCount(layout.blocks) + kind];
+                    const uint job = first + offset.jobs[kind];
+                    const uint slot = kind == 0u ? job : worlds * layout.blocks - 1u - job;
+                    islandWork[queue + slot] = world * layout.blocks + id.x;
+                }
             }
             const uint root = islandWork[layout.roots + id.x];
             constrained = islandWork[layout.base + IslandWords * root + 1u] != 0u;
             if (constrained)
             {
                 const uint slot = remainingIslands[layout.counts + 2u * layout.blocks + root].add(1u);
-                islandWork[blocks + largeIslandOffset(layout, root).spans.y + slot] = id.x;
+                const uint blockEntry = blocks + largeIslandOffset(layout, root).spans.y + slot;
+                islandWork[blockEntry] = id.x;
+                islandWork[blockMap + id.x] = blockEntry;
             }
         }
         const bool warm = (settings[1].w & DisableWarmstart) == 0u && constrained;
@@ -1406,7 +1450,7 @@ void order_packed_scene_islands(uint3 id : SV_DispatchThreadID)
     const uint record = base + IslandWords * id.x;
     const uint rowCount = islandWork[record + 1u];
     const uint memberCount = islandWork[record + 3u];
-    if (rowCount == 0u || !packIsland(memberCount, rowCount))
+    if (rowCount == 0u || memberCount * SceneBlockDofs > LocalCgDofLimit)
         return;
     const uint row = islandWork[record];
     const uint first = islandWork[record + 2u];
@@ -2188,3 +2232,170 @@ void cg_solve_local_scene_blocks(uint3 group : SV_GroupID, uint lane : SV_GroupI
 {
     solveLocalBlocks<true>(group, lane);
 }
+
+#include "contact_super_cg.slang"
+#include "scene_motion.slang"
+#include "integrate_position.slang"
+
+[[vk::binding(50, 0)]] StructuredBuffer<ModelDimensions> fuseDimensions;
+[[vk::binding(51, 0)]] StructuredBuffer<DofModel> fuseDofs;
+[[vk::binding(52, 0)]] StructuredBuffer<SceneBodyActivity> fuseBodyActivity;
+[[vk::binding(53, 0)]] StructuredBuffer<float> fuseTimestep;
+[[vk::binding(54, 0)]] RWStructuredBuffer<float> fuseQvel;
+[[vk::binding(55, 0)]] RWStructuredBuffer<float> fuseQpos;
+[[vk::binding(56, 0)]] StructuredBuffer<JointModel> fuseJoints;
+[[vk::binding(57, 0)]] RWStructuredBuffer<float> fuseWarmstart;
+[[vk::binding(58, 0)]] StructuredBuffer<SceneRigidMotion> fuseSceneMotion;
+
+void runSeedSolveAndAdvanceLocalScene<let SceneDynamics : bool>(uint3 group, uint lane)
+{
+    const uint world = solverDispatchId(group).y;
+    if (broadcastCg(fixedDispatchWorldEnabled(world) ? 1u : 0u, lane) == 0u)
+        return;
+
+    const uint4 limits = settings[0];
+    const uint4 cfg = settings[1];
+    const uint rCount = rowCounts[2u * world].load();
+    const uint cCount = rowCounts[2u * world + 1u].load();
+    if (rCount <= limits.z && cCount <= limits.w)
+    {
+        const bool warm = (cfg.w & DisableWarmstart) == 0u && rCount != 0u;
+        for (uint i = lane; i < cfg.y; i += 64u)
+        {
+            const uint idx = world * cfg.y + i;
+            acceleration[idx] = warm ? fuseWarmstart[idx] : islandSmoothAcceleration[idx];
+            if (rCount != 0u)
+            {
+                const uint body = world * cfg.x + fuseDofs[i].indices.x;
+                directionHistory[idx].w = fuseBodyActivity[body].group == NoIndex ? 1.0 : 0.0;
+            }
+        }
+    }
+    syncConstraintRayStorage();
+
+    CgWorld state = beginContactCg<true>(world, lane);
+    if (broadcastCg(state.progress.y, lane) == Running)
+        solveCooperativeWork<true, false, true>(world, lane, worldRegion(), state);
+    syncConstraintRayStorage();
+
+    if (lane == 0u && contactStepStatus[world] == 0u)
+    {
+        const uint2 lim = contactStepLimits(settings);
+        contactStepStatus[world] = contactStepFailure(
+            candidateCount[world] > lim.x, contactCounts[world] > lim.y,
+            state.progress.y == CapacityExceeded,
+            state.progress.y == InvalidFactor || state.progress.y == Running,
+            narrowphaseStatus[world]);
+    }
+    syncConstraintRayStorage();
+    if (broadcastCg(contactStepStatus[world], lane) != 0u)
+        return;
+
+    const ModelDimensions dim = fuseDimensions[0];
+    const float dt = fuseTimestep[world];
+    if (SceneDynamics)
+    {
+        for (uint j = lane; j < dim.state.w; j += 64u)
+        {
+            const JointModel joint = fuseJoints[j];
+            const uint body = joint.indices.w;
+            const uint vel = world * dim.state.y + joint.indices.z;
+            if (fuseBodyActivity[world * dim.state.z + body].group != NoIndex)
+            {
+                for (uint d = 0u; d < 6u; ++d)
+                    fuseWarmstart[vel + d] = 0.0;
+                continue;
+            }
+            const uint pos = world * dim.state.x + joint.indices.y;
+            const SceneRigidMotion motion = fuseSceneMotion[body];
+            const float3 center = islandBodies[body].inertialPosition.xyz;
+            const float4 rotation = float4(fuseQpos[pos + 3u], fuseQpos[pos + 4u], fuseQpos[pos + 5u], fuseQpos[pos + 6u]);
+            const float3 offset = rotateVector(center, rotation);
+            const float3 before = float3(fuseQvel[vel + 3u], fuseQvel[vel + 4u], fuseQvel[vel + 5u]);
+            const float3 linearAccel = float3(acceleration[vel], acceleration[vel + 1u], acceleration[vel + 2u]);
+            const float3 spinAccel = float3(acceleration[vel + 3u], acceleration[vel + 4u], acceleration[vel + 5u]);
+            const float3 originVelocity = float3(fuseQvel[vel], fuseQvel[vel + 1u], fuseQvel[vel + 2u]) + dt * linearAccel;
+            const float3 integratedSpin = before + dt * spinAccel;
+            const float3 integratedCenter = originVelocity + cross(rotateVector(integratedSpin, rotation), offset) +
+                dt * centerTransport(rotateVector(before, rotation), offset);
+            const uint frozenAxes = islandBodies[body].subtree.w;
+            const float3 centerVelocity = clampSceneSpeed(projectSceneAxes(integratedCenter, frozenAxes), motion.velocityLimit.x);
+            const float3 spin = clampSceneSpeed(projectSceneSpin(integratedSpin, rotation, frozenAxes >> 3u),
+                                                motion.velocityLimit.y);
+            const float4 next = integrateQuat(rotation, spin, dt);
+            const float3 nextOffset = rotateVector(center, next);
+            const float3 nextVelocity = centerVelocity - cross(rotateVector(spin, next), nextOffset);
+            for (uint axis = 0u; axis < 3u; ++axis)
+            {
+                fuseQpos[pos + axis] += dt * centerVelocity[axis] + offset[axis] - nextOffset[axis];
+                fuseQvel[vel + axis] = nextVelocity[axis];
+                fuseQvel[vel + 3u + axis] = spin[axis];
+                fuseWarmstart[vel + axis] = linearAccel[axis];
+                fuseWarmstart[vel + 3u + axis] = spinAccel[axis];
+            }
+            for (uint q = 0u; q < 4u; ++q)
+                fuseQpos[pos + 3u + q] = next[q];
+        }
+    }
+    else
+    {
+        for (uint dof = lane; dof < dim.state.y; dof += 64u)
+        {
+            const uint idx = world * dim.state.y + dof;
+            if (fuseBodyActivity[world * dim.state.z + fuseDofs[dof].indices.x].group != NoIndex)
+            {
+                fuseWarmstart[idx] = 0.0;
+            }
+            else
+            {
+                fuseQvel[idx] += acceleration[idx] * dt;
+                fuseWarmstart[idx] = acceleration[idx];
+            }
+        }
+        syncConstraintRayStorage();
+
+        for (uint j = lane; j < dim.state.w; j += 64u)
+        {
+            const JointModel joint = fuseJoints[j];
+            if (fuseBodyActivity[world * dim.state.z + joint.indices.w].group == NoIndex)
+            {
+                const uint pos = world * dim.state.x + joint.indices.y;
+                const uint vel = world * dim.state.y + joint.indices.z;
+                const uint type = joint.indices.x;
+                float3 linear = float3(0.0);
+                float3 angular = float3(0.0);
+                if (type == JointFree)
+                {
+                    linear = float3(fuseQvel[vel], fuseQvel[vel + 1u], fuseQvel[vel + 2u]);
+                    angular = float3(fuseQvel[vel + 3u], fuseQvel[vel + 4u], fuseQvel[vel + 5u]);
+                }
+                else if (type == JointBall)
+                {
+                    angular = float3(fuseQvel[vel], fuseQvel[vel + 1u], fuseQvel[vel + 2u]);
+                }
+                else
+                {
+                    linear.x = fuseQvel[vel];
+                }
+                integrateJointPosition(type, pos, linear, angular, dt, fuseQpos, fuseQpos);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_seed_solve_and_advance_local_scene(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    runSeedSolveAndAdvanceLocalScene<false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cg_seed_solve_and_advance_damped_local_scene(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    runSeedSolveAndAdvanceLocalScene<true>(group, lane);
+}
+
+
+

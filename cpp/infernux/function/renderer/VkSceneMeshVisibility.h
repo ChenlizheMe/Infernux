@@ -20,10 +20,58 @@ struct VkSceneMeshVisibility
 
     SceneMeshVisibilityPlan plan;
     std::vector<InxVkCoreModular::SortableDrawCall> sources;
+    std::vector<const void *> resolvedPreviousPoses;
     std::vector<SceneMeshInstanceSeed> seeds;
     std::vector<Head> heads;
     std::vector<uint32_t> submittedBatches;
-    std::unordered_set<RenderDrawIdentity, RenderDrawIdentityHash> instances;
+    const DrawCall *sourceDrawsData = nullptr;
+    size_t sourceDrawsSize = 0;
+    std::vector<uint8_t> includedBySourceIndex;
+    std::vector<RenderDrawIdentity> instanceSlots;
+    std::vector<uint8_t> instanceSlotUsed;
+
+    void ClearInstances(const std::vector<DrawCall> &draws)
+    {
+        sourceDrawsData = draws.data();
+        sourceDrawsSize = draws.size();
+        includedBySourceIndex.assign(draws.size(), 0u);
+        size_t cap = 256;
+        while (cap < draws.size() * 2)
+            cap <<= 1;
+        instanceSlots.resize(cap);
+        instanceSlotUsed.assign(cap, 0u);
+    }
+
+    void InsertInstance(size_t drawIndex, const RenderDrawIdentity &identity)
+    {
+        includedBySourceIndex[drawIndex] = 1u;
+        const size_t mask = instanceSlots.size() - 1;
+        size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+        while (instanceSlotUsed[slot] != 0u) {
+            if (instanceSlots[slot] == identity)
+                return;
+            slot = (slot + 1) & mask;
+        }
+        instanceSlots[slot] = identity;
+        instanceSlotUsed[slot] = 1u;
+    }
+
+    [[nodiscard]] bool ContainsInstance(const std::vector<DrawCall> &activeDraws, size_t index,
+                                        const RenderDrawIdentity &identity) const noexcept
+    {
+        if (activeDraws.data() == sourceDrawsData && activeDraws.size() == sourceDrawsSize)
+            return index < includedBySourceIndex.size() && includedBySourceIndex[index] != 0u;
+        if (instanceSlots.empty())
+            return false;
+        const size_t mask = instanceSlots.size() - 1;
+        size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+        while (instanceSlotUsed[slot] != 0u) {
+            if (instanceSlots[slot] == identity)
+                return true;
+            slot = (slot + 1) & mask;
+        }
+        return false;
+    }
     std::array<std::unique_ptr<SceneMeshVisibilityFrame>, EngineConfig::kFrameSlotCapacity> frames;
     std::array<vk::ResourceHandle, visibility::BufferCount> imports;
     std::array<rhi::BufferHandle, visibility::BufferCount> bindings;

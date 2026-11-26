@@ -424,9 +424,28 @@ void linkScenePair<let CountContacts : bool>(uint world, uint2 bodies)
     const bool sleepingB = b && sceneActivity[base + bodies.y].group != NoIndex;
     if (a && b)
     {
+        // Every constraint between dynamic bodies must stay within one solver island.
         linkTrees<false>(base, bodies.x, bodies.y);
-        if (sleepingA || sleepingB)
+        if (!CountContacts)
+        {
+            // Jointed pairs wake together.
+            if (sleepingA || sleepingB)
+                linkTrees<true>(base, bodies.x, bodies.y);
+        }
+        else if (sleepingA && sleepingB)
+        {
+            // Propagate lost-support wakes across connected sleeping stacks.
             linkTrees<true>(base, bodies.x, bodies.y);
+        }
+        else if (sleepingA && sceneActivity[base + bodies.y].marker == 0u)
+        {
+            // Only an actively moving or externally forced body wakes a sleeping neighbor.
+            activity[base + bodies.x].wakeAge.store(0u);
+        }
+        else if (sleepingB && sceneActivity[base + bodies.x].marker == 0u)
+        {
+            activity[base + bodies.y].wakeAge.store(0u);
+        }
     }
     else if (a || b)
     {
@@ -601,6 +620,7 @@ void measureSceneQuiet(uint3 id)
     const BodyModel body = sceneBodies[id.x];
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
+    activity[index].wakeAge.store(NoIndex);
     const SceneBodyActivity state = sceneActivity[index];
     if (body.dofs.y == 0 || state.group != NoIndex)
         return;
@@ -621,6 +641,44 @@ void measureSceneQuiet(uint3 id)
     activity[base + rootOf<false>(base, id.x)].quietAge.min(duration);
 }
 
+void propagateContactQuietEdge(uint world, uint index, uint capacity, uint nb)
+{
+    const Contact contact = contacts[world * capacity + index];
+    if ((contact.geometry.w & ContactConstraint) == 0u)
+        return;
+    const uint bodyA = colliderTopology[contact.geometry.x].x;
+    const uint bodyB = colliderTopology[contact.geometry.y].x;
+    if (sceneBodies[bodyA].dofs.y == 0u || sceneBodies[bodyB].dofs.y == 0u)
+        return;
+    const uint base = world * nb;
+    const uint sleepA = sceneActivity[base + bodyA].group != NoIndex;
+    const uint sleepB = sceneActivity[base + bodyB].group != NoIndex;
+    if (sleepA && sleepB)
+        return;
+    const uint rootA = rootOf<false>(base, bodyA);
+    const uint rootB = rootOf<false>(base, bodyB);
+    const uint qa = sleepA ? NoIndex : activity[base + rootA].quietAge.load();
+    const uint qb = sleepB ? NoIndex : activity[base + rootB].quietAge.load();
+    if (!sleepA)
+        activity[base + rootA].wakeAge.min(qb);
+    if (!sleepB)
+        activity[base + rootB].wakeAge.min(qa);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void propagate_scene_contact_quiet(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint2 tile = resolveContactTile(group, ContactWakeWork, constraintSettings[1].z, ContactWorkGroupSize);
+    if (tile.x == NoIndex || !fixedDispatchWorldEnabled(tile.x))
+        return;
+    const uint capacity = constraintSettings[0].y;
+    const uint count = min(contactCounts[tile.x].load(), capacity);
+    const uint index = tile.y + lane;
+    if (index < count)
+        propagateContactQuietEdge(tile.x, index, capacity, sceneDimensions[0].state.z);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void measure_scene_quiet(uint3 id : SV_DispatchThreadID)
@@ -639,7 +697,8 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
     if (body.dofs.y == 0 || sceneActivity[index].group != NoIndex)
         return;
     const uint root = rootOf<false>(base, id.x);
-    if (asfloat(activity[base + root].quietAge.load()) < sceneSleepSettings[id.y].x)
+    const uint quietBits = min(activity[base + root].quietAge.load(), activity[base + root].wakeAge.load());
+    if (asfloat(quietBits) < sceneSleepSettings[id.y].x)
         return;
     sceneActivity[index].group = root;
     const uint v = id.y * size.state.y + body.dofs.x;
@@ -664,7 +723,7 @@ void finish_scene_contact_sleep(uint3 id : SV_DispatchThreadID)
     finishSceneSleep<true>(solverDispatchId(id));
 }
 
-void updateCompactSceneSleep<let HasStatus : bool>(uint3 group, uint lane)
+void updateCompactSceneSleep<let HasStatus : bool, let HasContacts : bool>(uint3 group, uint lane)
 {
     // Every island in this world fits in the same workgroup. Finish sleep
     // only after all bodies contributed their quiet ages to the roots.
@@ -673,6 +732,14 @@ void updateCompactSceneSleep<let HasStatus : bool>(uint3 group, uint lane)
     for (uint body = lane; body < bodyCount; body += 64)
         measureSceneQuiet(uint3(body, world, 0));
     syncSceneActivityStorage();
+    if (HasContacts && fixedDispatchWorldEnabled(world))
+    {
+        const uint capacity = constraintSettings[0].y;
+        const uint count = min(contactCounts[world].load(), capacity);
+        for (uint i = lane; i < count; i += 64)
+            propagateContactQuietEdge(world, i, capacity, bodyCount);
+        syncSceneActivityStorage();
+    }
     for (uint body = lane; body < bodyCount; body += 64)
         finishSceneSleep<HasStatus>(uint3(body, world, 0));
 }
@@ -681,12 +748,19 @@ void updateCompactSceneSleep<let HasStatus : bool>(uint3 group, uint lane)
 [numthreads(64, 1, 1)]
 void update_compact_scene_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    updateCompactSceneSleep<false>(group, lane);
+    updateCompactSceneSleep<false, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void update_compact_scene_contact_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    updateCompactSceneSleep<true>(group, lane);
+    updateCompactSceneSleep<true, false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void update_compact_scene_contact_edge_sleep(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    updateCompactSceneSleep<true, true>(group, lane);
 }

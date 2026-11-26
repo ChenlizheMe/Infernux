@@ -1,0 +1,344 @@
+// SPDX-FileCopyrightText: 2026 Infernux contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Broadphase sweep-and-prune, narrowphase collision dispatch assembly, and ray BVH stage builders.
+
+#include "InxPhyGpuStepBuilder.h"
+
+namespace infernux::physics::inxphygpu::detail
+{
+
+GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                           bool rays)
+{
+    const auto count = model.dimensions.layout[0];
+    return {b.Shared("geometries", model.geometries), b.Shared("localBounds", collision.bounds),
+            count != 0 ? b.Slot(16 * uint64_t{count} * b.worlds) : b.Seed("geometryFrames", 16, nullptr),
+            b.Shared("collisionShapes", collision.shapes),
+            rays || !collision.convexData.empty() ? b.Shared("convexModel", collision.convexData) : NoModelIndex};
+}
+
+void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32_t bodyPose,
+                        const GeometrySlots &geometry, const CandidateSlots &output)
+{
+    constexpr uint32_t sweepTile = InxPhyGpuSweepTileWidth;
+    if (b.worlds > 1)
+        b.ClearOnInitialize("sweepFrames", geometry.frames);
+    if (ng <= sweepTile) {
+        // Project and test the small domain in one workgroup per admitted World.
+        b.AddAdmitted("broadphase", "collide_candidate_tile", ng,
+                      {{0, dimensions, R}, {1, output.settings, R}, {2, geometry.bounds, R},
+                       {3, geometry.frames, W, true}, {9, output.rules, R}, {10, output.counts, W, true},
+                       {11, output.pairs, W}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+        return;
+    }
+    const auto geometryWords = uint64_t{ng} * b.worlds;
+    const auto scratch = [&](std::string name, uint64_t words) {
+        return b.worlds > 1 ? b.Zero(std::move(name), words) : b.Slot(words);
+    };
+    const auto projected = scratch("sweepBounds", 28 * geometryWords);
+    const uint32_t sorts[] = {scratch("sweepSort", 2 * geometryWords), scratch("sweepMerge", 2 * geometryWords)};
+    const auto tiles = (ng - 1) / sweepTile + 1;
+    const auto tileWords = uint64_t{tiles} * b.worlds;
+    const auto ranges = scratch("sweepRanges", geometryWords);
+    const uint32_t prefixes[] = {scratch("sweepTileTotals", tileWords), scratch("sweepTilePrefix", tileWords)};
+    const auto sweep = [&](std::string_view entry, uint32_t jobs, std::initializer_list<Use> uses) {
+        b.AddAdmitted("broadphase", entry, jobs, uses);
+    };
+    sweep("sap_project_tiles", ng,
+          {{0, dimensions, R}, {2, geometry.bounds, R}, {3, geometry.frames, W, true}, {4, projected, W, true},
+           {6, sorts[0], W, true}, {14, geometry.geometries, R}, {15, bodyPose, R}});
+    std::vector<uint32_t> strides;
+    uint32_t currentSort = 0;
+    for (uint64_t width = sweepTile; width < ng; width *= 2) {
+        const auto stride = static_cast<uint32_t>(width);
+        const ModelWords values{stride, stride / sweepTile, 0, 0};
+        const auto settings = b.Seed("sweepStride" + std::to_string(stride), 4, &values);
+        strides.push_back(settings);
+        sweep("sap_merge", ng,
+              {{0, dimensions, R}, {1, settings, R}, {5, sorts[currentSort], R}, {6, sorts[1 - currentSort], W, true}});
+        currentSort = 1 - currentSort;
+    }
+    sweep("sap_find_ranges", ng,
+          {{0, dimensions, R},
+           {4, projected, R},
+           {5, sorts[currentSort], R},
+           {8, ranges, W, true},
+           {10, output.counts, W, true},
+           {13, prefixes[0], W, true}});
+    uint32_t currentScan = 0;
+    if (tiles > 2 && tiles <= 4 * sweepTile) {
+        // Each lane scans a short, contiguous run of tile totals.
+        sweep("sap_scan_world_tiles", 1,
+              {{0, dimensions, R}, {7, prefixes[0], R}, {8, prefixes[1], W, true}});
+        currentScan = 1;
+    } else {
+        for (const auto settings : strides) {
+            sweep("sap_scan_tiles", tiles,
+                  {{0, dimensions, R},
+                   {1, settings, R},
+                   {7, prefixes[currentScan], R},
+                   {8, prefixes[1 - currentScan], W, true}});
+            currentScan = 1 - currentScan;
+        }
+    }
+    sweep("sap_emit_pairs", output.emitWorkers ? output.emitWorkers : ng,
+          {{0, dimensions, R},
+           {1, output.settings, R},
+           {4, projected, R},
+           {5, sorts[currentSort], R},
+           {7, ranges, R},
+           {9, output.rules, R},
+           {10, output.counts, RW},
+           {11, output.pairs, W},
+           {12, prefixes[currentScan], R}});
+}
+
+ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                          uint32_t dimensions, uint32_t bodyPose, const GeometrySlots &geometry,
+                          InxPhyGpuCollisionCapacity capacity, float minimumRestitutionSpeed)
+{
+    const auto ng = model.dimensions.layout[0];
+    const auto frames = geometry.frames, shapes = geometry.shapes, data = geometry.data;
+    const auto batchCapacity = uint64_t{capacity.candidatesPerWorld} * b.worlds;
+    if (batchCapacity > UINT32_MAX)
+        throw std::length_error("inxphygpu scene batch exceeds the candidate index range");
+    const auto pairCounts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
+    const auto pairs = b.Zero("collisionCandidates", 4 * batchCapacity);
+    const auto rules = b.Shared("collisionPairRules", collision.pairRules);
+    constexpr uint32_t boundsFilters = 15;
+    constexpr uint32_t parentFilter = 16;
+    const auto filters = boundsFilters | (collision.filterConnectedBodies ? parentFilter : 0);
+    const auto emitWorkers = static_cast<uint32_t>(
+        ng > InxPhyGpuSweepTileWidth
+            ? std::max<uint64_t>(ng, std::min<uint64_t>({uint64_t{capacity.candidatesPerWorld}, uint64_t{ng} * 4, 32768}))
+            : ng);
+    const ModelWords options{0, capacity.candidatesPerWorld, filters, emitWorkers};
+    const auto emitSettings = b.Seed("sweepEmission", 4, &options);
+    AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings, emitWorkers});
+
+    constexpr uint64_t workerLimit = 8192;
+    const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
+    const bool advanced = collision.convexPairs || collision.heightfields || collision.triangleMeshes;
+    const auto convexWorkers =
+        advanced ? static_cast<uint32_t>(std::min({batchCapacity, workerLimit, pairUpperBound})) : 0u;
+    // Box pairs use the dedicated SAT manifold in the primitive pass.
+    constexpr uint32_t convexManifolds = 2;
+    const std::array<ModelWords, 2> narrowOptions{
+        {{ng, capacity.candidatesPerWorld, capacity.contactsPerWorld, convexWorkers},
+         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, 0}}};
+    const auto settings = b.Seed("contactSettings", 8, &narrowOptions);
+    const auto materials = b.Shared("collisionMaterials", collision.materials);
+    const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
+    const auto contacts =
+        b.Zero("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld, BufferUsageFlags::TransferSource);
+    const auto arguments = b.Slot(8, BufferUsageFlags::Indirect);
+    const auto spans = b.Slot(uint64_t{b.worlds} + 1);
+    const auto status = b.Slot(b.worlds);
+    const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
+    const auto rowTileCount = b.Slot(1);
+    b.Add("primitive_contacts", b.worlds == 1 ? "prepare_single_world_narrowphase" : "prepare_narrowphase", 1,
+          {{0, settings, R}, {4, spans, W, true}, {7, counts, W, true}, {8, arguments, W, true},
+           {9, pairCounts, R}, {10, status, W, true}, {26, rowGrid, W, true}, {27, rowTileCount, W, true}});
+    b.dispatches.back().groupCountY = 1;
+    auto narrow = b.Dispatch("primitive_contacts", "collide_primitives", static_cast<uint32_t>(batchCapacity),
+                             {{0, settings, R},
+                              {1, frames, R},
+                              {2, shapes, R},
+                              {3, pairs, R},
+                              {4, spans, R},
+                              {5, materials, R},
+                              {6, contacts, W},
+                              {7, counts, RW}});
+    LinearGrid(narrow);
+    narrow.indirectArguments = ComputeWorkRange{arguments, 0, ComputeIndirectArguments::ByteSize};
+    b.dispatches.push_back(std::move(narrow));
+
+    if (convexWorkers != 0) {
+        const auto &layout = collision.convexData[0];
+        const auto polygonRecords = 5 * uint64_t{collision.convexData[1][3]};
+        const auto candidateRecords = 2 * uint64_t{collision.convexData[3][2]};
+        const auto workerRecords = 2 * uint64_t{layout[1]} + layout[2] + std::max(polygonRecords, candidateRecords);
+        const auto scratch = b.Slot(4 * convexWorkers * workerRecords);
+        const auto horizon = b.Slot(uint64_t{convexWorkers} * layout[3]);
+        const auto narrowphase = [&](std::string_view module, std::string_view name) {
+            auto dispatch = b.Dispatch(module, name, convexWorkers,
+                                       {{0, settings, R},
+                                        {1, frames, R},
+                                        {2, shapes, R},
+                                        {3, pairs, R},
+                                        {4, spans, R},
+                                        {5, materials, R},
+                                        {6, contacts, W},
+                                        {7, counts, RW},
+                                        {8, data, R},
+                                        {9, scratch, W},
+                                        {10, horizon, W},
+                                        {11, status, RW}});
+            LinearGrid(dispatch);
+            dispatch.indirectArguments =
+                ComputeWorkRange{arguments, sizeof(ModelWords), ComputeIndirectArguments::ByteSize};
+            b.dispatches.push_back(std::move(dispatch));
+        };
+        if (collision.convexPairs)
+            narrowphase("convex_contacts", "collide_convex");
+        if (collision.heightfields)
+            narrowphase("heightfield_contacts", "collide_heightfield");
+        if (collision.triangleMeshes)
+            narrowphase("triangle_mesh_contacts", "collide_triangle_mesh");
+    }
+    return {pairCounts, counts, contacts, status, rules, materials, rowGrid, rowTileCount};
+}
+
+ContactSlots BindEmptyContactStream(StepBuilder &b)
+{
+    const auto counts = b.Zero("emptyContactCounts", b.worlds, BufferUsageFlags::TransferSource);
+    const auto records = b.Zero("emptyContactRecords", 40, BufferUsageFlags::TransferSource);
+    return {counts, counts, records, counts, NoModelIndex, NoModelIndex, NoModelIndex, NoModelIndex};
+}
+
+RaySlots AddRayWork(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
+                    const GeometrySlots &geometry, InxPhyGpuRayBatchLayout layout,
+                    std::vector<ComputeWorkDispatch> &work, bool published)
+{
+    const auto worlds = published ? 1u : b.worlds;
+    const auto inputRows = layout.sharedRays ? 1u : worlds;
+    const auto rayTotal = uint64_t{layout.raysPerWorld} * worlds;
+    if (rayTotal > UINT32_MAX)
+        throw std::length_error("inxphygpu ray batch exceeds the shader address space");
+    const auto inputs = b.Seed("rays", 12 * uint64_t{layout.raysPerWorld} * inputRows, nullptr);
+    // Scene queries attach the actual result allocation when they are prepared.
+    const auto hits = b.Slot(8 * (published ? 1u : rayTotal), BufferUsageFlags::TransferSource);
+    const auto geometryCount = model.dimensions.layout[0];
+    const ModelWords settings{geometryCount, layout.raysPerWorld, inputRows, 0};
+    const auto query = b.Seed("raySettings", 4, &settings);
+    const auto index = BuildInxPhyGpuRayIndex(model, collision, b.ReferenceInitial());
+    const auto nodes = b.Shared("rayIndex", index.records);
+    const auto bounds = b.Zero("rayBounds", 8 * uint64_t{std::max(1u, index.nodeCount)} * worlds);
+    const auto metadata = b.Shared("rayGeometry", collision.rayGeometry);
+    const auto describeFrames = [&](ComputeWorkDispatch &dispatch) {
+        if (!published || geometryCount == 0)
+            return;
+        // Frozen queries project and refit just one selected world into the prefix.
+        // The rest of the numerical scratch may be uninitialized before its first step.
+        for (auto &binding : dispatch.bindings)
+            if (binding.range.slot == geometry.frames)
+                binding.range.byteSize = uint64_t{geometryCount} * 4 * sizeof(ModelVector);
+    };
+    const auto refit = [&](uint32_t first, uint32_t count, bool complete) {
+        const ModelWords options{geometryCount, first, 0, 0};
+        const auto slot = b.Seed(first == 0 ? "rayRefitSubtrees" : "rayRefitRoot", 4, &options);
+        work.push_back(b.Dispatch(
+            "ray_bvh_refit", "refit_ray_bvh", count,
+            {{0, slot, R}, {1, geometry.bounds, R}, {2, nodes, R}, {3, bounds, RW, complete}, {4, geometry.frames, R}},
+            true));
+        describeFrames(work.back());
+    };
+    if (index.refitSubtrees != 0) {
+        refit(0, index.refitSubtrees, !index.refitRoot);
+        if (index.refitRoot)
+            refit(index.refitSubtrees, 1, true);
+    }
+    const auto trace = [&](const char *entry, uint32_t count) {
+        auto dispatch = b.Dispatch("ray_queries", entry, count,
+                                   {{0, query, R},
+                                    {1, inputs, R},
+                                    {2, geometry.frames, R},
+                                    {3, geometry.shapes, R},
+                                    {4, metadata, R},
+                                    {5, geometry.data, R},
+                                    {7, hits, W, true},
+                                    {8, nodes, R},
+                                    {9, bounds, R}});
+        describeFrames(dispatch);
+        return dispatch;
+    };
+    work.push_back(trace("raycast_worlds", layout.raysPerWorld));
+    RaySlots result{};
+    result.particlePoses = geometry.geometries;
+    result.particleShapes = geometry.shapes;
+    result.particleCold = geometry.data;
+    result.inputs = inputs;
+    result.hits = hits;
+    result.settings = query;
+    result.metadata = metadata;
+    if (published) {
+        result.traceAll = trace("raycast_world_all", 1);
+        result.inputSettings = b.Seed("packedSceneRaySettings", 8, nullptr);
+        // Only the selected external views are bound in the prepared packet.
+        result.pack =
+            b.Dispatch("ray_queries", "pack_scene_rays", layout.raysPerWorld,
+                       {{10, result.inputSettings, R}, {11, inputs, R}, {12, inputs, R}, {13, inputs, W, true}});
+        result.outputSettings = b.Seed("projectedSceneRaySettings", 8, nullptr);
+        result.project = b.Dispatch("ray_queries", "project_scene_hits", layout.raysPerWorld,
+                                    {{14, result.outputSettings, R},
+                                     {1, inputs, R},
+                                     {15, hits, R},
+                                     {16, hits, W, true},
+                                     {17, hits, W, true},
+                                     {18, hits, W, true},
+                                     {19, hits, W, true}});
+        if (geometryCount != 0) {
+            result.closestSettings = b.Slot(8, BufferUsageFlags::TransferDestination);
+            result.closestResult = b.Slot(4, BufferUsageFlags::TransferSource);
+            result.closest = b.Dispatch("ray_queries", "closest_collider_point", 1,
+                                        {{2, geometry.frames, R},
+                                         {3, geometry.shapes, R},
+                                         {5, geometry.data, R},
+                                         {24, result.closestSettings, R},
+                                         {25, result.closestResult, W, true}});
+            describeFrames(result.closest);
+            result.closest.groupCountY = 1;
+            result.overlapRequest = b.Slot(16, BufferUsageFlags::TransferDestination);
+            result.overlapMask = b.Slot((uint64_t{geometryCount} + 31) / 32, BufferUsageFlags::TransferSource);
+            result.overlap = b.Dispatch("ray_queries", "overlap_scene_shapes", geometryCount,
+                                        {{2, geometry.frames, R},
+                                         {3, geometry.shapes, R},
+                                         {4, metadata, R},
+                                         {5, geometry.data, R},
+                                         {20, geometry.bounds, R},
+                                         {26, result.overlapRequest, R},
+                                         {27, result.overlapMask, W, true}});
+            describeFrames(result.overlap);
+            result.overlap.groupCountY = 1;
+        }
+    }
+    return result;
+}
+
+BodyBoundsSlots AddPublishedBodyBounds(StepBuilder &b, const GeometrySlots &geometry, uint32_t metadata,
+                                       uint32_t bodyCount, const std::vector<ModelGeometry> &geometries,
+                                       std::vector<uint32_t> bodyRows)
+{
+    const auto count = static_cast<uint32_t>(bodyRows.size());
+    if (count == 0)
+        return {};
+    std::vector<uint32_t> indices(bodyCount, NoModelIndex);
+    for (uint32_t index = 0; index < count; ++index)
+        indices[bodyRows[index]] = index;
+    std::vector<std::array<uint32_t, 2>> ranges(count, {NoModelIndex, 0});
+    // The scene cooker emits every body's leaves contiguously in author order.
+    for (uint32_t row = 0; row < geometries.size(); ++row) {
+        const auto index = indices[geometries[row].indices[0]];
+        if (index != NoModelIndex) {
+            auto &range = ranges[index];
+            range[0] = std::min(range[0], row);
+            range[1] = row + 1;
+        }
+    }
+    const auto rangeStorage = b.Shared("queryBodyGeometryRanges", ranges);
+    const auto request = b.Slot(12, BufferUsageFlags::TransferDestination);
+    const auto mask = b.Slot((uint64_t{count} + 31) / 32, BufferUsageFlags::TransferSource);
+    auto select = b.Dispatch("ray_queries", "select_body_bounds", count,
+                             {{2, geometry.frames, R},
+                              {3, geometry.shapes, R},
+                              {4, metadata, R},
+                              {20, geometry.bounds, R},
+                              {21, rangeStorage, R},
+                              {22, request, R},
+                              {23, mask, W, true}});
+    select.bindings.front().range.byteSize = geometries.size() * 4 * sizeof(ModelVector);
+    return {request, mask, std::move(bodyRows), std::move(select)};
+}
+
+} // namespace infernux::physics::inxphygpu::detail

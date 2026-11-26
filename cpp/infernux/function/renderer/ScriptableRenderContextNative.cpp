@@ -182,13 +182,66 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     }
 #endif
 
-    // Move or reference draw calls — avoids 1000+ shared_ptr atomic refcount ops.
+    // Reuse the graph's previously allocated DrawCall vector and update poses in place to avoid
+    // thousands of 32-char GUID string heap allocations and shared_ptr atomic refcount ops per step.
 #if INFERNUX_FRAME_PROFILE
     auto t0 = Clock::now();
 #endif
     RenderDomainMask submittedDomains = culling.visibleRenderers.Domains();
-    m_orderedDrawCalls = culling.visibleRenderers.Consume();
-    m_orderedDrawCalls.reserve(m_orderedDrawCalls.size() + 16);
+    const bool borrowedFullWorldList =
+        culling.visibleRenderers.IsBorrowed() && m_renderWorldOwner &&
+        culling.visibleRenderers.DrawCalls().data() == m_renderWorldOwner->DrawCalls().drawCalls.data() &&
+        culling.visibleRenderers.Size() == m_renderWorldOwner->DrawCalls().drawCalls.size();
+    const size_t baseVisibleCount = culling.visibleRenderers.Size();
+    if (culling.visibleRenderers.IsBorrowed() && m_graph) {
+        const auto &srcDraws = culling.visibleRenderers.DrawCalls();
+        m_orderedDrawCalls = m_graph->TakeReusableOwnedDrawCalls();
+        if (m_orderedDrawCalls.capacity() < srcDraws.size() + 16)
+            m_orderedDrawCalls.reserve(srcDraws.size() + 16);
+        const size_t commonCount = std::min(m_orderedDrawCalls.size(), srcDraws.size());
+        for (size_t i = 0; i < commonCount; ++i) {
+            DrawCall &dst = m_orderedDrawCalls[i];
+            const DrawCall &src = srcDraws[i];
+            if (dst.identity == src.identity && dst.objectId == src.objectId && !src.forceBufferUpdate) {
+                dst.worldMatrix = src.worldMatrix;
+                dst.worldBounds = src.worldBounds;
+                dst.frustumVisible = src.frustumVisible;
+                dst.castsShadows = src.castsShadows;
+                dst.receivesShadows = src.receivesShadows;
+                dst.isStatic = src.isStatic;
+                dst.forceBufferUpdate = false;
+                dst.skinContinuity = src.skinContinuity;
+                if (dst.devicePose.element != src.devicePose.element ||
+                    dst.devicePose.continuity != src.devicePose.continuity ||
+                    dst.devicePose.value.get() != src.devicePose.value.get())
+                    dst.devicePose = src.devicePose;
+                if (dst.material.get() != src.material.get())
+                    dst.material = src.material;
+                if (dst.parameterBlock.get() != src.parameterBlock.get())
+                    dst.parameterBlock = src.parameterBlock;
+                if (dst.meshVertexBuffer.get() != src.meshVertexBuffer.get())
+                    dst.meshVertexBuffer = src.meshVertexBuffer;
+                if (dst.skinBoneMatrices.get() != src.skinBoneMatrices.get())
+                    dst.skinBoneMatrices = src.skinBoneMatrices;
+                if (dst.meshRuntimeVersion != src.meshRuntimeVersion || dst.meshVertices != src.meshVertices ||
+                    dst.meshIndices != src.meshIndices) {
+                    dst = src;
+                }
+            } else {
+                dst = src;
+            }
+        }
+        if (m_orderedDrawCalls.size() > srcDraws.size())
+            m_orderedDrawCalls.resize(srcDraws.size());
+        else if (m_orderedDrawCalls.size() < srcDraws.size())
+            m_orderedDrawCalls.insert(m_orderedDrawCalls.end(),
+                                      srcDraws.begin() + static_cast<ptrdiff_t>(commonCount), srcDraws.end());
+        culling.visibleRenderers.Clear();
+    } else {
+        m_orderedDrawCalls = culling.visibleRenderers.Consume();
+        if (m_orderedDrawCalls.capacity() < m_orderedDrawCalls.size() + 16)
+            m_orderedDrawCalls.reserve(m_orderedDrawCalls.size() + 16);
+    }
     submittedDomains |= ProcessPendingCommandBuffers();
 #if INFERNUX_FRAME_PROFILE
     g_srcProfileSnapshot.submitBaseMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -311,8 +364,15 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         mix(static_cast<uint64_t>(dc.meshGeometryView));
         hasForcedBufferUpdate = hasForcedBufferUpdate || dc.forceBufferUpdate;
     };
-    for (const DrawCall &dc : m_orderedDrawCalls)
-        accumulateBufferIdentity(dc);
+    if (borrowedFullWorldList && m_renderWorldOwner->MeshBufferIdentity() != 0) {
+        bufferIdentity = m_renderWorldOwner->MeshBufferIdentity();
+        hasForcedBufferUpdate = m_renderWorldOwner->HasForcedBufferUpdate();
+        for (size_t i = baseVisibleCount; i < m_orderedDrawCalls.size(); ++i)
+            accumulateBufferIdentity(m_orderedDrawCalls[i]);
+    } else {
+        for (const DrawCall &dc : m_orderedDrawCalls)
+            accumulateBufferIdentity(dc);
+    }
 
     const bool reuseObjectBuffers = m_graph && !hasForcedBufferUpdate &&
                                     m_graph->HasReadyObjectBindings(objectBufferRevision) &&
@@ -356,9 +416,15 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
             m_graph->SetCachedCameraView(*m_cachedCameraView);
         }
         // Point VkCore at the graph's cached copy (survives this scope).
-        m_vkCore->SetDrawCalls(&m_graph->GetCachedDrawCalls(), true);
+        const uint64_t shadowIdentity =
+            (shadowSource && m_renderWorldOwner &&
+             shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)
+                ? m_renderWorldOwner->MeshBufferIdentity()
+                : 0;
+        m_vkCore->SetDrawCalls(&m_graph->GetCachedDrawCalls(), true, bufferIdentity);
         m_vkCore->SetShadowDrawCalls(
-            m_graph->HasCachedShadowDrawCalls() ? &m_graph->GetCachedShadowDrawCalls() : nullptr, true);
+            m_graph->HasCachedShadowDrawCalls() ? &m_graph->GetCachedShadowDrawCalls() : nullptr, true,
+            shadowIdentity);
 #if INFERNUX_FRAME_PROFILE
         g_srcProfileSnapshot.cacheGraphMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 #endif
@@ -424,8 +490,14 @@ bool ScriptableRenderContext::ExecutePlan(const std::shared_ptr<const RenderView
         m_graph->SetWorldRayGeometry(m_renderWorldOwner);
     UpdateParameterBlocks(plan->parameters);
     m_graph->SetAppliedPlan(plan);
-    m_orderedDrawCalls = plan->draws;
-    m_pendingCommands = plan->commands;
+    if (!plan->draws.empty())
+        m_orderedDrawCalls = plan->draws;
+    else
+        m_orderedDrawCalls.clear();
+    if (!plan->commands.empty())
+        m_pendingCommands = plan->commands;
+    else
+        m_pendingCommands.clear();
     CullingResults culling = plan->culling;
     SubmitCulling(culling);
     return m_submitted;

@@ -7,6 +7,7 @@
 #include "contact_publish.slang"
 #include "linear_dispatch.slang"
 #include "contact_row_dispatch.slang"
+#include "world_prefix.slang"
 
 struct PrimitivePoint
 {
@@ -166,7 +167,6 @@ void writePlaneCylinderContacts(uint world, uint4 pair, float3 plane, ContactBas
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint4> narrowphaseDispatches;
 [[vk::binding(9, 0)]] StructuredBuffer<uint> candidateCounts;
 [[vk::binding(10, 0)]] RWStructuredBuffer<Atomic<uint>> narrowphaseStatus;
-groupshared uint candidateSums[2][PrimitiveCollisionThreads];
 
 uint resetNarrowphaseWorld(uint world, uint capacity)
 {
@@ -197,38 +197,26 @@ void prepare_single_world_narrowphase()
 }
 
 [shader("compute")]
-[numthreads(PrimitiveCollisionThreads, 1, 1)]
+[numthreads(WorldPrefixWidth, 1, 1)]
 void prepare_narrowphase(uint lane : SV_GroupIndex)
 {
     const uint worlds = contactSettings[1].z;
     const uint capacity = contactSettings[0].y;
-    const uint block = (worlds - 1) / PrimitiveCollisionThreads + 1;
+    const uint block = (worlds - 1) / WorldPrefixWidth + 1;
     const uint first = lane * block;
     const uint end = min(first + block, worlds);
     uint size = 0;
     for (uint world = first; world < end; ++world)
         size += resetNarrowphaseWorld(world, capacity);
-    uint bank = 0;
-    uint inclusive = size;
-    candidateSums[bank][lane] = inclusive;
-    GroupMemoryBarrierWithGroupSync();
-    [ForceUnroll]
-    for (uint stride = 1; stride < PrimitiveCollisionThreads; stride *= 2)
-    {
-        inclusive += lane < stride ? 0 : candidateSums[bank][lane - stride];
-        bank ^= 1u;
-        candidateSums[bank][lane] = inclusive;
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    uint start = inclusive - size;
+    uint total;
+    uint start = prefixWorldRuns(lane, size, total);
     for (uint world = first; world < end; ++world)
     {
         start += min(candidateCounts[world], capacity);
         candidateOffsets[world + 1] = start;
     }
     if (lane == 0)
-        publishNarrowphaseGrids(candidateSums[bank][PrimitiveCollisionThreads - 1]);
+        publishNarrowphaseGrids(total);
 }
 
 void collidePrimitivePair(uint4 pair, uint world, uint4 settings)

@@ -333,6 +333,11 @@ class JobSystem
     }
 
   private:
+    friend class JoltCpuExecution;
+    // Reserve native workers for the duration of their synchronous physics step.
+    // The callback uses the calling thread alone if the full team cannot fit.
+    INFERNUX_FOUNDATION_API void RunInDomainWithWorkers(JobDomain domain, uint32_t workers,
+                                                       const std::function<void(bool)> &job);
     JobSystem() = default;
     enum class WaitPolicy : uint8_t
     {
@@ -397,7 +402,7 @@ class JobSystem
     bool DequeueTask(Task &task, const std::function<bool(const Task &)> &allowed);
     bool CanRunDomainLocked(JobDomain domain) const;
     void AcquirePermitLocked(JobDomain domain);
-    void ReleasePermit(JobDomain domain) noexcept;
+    void ReleasePermit(JobDomain domain, uint32_t count = 1) noexcept;
     bool SuspendCurrentPermit();
     void ResumeCurrentPermit();
     [[nodiscard]] bool WaitSatisfied(const JobHandle &handle) const;

@@ -2,12 +2,12 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyID.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/SimShapeFilter.h>
 #include <Jolt/Physics/PhysicsSystem.h>
-#include "InfernuxJoltJobSystemAdapter.h"
 #include "JoltCpuActor.h"
 #include "JoltCpuConstraints.h"
 #include "JoltCpuTempAllocator.h"
@@ -35,9 +35,8 @@ struct EngineConfig;
 struct JoltCpuShapeLeaves;
 enum class ForceMode;
 
-/// Shared scratch and worker access, not another pool for each RuntimeWorld.
-/// The owner advances CPU worlds serially; Jolt may parallelize a world's step
-/// on the engine workers. No GPU device or host-frame budget is involved.
+/// One execution pool and scratch allocator for all CPU worlds.
+/// The owner advances CPU worlds serially; Jolt owns parallel work within a step.
 class JoltCpuExecution final
 {
   public:
@@ -47,7 +46,8 @@ class JoltCpuExecution final
   private:
     JoltCpuTempAllocator m_scratch;
     JPH::JobSystemSingleThreaded m_inlineJobs;
-    InfernuxJoltJobSystemAdapter m_workerJobs;
+    std::unique_ptr<JPH::JobSystemThreadPool> m_workerJobs;
+    uint32_t m_maxJobs, m_maxBarriers, m_configuredConcurrency;
 };
 
 /// Native state owned by one logical World. Public identities are supplied by
@@ -196,6 +196,7 @@ class JoltCpuScene final : private JPH::ContactListener,
         mutable std::shared_ptr<JoltCpuShapeLeaves> queryLeaves;
 
         uint32_t MemberIndex(JPH::SubShapeID subshape) const;
+        [[nodiscard]] const Surface &GetSurface(JPH::SubShapeID subshape) const;
         const JoltCpuShapeLeaves &QueryLeaves() const;
         void ReuseQueryGeometry(const BodyRecord &previous);
     };
@@ -209,6 +210,25 @@ class JoltCpuScene final : private JPH::ContactListener,
     void WakeBodiesAtMovedBounds(JPH::BodyID source, const JPH::AABox &before);
     void MarkPoseUpdate(uint32_t bodyId, BodyRecord &record);
     void MarkActivePoseUpdates();
+    struct FastNativeBody
+    {
+        uint64_t colliderId = 0;
+        uint64_t generation = 0;
+        uint32_t layer = 0;
+        uint32_t collisionMask = 0;
+        float friction = 0.0f;
+        float restitution = 0.0f;
+        PhysicsMaterialCombine frictionCombine = PhysicsMaterialCombine::Average;
+        PhysicsMaterialCombine bounceCombine = PhysicsMaterialCombine::Average;
+        uint8_t sensor = 0;
+        uint8_t authoredDynamic = 0;
+        uint8_t singleSurface = 0;
+        int8_t collisionDetectionMode = 0;
+    };
+    void SyncFastNativeBody(JPH::BodyID native, const BodyRecord &record);
+    [[nodiscard]] bool FastSurfacesCollide(const FastNativeBody &a, const FastNativeBody &b) const;
+    [[nodiscard]] BodyRecord &NativeRecord(JPH::BodyID native) noexcept;
+    [[nodiscard]] const BodyRecord &NativeRecord(JPH::BodyID native) const noexcept;
     void OnBodyActivated(const JPH::BodyID &, JPH::uint64) noexcept override
     {
     }
@@ -229,6 +249,11 @@ class JoltCpuScene final : private JPH::ContactListener,
     JPH::PhysicsSystem m_system;
     mutable std::shared_mutex m_queryMutex;
     std::unordered_map<uint32_t, BodyRecord> m_bodies;
+    // Native indices are local to this scene and recycled by Jolt. The owner
+    // changes the directory only between steps. Records keep their addresses
+    // across authoring-ID table growth and native-body replacement.
+    std::vector<BodyRecord *> m_nativeRecords;
+    std::vector<FastNativeBody> m_fastBodies;
     struct PendingPoseUpdate
     {
         uint32_t bodyId;

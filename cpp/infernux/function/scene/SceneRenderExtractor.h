@@ -79,6 +79,10 @@ class SceneRenderExtractor final
     std::vector<SceneRenderSource> m_sceneSources;
     size_t m_visibleCount = 0;
     bool m_allRenderersStatic = false;
+    bool m_hasDynamicGeometryRenderers = false;
+    std::vector<std::shared_ptr<InxMaterial>> m_cachedUniqueMaterials;
+    uint64_t m_cachedMaterialListStructure = 0;
+    uint64_t m_cachedMaterialListContent = 0;
     uint64_t m_poseRevision = 0;
     uint64_t m_sourceWorldId = 0;
     uint64_t m_sourceStructureRevision = 0;
@@ -102,6 +106,8 @@ class SceneRenderExtractor final
     SceneEnvironmentSettings m_lightingEnvironment;
     std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_framePoseValues;
     std::unordered_map<const RenderPoseBuffer *, std::shared_ptr<const RenderPoseValue>> m_previousPoseValues;
+    const RenderPoseBuffer *m_lastPoseSource = nullptr;
+    std::shared_ptr<const RenderPoseValue> m_lastPoseValue;
 
 #if INFERNUX_FRAME_PROFILE
     SceneRendererProfileSnapshot m_profileSnapshot;

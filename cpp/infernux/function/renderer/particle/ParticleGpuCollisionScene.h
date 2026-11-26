@@ -2,6 +2,7 @@
 
 #include "ParticleRuntimeApi.h"
 
+#include <core/math/Bvh.h>
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
 
@@ -86,14 +87,6 @@ struct alignas(16) GpuParticleCollisionSceneHeader
     std::array<uint32_t, 4> gridDimensions{};
     /// vertex count, triangle-index count, BVH node count, topology revision.
     std::array<uint32_t, 4> topology{};
-};
-
-struct alignas(16) GpuParticleCollisionBvhNode
-{
-    std::array<float, 4> boundsMin{};
-    std::array<float, 4> boundsMax{};
-    /// Internal: left/right node, count=0. Leaf: first index/count, left/right unused.
-    std::array<uint32_t, 4> metadata{};
 };
 
 struct GpuParticleCollisionMeshGeometry
@@ -309,7 +302,7 @@ class ParticleGpuCollisionScene
     std::vector<uint32_t> m_stagedGridColliderIndices;
     std::vector<std::array<float, 4>> m_stagedMeshVertices;
     std::vector<uint32_t> m_stagedMeshIndices;
-    std::vector<GpuParticleCollisionBvhNode> m_stagedMeshBvhNodes;
+    std::vector<spatial::BvhNode> m_stagedMeshBvhNodes;
     std::unordered_map<uint64_t, std::array<uint32_t, 4>> m_stagedGeometryByIdentity;
     std::shared_ptr<const GpuParticleCollisionDevicePayload> m_stagedDevicePayload;
     std::vector<std::shared_ptr<const GpuParticleCollisionDevicePayload>> m_recordedDeviceConsumers;
@@ -341,6 +334,5 @@ static_assert(offsetof(GpuParticleColliderRecord, metadata) == 304);
 static_assert(offsetof(GpuParticleColliderRecord, identity) == 320);
 static_assert(offsetof(GpuParticleColliderRecord, lifetime) == 336);
 static_assert(sizeof(GpuParticleCollisionSceneHeader) == 64);
-static_assert(sizeof(GpuParticleCollisionBvhNode) == 48);
 
 } // namespace infernux::particle

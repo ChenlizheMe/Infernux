@@ -81,6 +81,10 @@ class JoltCpuConstraints final
     [[nodiscard]] glm::vec3 ReadSixDOFPosition(uint64_t id) const;
 
     /// SimShapeFilter reads this during Update. The owner mutates it only between updates.
+    [[nodiscard]] bool HasSuppressedPairs() const noexcept
+    {
+        return !m_suppressedPairs.empty();
+    }
     [[nodiscard]] bool SuppressesCollision(uint32_t bodyA, uint32_t bodyB) const;
 
   private:

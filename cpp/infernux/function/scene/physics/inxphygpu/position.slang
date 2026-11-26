@@ -27,13 +27,13 @@ float4 loadQuat(uint first)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void kinematics_branch(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
-    if (id.x >= branchCount)
+    if (id.x >= branchCount || id.y == NoIndex)
         return;
     const uint bodyBase = id.y * size.state.z;
     const uint jointBase = id.y * size.state.w;

@@ -15,7 +15,9 @@ static const uint FilterAabb = 4;
 static const uint FilterObb = 8;
 static const uint FilterParent = 16;
 static const uint SweepTileSize = 64;
-static const float3 SweepAxis = normalize(float3(0.5935, 0.7790, 0.1235));
+// Favor a golden-angle horizontal sweep direction with a slight vertical tilt so
+// ground-spread piles, floors, and vertical stacks all disperse cleanly in 1D.
+static const float3 SweepAxis = normalize(float3(0.86162916, 0.06850035, 0.50289226));
 
 struct SortKey
 {
@@ -236,12 +238,20 @@ void sap_scan_world_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint tiles = (model[0].layout.x - 1) / SweepTileSize + 1;
     const uint base = solverDispatchId(group).y * tiles;
-    uint count = 0;
-    if (lane < tiles)
-        count = scanInput[base + lane];
-    const uint bank = scanTileRanges(lane, count);
-    if (lane < tiles)
-        scanOutput[base + lane] = rangeSums[bank][lane];
+    const uint tilesPerLane = (tiles - 1) / SweepTileSize + 1;
+    const uint first = lane * tilesPerLane;
+    const uint end = min(first + tilesPerLane, tiles);
+    uint total = 0;
+    uint localPrefix[4];
+    for (uint tile = first; tile < end; ++tile)
+    {
+        total += scanInput[base + tile];
+        localPrefix[tile - first] = total;
+    }
+    const uint bank = scanTileRanges(lane, total);
+    const uint preceding = rangeSums[bank][lane] - total;
+    for (uint tile = first; tile < end; ++tile)
+        scanOutput[base + tile] = preceding + localPrefix[tile - first];
 }
 
 float obbRadius(ProjectedBound shape, float3 axis)
@@ -364,37 +374,56 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
     const uint workCount = tilePrefix[tileBase + tiles - 1];
     if (id.x >= settings.w)
         return;
+    uint cachedTile = NoIndex;
+    uint cachedTileStart = 0;
+    uint cachedTileEnd = 0;
+    uint cachedLo = NoIndex;
+    uint cachedPrevious = 0;
+    uint cachedUpper = 0;
+    uint cachedFirst = 0;
+    ProjectedBound cachedFirstBound;
     for (uint work = id.x; work < workCount; work += settings.w)
     {
-        // Locate the scan tile once, then search its compact local prefix.
-        // Work items close in the queue share the same tile totals.
-        uint firstTile = 0;
-        uint lastTile = tiles;
-        while (firstTile < lastTile)
+        if (cachedTile == NoIndex || work >= cachedTileEnd)
         {
-            const uint split = (firstTile + lastTile) / 2;
-            if (tilePrefix[tileBase + split] > work)
-                lastTile = split;
-            else
-                firstTile = split + 1;
+            uint firstTile = cachedTile == NoIndex ? 0 : cachedTile + 1;
+            uint lastTile = tiles;
+            while (firstTile < lastTile)
+            {
+                const uint split = (firstTile + lastTile) / 2;
+                if (tilePrefix[tileBase + split] > work)
+                    lastTile = split;
+                else
+                    firstTile = split + 1;
+            }
+            cachedTile = firstTile;
+            cachedTileStart = firstTile == 0 ? 0 : tilePrefix[tileBase + firstTile - 1];
+            cachedTileEnd = tilePrefix[tileBase + firstTile];
+            cachedLo = NoIndex;
         }
-        const uint tileStart = firstTile * SweepTileSize;
-        const uint tileWork = work - (firstTile == 0 ? 0 : tilePrefix[tileBase + firstTile - 1]);
-        uint lo = tileStart;
-        uint hi = min(tileStart + SweepTileSize, count);
-        while (lo < hi)
+        const uint tileWork = work - cachedTileStart;
+        if (cachedLo == NoIndex || tileWork >= cachedUpper)
         {
-            const uint split = (lo + hi) / 2;
-            if (scanInput[base + split] > tileWork)
-                hi = split;
-            else
-                lo = split + 1;
+            const uint tileIndexBase = cachedTile * SweepTileSize;
+            uint lo = cachedLo == NoIndex ? tileIndexBase : cachedLo + 1;
+            uint hi = min(tileIndexBase + SweepTileSize, count);
+            while (lo < hi)
+            {
+                const uint split = (lo + hi) / 2;
+                if (scanInput[base + split] > tileWork)
+                    hi = split;
+                else
+                    lo = split + 1;
+            }
+            cachedLo = lo;
+            cachedPrevious = lo == tileIndexBase ? 0 : scanInput[base + lo - 1];
+            cachedUpper = scanInput[base + lo];
+            cachedFirst = sortInput[base + lo].geometry;
+            cachedFirstBound = worldBounds[base + cachedFirst];
         }
-        const uint previous = lo == tileStart ? 0 : scanInput[base + lo - 1];
-        const uint first = sortInput[base + lo].geometry;
-        const uint second = sortInput[base + lo + tileWork - previous + 1].geometry;
+        const uint second = sortInput[base + cachedLo + tileWork - cachedPrevious + 1].geometry;
         uint4 candidate;
-        if (!makeCandidate(first, second, worldBounds[base + first], worldBounds[base + second],
+        if (!makeCandidate(cachedFirst, second, cachedFirstBound, worldBounds[base + second],
                            settings.z, candidate))
             continue;
         const uint destination = collisionCount[world].add(1);

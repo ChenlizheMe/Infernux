@@ -214,6 +214,10 @@ class SceneManager
                               float logicalFrameRateLimit = 0.0f);
     void ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
                                bool graphicsOpportunityUnused);
+    [[nodiscard]] bool HasPendingRuntimeContinuation() const noexcept
+    {
+        return m_runtimeContinuationNanoseconds != 0;
+    }
     /// Earliest fixed interval among running Worlds with already admitted work.
     /// Event-driven hosts can service it between presentation opportunities.
     [[nodiscard]] std::optional<float> PendingRuntimeServiceInterval() const noexcept;

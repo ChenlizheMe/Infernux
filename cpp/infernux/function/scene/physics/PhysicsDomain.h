@@ -86,6 +86,8 @@ struct PhysicsDomain final
     struct CpuPose
     {
         PhysicsBodyPoseUpdate pose;
+        PhysicsActorHandle actor;
+        PhysicsECSStore::RigidbodyHandle rigidbody;
         bool sleeping, fixed;
     };
     std::vector<CpuPose> cpuPoses;

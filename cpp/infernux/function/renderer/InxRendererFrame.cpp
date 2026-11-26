@@ -490,7 +490,13 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
          m_sceneRenderTarget->GetHeight() > 1);
 
     // Prepare scene rendering data (collect + cull + sort) AFTER GUI processing
-    // so we always operate on the current scene state.
+    // so we always operate on the current scene state. If a fast GPU physics step
+    // was submitted in ServiceRuntimeFrames above, harvest its completion here so
+    // the current frame renders the fresh simulation state without skipping a frame.
+    if (sceneManager.HasPendingRuntimeContinuation() && m_frameWorkOwner && m_frameWorkOwner->IsAccepting()) {
+        const auto harvestDeadline = std::chrono::steady_clock::now() + std::chrono::microseconds(4000);
+        sceneManager.ContinueRuntimeFrames(*m_frameWorkOwner, harvestDeadline, true);
+    }
     auto _prepareStart = std::chrono::high_resolution_clock::now();
     // This is the actual Host extraction boundary for editor views and
     // previews. Logical World completion has its own publication callback.

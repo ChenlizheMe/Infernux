@@ -60,74 +60,9 @@ struct BuiltMeshTopology
 {
     std::vector<std::array<float, 4>> vertices;
     std::vector<uint32_t> indices;
-    std::vector<GpuParticleCollisionBvhNode> nodes;
+    std::vector<spatial::BvhNode> nodes;
     std::unordered_map<uint64_t, std::array<uint32_t, 4>> geometryByIdentity;
 };
-
-struct BuildTriangle
-{
-    uint32_t sourceTriangle = 0;
-    std::array<float, 3> lower{};
-    std::array<float, 3> upper{};
-    std::array<float, 3> centroid{};
-};
-
-uint32_t BuildMeshBvhRecursive(const GpuParticleCollisionMeshGeometry &geometry, std::vector<BuildTriangle> &triangles,
-                               uint32_t first, uint32_t count, uint32_t vertexOffset,
-                               std::vector<uint32_t> &orderedIndices, std::vector<GpuParticleCollisionBvhNode> &nodes)
-{
-    const uint32_t nodeIndex = static_cast<uint32_t>(nodes.size());
-    nodes.emplace_back();
-    auto &node = nodes[nodeIndex];
-    std::array<float, 3> lower = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                                  std::numeric_limits<float>::max()};
-    std::array<float, 3> upper = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                                  std::numeric_limits<float>::lowest()};
-    std::array<float, 3> centroidLower = lower;
-    std::array<float, 3> centroidUpper = upper;
-    for (uint32_t index = first; index < first + count; ++index) {
-        for (size_t axis = 0; axis < 3; ++axis) {
-            lower[axis] = std::min(lower[axis], triangles[index].lower[axis]);
-            upper[axis] = std::max(upper[axis], triangles[index].upper[axis]);
-            centroidLower[axis] = std::min(centroidLower[axis], triangles[index].centroid[axis]);
-            centroidUpper[axis] = std::max(centroidUpper[axis], triangles[index].centroid[axis]);
-        }
-    }
-    node.boundsMin = {lower[0], lower[1], lower[2], 0.0f};
-    node.boundsMax = {upper[0], upper[1], upper[2], 0.0f};
-
-    constexpr uint32_t LeafTriangleCount = 4;
-    if (count <= LeafTriangleCount) {
-        const uint32_t leafIndexOffset = static_cast<uint32_t>(orderedIndices.size());
-        for (uint32_t index = first; index < first + count; ++index) {
-            const uint32_t source = triangles[index].sourceTriangle * 3u;
-            orderedIndices.push_back(vertexOffset + geometry.indices[source]);
-            orderedIndices.push_back(vertexOffset + geometry.indices[source + 1u]);
-            orderedIndices.push_back(vertexOffset + geometry.indices[source + 2u]);
-        }
-        node.metadata = {0u, 0u, leafIndexOffset, count};
-        return nodeIndex;
-    }
-
-    size_t splitAxis = 0;
-    if (centroidUpper[1] - centroidLower[1] > centroidUpper[splitAxis] - centroidLower[splitAxis])
-        splitAxis = 1;
-    if (centroidUpper[2] - centroidLower[2] > centroidUpper[splitAxis] - centroidLower[splitAxis])
-        splitAxis = 2;
-    const uint32_t middle = first + count / 2u;
-    std::nth_element(triangles.begin() + first, triangles.begin() + middle, triangles.begin() + first + count,
-                     [splitAxis](const BuildTriangle &left, const BuildTriangle &right) {
-                         if (left.centroid[splitAxis] != right.centroid[splitAxis])
-                             return left.centroid[splitAxis] < right.centroid[splitAxis];
-                         return left.sourceTriangle < right.sourceTriangle;
-                     });
-    const uint32_t leftNode =
-        BuildMeshBvhRecursive(geometry, triangles, first, middle - first, vertexOffset, orderedIndices, nodes);
-    const uint32_t rightNode =
-        BuildMeshBvhRecursive(geometry, triangles, middle, first + count - middle, vertexOffset, orderedIndices, nodes);
-    nodes[nodeIndex].metadata = {leftNode, rightNode, 0u, 0u};
-    return nodeIndex;
-}
 
 bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geometries, BuiltMeshTopology &output,
                        std::string *error)
@@ -153,14 +88,8 @@ bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geom
             output.vertices.push_back(position);
         }
         const uint32_t triangleCount = static_cast<uint32_t>(geometry.indices.size() / 3u);
-        std::vector<BuildTriangle> triangles(triangleCount);
+        std::vector<spatial::Bounds> triangles(triangleCount);
         for (uint32_t triangle = 0; triangle < triangleCount; ++triangle) {
-            auto &build = triangles[triangle];
-            build.sourceTriangle = triangle;
-            build.lower = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                           std::numeric_limits<float>::max()};
-            build.upper = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                           std::numeric_limits<float>::lowest()};
             for (uint32_t corner = 0; corner < 3; ++corner) {
                 const uint32_t sourceIndex = geometry.indices[triangle * 3u + corner];
                 if (sourceIndex >= geometry.positions.size()) {
@@ -168,15 +97,17 @@ bool BuildMeshTopology(const std::vector<GpuParticleCollisionMeshGeometry> &geom
                     return false;
                 }
                 const auto &position = geometry.positions[sourceIndex];
-                for (size_t axis = 0; axis < 3; ++axis) {
-                    build.lower[axis] = std::min(build.lower[axis], position[axis]);
-                    build.upper[axis] = std::max(build.upper[axis], position[axis]);
-                    build.centroid[axis] += position[axis] / 3.0f;
-                }
+                const glm::vec3 vertex(position[0], position[1], position[2]);
+                triangles[triangle].Include({vertex, vertex});
             }
         }
-        const uint32_t root =
-            BuildMeshBvhRecursive(geometry, triangles, 0u, triangleCount, vertexOffset, output.indices, output.nodes);
+        const auto tree = spatial::BuildBvh(triangles);
+        const auto root = static_cast<uint32_t>(output.nodes.size());
+        for (const auto triangle : tree.primitiveOrder)
+            for (uint32_t corner = 0; corner < 3; ++corner)
+                output.indices.push_back(vertexOffset + geometry.indices[3u * triangle + corner]);
+        for (const auto &node : tree.nodes)
+            output.nodes.push_back(spatial::RelocateBvhNode(node, root, indexOffset / 3u));
         output.geometryByIdentity.emplace(geometry.identity,
                                           std::array<uint32_t, 4>{vertexOffset, indexOffset, root, triangleCount});
     }
@@ -339,7 +270,7 @@ bool ParticleGpuCollisionScene::Create(rhi::Device &device, uint32_t capacity, u
             std::numeric_limits<uint64_t>::max() / sizeof(std::array<float, 4>) ||
         static_cast<uint64_t>(meshIndexCapacity) > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) ||
         static_cast<uint64_t>(meshBvhNodeCapacity) >
-            std::numeric_limits<uint64_t>::max() / sizeof(GpuParticleCollisionBvhNode))
+            std::numeric_limits<uint64_t>::max() / sizeof(spatial::BvhNode))
         return false;
 
     m_device = &device;
@@ -352,7 +283,7 @@ bool ParticleGpuCollisionScene::Create(rhi::Device &device, uint32_t capacity, u
     const uint64_t gridIndexBytes = static_cast<uint64_t>(capacity) * MaxGridCellCount * sizeof(uint32_t);
     const uint64_t meshVertexBytes = static_cast<uint64_t>(meshVertexCapacity) * sizeof(std::array<float, 4>);
     const uint64_t meshIndexBytes = static_cast<uint64_t>(meshIndexCapacity) * sizeof(uint32_t);
-    const uint64_t meshBvhBytes = static_cast<uint64_t>(meshBvhNodeCapacity) * sizeof(GpuParticleCollisionBvhNode);
+    const uint64_t meshBvhBytes = static_cast<uint64_t>(meshBvhNodeCapacity) * sizeof(spatial::BvhNode);
     // Create() publishes an empty table, so the first GpuParticle/PrimeSimulation
     // records these copies on the independent Compute family. Graphics-only
     // exclusive buffers hang that queue the same way resident particle state did.

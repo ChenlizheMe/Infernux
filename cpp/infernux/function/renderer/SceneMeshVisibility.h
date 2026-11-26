@@ -62,6 +62,8 @@ struct alignas(16) SceneMeshInstanceSeed
 static_assert(sizeof(SceneMeshInstanceSeed) == 128);
 
 [[nodiscard]] SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const RenderInstanceHistory *history);
+[[nodiscard]] SceneMeshInstanceSeed MakeSceneMeshInstanceSeedFromPrevious(const DrawCall &draw,
+                                                                          const void *resolvedPreviousPose);
 
 struct SceneMeshBatchKey
 {

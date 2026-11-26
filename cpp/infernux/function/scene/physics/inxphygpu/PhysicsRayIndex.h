@@ -10,6 +10,7 @@ namespace infernux::physics::inxphygpu
 
 struct InxPhyGpuModel;
 struct InxPhyGpuCollisionModel;
+struct InxPhyGpuWorldInitialState;
 
 using RayIndexWord = std::array<uint32_t, 4>;
 
@@ -30,7 +31,8 @@ struct PhysicsRayIndex
 /// Place leaves according to the authored reference pose. The device refits
 /// actual bounds at the selected query point.
 [[nodiscard]] PhysicsRayIndex BuildInxPhyGpuRayIndex(const InxPhyGpuModel &model,
-                                                     const InxPhyGpuCollisionModel &collision);
+                                                     const InxPhyGpuCollisionModel &collision,
+                                                     const InxPhyGpuWorldInitialState *reference = nullptr);
 
 /// Append a mesh-local tree and return its descriptor index. Face indices address
 /// the same immutable vertex array as the convex and ray geometry programs.

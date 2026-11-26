@@ -412,8 +412,19 @@ class Engine(RuntimeWorldHost):
                 worlds.discard(identity)
             pending[:] = [entry for entry in pending if entry[1]]
 
+    @property
+    def _needs_runtime_input_callback(self) -> bool:
+        from infernux.lib import RuntimeMode
+        if getattr(self, "_mode", None) != RuntimeMode.Headless:
+            return True
+        return bool(vars(self).get("_runtime_input_views") or vars(self).get("_runtime_input_cancellations"))
+
     def _track_runtime_input_view(self, view):
         self.__dict__.setdefault("_runtime_input_views", weakref.WeakSet()).add(view)
+        dispatcher = getattr(self, "_runtime_input_dispatcher", None)
+        sm = getattr(self, "_runtime_scene_manager", None)
+        if dispatcher is not None and sm is not None:
+            sm.set_runtime_input_callback(dispatcher)
 
     def _defer_runtime_input_cancel(self, view):
         """Retain only an engine view-close event until each affected World runs."""

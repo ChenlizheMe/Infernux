@@ -234,18 +234,8 @@ class RayDeformation final : public std::enable_shared_from_this<RayDeformation>
         std::vector<uint32_t> topIndices;
         std::vector<std::vector<uint32_t>> topLevels;
         std::vector<uint32_t> depths(instances.nodes.size());
-        for (size_t i = 0; i < instances.nodes.size(); ++i) {
-            const auto &node = instances.nodes[i];
-            if (node.second & spatial::kBvhLeafBit)
-                topIndices.push_back(static_cast<uint32_t>(i));
-            else {
-                const auto depth = depths[i];
-                if (topLevels.size() <= depth)
-                    topLevels.resize(depth + 1);
-                topLevels[depth].push_back(static_cast<uint32_t>(i));
-                depths[node.first] = depths[node.second] = depth + 1;
-            }
-        }
+        for (uint32_t i = 0; i < instances.nodes.size(); ++i)
+            spatial::CollectBvhRefitNode(instances.nodes[i], i, depths, topIndices, topLevels);
         std::vector<RayRefitRange> ranges;
         ranges.push_back({0u, static_cast<uint32_t>(topIndices.size())});
         for (auto level = topLevels.rbegin(); level != topLevels.rend(); ++level)

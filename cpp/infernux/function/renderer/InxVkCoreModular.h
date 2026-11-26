@@ -382,7 +382,8 @@ class InxVkCoreModular
                            const ShadowViewDrawCallback &additionalDraws = {});
 
     /// @brief Set draw calls for multi-material rendering (stores pointer, no copy)
-    void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false);
+    void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false,
+                      uint64_t bufferIdentity = 0);
     [[nodiscard]] const std::shared_ptr<InxMaterial> &GetDrawMaterial(const DrawCall &draw);
     void SetDrawBufferBindings(const rhi::ComputeBufferBindings *bindings) noexcept
     {
@@ -400,7 +401,8 @@ class InxVkCoreModular
     }
 
     /// @brief Set shadow-caster draw calls (stores pointer, no copy)
-    void SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false);
+    void SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false,
+                            uint64_t bufferIdentity = 0);
 
     /// @brief Drop active draw-list pointers and their GPU buffer leases.
     ///
@@ -1613,6 +1615,7 @@ class InxVkCoreModular
         size_t indexCapacity = 0;
         VkBuffer residentVertexHandle = VK_NULL_HANDLE;
         MeshIndexFormat indexFormat = MeshIndexFormat::UInt32;
+        bool requestedGeometryReady = false;
 
         [[nodiscard]] bool HasVertexBuffer() const noexcept
         {
@@ -1637,6 +1640,8 @@ class InxVkCoreModular
     uint64_t m_shadowListRenderMetaRevision = 0;
     uint64_t m_drawListMaterialRoutingRevision = 0;
     uint64_t m_shadowListMaterialRoutingRevision = 0;
+    uint64_t m_drawListBufferIdentity = 0;
+    uint64_t m_shadowListBufferIdentity = 0;
     std::vector<DrawListMetadata> m_drawListMetadata;
     std::vector<DrawListMetadata> m_shadowListMetadata;
     void InvalidateDrawBufferCaches() noexcept;
@@ -1775,6 +1780,7 @@ class InxVkCoreModular
     bool m_shadowScratchValid = false;
     bool m_shadowScratchStatic = false;
     bool m_shadowScratchUniformBatch = false;
+    bool m_shadowScratchHasSkins = false;
 
     struct ResolvedShadowMaterial
     {

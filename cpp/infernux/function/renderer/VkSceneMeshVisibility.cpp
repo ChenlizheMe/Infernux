@@ -25,30 +25,57 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
     output.active = nullptr;
     output.plan.Clear();
     output.sources.clear();
+    output.resolvedPreviousPoses.clear();
     output.heads.clear();
-    output.instances.clear();
+    output.ClearInstances(draws);
     output.sources.reserve(draws.size());
-    output.instances.reserve(draws.size());
+    output.resolvedPreviousPoses.reserve(draws.size());
 
-    for (const auto &draw : draws) {
+    const bool canUseCachedDrawMetadata =
+        m_drawListMetadataSource == &draws && m_drawListMetadata.size() == draws.size() &&
+        m_drawListBufferRevision == m_objectBufferRevision;
+
+    for (size_t drawIndex = 0; drawIndex < draws.size(); ++drawIndex) {
+        const auto &draw = draws[drawIndex];
         if (!draw.material || !draw.indexCount || draw.skinBoneMatrices || !IsSceneMeshVisibilityMaterial(*draw.material)) {
             output.plan.BreakBatch();
             continue;
         }
 
-        const auto found = m_perObjectBuffers.find(draw.objectId);
-        // The direct path can replay the last published range while dynamic
-        // geometry uploads. A GPU batch describes the complete current range.
-        if (found == m_perObjectBuffers.end() || !found->second.requestedGeometryReady ||
-            !found->second.HasVertexBuffer() || !found->second.indexBuffer ||
-            uint64_t(draw.indexStart) + draw.indexCount > found->second.indexCount) {
-            output.plan.BreakBatch();
-            continue;
+        VkBuffer vertex = VK_NULL_HANDLE;
+        VkBuffer index = VK_NULL_HANDLE;
+        MeshIndexFormat indexFormat = MeshIndexFormat::UInt32;
+        rhi::SubmissionTicket vertexUpload{};
+        rhi::SubmissionTicket indexUpload{};
+        if (canUseCachedDrawMetadata) {
+            const auto &meta = m_drawListMetadata[drawIndex];
+            if (!meta.requestedGeometryReady || !meta.HasVertexBuffer() || !meta.indexBuffer ||
+                uint64_t(draw.indexStart) + draw.indexCount > meta.indexCapacity) {
+                output.plan.BreakBatch();
+                continue;
+            }
+            vertex = meta.GetVertexHandle();
+            index = meta.indexBuffer->GetBuffer();
+            indexFormat = meta.indexFormat;
+            vertexUpload = meta.GetVertexUpload();
+            indexUpload = meta.indexBuffer->GetUploadSubmission();
+        } else {
+            const auto found = m_perObjectBuffers.find(draw.objectId);
+            if (found == m_perObjectBuffers.end() || !found->second.requestedGeometryReady ||
+                !found->second.HasVertexBuffer() || !found->second.indexBuffer ||
+                uint64_t(draw.indexStart) + draw.indexCount > found->second.indexCount) {
+                output.plan.BreakBatch();
+                continue;
+            }
+            const auto &geometry = found->second;
+            vertex = geometry.GetVertexHandle();
+            index = geometry.indexBuffer->GetBuffer();
+            indexFormat = geometry.indexFormat;
+            vertexUpload =
+                geometry.residentVertexHandle ? rhi::SubmissionTicket{} : geometry.vertexBuffer->GetUploadSubmission();
+            indexUpload = geometry.indexBuffer->GetUploadSubmission();
         }
 
-        const auto &geometry = found->second;
-        const auto vertex = geometry.GetVertexHandle();
-        const auto index = geometry.indexBuffer->GetBuffer();
         const auto *previous = history.Previous(draw.identity, draw.skinContinuity, draw.devicePose);
         const auto &previousPose = previous ? previous->devicePose : draw.devicePose;
         const auto instance = static_cast<uint32_t>(output.sources.size());
@@ -56,14 +83,13 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
             output.plan.Add(draw, instance,
                             {draw.material.get(), draw.parameterBlock.get(), PoseAllocations(draw.devicePose, previousPose),
                              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vertex)),
-                             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(index)), geometry.indexFormat,
+                             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(index)), indexFormat,
                              draw.indexCount, draw.indexStart, draw.vertexStart});
         output.sources.push_back(
             {&draw, 0.f, std::hash<const InxMaterial *>{}(draw.material.get()), vertex, index, &draw.material,
-             draw.material.get(), 0, &draw.parameterBlock, geometry.indexFormat,
-             geometry.residentVertexHandle ? rhi::SubmissionTicket{} : geometry.vertexBuffer->GetUploadSubmission(),
-             geometry.indexBuffer->GetUploadSubmission()});
-        output.instances.insert(draw.identity);
+             draw.material.get(), 0, &draw.parameterBlock, indexFormat, vertexUpload, indexUpload});
+        output.resolvedPreviousPoses.push_back(previous);
+        output.InsertInstance(drawIndex, draw.identity);
         if (location.head)
             output.heads.push_back({instance, location.batch});
     }
@@ -72,8 +98,8 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         return;
     output.seeds.clear();
     output.seeds.reserve(output.sources.size());
-    for (const auto &source : output.sources)
-        output.seeds.push_back(MakeSceneMeshInstanceSeed(*source.dc, &history));
+    for (size_t i = 0; i < output.sources.size(); ++i)
+        output.seeds.push_back(MakeSceneMeshInstanceSeedFromPrevious(*output.sources[i].dc, output.resolvedPreviousPoses[i]));
 
     auto &frame = output.frames[GetCurrentFrameSlot() % output.frames.size()];
     if (!m_meshVisibilityProgram)

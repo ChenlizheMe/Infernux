@@ -553,19 +553,33 @@ const std::shared_ptr<InxMaterial> &InxVkCoreModular::GetDrawMaterial(const Draw
     return m_cachedDefaultLit;
 }
 
-void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh)
+void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh,
+                                    uint64_t bufferIdentity)
 {
-    if (!forceRefresh && m_drawCallsPtr == drawCalls && m_drawListMetadataSource == drawCalls &&
+    const bool metadataMatches =
         m_drawListBufferRevision == m_objectBufferRevision &&
         m_drawListRenderMetaRevision == m_shaderCache.GetRenderMetaRevision() &&
         m_drawListMaterialRoutingRevision == InxMaterial::GetRoutingPublicationRevision() &&
-        (!drawCalls || m_drawListMetadata.size() == drawCalls->size()))
+        (!drawCalls || m_drawListMetadata.size() == drawCalls->size());
+    if (!forceRefresh && m_drawCallsPtr == drawCalls && m_drawListMetadataSource == drawCalls && metadataMatches)
         return;
+
+    // When only instance poses changed (same object/material/buffer identity), invalidate the
+    // instance upload cache without tearing down and rehashing the 8k+ per-object metadata table.
+    if (drawCalls && bufferIdentity != 0 && m_drawListBufferIdentity == bufferIdentity && metadataMatches &&
+        !m_drawListMetadata.empty()) {
+        InvalidateDrawBufferCaches();
+        m_drawCallsPtr = drawCalls;
+        m_drawListMetadataSource = drawCalls;
+        m_skyboxDrawListSource = drawCalls;
+        return;
+    }
 
     InvalidateDrawBufferCaches();
     m_drawCallsPtr = drawCalls;
     m_drawListMetadataSource = drawCalls;
     m_drawListBufferRevision = 0;
+    m_drawListBufferIdentity = 0;
     m_drawListRenderMetaRevision = m_shaderCache.GetRenderMetaRevision();
     m_drawListMetadata.clear();
     m_drawListMaterialRoutingRevision = InxMaterial::GetRoutingPublicationRevision();
@@ -598,7 +612,8 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
         if (bufferIt != m_perObjectBuffers.end()) {
             m_drawListMetadata.push_back({drawCall.objectId, material, queue, bufferIt->second.vertexBuffer,
                                           bufferIt->second.indexBuffer, bufferIt->second.indexCount,
-                                          bufferIt->second.residentVertexHandle, bufferIt->second.indexFormat});
+                                          bufferIt->second.residentVertexHandle, bufferIt->second.indexFormat,
+                                          bufferIt->second.requestedGeometryReady});
         } else {
             m_drawListMetadata.push_back({drawCall.objectId, material, queue, {}, {}, 0});
         }
@@ -619,23 +634,35 @@ void InxVkCoreModular::SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool
         m_drawQueueValues.push_back(queue);
     }
     m_drawListBufferRevision = m_objectBufferRevision;
+    m_drawListBufferIdentity = bufferIdentity;
     m_drawListRenderMetaRevision = m_shaderCache.GetRenderMetaRevision();
     m_drawListMaterialRoutingRevision = InxMaterial::GetRoutingPublicationRevision();
 }
 
-void InxVkCoreModular::SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh)
+void InxVkCoreModular::SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh,
+                                          uint64_t bufferIdentity)
 {
-    if (!forceRefresh && m_shadowDrawCallsPtr == drawCalls && m_shadowListMetadataSource == drawCalls &&
+    const bool metadataMatches =
         m_shadowListBufferRevision == m_objectBufferRevision &&
         m_shadowListRenderMetaRevision == m_shaderCache.GetRenderMetaRevision() &&
         m_shadowListMaterialRoutingRevision == InxMaterial::GetRoutingPublicationRevision() &&
-        (!drawCalls || m_shadowListMetadata.size() == drawCalls->size()))
+        (!drawCalls || m_shadowListMetadata.size() == drawCalls->size());
+    if (!forceRefresh && m_shadowDrawCallsPtr == drawCalls && m_shadowListMetadataSource == drawCalls && metadataMatches)
         return;
+
+    if (drawCalls && bufferIdentity != 0 && m_shadowListBufferIdentity == bufferIdentity && metadataMatches &&
+        !m_shadowListMetadata.empty()) {
+        m_shadowDrawCallsPtr = drawCalls;
+        m_shadowListMetadataSource = drawCalls;
+        m_shadowScratchValid = false;
+        return;
+    }
 
     m_shadowDrawCallsPtr = drawCalls;
     m_shadowScratchValid = false;
     m_shadowListMetadataSource = drawCalls;
     m_shadowListBufferRevision = 0;
+    m_shadowListBufferIdentity = 0;
     m_shadowListRenderMetaRevision = m_shaderCache.GetRenderMetaRevision();
     m_shadowListMetadata.clear();
     m_shadowListMaterialRoutingRevision = InxMaterial::GetRoutingPublicationRevision();
@@ -661,6 +688,7 @@ void InxVkCoreModular::SetShadowDrawCalls(const std::vector<DrawCall> *drawCalls
         }
     }
     m_shadowListBufferRevision = m_objectBufferRevision;
+    m_shadowListBufferIdentity = bufferIdentity;
     m_shadowListRenderMetaRevision = m_shaderCache.GetRenderMetaRevision();
     m_shadowListMaterialRoutingRevision = InxMaterial::GetRoutingPublicationRevision();
 }
@@ -817,7 +845,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         const size_t drawCallIndex = hasCachedSkyboxIndices ? m_skyboxDrawCallIndices[candidateIndex] : candidateIndex;
         ++filterCandidateCount;
         const DrawCall &dc = activeDrawCalls[drawCallIndex];
-        if (meshVisibility && meshVisibility->instances.count(dc.identity))
+        if (meshVisibility && meshVisibility->ContainsInstance(activeDrawCalls, drawCallIndex, dc.identity))
             continue;
         if (excludedObjectId != 0 && dc.objectId == excludedObjectId)
             continue;

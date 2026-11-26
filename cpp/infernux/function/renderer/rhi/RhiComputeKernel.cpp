@@ -818,6 +818,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
     }
 
     std::unordered_map<ComputeBufferAllocation *, uint8_t> pendingAccesses;
+    std::unordered_set<ComputeBufferAllocation *> dirtyForIndirect;
     bool followsBlock = false;
     const auto appendInline = [&](ComputeDispatchDesc &dispatch) {
         auto prepared = dispatch.kernel->CaptureDispatch(
@@ -831,7 +832,14 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             currentAccesses[prepared.allocations[index].get()] |= bits;
             markDispatchAllocation(prepared.allocations[index]);
         }
-        bool barrierBefore = std::exchange(followsBlock, false);
+        const bool afterBlock = std::exchange(followsBlock, false);
+        bool barrierBefore = afterBlock;
+        bool indirectBarrier = afterBlock && prepared.IsIndirect();
+        if (prepared.IsIndirect() && !prepared.allocations.empty() &&
+            dirtyForIndirect.count(prepared.allocations.back().get()) != 0) {
+            barrierBefore = true;
+            indirectBarrier = true;
+        }
         for (const auto &[buffer, current] : currentAccesses) {
             const auto found = pendingAccesses.find(buffer);
             if (found == pendingAccesses.end())
@@ -845,6 +853,8 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         }
         if (barrierBefore)
             pendingAccesses.clear();
+        if (indirectBarrier)
+            dirtyForIndirect.clear();
         for (const auto &[buffer, access] : currentAccesses)
             pendingAccesses[buffer] |= access;
         constexpr auto write = static_cast<uint8_t>(ComputeBufferAccess::Write);
@@ -852,8 +862,10 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             if ((static_cast<uint8_t>(prepared.bufferAccesses[index]) & write) == 0)
                 continue;
             markWriter(prepared.allocations[index]);
+            dirtyForIndirect.insert(prepared.allocations[index].get());
         }
-        result.dispatches.push_back({std::make_shared<PreparedDispatch>(std::move(prepared)), barrierBefore});
+        result.dispatches.push_back(
+            {std::make_shared<PreparedDispatch>(std::move(prepared)), barrierBefore, indirectBarrier});
     };
     size_t next = 0;
     for (const auto &[block, repetitions, beforeDispatch] : blocks) {
@@ -867,11 +879,16 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             useKernel(kernel);
         for (const auto &allocation : plan.dispatchAllocations)
             markDispatchAllocation(allocation);
-        for (const auto &allocation : plan.writtenBuffers)
+        for (const auto &allocation : plan.writtenBuffers) {
             markWriter(allocation);
+            dirtyForIndirect.insert(allocation.get());
+        }
         for (const auto &dispatch : plan.dispatches) {
             const bool entersBlock = result.dispatches.size() == first && first != 0;
-            result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock});
+            const bool needsIndirect = dispatch.indirectBarrier || (entersBlock && plan.hasIndirect);
+            if (needsIndirect)
+                dirtyForIndirect.clear();
+            result.dispatches.push_back({dispatch.work, dispatch.barrierBefore || entersBlock, needsIndirect});
         }
         pendingAccesses.clear();
         followsBlock = true;
@@ -1041,8 +1058,10 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
     if (!prepared.empty()) {
         // Compiler arguments are uniform buffers; ShaderRead only covers
         // storage/image reads and does not make uploaded uniforms visible.
-        auto destinationStage = PipelineStage::ComputeShader;
-        auto computeAccess = Access::UniformRead | Access::ShaderRead | Access::ShaderWrite;
+        const auto computeStageOnly = PipelineStage::ComputeShader;
+        const auto computeAccessOnly = Access::UniformRead | Access::ShaderRead | Access::ShaderWrite;
+        auto destinationStage = computeStageOnly;
+        auto computeAccess = computeAccessOnly;
         if (batch.hasIndirect) {
             destinationStage = destinationStage | PipelineStage::DrawIndirect;
             computeAccess = computeAccess | Access::IndirectRead;
@@ -1050,9 +1069,10 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
         if (hasTransferPrefix)
             context.PipelineBarrier(PipelineStage::Transfer, Access::TransferWrite, destinationStage, computeAccess);
         context.PipelineBarrier(PipelineStage::AllCommands, Access::MemoryWrite, destinationStage, computeAccess);
-        const auto barrier = [&](ComputeRecordingContext &recorder) {
-            recorder.PipelineBarrier(PipelineStage::ComputeShader, Access::ShaderWrite, destinationStage,
-                                     computeAccess);
+        const auto barrier = [&](ComputeRecordingContext &recorder, bool withIndirect) {
+            recorder.PipelineBarrier(PipelineStage::ComputeShader, Access::ShaderWrite,
+                                     withIndirect ? destinationStage : computeStageOnly,
+                                     withIndirect ? computeAccess : computeAccessOnly);
         };
         const auto repeatBarrier = [&] {
             context.PipelineBarrier(destinationStage, Access::ShaderWrite, destinationStage, computeAccess);
@@ -1063,7 +1083,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
             for (size_t index = first; index < end; ++index) {
                 const auto &dispatch = prepared[index];
                 if (dispatch.barrierBefore && (!enteredRange || index != first))
-                    barrier(recorder);
+                    barrier(recorder, dispatch.indirectBarrier);
                 if (!dispatch.work->RecordOne(encoder))
                     return false;
             }
@@ -1076,7 +1096,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                 if (!recordDispatches(context, first, range.first, false))
                     return false;
                 if (prepared[range.first].barrierBefore)
-                    barrier(context);
+                    barrier(context, prepared[range.first].indirectBarrier);
                 const auto end = range.first + range.count;
                 auto &cache = *range.replay;
                 // The block carries the recording for its compiled bindings.
@@ -1480,11 +1500,14 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         const bool overwrites = OverwritesBeforeRead(*state);
         auto candidate = previous != m_writeVersions.end() ? previous->candidate : nullptr;
         if (!candidate) {
-            auto &spare = state->m_previousAllocation;
             std::shared_ptr<ComputeBufferAllocation> allocation;
             // Any queued consumer or frozen view still owns its physical allocation.
-            if (overwrites && spare.use_count() == 1) {
-                allocation = std::move(spare);
+            auto &spares = state->m_overwriteSpares;
+            const auto reusable = overwrites ? std::find_if(spares.begin(), spares.end(), [](const auto &spare) {
+                return spare.use_count() == 1;
+            }) : spares.end();
+            if (reusable != spares.end()) {
+                allocation = std::move(*reusable);
                 allocation->m_initialized.clear();
                 allocation->m_written.clear();
             } else {
@@ -1955,8 +1978,11 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
     for (auto &version : m_writeVersions) {
         m_host.device.PublishPrivateBuffer(version.candidate->GetBuffer());
         version.target->m_allocation = version.candidate->GetAllocation();
-        if (version.target->m_reuseOverwrites)
-            version.target->m_previousAllocation = version.base;
+        if (version.target->m_reuseOverwrites) {
+            auto &spares = version.target->m_overwriteSpares;
+            spares.back() = std::move(spares.front());
+            spares.front() = version.base;
+        }
     }
     uint64_t readbackBytes = 0;
     for (size_t index = 0; index < m_readbacks.size(); ++index) {

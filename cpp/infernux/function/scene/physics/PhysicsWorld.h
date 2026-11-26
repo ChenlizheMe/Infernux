@@ -884,6 +884,8 @@ class PhysicsWorld
     void ApplyCpuControl(PhysicsDomain &domain) const;
     void CaptureCpuPoses(PhysicsDomain &domain, bool fixed) const;
     [[nodiscard]] Rigidbody *FindCpuPoseBody(const PhysicsDomain &domain, uint32_t id) const;
+    [[nodiscard]] Rigidbody *ResolveCpuPoseBody(const PhysicsDomain &domain, uint32_t id, PhysicsActorHandle actor,
+                                                PhysicsECSStore::RigidbodyHandle rigidbody) const;
     void RebaseCpuPoseDescendants(const GameObject &parent) const;
     void InvalidateBodyInterpolation(uint32_t bodyId) const;
     [[nodiscard]] PhysicsPosePublication PublishCpuPoses(PhysicsDomain &domain, float alpha) const;
@@ -955,7 +957,9 @@ class PhysicsWorld
     std::unique_ptr<PhysicsGpuRenderPoses> m_gpuRenderProgram;
     // Live component ownership is independent of a backend's numerical slots
     // and immutable publications, which may outlive a retired component.
+    static constexpr uint32_t kFastBodyDirectoryLimit = 1u << 20; // 1M direct O(1) body IDs
     std::unordered_map<uint32_t, BodyRegistration> m_bodyActors;
+    std::vector<BodyRegistration *> m_bodyDirectory;
     std::unordered_map<uint64_t, PhysicsDomain *> m_jointDomains;
     std::unordered_set<PhysicsDomain *> m_domains;
     std::vector<PhysicsDomain *> m_pendingGpuTopologies;

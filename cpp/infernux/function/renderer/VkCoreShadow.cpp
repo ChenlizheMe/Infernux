@@ -275,6 +275,10 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
                 return draw.dc && draw.dc->isStatic && !draw.dc->skinBoneMatrices;
             });
+        m_shadowScratchHasSkins =
+            std::any_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
+                return draw.dc && draw.dc->skinBoneMatrices && !draw.dc->skinBoneMatrices->empty();
+            });
         m_shadowScratchUniformBatch = m_shadowDrawScratch.size() > 1;
         if (m_shadowScratchUniformBatch) {
             const ShadowDraw &first = m_shadowDrawScratch.front();
@@ -310,6 +314,7 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
 #endif
 
     uint64_t issuedDraws = 0;
+    std::optional<uint32_t> sharedFullSequenceWriteBase;
 
     // Static shadow cache eligibility is intentionally strict. A single
     // dynamic or skinned entry keeps the original per-view cull/upload path,
@@ -566,7 +571,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         }
 
         // Each camera appends into its own frame-local shadow instance stream.
-        const uint32_t writeBase = shadowStream.instanceWriteOffset;
+        const bool isFullOrderedSequence = visibleCount == m_shadowDrawScratch.size();
+        uint32_t writeBase = shadowStream.instanceWriteOffset;
         if (!shadowStream.instanceMapped || !shadowStream.skinInstanceMapped || !shadowStream.skinPaletteMapped)
             continue;
         const VkBuffer instanceBuffer =
@@ -579,45 +585,55 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             staticUpload.visibilityGeneration == cachedView.generation && staticUpload.firstInstance == writeBase &&
             staticUpload.instanceCount == visibleCount && staticUpload.instanceBuffer == instanceBuffer &&
             staticUpload.skinInstanceBuffer == skinInstanceBuffer;
-        if (!reuseStaticUpload) {
+        const bool reuseSharedFullSequence = !reuseStaticUpload && isFullOrderedSequence && sharedFullSequenceWriteBase.has_value();
+        if (reuseSharedFullSequence) {
+            writeBase = *sharedFullSequenceWriteBase;
+        } else if (!reuseStaticUpload) {
             auto *matrices = static_cast<glm::mat4 *>(shadowStream.instanceMapped);
             auto *auxiliary = static_cast<GPUInstanceAuxData *>(shadowStream.auxiliaryMapped);
             for (uint32_t vi = 0; vi < visibleCount; ++vi) {
                 const auto &draw = *m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
-                if (!draw.devicePose.value)
+                GPUInstanceAuxData instance{};
+                if (!draw.devicePose.value) {
                     matrices[writeBase + vi] = draw.worldMatrix;
-                GPUInstanceAuxData instance{draw.worldMatrix, PackGPUObjectId(draw.objectId),
-                                            draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows,
-                                            draw.layerMask};
+                    instance.previousModel = draw.worldMatrix;
+                }
+                instance.objectId = PackGPUObjectId(draw.objectId);
+                instance.flags = draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows;
+                instance.layerMask = draw.layerMask;
                 ApplyDevicePose(instance, draw.devicePose);
                 // A mapped upload buffer is write-combined. Set flags in local storage before writing it.
                 auxiliary[writeBase + vi] = instance;
             }
 
             auto *skinInstances = static_cast<GPUSkinInstanceData *>(shadowStream.skinInstanceMapped);
-            auto *skinBones = static_cast<glm::mat4 *>(shadowStream.skinPaletteMapped);
-            auto resolveSkinData = [&](const std::vector<glm::mat4> *palette) {
-                GPUSkinInstanceData skinData{};
-                if (!palette || palette->empty())
+            if (!m_shadowScratchHasSkins) {
+                std::memset(&skinInstances[writeBase], 0, visibleCount * sizeof(GPUSkinInstanceData));
+            } else {
+                auto *skinBones = static_cast<glm::mat4 *>(shadowStream.skinPaletteMapped);
+                auto resolveSkinData = [&](const std::vector<glm::mat4> *palette) {
+                    GPUSkinInstanceData skinData{};
+                    if (!palette || palette->empty())
+                        return skinData;
+                    const void *key = static_cast<const void *>(palette);
+                    auto cached = shadowStream.skinPaletteCache.find(key);
+                    if (cached != shadowStream.skinPaletteCache.end())
+                        return cached->second;
+
+                    skinData.boneOffset = shadowStream.skinPaletteWriteOffset;
+                    skinData.boneCount = static_cast<uint32_t>(palette->size());
+                    skinData.flags = kGPUSkinFlagEnabled;
+                    std::memcpy(&skinBones[shadowStream.skinPaletteWriteOffset], palette->data(),
+                                palette->size() * sizeof(glm::mat4));
+                    shadowStream.skinPaletteWriteOffset += static_cast<uint32_t>(palette->size());
+                    shadowStream.skinPaletteCache[key] = skinData;
                     return skinData;
-                const void *key = static_cast<const void *>(palette);
-                auto cached = shadowStream.skinPaletteCache.find(key);
-                if (cached != shadowStream.skinPaletteCache.end())
-                    return cached->second;
+                };
 
-                skinData.boneOffset = shadowStream.skinPaletteWriteOffset;
-                skinData.boneCount = static_cast<uint32_t>(palette->size());
-                skinData.flags = kGPUSkinFlagEnabled;
-                std::memcpy(&skinBones[shadowStream.skinPaletteWriteOffset], palette->data(),
-                            palette->size() * sizeof(glm::mat4));
-                shadowStream.skinPaletteWriteOffset += static_cast<uint32_t>(palette->size());
-                shadowStream.skinPaletteCache[key] = skinData;
-                return skinData;
-            };
-
-            for (uint32_t vi = 0; vi < visibleCount; ++vi) {
-                const DrawCall *dc = m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
-                skinInstances[writeBase + vi] = resolveSkinData(dc ? dc->skinBoneMatrices.get() : nullptr);
+                for (uint32_t vi = 0; vi < visibleCount; ++vi) {
+                    const DrawCall *dc = m_shadowDrawScratch[(*visibleIndices)[vi]].dc;
+                    skinInstances[writeBase + vi] = resolveSkinData(dc ? dc->skinBoneMatrices.get() : nullptr);
+                }
             }
             if (staticShadowSubmission) {
                 staticUpload.visibilityGeneration = cachedView.generation;
@@ -630,7 +646,11 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 staticUpload.valid = false;
             }
         }
-        shadowStream.instanceWriteOffset += visibleCount;
+        if (!reuseSharedFullSequence) {
+            if (isFullOrderedSequence)
+                sharedFullSequenceWriteBase = writeBase;
+            shadowStream.instanceWriteOffset += visibleCount;
+        }
 
 #if INFERNUX_FRAME_PROFILE
         stageNow = Clock::now();

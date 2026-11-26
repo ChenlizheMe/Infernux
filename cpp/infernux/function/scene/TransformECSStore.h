@@ -162,13 +162,11 @@ class TransformECSStore
     }
 
     // — local euler angles —
-    [[nodiscard]] const glm::vec3 &GetLocalEulerAngles(Handle h) const
-    {
-        return m_localEulerAngles[h.index];
-    }
+    [[nodiscard]] glm::vec3 GetLocalEulerAngles(Handle h) const;
     void SetLocalEulerAngles(Handle h, const glm::vec3 &v)
     {
         m_localEulerAngles[h.index] = v;
+        m_localEulerFromRotation[h.index] = 0;
     }
 
     // — local rotation (quaternion) —
@@ -466,7 +464,7 @@ class TransformECSStore
     void UpdateRectLocalPosition(Handle h, ui::RectTransformState &layout, glm::vec2 position);
 
     void SyncAllWorldMatrices();
-    void EnsureFrameCacheSlot(uint32_t slotIndex);
+    void EnsureFrameCacheSlot(uint32_t slotIndex, bool replacingWorldPose = false);
     void MarkFrameCacheDirty(uint32_t slotIndex, uint8_t bits);
     void InvalidateWorldMatrixCache(uint32_t slotIndex);
     void MarkWorldMatrixDirty(uint32_t slotIndex);
@@ -480,6 +478,7 @@ class TransformECSStore
     uint64_t m_rectLayoutRevision = 0;
     uint64_t m_rectLayoutInputRevision = 0;
     std::vector<glm::vec3> m_localEulerAngles;
+    std::vector<uint8_t> m_localEulerFromRotation;
     std::vector<glm::quat> m_localRotations;
     std::vector<glm::vec3> m_cachedWorldEulerAngles;
     std::vector<uint8_t> m_hasCachedWorldEulerAngles; // avoid std::vector<bool>

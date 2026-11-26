@@ -368,6 +368,20 @@ double NormalizeBvhCost(double cost, const std::vector<BvhNode> &nodes) noexcept
     return area > 0.0 ? cost / area : 0.0;
 }
 
+void CollectBvhRefitNode(const BvhNode &node, uint32_t index, std::vector<uint32_t> &depths,
+                         std::vector<uint32_t> &leaves, std::vector<std::vector<uint32_t>> &levels)
+{
+    if (node.second & kBvhLeafBit) {
+        leaves.push_back(index);
+        return;
+    }
+    const auto depth = depths[index];
+    if (levels.size() <= depth)
+        levels.resize(depth + 1);
+    levels[depth].push_back(index);
+    depths[node.first] = depths[node.second] = depth + 1;
+}
+
 BvhRefit::BvhRefit(const BvhTopology &topology, const std::vector<Bounds> &primitiveBounds)
     : m_topology(topology), m_bounds(primitiveBounds), m_remaining(topology.links.size())
 {

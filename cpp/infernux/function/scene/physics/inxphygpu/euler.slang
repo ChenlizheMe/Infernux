@@ -39,8 +39,6 @@
 [[vk::binding(24, 0)]] StructuredBuffer<uint> narrowphaseStatus;
 [[vk::binding(25, 0)]] StructuredBuffer<uint> remainingIslands;
 
-groupshared uint integratedWorldStatus;
-
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void assemble_euler_mass(uint3 id : SV_DispatchThreadID)
@@ -246,69 +244,56 @@ void advanceControlledPosition<let Scene : bool, let Contact : bool>(uint3 id)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void finish_and_advance_scene_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+INX_WORLD_SCALAR_THREADS
+void finish_scene_islands(uint3 id : SV_DispatchThreadID)
 {
-    const uint world = solverDispatchId(group).y;
-    if (lane == 0u)
-    {
-        uint status = fixedDispatchWorldEnabled(world) ? islandStepStatus[world] : 1u;
-        if (status == 0u)
-        {
-            const uint count = remainingIslands[world];
-            const uint2 limits = contactStepLimits(constraintSettings);
-            const bool overflow = count == IslandConstraintOverflow;
-            status = contactStepFailure(candidateCounts[world] > limits.x, contactCounts[world] > limits.y,
-                overflow, count != 0u && !overflow, narrowphaseStatus[world]);
-            islandStepStatus[world] = status;
-        }
-        integratedWorldStatus = status;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (workgroupUniformLoad(integratedWorldStatus) != 0u)
+    const uint world = solverDispatchId(id).y;
+    if (!fixedDispatchWorldEnabled(world) || islandStepStatus[world] != 0u)
         return;
-    const ModelDimensions size = model[0];
-    for (uint joint = lane; joint < size.state.w; joint += 64u)
-        advanceActivePosition<true>(joint, world, size);
+    const uint count = remainingIslands[world];
+    const uint2 limits = contactStepLimits(constraintSettings);
+    const bool overflow = count == IslandConstraintOverflow;
+    islandStepStatus[world] = contactStepFailure(candidateCounts[world] > limits.x, contactCounts[world] > limits.y,
+        overflow, count != 0u && !overflow, narrowphaseStatus[world]);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_velocity(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledVelocity<false>(id);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_contact_velocity(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledVelocity<true>(id);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_position(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledPosition<false, false>(id);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_contact_position(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledPosition<false, true>(id);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_scene_position(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledPosition<true, false>(id);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void advance_controlled_scene_contact_position(uint3 id : SV_DispatchThreadID)
 {
     advanceControlledPosition<true, true>(id);
@@ -329,7 +314,7 @@ void advanceControlledClock(uint world)
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
+INX_WORLD_SCALAR_THREADS
 void advance_controlled_time(uint3 id : SV_DispatchThreadID)
 {
     const uint world = solverDispatchId(id).y;
@@ -338,7 +323,7 @@ void advance_controlled_time(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
+INX_WORLD_SCALAR_THREADS
 void advance_contact_controlled_time(uint3 id : SV_DispatchThreadID)
 {
     const uint world = solverDispatchId(id).y;

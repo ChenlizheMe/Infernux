@@ -250,9 +250,13 @@ BoxManifold boxBoxContact(CartesianFrame first, float3 extentA, CartesianFrame s
     }
     if (edgeWon)
     {
-        // A near-parallel edge axis adds little when the face has nearly the same depth.
+        // Prefer stable multi-point face manifolds over single-point edge contacts unless the
+        // cross-edge axis is genuinely non-parallel and significantly shallower than the best face.
+        const float minExtent = min(min(extentA.x, extentA.y),
+                                    min(extentA.z, min(extentB.x, min(extentB.y, extentB.z))));
+        const float facePreference = 0.015 * abs(faceSeparation) + 2.0e-4 * minExtent;
         const float alignment = face < 3 ? abs(edgeAxis[face]) : abs(dot(edgeAxis, matrixColumn(axesB, face - 3)));
-        if (alignment <= 0.99 || best >= faceSeparation + 0.05 * abs(faceSeparation) + MinValue)
+        if (alignment <= 0.985 && best > faceSeparation + facePreference)
             return boxEdgeManifold(first, extentA, extentB, centerB, axesB, edge.x, edge.y, edgeAxis, tolerance);
     }
 

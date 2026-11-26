@@ -1358,9 +1358,12 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         }
     }
     // The visit has finished admitting ready Worlds. Seal their shared batch
-    // now, while this service opportunity still has host budget.
+    // now, while this service opportunity still has host budget, and immediately
+    // submit newly admitted required batches so GPU physics overlaps the frame.
     const bool dispatched =
         serviceWorlds && work->IsAccepting() && work->ServiceRemaining() > 0 && physics.DispatchQueuedInxPhyGpuWork();
+    if (dispatched)
+        physics.ServiceAdmittedGpuBatches();
     return progressed || dispatched;
 }
 
@@ -1760,11 +1763,23 @@ void SceneManager::ContinueRuntimeUpdate()
     if (GetSimulationState() != admittedState)
         return;
     if (world.frame.phase == RuntimeWorld::FramePhase::Fixed) {
+        const bool automatic = world.inputTimeline && world.inputTimeline->automaticFrame;
+        int64_t lastFixedCost = 0;
         while (HasPendingFixedStep() || world.simulation.fixedTimeAccumulator >= world.simulation.fixedTimeStep) {
+            // Allow a logical frame to publish before spending its next host
+            // opportunity on additional Fixed catch-up. Leave the debt and
+            // the corresponding input samples intact for the next frame.
+            if (lastFixedCost != 0 && m_runtimeFrameWork->IsAccepting() &&
+                m_runtimeFrameWork->ServiceRemaining() < lastFixedCost)
+                break;
+            const auto begin = automatic && m_runtimeFrameWork && m_runtimeFrameWork->IsActive()
+                                   ? ProfileClock::now() : ProfileClock::time_point{};
             if (!CanContinueRuntimeFrame() || !RunFixedSimulationStep(useRuntimeScheduler, admittedState))
                 return;
+            if (begin != ProfileClock::time_point{} && m_runtimeFrameWork && m_runtimeFrameWork->IsActive())
+                lastFixedCost = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - begin).count();
         }
-        if (world.inputTimeline && world.inputTimeline->automaticFrame)
+        if (automatic)
             world.frame.input = world.inputTimeline->updateInput;
         world.frame.phase = RuntimeWorld::FramePhase::Update;
         BeginRuntimePhaseScenes();
@@ -2001,9 +2016,9 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     double requiredPeriod = (std::numeric_limits<double>::max)();
     for (const auto &world : m_runtimeWorlds) {
         const auto &simulation = world->simulation;
-        if (!explicitDelta && simulation.isPlaying && !simulation.isPaused) {
+        if (simulation.isPlaying && !simulation.isPaused) {
             requiredPeriod = (std::min)(requiredPeriod, static_cast<double>(simulation.fixedTimeStep));
-            if (simulation.runtimeFrameCount == 0 && simulation.fixedStepIndex == 0 &&
+            if (!explicitDelta && simulation.runtimeFrameCount == 0 && simulation.fixedStepIndex == 0 &&
                 world->frame.phase == RuntimeWorld::FramePhase::Idle && world->frame.pending.empty()) {
                 // Initial layout and pipeline preparation belongs to scene
                 // loading. Start recording wall time once Fixed can run.
@@ -2011,6 +2026,8 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
                 if (!PhysicsWorld::Instance().PrepareInitialGpuFixed())
                     continue;
             }
+        } else if (simulation.isPlaying && simulation.pausedStepPending) {
+            requiredPeriod = (std::min)(requiredPeriod, static_cast<double>(simulation.fixedTimeStep));
         }
         RecordHostFrame(*world, consumeDelta(*world), !explicitDelta);
     }
@@ -2030,6 +2047,7 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     PhysicsWorld::Instance().ServiceAdmittedGpuBatches();
     if (work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; }))
         m_runtimeContinuationNanoseconds = requiredNanoseconds;
+    PhysicsWorld::Instance().ServiceAdmittedGpuBatches();
 }
 
 void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
@@ -2061,18 +2079,25 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
     // Give an uncapped renderer its next opportunity as soon as a world can
     // supply a new snapshot. An admitted Fixed step can finish next time.
     bool pending = advance();
-    if (!pending || publicationReady())
+    if (!pending || publicationReady()) {
+        if (pending)
+            m_runtimeContinuationNanoseconds = allowance;
         return;
+    }
     // A cap or an unused graphics opportunity can leave time for accepted
     // Fixed work without opening a new opportunity or waiting for a display receipt.
     if (pacingDeadline == Clock::time_point{}) {
-        if (!graphicsOpportunityUnused)
+        if (!graphicsOpportunityUnused) {
+            m_runtimeContinuationNanoseconds = allowance;
             return;
+        }
         pacingDeadline = Clock::time_point::max();
     }
     const auto start = Clock::now();
-    if (start >= pacingDeadline)
+    if (start >= pacingDeadline) {
+        m_runtimeContinuationNanoseconds = allowance;
         return;
+    }
     const auto deadline = start + std::min(pacingDeadline - start, std::chrono::duration_cast<Clock::duration>(
                                                                       std::chrono::nanoseconds(allowance)));
     while (pending && work.IsAccepting()) {
@@ -2087,6 +2112,8 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
         if (work.ProgressSerial() == progress || publicationReady())
             break;
     }
+    if (pending)
+        m_runtimeContinuationNanoseconds = allowance;
 }
 
 void SceneManager::CompleteRuntimeFrame()

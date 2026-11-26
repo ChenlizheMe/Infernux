@@ -65,12 +65,18 @@ float3 basisReference(float3 normal)
     return abs(normal.y) < 0.5 ? float3(0, 1, 0) : float3(0, 0, 1);
 }
 
+// Smooth quaternion shortest-arc orthonormal basis from +Y to normal.
+// Continuous (C-infinity) across the entire upper hemisphere, equator, and tilted domino contacts,
+// eliminating the 60-degree axis-switch discontinuity of thresholded reference vectors.
 ContactBasis makeBasis(float3 normal)
 {
     normal = normalize(normal);
-    const float3 reference = basisReference(normal);
-    const float3 tangent = normalize(reference - normal * dot(normal, reference));
-    return {normal, tangent, cross(normal, tangent)};
+    if (normal.y <= -0.999999)
+        return {normal, float3(-1.0, 0.0, 0.0), float3(0.0, 0.0, -1.0)};
+    const float k = 1.0 / (1.0 + normal.y);
+    const float3 tangent = float3(1.0 - normal.x * normal.x * k, -normal.x, -normal.x * normal.z * k);
+    const float3 bitangent = float3(normal.x * normal.z * k, normal.z, normal.z * normal.z * k - 1.0);
+    return {normal, tangent, bitangent};
 }
 
 float combineSceneSurface(float a, float b, int mode)

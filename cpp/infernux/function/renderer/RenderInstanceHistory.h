@@ -79,16 +79,23 @@ class RenderInstanceHistory
     [[nodiscard]] const Pose *Previous(const RenderDrawIdentity &identity, uint64_t skinContinuity,
                                        const RenderPoseBinding &devicePose = {}) const
     {
-        if (m_acceptedFrame == 0)
+        if (m_acceptedFrame == 0 || m_table.empty() || !identity.IsValid())
             return nullptr;
-        const auto entry = m_entries.find(identity);
-        if (entry == m_entries.end())
-            return nullptr;
-        const auto &previous = entry->second.frames[m_recordingSlot ^ 1u];
-        return previous.serial == m_acceptedFrame && previous.pose.skinContinuity == skinContinuity &&
-                       previous.pose.devicePose.SharesHistoryWith(devicePose)
-                   ? &previous.pose
-                   : nullptr;
+        const size_t mask = m_table.size() - 1;
+        size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+        for (;;) {
+            const Slot &item = m_table[slot];
+            if (item.state == SlotEmpty)
+                return nullptr;
+            if (item.state == SlotOccupied && item.key == identity) {
+                const auto &previous = item.entry.frames[m_recordingSlot ^ 1u];
+                return previous.serial == m_acceptedFrame && previous.pose.skinContinuity == skinContinuity &&
+                               previous.pose.devicePose.SharesHistoryWith(devicePose)
+                           ? &previous.pose
+                           : nullptr;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     void Record(const RenderDrawIdentity &identity, const glm::mat4 &model,
@@ -97,7 +104,9 @@ class RenderInstanceHistory
     {
         if (!identity.IsValid())
             return;
-        auto &entry = m_entries[identity];
+        if ((m_size + m_tombstones + 1) * 4 >= m_table.size() * 3)
+            Rehash(std::max<size_t>(256, m_size * 2 < m_table.size() ? m_table.size() : m_table.size() * 2));
+        auto &entry = FindOrInsert(identity);
         auto &current = entry.frames[m_recordingSlot];
         if (current.serial != m_recordingFrame) {
             current.pose = {model, skin, skinContinuity, devicePose};
@@ -111,19 +120,27 @@ class RenderInstanceHistory
         m_recordingSlot ^= 1u;
         if (m_acceptedFrame - m_lastPruneFrame < kPruneInterval)
             return;
-        for (auto entry = m_entries.begin(); entry != m_entries.end();) {
-            const auto &frames = entry->second.frames;
-            if (m_acceptedFrame - std::max(frames[0].serial, frames[1].serial) > kRetentionFrames)
-                entry = m_entries.erase(entry);
-            else
-                ++entry;
+        for (Slot &item : m_table) {
+            if (item.state != SlotOccupied)
+                continue;
+            const auto &frames = item.entry.frames;
+            if (m_acceptedFrame - std::max(frames[0].serial, frames[1].serial) > kRetentionFrames) {
+                item.entry = {};
+                item.state = SlotDeleted;
+                --m_size;
+                ++m_tombstones;
+            }
         }
+        if (m_tombstones > m_size && !m_table.empty())
+            Rehash(std::max<size_t>(256, m_table.size()));
         m_lastPruneFrame = m_acceptedFrame;
     }
 
     void Clear() noexcept
     {
-        m_entries.clear();
+        m_table.clear();
+        m_size = 0;
+        m_tombstones = 0;
         m_acceptedFrame = 0;
     }
 
@@ -139,10 +156,80 @@ class RenderInstanceHistory
         FramePose frames[2];
     };
 
+    enum SlotState : uint8_t
+    {
+        SlotEmpty = 0,
+        SlotOccupied = 1,
+        SlotDeleted = 2,
+    };
+
+    struct Slot
+    {
+        RenderDrawIdentity key{};
+        Entry entry{};
+        uint8_t state = SlotEmpty;
+    };
+
+    Entry &FindOrInsert(const RenderDrawIdentity &key)
+    {
+        const size_t mask = m_table.size() - 1;
+        size_t slot = RenderDrawIdentityHash{}(key) & mask;
+        size_t firstDeleted = SIZE_MAX;
+        for (;;) {
+            Slot &item = m_table[slot];
+            if (item.state == SlotEmpty) {
+                if (firstDeleted != SIZE_MAX) {
+                    Slot &reused = m_table[firstDeleted];
+                    reused.key = key;
+                    reused.state = SlotOccupied;
+                    --m_tombstones;
+                    ++m_size;
+                    return reused.entry;
+                }
+                item.key = key;
+                item.state = SlotOccupied;
+                ++m_size;
+                return item.entry;
+            }
+            if (item.state == SlotDeleted) {
+                if (firstDeleted == SIZE_MAX)
+                    firstDeleted = slot;
+            } else if (item.key == key) {
+                return item.entry;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    void Rehash(size_t newCapacity)
+    {
+        size_t cap = 256;
+        while (cap < newCapacity)
+            cap <<= 1;
+        std::vector<Slot> old = std::move(m_table);
+        m_table.assign(cap, Slot{});
+        m_size = 0;
+        m_tombstones = 0;
+        const size_t mask = cap - 1;
+        for (auto &item : old) {
+            if (item.state != SlotOccupied)
+                continue;
+            size_t slot = RenderDrawIdentityHash{}(item.key) & mask;
+            while (m_table[slot].state == SlotOccupied)
+                slot = (slot + 1) & mask;
+            m_table[slot].key = item.key;
+            m_table[slot].entry = std::move(item.entry);
+            m_table[slot].state = SlotOccupied;
+            ++m_size;
+        }
+    }
+
     static constexpr uint64_t kRetentionFrames = 120;
     static constexpr uint64_t kPruneInterval = 60;
 
-    std::unordered_map<RenderDrawIdentity, Entry, RenderDrawIdentityHash> m_entries;
+    std::vector<Slot> m_table;
+    size_t m_size = 0;
+    size_t m_tombstones = 0;
     uint64_t m_recordingFrame = 0;
     uint64_t m_acceptedFrame = 0;
     uint64_t m_lastPruneFrame = 0;

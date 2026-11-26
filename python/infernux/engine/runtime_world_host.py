@@ -97,7 +97,11 @@ class RuntimeWorldHost(WorkRuntime):
             if engine is not None:
                 engine._dispatch_runtime_input()
 
-        scene_manager.set_runtime_input_callback(_dispatch_runtime_input)
+        self._runtime_input_dispatcher = _dispatch_runtime_input
+        if getattr(self, "_needs_runtime_input_callback", True):
+            scene_manager.set_runtime_input_callback(_dispatch_runtime_input)
+        else:
+            scene_manager.set_runtime_input_callback(None)
 
         def _execute_native_phase(phase, delta):
             engine = engine_ref()

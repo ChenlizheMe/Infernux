@@ -5,6 +5,7 @@
 #include "fixed_world_selection.slang"
 #include "solver_worlds.slang"
 #include "scene_motion.slang"
+#include "world_prefix.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float> qpos;
@@ -20,34 +21,41 @@
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> fixedSummary;
 [[vk::binding(12, 0)]] RWStructuredBuffer<uint> fixedWindowStarts;
 
-void planFixedWorlds<let Collision : bool>()
+void planFixedWorlds<let Collision : bool>(uint lane)
 {
     uint worlds, stride;
     fixedWorldSelection.GetDimensions(worlds, stride);
-    uint selected = 0u;
-    for (uint world = 0u; world < worlds; ++world)
+    const uint block = (worlds - 1) / WorldPrefixWidth + 1;
+    const uint first = lane * block;
+    const uint end = min(first + block, worlds);
+    uint size = 0;
+    for (uint world = first; world < end; ++world)
     {
         if (Collision)
             admittedCandidateCounts[world] = 0u;
-        if (fixedWorldEnabled(world))
-            admittedWorldRows[selected++] = world;
+        size += uint(fixedWorldEnabled(world));
     }
-    for (uint row = selected; row < worlds; ++row)
-        admittedWorldRows[row] = NoIndex;
+    uint selected;
+    uint row = prefixWorldRuns(lane, size, selected);
+    for (uint world = first; world < end; ++world)
+        if (fixedWorldEnabled(world))
+            admittedWorldRows[row++] = world;
+    for (uint tail = selected + lane; tail < worlds; tail += WorldPrefixWidth)
+        admittedWorldRows[tail] = NoIndex;
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void plan_fixed_worlds()
+[numthreads(WorldPrefixWidth, 1, 1)]
+void plan_fixed_worlds(uint lane : SV_GroupIndex)
 {
-    planFixedWorlds<false>();
+    planFixedWorlds<false>(lane);
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void plan_fixed_collision_worlds()
+[numthreads(WorldPrefixWidth, 1, 1)]
+void plan_fixed_collision_worlds(uint lane : SV_GroupIndex)
 {
-    planFixedWorlds<true>();
+    planFixedWorlds<true>(lane);
 }
 
 uint cursor()
