@@ -4,6 +4,7 @@
 #include "SceneRenderer.h"
 #include "function/renderer/GameScreenOutput.h"
 #include "function/renderer/gui/CompletedUISnapshot.h"
+#include <core/types/GameFrameTiming.h>
 #include <functional>
 #include <optional>
 
@@ -28,6 +29,8 @@ struct RenderWorldPublication
     CompletedUIFrame worldUI;
     std::unordered_map<uint64_t, CompletedUIFrame> preparedUI;
     std::optional<GameScreenSourceConfig> screenConfig;
+    std::optional<GameFrameInterval> gameFrameInterval;
+    std::optional<double> logicMilliseconds;
     GameScreenColorContract screenColor;
     uint64_t renderPolicyRevision = 0;
 

@@ -1245,9 +1245,13 @@ class Engine(RuntimeWorldHost):
 
         if event.new_state is PlayModeState.ENTERING:
             mode = self._requested_present_mode
-            self._editor_present_mode_before_play = self.get_present_mode() if mode is None else mode
+            self._editor_present_mode_before_play = (
+                self.get_present_mode() if mode is None else mode, self._engine.get_v_sync_count(),
+            )
         elif event.new_state is PlayModeState.EDIT and self._editor_present_mode_before_play is not None:
-            self.set_present_mode(self._editor_present_mode_before_play)
+            mode, count = self._editor_present_mode_before_play
+            self.set_present_mode(mode)
+            self._engine.set_v_sync_count(count)
             self._editor_present_mode_before_play = None
 
     def get_present_mode(self) -> int:

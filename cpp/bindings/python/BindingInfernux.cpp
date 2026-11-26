@@ -31,6 +31,7 @@
 #include <function/renderer/vk/VkResourceManager.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/EditorCameraController.h>
+#include <function/scene/SceneRenderBridge.h>
 #include <function/scene/SkinnedMeshRenderer.h>
 #include <glm/glm.hpp>
 #include <platform/window/NativeFileDialog.h>
@@ -1071,6 +1072,17 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             py::dict result;
             result["generation"] = sample->generation;
             result["sequence"] = sample->sequence;
+            if (const auto &publication = sample->admission->publication) {
+                if (publication->logicMilliseconds)
+                    result["logic_ms"] = *publication->logicMilliseconds;
+                if (publication->gameFrameInterval) {
+                    const auto &interval = *publication->gameFrameInterval;
+                    result["frame_interval_ms"] = (interval.workSeconds + interval.pacingSeconds) * 1000.0;
+                    result["frame_work_ms"] = interval.workSeconds * 1000.0;
+                    if (interval.verticalSync && renderer.GetVSyncCount() > 0)
+                        result["vsync_wait_ms"] = interval.pacingSeconds * 1000.0;
+                }
+            }
             result["width"] = sample->admission->config.width;
             result["height"] = sample->admission->config.height;
             result["samples"] = static_cast<uint32_t>(sample->admission->samples);
@@ -2642,6 +2654,9 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 return r ? r->GetPresentMode() : 1;
             },
             "Get current present mode (0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED)")
+        .def("set_v_sync_count", [](Infernux &self, int count) { RequireRenderer(self).SetVSyncCount(count); },
+             py::arg("count"))
+        .def("get_v_sync_count", [](Infernux &self) { return RequireRenderer(self).GetVSyncCount(); })
         // ========================================================================
         // Editor Power-Save / Idle Mode
         // ========================================================================

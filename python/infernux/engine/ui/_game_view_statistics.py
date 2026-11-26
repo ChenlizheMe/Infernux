@@ -16,6 +16,18 @@ def _data_size(count):
     return f"{count:,} B"
 
 
+def _milliseconds(value):
+    return f"{value:.2f}".rstrip("0").rstrip(".") + "ms"
+
+
+def _frame_interval(fps, sample):
+    if not fps:
+        return "—"
+    total = _milliseconds(sample.get("frame_interval_ms", 1000.0 / fps))
+    wait = sample.get("vsync_wait_ms")
+    return f"{total}(delay: {_milliseconds(wait)})" if wait is not None else total
+
+
 def _scene_physics_backend(world):
     if not world:
         return "—"
@@ -77,8 +89,10 @@ class GameViewStatistics:
         frame_rows = [
             ("fps", f"{fps:,.0f}" if fps is not None else "—"),
             ("physics_backend", self._physics_backend),
-            ("frame_time", f"{1000.0 / fps:.2f} ms" if fps else "—"),
+            ("frame_time", _frame_interval(fps, sample)),
         ]
+        if (logic := sample.get("logic_ms")) is not None:
+            frame_rows.append(("logic_ms", _milliseconds(logic)))
         mesh_rows = []
         if "draw_calls" in sample:
             recording = sample.get("cpu_record_ms")
@@ -135,15 +149,16 @@ class GameViewStatistics:
         for index, rows in enumerate(columns):
             start = left + index * column_width
             end = start + column_width
-            value_width = max((ctx.calc_text_size(value)[0] for _, value in rows if value), default=0.0)
             value_right = end - padding
-            label_right = max(start + padding, value_right - value_width - 8.0 * dpi)
             y = top + header + 4.0 * dpi
             if index:
                 ctx.draw_line(start, y, start, bottom - padding, *Theme.BORDER)
             for key, value in rows[:row_count]:
                 label = "FPS" if key == "fps" else t(f"game_view.stats.{key}")
-                ctx.draw_text_aligned(start + padding, y, label_right if value else value_right, y + row_height,
+                label_right = value_right
+                if value:
+                    label_right = max(start + padding, value_right - ctx.calc_text_size(value)[0] - 8.0 * dpi)
+                ctx.draw_text_aligned(start + padding, y, label_right, y + row_height,
                                       label, *Theme.TEXT_DIM, align_y=0.5, clip=True)
                 if value:
                     # Keep the clip at the column edge, not the measured glyph width.

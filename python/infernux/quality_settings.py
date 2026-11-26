@@ -12,18 +12,19 @@ def _graphical_engine():
 class _QualitySettingsMeta(type):
     @property
     def v_sync_count(cls) -> int:
-        """Return 0 for unsynchronized presentation or 1 for every refresh."""
-        engine = _graphical_engine()
-        mode = engine._requested_present_mode
-        if mode is None:
-            mode = engine.get_present_mode()
-        return int(mode in (2, 3))
+        """Refresh intervals between game frames, or 0 to use the Play FPS cap."""
+        return _graphical_engine().get_native_engine().get_v_sync_count()
 
     @v_sync_count.setter
     def v_sync_count(cls, count: int) -> None:
-        if type(count) is not int or count not in (0, 1):
-            raise ValueError("QualitySettings.v_sync_count must be 0 or 1")
-        _graphical_engine().set_present_mode(2 if count else 0)
+        if type(count) is not int or not 0 <= count <= 4:
+            raise ValueError("QualitySettings.v_sync_count must be an integer from 0 to 4")
+        engine = _graphical_engine()
+        native = engine.get_native_engine()
+        previous = native.get_v_sync_count()
+        native.set_v_sync_count(count)
+        if bool(previous) != bool(count):
+            engine._requested_present_mode = 2 if count else 0
 
 
 class QualitySettings(metaclass=_QualitySettingsMeta):

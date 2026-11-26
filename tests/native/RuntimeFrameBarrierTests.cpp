@@ -6,15 +6,19 @@
 #include <function/scene/TransformECSStore.h>
 #include <function/scene/physics/PhysicsECSStore.h>
 #include <function/scene/physics/PhysicsWorld.h>
+#include <platform/input/InputManager.h>
+#include <SDL3/SDL_events.h>
 
 #include "BroadphaseQueuePublicationTests.h"
 #include "CompoundColliderPublicationTests.h"
 #include "PhysicsQueryDefaultMaskTests.h"
 #include "TransformHierarchyPublicationTests.h"
 #include "TransformWorldBatchTests.h"
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -71,7 +75,7 @@ class PhysicsPublicationGpuFixture
 };
 } // namespace
 
-int main()
+int main() try
 {
     infernux::FrameWorkOwner hostClock([] { return uint64_t{0}; });
     SceneManager &manager = SceneManager::Instance();
@@ -84,6 +88,20 @@ int main()
     int lateUpdateCount = 0;
     int editorUpdateCount = 0;
     int endCount = 0;
+    bool recordInput = false;
+    using KeyState = std::array<bool, 3>;
+    std::vector<KeyState> fixedInputs, updateInputs;
+    auto &input = infernux::InputManager::Instance();
+    const auto sampleKey = [&input] {
+        return KeyState{input.GetKey(SDL_SCANCODE_K), input.GetKeyDown(SDL_SCANCODE_K),
+                        input.GetKeyUp(SDL_SCANCODE_K)};
+    };
+    const auto poll = [&](float elapsed, bool hasRenderOpportunity = false) {
+        hostClock.BeginOpportunity();
+        manager.ServiceRuntimeFrames(hostClock, elapsed, false, {}, hasRenderOpportunity);
+        hostClock.AdvanceLate([] { return infernux::FrameGpuAvailability::Ready; });
+        hostClock.EndOpportunity();
+    };
     manager.SetRuntimeFrameBarrierCallback([&observed](Barrier barrier) { observed.push_back(barrier); });
 
     // Engine-phase notifications are observable even when no script
@@ -94,14 +112,27 @@ int main()
     observed.clear();
 
     manager.CreateScene("RuntimeFrameBarrierTests");
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.0f);
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.25f);
+    assert(manager.AuthoringWorld().simulation.resetDeltaTimeOnNextFrame);
+    poll(0.25f);
+    assert(!manager.AuthoringWorld().simulation.resetDeltaTimeOnNextFrame);
     manager.PrepareActiveSceneReplacement();
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.0f);
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.25f);
+    assert(manager.AuthoringWorld().simulation.resetDeltaTimeOnNextFrame);
+    poll(0.25f);
+    assert(!manager.AuthoringWorld().simulation.resetDeltaTimeOnNextFrame);
+    observed.clear();
     manager.SetRuntimeLifecycleCallbacks(
-        [&beginCount] { ++beginCount; }, [&fixedUpdateCount](float) { ++fixedUpdateCount; },
-        [&updateCount](float) { ++updateCount; }, [&lateUpdateCount](float) { ++lateUpdateCount; },
+        [&beginCount] { ++beginCount; },
+        [&](float) {
+            ++fixedUpdateCount;
+            if (recordInput)
+                fixedInputs.push_back(sampleKey());
+        },
+        [&](float) {
+            ++updateCount;
+            if (recordInput)
+                updateInputs.push_back(sampleKey());
+        },
+        [&lateUpdateCount](float) { ++lateUpdateCount; },
         [&editorUpdateCount](float) { ++editorUpdateCount; }, [&endCount] { ++endCount; });
 
     // Installing the lifecycle bridge alone must not dispatch script phases
@@ -154,8 +185,7 @@ int main()
     };
     playRuntimeScene();
     assert(manager.GetRuntimeFrameCount() == 0);
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.0f);
-    assert(manager.ConsumeFrameDeltaTime(0.25f) == 0.25f);
+    assert(manager.GetPrimaryRuntimeWorld()->simulation.resetDeltaTimeOnNextFrame);
     manager.Update(manager.GetFixedTimeStep());
     assert(manager.GetRuntimeFrameCount() == 0);
     manager.LateUpdate(manager.GetFixedTimeStep());
@@ -250,32 +280,52 @@ int main()
     manager.SetTimeScale(1.0f);
     manager.SetMaxFixedDeltaTime(1.0f / 3.0f);
     manager.SetFixedTimeStep(1.0f / 64.0f);
-    uint64_t publishedFrame = 0, submittedFrame = 0;
+    uint64_t publishedFrame = 0;
     manager.SetRuntimeFramePublicationCallbacks(
         [&](infernux::RuntimeWorld &world) {
             publishedFrame = world.simulation.frameTime.frameCount;
             return true;
         },
-        {}, {}, [&](const infernux::RuntimeWorld &) { return submittedFrame == publishedFrame; });
+        {});
     playRuntimeScene();
-    (void)manager.ConsumeFrameDeltaTime(0.0f);
-    const auto poll = [&](float elapsed) {
-        hostClock.BeginOpportunity();
-        manager.ServiceRuntimeFrames(hostClock, elapsed, false);
-        hostClock.AdvanceLate([] { return infernux::FrameGpuAvailability::Ready; });
-        hostClock.EndOpportunity();
-    };
     const auto initialUpdates = updateCount, initialLates = lateUpdateCount, initialFixed = fixedUpdateCount;
-    poll(1.0f / 256.0f);
+    input.BeginFrame();
+    poll(1.0f, true);
     const auto firstPublication = publishedFrame;
     assert(firstPublication > 0 && updateCount == initialUpdates + 1 && lateUpdateCount == initialLates + 1);
-    for (unsigned i = 0; i < 8; ++i)
-        poll(1.0f / 256.0f);
+    assert(manager.GetFrameDeltaTime() == 0.0f);
+    recordInput = true;
+    for (unsigned i = 0; i < 8; ++i) {
+        input.BeginFrame();
+        if (i == 0 || i == 4) {
+            SDL_Event key{};
+            key.type = i == 0 ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+            key.key.scancode = SDL_SCANCODE_K;
+            input.ProcessSDLEvent(key);
+        }
+        poll(1.0f / 256.0f, true);
+    }
     assert(publishedFrame == firstPublication && updateCount == initialUpdates + 1 && fixedUpdateCount == initialFixed);
-    submittedFrame = firstPublication;
-    poll(0.0f);
+    assert(manager.GetQueuedSimulationSeconds() == 8.0 / 256.0);
+    manager.FinishRuntimeRenderOpportunity();
+    input.BeginFrame();
+    poll(0.0f, true);
     assert(publishedFrame == firstPublication + 1 && updateCount == initialUpdates + 2 &&
            lateUpdateCount == initialLates + 2 && fixedUpdateCount == initialFixed + 2);
+    assert((fixedInputs == std::vector<KeyState>{{false, false, false}, {true, true, false}}));
+    assert((updateInputs == std::vector<KeyState>{{false, true, true}}));
+    manager.FinishRuntimeRenderOpportunity();
+    input.BeginFrame();
+    poll(1.0f / 64.0f, true);
+    assert(publishedFrame == firstPublication + 2 && fixedInputs.size() == 3 && updateInputs.size() == 2);
+    assert((fixedInputs.back() == KeyState{false, false, true}));
+    assert((updateInputs.back() == KeyState{false, false, false}));
+    recordInput = false;
+    // A wait across several Host samples has one game's catch-up ceiling.
+    for (unsigned i = 0; i < 4; ++i)
+        poll(0.125f, true);
+    assert(publishedFrame == firstPublication + 2);
+    assert(manager.GetQueuedSimulationSeconds() == static_cast<double>(manager.GetMaxFixedDeltaTime()));
     manager.Stop();
     const bool retiredAfterRender = manager.CollectRetiredRuntimeWorlds();
     assert(retiredAfterRender);
@@ -386,4 +436,9 @@ int main()
         return 1;
     }
     return 0;
+}
+catch (const std::exception &error)
+{
+    std::cerr << "Runtime frame barrier test failed: " << error.what() << std::endl;
+    return 1;
 }

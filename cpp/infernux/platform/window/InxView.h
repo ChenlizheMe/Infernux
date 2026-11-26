@@ -31,7 +31,6 @@ struct FpsIdling
 {
     float fpsIdle = 10.0f;     ///< Target FPS when idling (0 = disable idle)
     float editorFpsCap = 0.0f; ///< Max FPS in editor mode (0 = uncapped)
-    float playFpsCap = 0.0f;   ///< Max FPS in play/player mode (0 = uncapped)
     bool enableIdling = true;  ///< Master switch for idle detection
     bool isIdling = false;     ///< Output — true when the last frame went idle
 };
@@ -172,7 +171,6 @@ class InxView
     {
         return m_idling;
     }
-    [[nodiscard]] std::chrono::steady_clock::time_point GetPlayFrameDeadline() const noexcept;
     const FramePacingSample &GetLastPacingSample() const
     {
         return m_lastPacingSample;

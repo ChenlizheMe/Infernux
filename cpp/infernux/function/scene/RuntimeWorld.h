@@ -4,6 +4,7 @@
 #include <cmath>
 #include <core/math/FrameTimeSmoothing.h>
 #include <core/math/Random.h>
+#include <core/types/GameFrameTiming.h>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -14,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace infernux
@@ -83,13 +85,46 @@ class RuntimeWorld final
         Publish
     };
 
+    struct TimedInputSample
+    {
+        double time;
+        InputFrameLease input;
+        bool deliverEvents;
+    };
+
     struct FrameAdmission
     {
-        float unscaledDeltaTime = 0.0f;
-        float deltaTime = 0.0f;
+        FrameAdmission() = default;
+        FrameAdmission(double unscaled, double scaled, InputFrameLease sample, bool automatic = false)
+            : unscaledDeltaTime(unscaled), deltaTime(scaled), input(std::move(sample)), automaticHost(automatic),
+              firstInputTime(scaled)
+        {
+        }
+
+        double unscaledDeltaTime = 0;
+        double deltaTime = 0;
         InputFrameLease input;
         bool automaticHost = false;
         size_t explicitFrames = 1;
+        double firstInputTime = 0;
+        std::vector<TimedInputSample> laterInputs;
+
+        [[nodiscard]] const InputFrameLease &LatestInput() const noexcept
+        {
+            return laterInputs.empty() ? input : laterInputs.back().input;
+        }
+
+        void AppendAutomatic(FrameAdmission &sample, double maximumDeltaTime)
+        {
+            unscaledDeltaTime += sample.unscaledDeltaTime;
+            deltaTime = (std::min)(deltaTime + sample.deltaTime, (std::max)(deltaTime, maximumDeltaTime));
+            const auto &previous = LatestInput();
+            // Equivalent held input keeps its earliest boundary. Real input
+            // changes retain their original offset within the pending time.
+            if (previous->sampleIdentity != sample.input->sampleIdentity &&
+                !InputManager::CanCoalesceFrames(*previous, *sample.input))
+                laterInputs.push_back({deltaTime, std::move(sample.input), sample.deltaTime > 0});
+        }
 
         bool AppendIdenticalExplicit(const FrameAdmission &next)
         {
@@ -108,6 +143,13 @@ class RuntimeWorld final
         InputFrameLease input;
         FramePhase phase = FramePhase::Idle;
         uint64_t generation = 0;
+        uint64_t automaticCompletionOpportunity = 0;
+        double nextAutomaticStart = 0;
+        double lastAutomaticStart = 0;
+        double automaticRenderReadyTime = 0;
+        std::optional<GameFrameInterval> interval;
+        double logicMilliseconds = 0;
+        bool awaitingRenderDecision = false;
         std::vector<uint64_t> phaseScenes;
         size_t sceneCursor = 0;
         bool updateStarted = false;
@@ -116,6 +158,12 @@ class RuntimeWorld final
         bool hadRuntimeLifecycleScope = false;
         uint64_t stepLogicalFrameTarget = 0;
         InputFrameLease stepInput;
+
+        void ResetAutomaticTiming() noexcept
+        {
+            lastAutomaticStart = automaticRenderReadyTime = 0;
+            interval.reset();
+        }
     };
 
     struct SceneCollection
@@ -223,6 +271,8 @@ class RuntimeWorld final
     void ClearPendingFrames()
     {
         frame.pending.clear();
+        frame.nextAutomaticStart = 0;
+        frame.ResetAutomaticTiming();
         queuedAutomaticSeconds = 0.0;
     }
     [[nodiscard]] PhysicsBackend GetPhysicsBackend() const noexcept;
@@ -247,13 +297,7 @@ class RuntimeWorld final
 
     struct InputTimeline
     {
-        struct Point
-        {
-            double time;
-            InputFrameLease input;
-            bool deliverEvents = true;
-        };
-        std::deque<Point> points;
+        std::deque<TimedInputSample> points;
         double acceptedTime = 0, fixedTime = 0;
         uint64_t lastInitialSource = 0, lastUpdateSource = 0, lastFixedSource = 0;
         InputFrameLease held, latest, fixedInput, updateInput;

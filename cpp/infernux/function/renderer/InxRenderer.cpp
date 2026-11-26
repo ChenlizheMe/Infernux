@@ -2554,10 +2554,28 @@ MsaaStateSnapshot InxRenderer::GetMsaaStateSnapshot() const
 
 void InxRenderer::SetPresentMode(int mode)
 {
+    m_vSyncCount = mode == 2 || mode == 3 ? 1 : 0;
+    m_nextPlayerScreenFrame = {};
     if (m_vkCore) {
         m_vkCore->SetPresentMode(mode);
         RequestFullSpeedFrame();
     }
+}
+
+void InxRenderer::SetVSyncCount(int count)
+{
+    if (count < 0 || count > 4)
+        throw std::invalid_argument("VSync count must be in [0, 4]");
+    if (count == m_vSyncCount)
+        return;
+#if !defined(__ANDROID__)
+    // All enabled intervals use FIFO. The game frame clock implements
+    // intervals greater than one without changing the desktop compositor.
+    if ((m_vSyncCount == 0) != (count == 0))
+        SetPresentMode(count > 0 ? 2 : 0);
+#endif
+    m_vSyncCount = count;
+    m_nextPlayerScreenFrame = {};
 }
 
 int InxRenderer::GetPresentMode() const
@@ -2611,18 +2629,33 @@ float InxRenderer::GetEditorFpsCap() const
 
 void InxRenderer::SetPlayFpsCap(float fps)
 {
-    if (m_view)
-        m_view->GetIdling().playFpsCap = std::max(0.0f, fps);
+    m_playFpsCap = std::max(0.0f, fps);
+    m_nextPlayerScreenFrame = {};
 }
 
 float InxRenderer::GetPlayFpsCap() const
 {
-    return m_view ? m_view->GetIdling().playFpsCap : 0.0f;
+    return m_playFpsCap;
 }
 
-std::chrono::steady_clock::time_point InxRenderer::GetPlayFrameDeadline() const noexcept
+GameFramePacing InxRenderer::GetGameFramePacing() const noexcept
 {
-    return m_view ? m_view->GetPlayFrameDeadline() : std::chrono::steady_clock::time_point{};
+    const int syncInterval = GetDisplaySyncInterval();
+    if (syncInterval > 0) {
+        const double refreshPeriod = std::chrono::duration<double>(m_view->GetDisplayRefreshPeriod()).count();
+        if (refreshPeriod > 0)
+            return {static_cast<float>(1.0 / (refreshPeriod * syncInterval)), true};
+    }
+    return {m_playFpsCap, false};
+}
+
+int InxRenderer::GetDisplaySyncInterval() const noexcept
+{
+#if defined(__ANDROID__)
+    return 0;
+#else
+    return m_vSyncCount;
+#endif
 }
 
 void InxRenderer::SetPlayModeRendering(bool play)

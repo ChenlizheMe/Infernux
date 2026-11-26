@@ -209,9 +209,12 @@ class SceneManager
     /// @brief Call every frame
     void Update(float deltaTime);
 
-    /// One Host admission, then all ready logical phases within the existing allowance.
+    /// Collect Host time and input, then service ready logical phases within the existing allowance.
     void ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTime, bool explicitDelta = false,
-                              float logicalFrameRateLimit = 0.0f);
+                              GameFramePacing pacing = {}, bool hasRenderOpportunity = false);
+    /// Close the render decision for published automatic frames, including skipped views.
+    void FinishRuntimeRenderOpportunity(const std::function<bool(const RuntimeWorld &)> &acceptsNextFrame = {});
+    [[nodiscard]] bool IsRuntimeFramePaced() const noexcept { return m_runtimeFramePeriod > 0; }
     void ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
                                bool graphicsOpportunityUnused);
     [[nodiscard]] bool HasPendingRuntimeContinuation() const noexcept
@@ -749,6 +752,7 @@ class SceneManager
     void UpdateHostFrame(float deltaTime);
     void UpdateCurrentWorld(float deltaTime);
     void RecordHostFrame(RuntimeWorld &world, float deltaTime, bool automaticHost = false);
+    [[nodiscard]] bool CanAdmitRuntimeFrame(const RuntimeWorld &world) const noexcept;
     [[nodiscard]] float ConsumeFrameDeltaTime(RuntimeWorld &world, float deltaTime) const noexcept;
     bool ServiceCurrentWorldFrame();
     bool IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) const;
@@ -837,6 +841,10 @@ class SceneManager
     FrameWorkOwner *m_runtimeFrameWork = nullptr;
     uint64_t m_runtimeFrameSource = 0;
     uint64_t m_runtimeContinuationNanoseconds = 0;
+    double m_runtimeFramePeriod = 0;
+    double m_runtimeFrameNow = 0;
+    bool m_runtimeFrameVSync = false;
+    bool m_runtimeHasRenderOpportunity = false;
     bool m_pausedStepObservationPending = false;
     std::function<void()> m_runtimeInput;
     std::function<bool(RuntimeWorld &)> m_runtimeFramePublication;

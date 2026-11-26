@@ -97,6 +97,8 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
             state->pending = std::make_shared<RenderWorldPublication>();
             state->pending->world = state->staging.Acquire();
             state->pending->screenConfig = screenConfig;
+            state->pending->gameFrameInterval = world.frame.interval;
+            state->pending->logicMilliseconds = world.frame.logicMilliseconds;
             state->pending->renderPolicyRevision = renderPolicyRevision;
         }
         std::shared_ptr<const RenderWorldPublication> retained;
@@ -223,6 +225,8 @@ bool SceneRenderBridge::RefreshRuntimeViewPlans(const std::shared_ptr<const Rend
     auto candidate = std::make_shared<RenderWorldPublication>();
     candidate->world = source->world;
     candidate->screenConfig = screenConfig;
+    candidate->gameFrameInterval = source->gameFrameInterval;
+    candidate->logicMilliseconds = source->logicMilliseconds;
     candidate->renderPolicyRevision = renderPolicyRevision;
     try {
         if (!capture(*candidate, source.get()))

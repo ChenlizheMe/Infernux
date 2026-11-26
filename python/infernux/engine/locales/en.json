@@ -590,6 +590,7 @@
   "game_view.stats.title": "Game output stats",
   "game_view.stats.physics_backend": "Physics Backend",
   "game_view.stats.frame_time": "Frame interval",
+  "game_view.stats.logic_ms": "Update + LateUpdate",
   "game_view.stats.cpu_record_ms": "CPU render recording",
   "game_view.stats.draw_calls": "Submitted draw calls",
   "game_view.stats.shadow_draws": "Shadow draw calls",

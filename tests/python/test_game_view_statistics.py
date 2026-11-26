@@ -50,7 +50,21 @@ def test_statistics_preserve_fps_on_a_runtime_without_draw_counters(monkeypatch)
     assert model._sample is None
 
 
-def test_statistics_value_column_fits_resolution():
+@pytest.mark.parametrize(("fps", "sample", "expected"), (
+    (60, {"frame_interval_ms": 16, "frame_work_ms": 11, "vsync_wait_ms": 5}, "16ms(delay: 5ms)"),
+    (60, {"frame_interval_ms": 16.45, "vsync_wait_ms": 0}, "16.45ms(delay: 0ms)"),
+    (60, {"frame_interval_ms": 16, "frame_work_ms": 5}, "16ms"),
+    (60, {}, "16.67ms"),
+    (0, {}, "—"),
+))
+def test_frame_interval_displays_vsync_wait_only_if_measured(fps, sample, expected):
+    assert statistics._frame_interval(fps, sample) == expected
+
+
+def test_statistics_value_column_fits_resolution(monkeypatch):
+    now = iter((1.0, 1.25))
+    sequence = iter((10, 25))
+    monkeypatch.setattr(statistics, "perf_counter", lambda: next(now))
     text_calls = {}
     measure = lambda value: (9 * len(value), 13)
 
@@ -63,10 +77,16 @@ def test_statistics_value_column_fits_resolution():
         semantic_capture_enabled=False,
     )
     native = SimpleNamespace(_game_screen_statistics=lambda _world: {
-        "generation": 1, "sequence": 10, "draw_calls": 100, "width": 1920, "height": 1080, "samples": 1,
+        "generation": 1, "sequence": next(sequence), "draw_calls": 100, "width": 1920, "height": 1080, "samples": 1,
+        "logic_ms": 0.08, "frame_interval_ms": 16.77, "frame_work_ms": 5.88, "vsync_wait_ms": 10.89,
     })
-    statistics.GameViewStatistics().draw(ctx, native, 4, 1, 1.0, 630, 0, 640, 360)
+    model = statistics.GameViewStatistics()
+    model._sample_screen(native, 4)
+    model.draw(ctx, native, 4, 1, 1.0, 630, 0, 640, 360)
     assert text_calls["1920 × 1080"] >= measure("1920 × 1080")[0]
+    assert "16.77ms(delay: 10.89ms)" in text_calls
+    assert "0.08ms" in text_calls
+    assert text_calls[statistics.t("game_view.stats.logic_ms")] > text_calls[statistics.t("game_view.stats.frame_time")]
 
 
 def test_game_view_ends_its_child_when_statistics_drawing_raises():

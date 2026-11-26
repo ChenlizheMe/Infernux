@@ -395,6 +395,21 @@ SceneRenderGraph *InxRenderer::EnsureGameRenderGraph(const RenderViewData *camer
     return graph;
 }
 
+bool InxRenderer::HasAcceptedGameFrame(const RuntimeWorld &world) const
+{
+    if (!m_gameCameraEnabled || !m_gameScreenOutputs || world.simulation.isPaused)
+        return true;
+    const auto output = m_gameScreenOutputs->Find(world.id);
+    if (!output || !output->HasPresentationConsumer() || !output->error.empty())
+        return true;
+    const auto publication = SceneRenderBridge::Instance().AcquireLatestDisplayPublication(world.id);
+    if (!publication || publication->world->IsPausedAuthorPresentation() ||
+        publication->world->SimulationEpoch() != world.simulation.simulationEpoch || !publication->screenConfig ||
+        publication->screenConfig->generation != output->generation || !publication->HasScreenViews())
+        return true;
+    return output->acceptedSource == publication->world || output->omittedSource.lock() == publication->world;
+}
+
 bool InxRenderer::ShouldRenderGameCamera(const RenderViewData *camera, bool allowScreen) const
 {
     if (SceneManager::Instance().IsRuntimeWorldManagementActive() &&

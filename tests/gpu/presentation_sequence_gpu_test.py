@@ -60,7 +60,7 @@ def verify(project, backend):
         native.set_scene_view_visible(False)
         native.set_game_camera_enabled(True)
         native.set_play_mode_rendering(True)
-        native.set_play_fps_cap(0)
+        native.set_play_fps_cap(5)
         engine.set_render_pipeline(RenderStackPipeline())
         QualitySettings.v_sync_count = 1
         assert QualitySettings.v_sync_count == 1 and native.get_present_mode() == 2
@@ -74,6 +74,7 @@ def verify(project, backend):
 
         def snapshot():
             return {
+                "host_opportunities": native.frame_work.opportunity,
                 "logical_frames": manager.runtime_frame_count,
                 "fixed_time": manager.fixed_time,
                 "published_fixed": manager.published_fixed_step_index,
@@ -85,7 +86,7 @@ def verify(project, backend):
                 "presentation_receipts": native._last_presentation[0],
             }
 
-        phases = ("playing", "paused", "resumed", "unsynchronized")
+        phases = ("playing", "paused", "resumed", "half_refresh", "capped", "unsynchronized")
         phase = 0
         baseline = None
         started = monotonic()
@@ -96,12 +97,83 @@ def verify(project, backend):
         fixed_without_present = 0
         longest_fixed_gap = 0.0
         last_fixed_time = 0.0
+        previous_host = None
+        host_samples = 0
+        max_logical_per_host = 0
+        max_fixed_per_host = 0
+        logical_without_camera_render = 0
+        logical_without_presentation = 0
+        physics_pending_hosts = 0
+        physics_pending_without_submission = 0
+        full_refresh_rate = None
+        restored = []
+        replay_requested = False
 
         def end_frame(_foreground_ready):
             nonlocal phase, baseline, started, failure, readback
             nonlocal body, probe, fixed_start, observed, fixed_without_present, longest_fixed_gap, last_fixed_time
+            nonlocal previous_host, host_samples, max_logical_per_host, max_fixed_per_host
+            nonlocal logical_without_camera_render, logical_without_presentation
+            nonlocal physics_pending_hosts, physics_pending_without_submission
+            nonlocal full_refresh_rate, replay_requested
             try:
                 now = monotonic()
+                if phase == len(phases):
+                    assert now - started < 15, (play.state, restored)
+                    if not replay_requested:
+                        if not restored:
+                            return
+                        assert restored == [True] and play.is_edit_mode
+                        assert not manager._runtime_world_ids
+                        authored = manager.get_active_scene().find("Presentation Body")
+                        assert authored.get_component("Rigidbody").position.x == 0.0
+                        assert QualitySettings.v_sync_count == 1
+                        assert play.enter_play_mode()
+                        replay_requested = True
+                    elif play.is_playing and manager.published_fixed_step_index >= 5 and native.game_presentation_ready:
+                        phase += 1
+                        native.exit()
+                    return
+                # The callback runs once after each real graphical Host. This
+                # contract applies to CPU and GPU worlds, including warmup and
+                # opportunities that only observe pending physics/presentation.
+                worlds = {}
+                for world_id in manager._runtime_world_ids:
+                    with _Infernux._RuntimeWorldScope(world_id):
+                        worlds[world_id] = (manager.runtime_frame_count, manager.published_fixed_step_index,
+                                            manager.fixed_step_pending)
+                host = {
+                    "opportunity": native.frame_work.opportunity,
+                    "worlds": worlds,
+                    "camera_renders": native.renderer_frame_snapshot["game_render_graph_execution_count"],
+                    "gpu_submissions": native.submitted_render_frames,
+                    "presentation_receipts": native._last_presentation[0],
+                }
+                if previous_host is not None:
+                    assert host["opportunity"] == previous_host["opportunity"] + 1, (previous_host, host)
+                    host_samples += 1
+                    renders = host["camera_renders"] - previous_host["camera_renders"]
+                    submissions = host["gpu_submissions"] - previous_host["gpu_submissions"]
+                    presents = host["presentation_receipts"] - previous_host["presentation_receipts"]
+                    assert renders >= 0 and submissions >= 0 and presents >= 0, (previous_host, host)
+                    for world_id, (logical, fixed, pending) in worlds.items():
+                        previous = previous_host["worlds"].get(world_id)
+                        if previous is None:
+                            continue
+                        logical_delta, fixed_delta_count = logical - previous[0], fixed - previous[1]
+                        assert 0 <= logical_delta <= 1, {
+                            "backend": str(backend), "phase": phases[phase], "world": world_id,
+                            "previous_host": previous_host, "current_host": host,
+                        }
+                        assert fixed_delta_count >= 0, (previous_host, host)
+                        max_logical_per_host = max(max_logical_per_host, logical_delta)
+                        max_fixed_per_host = max(max_fixed_per_host, fixed_delta_count)
+                        logical_without_camera_render += logical_delta if renders == 0 else 0
+                        logical_without_presentation += logical_delta if presents == 0 else 0
+                        if pending:
+                            physics_pending_hosts += 1
+                            physics_pending_without_submission += submissions == 0
+                previous_host = host
                 if baseline is None:
                     assert now - started < 35, (play.state, native.renderer_frame_snapshot)
                     if not play.is_playing or not native.game_presentation_ready:
@@ -121,6 +193,13 @@ def verify(project, backend):
                         baseline, started = snapshot(), now
                         observed = (baseline["published_fixed"], baseline["presentation_receipts"])
                         last_fixed_time = now
+                        host_samples = 0
+                        max_logical_per_host = 0
+                        max_fixed_per_host = 0
+                        logical_without_camera_render = 0
+                        logical_without_presentation = 0
+                        physics_pending_hosts = 0
+                        physics_pending_without_submission = 0
                     return
                 current = manager.published_fixed_step_index, native._last_presentation[0]
                 if current[0] > observed[0]:
@@ -148,13 +227,35 @@ def verify(project, backend):
                     readback = None
 
                 delta = {key: value - baseline[key] for key, value in snapshot().items()}
+                frame_interval = {}
+                if phase != 1:
+                    timing = native._game_screen_statistics(manager._runtime_world_ids[0])
+                    assert timing and timing["frame_work_ms"] > 0, timing
+                    assert timing["logic_ms"] > 0, timing
+                    assert timing["frame_interval_ms"] >= timing["frame_work_ms"], timing
+                    frame_interval["frame_interval_ms"] = timing["frame_interval_ms"]
+                    frame_interval["frame_work_ms"] = timing["frame_work_ms"]
+                    frame_interval["logic_ms"] = timing["logic_ms"]
+                    if phase < 4:
+                        assert timing["vsync_wait_ms"] >= 0, timing
+                        expected_interval = timing["frame_work_ms"] + timing["vsync_wait_ms"]
+                        assert abs(timing["frame_interval_ms"] - expected_interval) < 1e-6, timing
+                        frame_interval["vsync_wait_ms"] = timing["vsync_wait_ms"]
+                    else:
+                        assert "vsync_wait_ms" not in timing, timing
                 print(json.dumps({"phase": phases[phase], "seconds": now - started, **delta,
+                                  **frame_interval,
                                   "fixed_without_present": fixed_without_present,
-                                  "longest_fixed_gap_ms": 1000.0 * longest_fixed_gap}), flush=True)
+                                  "longest_fixed_gap_ms": 1000.0 * longest_fixed_gap,
+                                  "host_samples": host_samples,
+                                  "max_logical_per_host": max_logical_per_host,
+                                  "max_fixed_per_host": max_fixed_per_host,
+                                  "logical_without_camera_render": logical_without_camera_render,
+                                  "logical_without_presentation": logical_without_presentation,
+                                  "physics_pending_hosts": physics_pending_hosts,
+                                  "physics_pending_without_submission": physics_pending_without_submission}), flush=True)
                 assert delta["camera_renders"] > 1 and delta["presentation_receipts"] > 1, delta
-                if phase < 3:
-                    # A capture and the last in-flight frame can straddle this measurement.
-                    assert delta["camera_renders"] <= delta["presentation_receipts"] + 4, delta
+                assert delta["logical_frames"] <= delta["host_opportunities"], delta
                 if phase == 1:
                     assert delta["logical_frames"] == 0 and delta["fixed_time"] == 0, delta
                     assert delta["script_updates"] == delta["script_fixed_updates"] == 0, delta
@@ -166,24 +267,46 @@ def verify(project, backend):
                     assert abs(delta["script_fixed_updates"] - delta["published_fixed"]) <= 1, delta
                     assert abs(delta["script_updates"] - delta["logical_frames"]) <= 1, delta
                     assert abs(delta["rigidbody_travel_x"] - delta["fixed_time"]) < 0.05, delta
-                    if phase < 3:
-                        assert delta["logical_frames"] > delta["camera_renders"], delta
-                        assert fixed_without_present > 0, delta
+                    rate = delta["logical_frames"] / (now - started)
+                    if phase <= 4:
+                        # GPU acceptance and compositor receipts can straddle
+                        # the sample. The game still issues one image per frame.
+                        assert abs(delta["logical_frames"] - delta["camera_renders"]) <= 4, delta
+                        assert delta["host_opportunities"] > delta["logical_frames"], delta
+                    if phase in (0, 2):
+                        assert rate > 8, delta  # desktop VSync overrides the 5-FPS cap
+                    if phase == 3:
+                        assert 0.43 * full_refresh_rate <= rate <= 0.57 * full_refresh_rate, delta
+                        QualitySettings.v_sync_count = 0
+                        native.set_play_fps_cap(30)
+                        assert native.get_present_mode() == 0
+                    if phase == 4:
+                        assert 26 <= rate <= 31, delta
+                        assert abs(delta["presentation_receipts"] - delta["logical_frames"]) <= 4, delta
+                        native.set_play_fps_cap(0)
                     if phase == 0:
                         assert play.pause()
                         with _Infernux._RuntimeWorldScope(manager._runtime_world_ids[0]):
                             RenderStack.instance().set_pipeline_parameter("red", True)
                     elif phase == 2:
-                        QualitySettings.v_sync_count = 0
-                        assert native.get_present_mode() == 0
+                        full_refresh_rate = rate
+                        QualitySettings.v_sync_count = 2
+                        assert QualitySettings.v_sync_count == 2
 
                 phase += 1
                 baseline, started = snapshot(), now
                 fixed_without_present = 0
                 longest_fixed_gap = 0.0
                 last_fixed_time = now
+                host_samples = 0
+                max_logical_per_host = 0
+                max_fixed_per_host = 0
+                logical_without_camera_render = 0
+                logical_without_presentation = 0
+                physics_pending_hosts = 0
+                physics_pending_without_submission = 0
                 if phase == len(phases):
-                    native.exit()
+                    assert play.exit_play_mode(on_complete=restored.append)
             except BaseException as error:
                 failure = error
                 native.exit()
@@ -192,7 +315,7 @@ def verify(project, backend):
         native.run()
         if failure is not None:
             raise failure
-        assert phase == len(phases), phase
+        assert phase == len(phases) + 1, phase
         print(json.dumps({"render_stack_center_rgb": colors}), flush=True)
     finally:
         native.set_end_frame_callback(None)

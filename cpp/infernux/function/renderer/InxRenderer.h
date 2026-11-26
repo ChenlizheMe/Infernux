@@ -18,6 +18,7 @@
 #include <chrono>
 #include <core/log/InxLog.h> // LogLevel enum (used in SetLogLevel)
 #include <core/threading/FrameWorkProfile.h>
+#include <core/types/GameFrameTiming.h>
 #include <core/types/InxApplication.h> // InxAppMetadata value type (public methods)
 #include <core/types/ShaderBuildStatistics.h>
 #include <cstdint>
@@ -758,6 +759,8 @@ class InxRenderer
 
     /// @brief Get current present mode (0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED)
     int GetPresentMode() const;
+    void SetVSyncCount(int count);
+    [[nodiscard]] int GetVSyncCount() const noexcept { return m_vSyncCount; }
 
     // ========================================================================
     // Editor Power-Save / Idle Mode
@@ -790,7 +793,6 @@ class InxRenderer
 
     /// @brief Get the play/player-mode FPS cap.
     float GetPlayFpsCap() const;
-    [[nodiscard]] std::chrono::steady_clock::time_point GetPlayFrameDeadline() const noexcept;
 
     /// @brief Tell the renderer whether the engine is in play mode.
     /// In play mode, editor idling is disabled; an explicit play cap may remain.
@@ -809,6 +811,9 @@ class InxRenderer
     void RequestExternalWake();
 
   private:
+    [[nodiscard]] GameFramePacing GetGameFramePacing() const noexcept;
+    [[nodiscard]] int GetDisplaySyncInterval() const noexcept;
+    [[nodiscard]] bool HasAcceptedGameFrame(const RuntimeWorld &world) const;
     [[nodiscard]] bool ShouldDrawSelectionOutline() const;
     void UpdateParticleCollisionScene();
     void ConsumeSceneTemporalDiscontinuity();
@@ -824,6 +829,8 @@ class InxRenderer
     // Delta time tracking
     std::chrono::steady_clock::time_point m_lastFrameTime;
     std::chrono::steady_clock::time_point m_nextPlayerScreenFrame;
+    float m_playFpsCap = 0.0f;
+    int m_vSyncCount = 0;
     uint64_t m_pendingDesktopPresentationRevision = 0;
     uint64_t m_desktopSurfaceRevision = 0;
     float m_deltaTime = 0.016f;

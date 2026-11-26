@@ -428,7 +428,26 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Update scene system
     auto _sceneUpdateStart = std::chrono::high_resolution_clock::now();
     auto _scenePhaseT0 = std::chrono::high_resolution_clock::now();
-    sceneManager.ServiceRuntimeFrames(*m_frameWorkOwner, m_deltaTime, explicitDelta, GetPlayFpsCap());
+    const auto gamePacing = pace && !explicitDelta ? GetGameFramePacing() : GameFramePacing{};
+    const float gameFrameRate = gamePacing.framesPerSecond;
+    const std::function<bool(const RuntimeWorld &)> acceptsNextGameFrame =
+        gameFrameRate > 0 && !windowSuspended
+            ? std::function<bool(const RuntimeWorld &)>([this](const RuntimeWorld &world) {
+                  return HasAcceptedGameFrame(world);
+              })
+            : nullptr;
+    struct RuntimeRenderOpportunity
+    {
+        SceneManager &scenes;
+        const std::function<bool(const RuntimeWorld &)> &acceptsNextFrame;
+        ~RuntimeRenderOpportunity()
+        {
+            // Let visible paced Game outputs accept the current publication
+            // before admitting another. Scene drawing and Present are independent.
+            scenes.FinishRuntimeRenderOpportunity(acceptsNextFrame);
+        }
+    } renderOpportunity{sceneManager, acceptsNextGameFrame};
+    sceneManager.ServiceRuntimeFrames(*m_frameWorkOwner, m_deltaTime, explicitDelta, gamePacing, true);
     if (finishStoppedFrame())
         return {};
     m_gui->CompleteInputFrame();
@@ -477,12 +496,19 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             presentation = ready;
     }
     const int presentMode = m_vkCore->GetPresentMode();
-    const bool syncedPlayer = m_guiPlayerMode && pace && !explicitDelta && (presentMode == 2 || presentMode == 3);
-    // FIFO completion provides the display cadence when the driver exposes it.
-    // Otherwise bound screen work using the window's current display mode.
-    const auto screenPeriod = syncedPlayer && !m_vkCore->HasDisplayCompletionFeedback()
-                                  ? m_view->GetDisplayRefreshPeriod()
-                                  : FrameClock::duration{};
+    const bool pacePlayer = m_guiPlayerMode && pace && !explicitDelta;
+    const bool syncedPlayer = pacePlayer && (presentMode == 2 || presentMode == 3);
+    const int syncInterval = GetDisplaySyncInterval();
+    FrameClock::duration screenPeriod{};
+    // FIFO feedback covers ordinary refresh pacing. Use a screen deadline
+    // for longer intervals, or for the software cap with VSync disabled.
+    if (syncedPlayer && (syncInterval > 1 || !m_vkCore->HasDisplayCompletionFeedback()))
+        screenPeriod = m_view->GetDisplayRefreshPeriod() * (std::max)(1, syncInterval);
+    if (pacePlayer && gameFrameRate > 0 && (!syncedPlayer || syncInterval == 0)) {
+        const auto capPeriod = std::chrono::duration_cast<FrameClock::duration>(
+            std::chrono::duration<double>(1.0 / gameFrameRate));
+        screenPeriod = (std::max)(screenPeriod, capPeriod);
+    }
     const auto screenTime = screenPeriod != FrameClock::duration{} ? FrameClock::now() : FrameClock::time_point{};
     if (screenPeriod == FrameClock::duration{})
         m_nextPlayerScreenFrame = {};
@@ -498,7 +524,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
     // Explicit screen consumers and off-screen cameras are still selected by
     // ShouldRenderGameCamera while the standalone window waits for the display.
-    const bool allowViewportViews = (syncedPlayer ? allowPresentation : !windowSuspended) || stepping;
+    const bool gatePlayerScreen = syncedPlayer || screenPeriod != FrameClock::duration{};
+    const bool allowViewportViews = (gatePlayerScreen ? allowPresentation : !windowSuspended) || stepping;
+    const bool allowGameViews = allowViewportViews ||
+                                (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
+                                 sceneManager.IsPlaying() && !sceneManager.IsPaused());
     const bool sceneViewActive =
         (((allowViewportViews && m_sceneViewVisible) || HasPendingCapture(CaptureSource::Scene) ||
           (m_scenePickingService && m_scenePickingService->HasPendingRecord())) &&
@@ -531,7 +561,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                                      previousEditorFrame->CompletedWorldFrame());
     bridge.PrepareFrame(sceneViewActive, reuseEditorPublication);
     SyncPrimaryScreenRequest();
-    const bool gameViewActive = HasActiveGameViews(allowViewportViews);
+    const bool gameViewActive = HasActiveGameViews(allowGameViews);
     auto _prepareEnd = std::chrono::high_resolution_clock::now();
     m_prepareFrameMs = std::chrono::duration<double, std::milli>(_prepareEnd - _prepareStart).count();
 #if INFERNUX_FRAME_PROFILE
@@ -627,7 +657,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             const auto _srpT2 = std::chrono::high_resolution_clock::now();
             uint32_t authorScreenSelections = 0, authorSkippedScreenSelections = 0;
             for (const auto *view : FindGameCamerasCached()) {
-                if (!ShouldRenderGameCamera(view, allowViewportViews))
+                if (!ShouldRenderGameCamera(view, allowGameViews))
                     continue;
                 if (sceneManager.IsRuntimeWorldManagementActive()) {
                     const auto &publication = m_gamePublications.at(view->worldId);

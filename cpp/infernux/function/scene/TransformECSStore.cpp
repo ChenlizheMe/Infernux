@@ -813,7 +813,9 @@ bool TransformECSStore::EndFrameCache()
         }
 
         const bool positionOnlyDirty = ((d & ~static_cast<uint8_t>(0x45)) == 0);
-        if (!parent && !hasChildren && !m_rectLayouts[i]) {
+        if (leafNonRect) {
+            // This path commits the matrix directly, so it also publishes the revision.
+            ++m_globalTransformSerial;
             if (positionOnlyDirty && !m_worldMatrixDirty[i]) {
                 m_cachedWorldMatrices[i][3] = glm::vec4(m_localPositions[i], 1.0f);
             } else {

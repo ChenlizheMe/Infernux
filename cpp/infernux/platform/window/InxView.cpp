@@ -303,18 +303,6 @@ void InxView::RequestExternalWake() noexcept
     SDL_PushEvent(&event);
 }
 
-std::chrono::steady_clock::time_point InxView::GetPlayFrameDeadline() const noexcept
-{
-    using Clock = std::chrono::steady_clock;
-    const float cap = m_idling.playFpsCap;
-    if (!m_isPlayMode || cap <= 0.0f)
-        return {};
-    const auto period = std::chrono::duration<double>(1.0 / cap);
-    const auto remaining = Clock::time_point::max() - m_lastFrameStart;
-    return period < remaining ? m_lastFrameStart + std::chrono::duration_cast<Clock::duration>(period)
-                              : Clock::time_point::max();
-}
-
 void InxView::UpdateDisplayRefreshPeriod()
 {
     const auto display = SDL_GetDisplayForWindow(m_window);
@@ -355,7 +343,7 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     // Frame-rate limiter
     //
     // Three tiers:
-    //   play mode      → optional explicit cap, otherwise full speed
+    //   play mode      → Host services continue between paced game frames
     //   editor active  → cap to editorFpsCap with the active timer
     //   editor idle    → sleep via SDL_WaitEventTimeout, wake on input
     //
@@ -377,8 +365,8 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     const bool isIdle = pace && !m_isPlayMode && m_idling.enableIdling && m_idling.fpsIdle > 0.0f &&
                         pacingStart >= m_activeUntil && !HasPendingSyntheticInput();
     float targetFps = 0.0f;
-    if (pace)
-        targetFps = m_isPlayMode ? m_idling.playFpsCap : (isIdle ? m_idling.fpsIdle : m_idling.editorFpsCap);
+    if (pace && !m_isPlayMode)
+        targetFps = isIdle ? m_idling.fpsIdle : m_idling.editorFpsCap;
     pacing.playModeBypass = m_isPlayMode && targetFps <= 0.0f;
 
     pacing.idleMode = isIdle;
@@ -409,7 +397,7 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
 
                 m_idling.isIdling = (actualSleepMs > pacing.frameBudgetMs * 0.9);
             } else if (!isIdle) {
-                // Active editor or capped play mode: hard sleep for the
+                // Active editor: sleep for the
                 // remaining frame budget without delaying event dispatch more
                 // than one frame.
                 auto sleepStart = std::chrono::steady_clock::now();
