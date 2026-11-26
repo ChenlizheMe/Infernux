@@ -1762,6 +1762,7 @@ class InxVkCoreModular
     std::vector<ShadowDraw> m_shadowDrawScratch;
     std::vector<uint32_t> m_shadowViewVisible; ///< Per-view visible indices into m_shadowDrawScratch
     std::vector<uint32_t> m_shadowAllVisible;  ///< Stable full sequence for dense static shadow views
+    std::vector<uint32_t> m_shadowRunEnd;      ///< Exclusive end of the batch run starting at each scratch caster
     struct ShadowCullGroup
     {
         uint32_t first = 0;

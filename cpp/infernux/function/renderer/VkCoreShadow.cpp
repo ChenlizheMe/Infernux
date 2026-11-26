@@ -297,6 +297,24 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 }
             }
         }
+        // Batch runs in scratch order. A view drawing the full sequence emits
+        // each run as one instanced draw without comparing every caster.
+        const auto extendsBatch = [](const ShadowDraw &previous, const ShadowDraw &draw) {
+            return draw.shadowPipeline == previous.shadowPipeline && draw.vertexBuf == previous.vertexBuf &&
+                   draw.indexBuf == previous.indexBuf && draw.indexFormat == previous.indexFormat &&
+                   draw.shadowMaterialDescSet == previous.shadowMaterialDescSet &&
+                   draw.dc->indexStart == previous.dc->indexStart && draw.dc->indexCount == previous.dc->indexCount &&
+                   draw.dc->vertexStart == previous.dc->vertexStart &&
+                   (draw.dc->devicePose.value == previous.dc->devicePose.value ||
+                    PoseAllocations(draw.dc->devicePose) == PoseAllocations(previous.dc->devicePose));
+        };
+        m_shadowRunEnd.resize(m_shadowDrawScratch.size());
+        for (size_t index = m_shadowDrawScratch.size(); index-- > 0;)
+            m_shadowRunEnd[index] =
+                index + 1 < m_shadowDrawScratch.size() &&
+                        extendsBatch(m_shadowDrawScratch[index], m_shadowDrawScratch[index + 1])
+                    ? m_shadowRunEnd[index + 1]
+                    : static_cast<uint32_t>(index + 1);
         m_shadowScratchDrawListActivation = m_drawListActivation;
         m_shadowScratchMaterialPublicationGeneration = shadowMaterialPublicationGeneration;
         m_shadowScratchDepthFormat = depthFormat;
@@ -757,6 +775,11 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             if (m_shadowScratchUniformBatch) {
                 batchCount = visibleCount;
                 break;
+            }
+            if (isFullOrderedSequence) {
+                // Full-sequence views index scratch directly: vi is the scratch index.
+                batchCount = m_shadowRunEnd[vi] - vi;
+                vi = m_shadowRunEnd[vi] - 1;
             }
         }
 
