@@ -575,6 +575,46 @@ void TestParallelForChunksCoversEachIndexOnce()
     infernux::JobSystem::Shutdown();
 }
 
+void TestParallelForBoundsTaskFanOutAndPropagatesFailure()
+{
+    infernux::JobSystem::Initialize(2);
+    auto &jobs = infernux::JobSystem::Get();
+    jobs.ResetProfilerCounters();
+
+    constexpr uint32_t count = 4096;
+    std::vector<std::atomic<uint8_t>> visits(count);
+    for (auto &visit : visits) {
+        visit.store(0, std::memory_order_relaxed);
+    }
+    jobs.ParallelFor(count, [&visits](uint32_t index) { visits[index].fetch_add(1, std::memory_order_relaxed); });
+    for (const auto &visit : visits) {
+        Require(visit.load(std::memory_order_relaxed) == 1, "ParallelFor coverage was not exactly once");
+    }
+    Require(jobs.GetProfilerCounters().submitted <= jobs.GetWorkerCount() + 1,
+            "ParallelFor queued per-element tasks instead of bounding fan-out to worker concurrency");
+
+    auto group = jobs.CreateTaskGroup(infernux::JobDomain::Runtime);
+    std::atomic<uint32_t> groupSum{0};
+    jobs.ParallelFor(group, 1024, [&groupSum](uint32_t index) { groupSum.fetch_add(index, std::memory_order_relaxed); });
+    group.Close();
+    jobs.Wait(group.Fence());
+    Require(groupSum.load(std::memory_order_relaxed) == (1023u * 1024u) / 2u, "TaskGroup ParallelFor sum mismatch");
+
+    bool propagated = false;
+    try {
+        jobs.ParallelFor(512, [](uint32_t index) {
+            if (index == 19) {
+                throw std::runtime_error("parallel body failure");
+            }
+        });
+    } catch (const std::runtime_error &error) {
+        propagated = std::string(error.what()) == "parallel body failure";
+    }
+    Require(propagated, "ParallelFor exception was not propagated");
+
+    infernux::JobSystem::Shutdown();
+}
+
 } // namespace
 
 int main()
@@ -597,6 +637,7 @@ int main()
         TestProfilerResetPreservesInlineWork();
         TestProfilerResetWhileWorkerIsRunning();
         TestParallelForChunksCoversEachIndexOnce();
+        TestParallelForBoundsTaskFanOutAndPropagatesFailure();
     } catch (const std::exception &error) {
         std::cerr << "JobSystem test failed: " << error.what() << '\n';
         infernux::JobSystem::Shutdown();

@@ -479,8 +479,58 @@ void JobSystem::ParallelFor(uint32_t count, std::function<void(uint32_t index)> 
     if (!body) {
         throw std::invalid_argument("JobSystem::ParallelFor requires a callable");
     }
-    auto handle =
-        ScheduleBatch(count, [body](uint32_t i) -> JobFn { return [body, i] { body(i); }; }, domain, priority);
+
+    // Bound task fan-out to the active worker pool (+1 for the caller helping in Wait)
+    // instead of allocating and queueing O(count) heap closures.
+    uint32_t concurrency = m_inline ? 1u : (GetWorkerCount() + 1u);
+    const uint32_t domainLimit = GetDomainConcurrency(domain);
+    if (domainLimit != 0) {
+        concurrency = std::min(concurrency, domainLimit);
+    }
+    const uint32_t taskCount = std::min(count, std::max(1u, concurrency));
+
+    struct SharedLoopState
+    {
+        explicit SharedLoopState(std::function<void(uint32_t)> &&fn) : body(std::move(fn))
+        {
+        }
+        std::atomic<uint32_t> nextIndex{0};
+        std::atomic<bool> stop{false};
+        std::function<void(uint32_t)> body;
+    };
+    auto state = std::make_shared<SharedLoopState>(std::move(body));
+
+    auto workerFn = [state, count]() {
+        for (;;) {
+            if (state->stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (const auto *ctx = s_currentContext) {
+                const bool cancelled =
+                    (ctx->state && ctx->state->cancelRequested.load(std::memory_order_acquire)) ||
+                    (ctx->groupState && ctx->groupState->cancelRequested.load(std::memory_order_acquire));
+                if (cancelled) {
+                    if (ctx->state) {
+                        ctx->state->cancelRequested.store(true, std::memory_order_release);
+                    }
+                    return;
+                }
+            }
+            const uint32_t index = state->nextIndex.fetch_add(1u, std::memory_order_relaxed);
+            if (index >= count) {
+                return;
+            }
+            try {
+                state->body(index);
+            } catch (...) {
+                state->stop.store(true, std::memory_order_release);
+                throw;
+            }
+        }
+    };
+
+    auto handle = ScheduleBatch(
+        taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
     Wait(handle);
 }
 
@@ -498,14 +548,57 @@ void JobSystem::ParallelForChunks(uint32_t count, uint32_t chunkSize,
     // Avoid the usual ``count + chunkSize - 1`` form: public callers may use
     // the full uint32 range and that expression wraps before division.
     const uint32_t chunkCount = 1u + ((count - 1u) / chunkSize);
-    auto handle = ScheduleBatch(
-        chunkCount,
-        [body = std::move(body), count, chunkSize](uint32_t chunk) -> JobFn {
+    uint32_t concurrency = m_inline ? 1u : (GetWorkerCount() + 1u);
+    const uint32_t domainLimit = GetDomainConcurrency(domain);
+    if (domainLimit != 0) {
+        concurrency = std::min(concurrency, domainLimit);
+    }
+    const uint32_t taskCount = std::min(chunkCount, std::max(1u, concurrency));
+
+    struct SharedChunkState
+    {
+        explicit SharedChunkState(std::function<void(uint32_t, uint32_t)> &&fn) : body(std::move(fn))
+        {
+        }
+        std::atomic<uint32_t> nextChunk{0};
+        std::atomic<bool> stop{false};
+        std::function<void(uint32_t, uint32_t)> body;
+    };
+    auto state = std::make_shared<SharedChunkState>(std::move(body));
+
+    auto workerFn = [state, count, chunkSize, chunkCount]() {
+        for (;;) {
+            if (state->stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (const auto *ctx = s_currentContext) {
+                const bool cancelled =
+                    (ctx->state && ctx->state->cancelRequested.load(std::memory_order_acquire)) ||
+                    (ctx->groupState && ctx->groupState->cancelRequested.load(std::memory_order_acquire));
+                if (cancelled) {
+                    if (ctx->state) {
+                        ctx->state->cancelRequested.store(true, std::memory_order_release);
+                    }
+                    return;
+                }
+            }
+            const uint32_t chunk = state->nextChunk.fetch_add(1u, std::memory_order_relaxed);
+            if (chunk >= chunkCount) {
+                return;
+            }
             const uint32_t begin = chunk * chunkSize;
             const uint32_t end = begin + std::min(chunkSize, count - begin);
-            return [body, begin, end] { body(begin, end); };
-        },
-        domain, priority);
+            try {
+                state->body(begin, end);
+            } catch (...) {
+                state->stop.store(true, std::memory_order_release);
+                throw;
+            }
+        }
+    };
+
+    auto handle = ScheduleBatch(
+        taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; }, domain, priority);
     Wait(handle);
 }
 
@@ -517,7 +610,55 @@ void JobSystem::ParallelFor(TaskGroup &group, uint32_t count, std::function<void
     if (!body) {
         throw std::invalid_argument("JobSystem::ParallelFor requires a callable");
     }
-    auto handle = ScheduleBatch(group, count, [body](uint32_t i) -> JobFn { return [body, i] { body(i); }; });
+
+    uint32_t concurrency = m_inline ? 1u : (GetWorkerCount() + 1u);
+    const uint32_t domainLimit = GetDomainConcurrency(group.GetDomain());
+    if (domainLimit != 0) {
+        concurrency = std::min(concurrency, domainLimit);
+    }
+    const uint32_t taskCount = std::min(count, std::max(1u, concurrency));
+
+    struct SharedLoopState
+    {
+        explicit SharedLoopState(std::function<void(uint32_t)> &&fn) : body(std::move(fn))
+        {
+        }
+        std::atomic<uint32_t> nextIndex{0};
+        std::atomic<bool> stop{false};
+        std::function<void(uint32_t)> body;
+    };
+    auto state = std::make_shared<SharedLoopState>(std::move(body));
+
+    auto workerFn = [state, count]() {
+        for (;;) {
+            if (state->stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (const auto *ctx = s_currentContext) {
+                const bool cancelled =
+                    (ctx->state && ctx->state->cancelRequested.load(std::memory_order_acquire)) ||
+                    (ctx->groupState && ctx->groupState->cancelRequested.load(std::memory_order_acquire));
+                if (cancelled) {
+                    if (ctx->state) {
+                        ctx->state->cancelRequested.store(true, std::memory_order_release);
+                    }
+                    return;
+                }
+            }
+            const uint32_t index = state->nextIndex.fetch_add(1u, std::memory_order_relaxed);
+            if (index >= count) {
+                return;
+            }
+            try {
+                state->body(index);
+            } catch (...) {
+                state->stop.store(true, std::memory_order_release);
+                throw;
+            }
+        }
+    };
+
+    auto handle = ScheduleBatch(group, taskCount, [&workerFn](uint32_t) -> JobFn { return workerFn; });
     Wait(handle);
 }
 
@@ -628,7 +769,11 @@ bool JobSystem::DequeueTask(Task &task, const std::function<bool(const Task &)> 
 
     auto &queue = m_queues[bestQueue];
     task = std::move(queue[bestIndex]);
-    queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(bestIndex));
+    if (bestIndex == 0) {
+        queue.pop_front();
+    } else {
+        queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(bestIndex));
+    }
     AcquirePermitLocked(task.domain);
     task.profiler->queued.fetch_sub(1, std::memory_order_relaxed);
     m_globalProfiler->queued.fetch_sub(1, std::memory_order_relaxed);

@@ -96,17 +96,17 @@ class Component : public NativeLifetimeOwner
     }
 
     /// @brief Called every frame
-    virtual void Update(float deltaTime)
+    virtual void Update([[maybe_unused]] float deltaTime)
     {
     }
 
     /// @brief Called at a fixed time step (physics / deterministic logic)
-    virtual void FixedUpdate(float fixedDeltaTime)
+    virtual void FixedUpdate([[maybe_unused]] float fixedDeltaTime)
     {
     }
 
     /// @brief Called every frame after all Update calls
-    virtual void LateUpdate(float deltaTime)
+    virtual void LateUpdate([[maybe_unused]] float deltaTime)
     {
     }
 
