@@ -538,7 +538,7 @@ class ParticleArtifactRegistry:
                     )
                     if raise_on_error:
                         raise ParticleArtifactError(message) from exc
-                    from infernux.engine.ui.asset_load_errors import report_asset_load_error
+                    from infernux.core.asset_load_reporting import report_asset_load_error
 
                     report_asset_load_error(source_path, message)
         return {"compiled": compiled, "skipped": skipped, "failed": failed}

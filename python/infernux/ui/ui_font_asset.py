@@ -30,7 +30,7 @@ def report_font_asset_error(error: FontAssetUnavailable) -> None:
 
             Debug.log_error(str(error))
             return
-        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+        from infernux.core.asset_load_reporting import report_asset_load_error
 
         report_asset_load_error(error.path or f"Font GUID {error.guid}", str(error))
 

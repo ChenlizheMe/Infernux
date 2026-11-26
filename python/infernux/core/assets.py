@@ -38,6 +38,7 @@ from infernux.core.shader import Shader
 from infernux.core.mesh import Mesh
 from infernux.core.audio_clip import AudioClip
 from infernux.core.physic_material import PhysicMaterial
+from infernux.core.asset_editor_hooks import asset_editor_observer
 from infernux.core.document_store import PathWriteScope
 from infernux._source_kinds import is_gpu_source, is_host_python_source, source_extension
 from infernux.core.asset_types import (
@@ -853,11 +854,11 @@ class AssetManager:
             Debug.log_error(f"Asset load failed for {path}: {error}")
             return
 
-        from infernux.engine.ui.asset_resource_preview import invalidate_resource_preview
-
-        invalidate_resource_preview(path)
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_resource_preview(path)
         cls._invalidate_font_ui_cache(path)
-        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+        from infernux.core.asset_load_reporting import report_asset_load_error
 
         report_asset_load_error(path, error)
 
@@ -1207,7 +1208,7 @@ class AssetManager:
 
         if Application.is_player():
             return
-        from infernux.engine.ui.asset_load_errors import clear_asset_load_error
+        from infernux.core.asset_load_reporting import clear_asset_load_error
 
         clear_asset_load_error(path)
         cls._invalidate_font_ui_cache(path)
@@ -2066,12 +2067,9 @@ class AssetManager:
             cls._prime_material_preview(path, material_json)
         cls.invalidate_path(path)
         cls._invalidate_material_ui_cache(path)
-        if not cls.has_pending_local_revision(path):
-            from infernux.engine.ui.asset_resource_preview import (
-                invalidate_live_material_preview,
-            )
-
-            invalidate_live_material_preview(path)
+        observer = asset_editor_observer()
+        if observer is not None and not cls.has_pending_local_revision(path):
+            observer.invalidate_live_material_preview(path)
 
     @classmethod
     def _save_animclip_resource(cls, resource_obj):
@@ -2643,16 +2641,10 @@ class AssetManager:
                 if ident:
                     native.invalidate_texture_preview_task(f"ui_img|{ident}")
 
-        from infernux.engine.ui.asset_resource_preview import invalidate_resource_preview
-        invalidate_resource_preview(path)
-
-        from infernux.engine.ui.window_manager import WindowManager
-        wm = WindowManager.instance()
-        if wm is not None:
-            for panel in list(getattr(wm, "_window_instances", {}).values()):
-                invalidate = getattr(panel, "invalidate_texture_thumbnail", None)
-                if callable(invalidate):
-                    invalidate(path)
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_resource_preview(path)
+            observer.invalidate_texture_thumbnail(path)
 
     @classmethod
     def _invalidate_material_ui_cache(cls, path: str) -> None:
@@ -2668,13 +2660,9 @@ class AssetManager:
         # every save was causing unnecessary GPU render-pass stalls during
         # continuous slider dragging.
 
-        from infernux.engine.ui.window_manager import WindowManager
-        wm = WindowManager.instance()
-        if wm is not None:
-            for panel in list(getattr(wm, "_window_instances", {}).values()):
-                invalidate = getattr(panel, "invalidate_material_thumbnail", None)
-                if callable(invalidate):
-                    invalidate(path)
+        observer = asset_editor_observer()
+        if observer is not None:
+            observer.invalidate_material_thumbnail(path)
 
     @classmethod
     def _remove_material_pipeline(cls, material_key: str) -> None:

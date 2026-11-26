@@ -48,6 +48,11 @@ class Engine(RuntimeWorldHost):
         if not _PLAYER_MODE:
             from infernux.engine.model_import.toolchain import configure_database
             configure_database(self._engine.get_asset_database())
+            # The asset layer publishes mutations to editor previews through
+            # this observer instead of importing editor UI itself.
+            from infernux.core.asset_editor_hooks import set_asset_editor_observer
+            from infernux.engine.ui.asset_editor_observer import EditorAssetObserver
+            set_asset_editor_observer(EditorAssetObserver())
         self.set_log_level(engine_log_level)
         self._gui_objects = {}
         self._play_mode_manager = None

@@ -672,7 +672,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             if guid:
                 self._asset_database.clear_runtime_load_failure(guid)
             if not guid or not self._asset_database.get_import_error(guid):
-                from infernux.engine.ui.asset_load_errors import clear_asset_load_error
+                from infernux.core.asset_load_reporting import clear_asset_load_error
 
                 clear_asset_load_error(path)
         self._last_scene_load = {"status": status, "path": path, "error": error}
@@ -682,7 +682,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     def _scene_load_failed(self, path: str, error: str) -> None:
         self._set_scene_load_state(status="failed", path=resolved_path(path), error=str(error))
         if path:
-            from infernux.engine.ui.asset_load_errors import report_asset_load_error
+            from infernux.core.asset_load_reporting import report_asset_load_error
 
             resource_error = str(error)
             if self._asset_database is not None:

@@ -137,6 +137,11 @@ def engine():
     eng.set_log_level(LogLevel.Warn)
     eng.init_renderer(64, 64, project, resources_path)
     eng.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 16)
+    # The suite runs as the editor; install the editor's asset observer as
+    # Engine.__init__ does for the editor role.
+    from infernux.core.asset_editor_hooks import set_asset_editor_observer
+    from infernux.engine.ui.asset_editor_observer import EditorAssetObserver
+    set_asset_editor_observer(EditorAssetObserver())
     try:
         yield eng
     finally:

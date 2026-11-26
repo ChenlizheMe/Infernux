@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-import os
-
 from infernux.debug import Debug, DebugConsole
+from infernux.core.asset_load_reporting import (
+    clear_asset_load_error,
+    publish_asset_load_diagnostic,
+    report_asset_load_error,
+    set_asset_load_error_presenter,
+)
 from infernux.engine.path_utils import is_path_within, lexical_path_key, relative_path
 from .editor_modal import EditorModalAction, begin_editor_modal, end_editor_modal, render_editor_modal_actions
 from infernux.engine.i18n import t
@@ -102,6 +106,8 @@ class AssetLoadErrors:
         self._listeners = []
         self._published_errors = ()
         AssetLoadErrors._instance = self
+        # Runtime reporters publish through this editor presenter from now on.
+        set_asset_load_error_presenter(self)
 
     @classmethod
     def instance(cls):
@@ -154,10 +160,7 @@ class AssetLoadErrors:
 
     @staticmethod
     def _publish_diagnostic(entry) -> None:
-        path, error = entry["path"], entry["error"]
-        Debug.set_diagnostic("asset.import", lexical_path_key(path),
-                             f"Cannot load {os.path.basename(path)}",
-                             source_file=path, details=error)
+        publish_asset_load_diagnostic(entry["path"], entry["error"])
 
     def error(self, path: str) -> str:
         # Catalog paths are canonical; Inspector lookups must not resolve them on disk again.
@@ -210,17 +213,8 @@ class AssetLoadErrors:
             self._seen[entry["guid"]] = (entry["modified_ns"], entry["size"], entry["error"])
 
 
-def report_asset_load_error(path: str, error: str) -> None:
-    presenter = AssetLoadErrors.instance()
-    if presenter is not None:
-        presenter.report(path, error)
-    else:
-        AssetLoadErrors._publish_diagnostic({"path": path, "error": error})
-
-
-def clear_asset_load_error(path: str) -> None:
-    presenter = AssetLoadErrors.instance()
-    if presenter is None:
-        Debug.resolve_diagnostic("asset.import", lexical_path_key(path))
-    else:
-        presenter.clear(path)
+__all__ = [
+    "AssetLoadErrors",
+    "clear_asset_load_error",
+    "report_asset_load_error",
+]

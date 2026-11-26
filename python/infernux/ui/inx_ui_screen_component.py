@@ -758,7 +758,7 @@ class InxUIScreenComponent(InxUIComponent):
 
         from infernux.gizmos import Gizmos
 
-        from infernux.engine.ui.ui_rect_manipulation import resolve_world_ui_frame
+        from infernux.ui.ui_world_frame import resolve_world_ui_frame
 
         frame = resolve_world_ui_frame(self)
         if frame is None:

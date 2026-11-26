@@ -358,7 +358,7 @@ class SceneDocumentTransaction:
         if not future.done():
             return False
         self._particle_preload = None
-        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+        from infernux.core.asset_load_reporting import report_asset_load_error
         from infernux.lib import AssetRegistry
 
         errors, shaders, textures = future.result()
@@ -416,7 +416,7 @@ class SceneDocumentTransaction:
                     return False
                 except Exception as exc:
                     if ticket.resource_type == ResourceType.Shader:
-                        from infernux.engine.ui.asset_load_errors import report_asset_load_error
+                        from infernux.core.asset_load_reporting import report_asset_load_error
 
                         path = registry.get_asset_database().get_path_from_guid(ticket.guid)
                         report_asset_load_error(path, f"Particle shader preload failed: {path}: {exc}")
