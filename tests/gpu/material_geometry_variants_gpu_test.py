@@ -8,6 +8,7 @@ import numpy as np
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, InxMaterial, SceneManager, Vector3
+from renderer_fixture import GameFrames
 
 VERTEX = '''import infernux.shader as shader
 
@@ -169,10 +170,13 @@ def main():
             initial=None
             initial_pixels=None
             last_image=None
+            game_frames=GameFrames(native)
 
             def after_draw():
                 nonlocal phase,frames,changed,ticket,completed,initial,initial_pixels,last_image
                 try:
+                    if not game_frames.advance():
+                        return
                     frames+=1
                     if ticket is None and frames>=changed+8:
                         ticket=frontend.request_render_target_readback(True)

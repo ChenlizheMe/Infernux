@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -316,17 +317,21 @@ class InxSkinnedMesh
         int64_t timeMicros = 0;
         bool loop = true;
         std::string blendTakeName;
-        std::string animationSourceKey;
-        std::string blendAnimationSourceKey;
+        uintptr_t animationSourcePtr = 0;
+        std::string animationSourceIdentity;
+        uintptr_t blendAnimationSourcePtr = 0;
+        std::string blendAnimationSourceIdentity;
         int64_t blendTimeMicros = 0;
         int32_t blendWeightMicros = 0;
 
         bool operator==(const PaletteCacheKey &rhs) const
         {
             return takeName == rhs.takeName && timeMicros == rhs.timeMicros && loop == rhs.loop &&
-                   blendTakeName == rhs.blendTakeName && animationSourceKey == rhs.animationSourceKey &&
-                   blendAnimationSourceKey == rhs.blendAnimationSourceKey && blendTimeMicros == rhs.blendTimeMicros &&
-                   blendWeightMicros == rhs.blendWeightMicros;
+                   blendTakeName == rhs.blendTakeName && animationSourcePtr == rhs.animationSourcePtr &&
+                   animationSourceIdentity == rhs.animationSourceIdentity &&
+                   blendAnimationSourcePtr == rhs.blendAnimationSourcePtr &&
+                   blendAnimationSourceIdentity == rhs.blendAnimationSourceIdentity &&
+                   blendTimeMicros == rhs.blendTimeMicros && blendWeightMicros == rhs.blendWeightMicros;
         }
     };
 
@@ -362,7 +367,7 @@ class InxSkinnedMesh
 
     mutable std::unordered_map<PaletteCacheKey, std::shared_ptr<const EvaluatedSkinPose>, PaletteCacheKeyHash>
         m_gpuPaletteCache;
-    mutable std::vector<PaletteCacheKey> m_gpuPaletteCacheOrder;
+    mutable std::deque<PaletteCacheKey> m_gpuPaletteCacheOrder;
 };
 
 } // namespace infernux

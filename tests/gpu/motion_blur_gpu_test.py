@@ -14,6 +14,7 @@ from infernux.renderstack.resource_bus import ResourceBus
 
 ROOT=Path(resolved_path(__file__)).parents[2]
 sys.path.append(str(ROOT/'tests/gpu'))
+from renderer_fixture import GameFrames
 from skinned_mesh_gpu_fixture import write_skinned_quad
 
 VERTEX = """import infernux.shader as shader
@@ -137,10 +138,13 @@ def main():
             if args.skinned:phases+=['bone_motion','held_bones']
             phase=frames=changed=0
             ticket=None
+            game_frames=GameFrames(native)
 
             def after_draw():
                 nonlocal phase,frames,changed,ticket,completed
                 try:
+                    if not game_frames.advance():
+                        return
                     frames+=1
                     if ticket is None and frames>=changed+10:
                         ticket=frontend.request_render_target_readback(True)

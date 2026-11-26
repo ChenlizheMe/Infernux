@@ -317,6 +317,10 @@ class SkeletalAnimator(InxComponent):
 
     def _sample_imported_curves(self, clip: Optional[AnimationClip3D], normalized_time: float) -> None:
         curves = getattr(clip, "curves", ()) if clip is not None else ()
+        if not curves:
+            if self._curve_values:
+                self._curve_values.clear()
+            return
         self._curve_values = {curve.name: float(curve.sample(normalized_time)) for curve in curves}
 
     def get_curve_value(self, name: str, default: float = 0.0) -> float:
@@ -720,8 +724,9 @@ class SkeletalAnimator(InxComponent):
         self._last_timeline_pose = pose
 
     def _state_duration(self) -> float:
-        clips = self._group_clips if self._current_state is not None and self._current_state.kind == "group" else [self._current_clip]
-        return max((self._clip_duration(clip) for clip in clips), default=0.0)
+        if self._current_state is not None and self._current_state.kind == "group":
+            return max((self._clip_duration(clip) for clip in self._group_clips), default=0.0)
+        return self._clip_duration(self._current_clip)
 
     def _update_group(self, delta_time: float) -> None:
         state = self._current_state
@@ -983,8 +988,7 @@ class SkeletalAnimator(InxComponent):
             return
         # Continuous playback has one current native submission path. Explicit
         # runtime_animation_time assignment is reserved for discontinuous seek.
-        has_clip = self._current_clip is not None and bool(self.current_take_name)
-        take_name = self.current_take_name if has_clip else ""
+        take_name = self.current_take_name
         source_guid = _animation_source_guid(self._current_clip) if take_name else ""
         loop = _clip_should_loop(state, self._current_clip)
         normalized = float(self.normalized_time) if take_name else 0.0
@@ -997,12 +1001,12 @@ class SkeletalAnimator(InxComponent):
             blend_time = float(self._blend_from_elapsed)
             blend_weight = float(1.0 - progress)
         blend_source_guid = _animation_source_guid(self._blend_from_clip) if blend_take else ""
-        current_mask = _clip_bone_mask(self._current_clip)
-        blend_mask = _clip_bone_mask(self._blend_from_clip) if blend_take else []
+        current_mask = tuple(getattr(self._current_clip, "bone_mask", ()) or ()) if self._current_clip is not None else ()
+        blend_mask = tuple(getattr(self._blend_from_clip, "bone_mask", ()) or ()) if blend_take and self._blend_from_clip is not None else ()
         pose_key = (
             "clip", self._playing, take_name, float(self._elapsed), normalized,
             blend_take, blend_time, blend_weight, loop, self._blend_from_loop, source_guid, blend_source_guid,
-            tuple(current_mask), tuple(blend_mask),
+            current_mask, blend_mask,
         )
         if pose_key == self._last_native_pose_key:
             return
@@ -1012,11 +1016,11 @@ class SkeletalAnimator(InxComponent):
                 if blend_take and blend_weight > 0.0:
                     layers.append({"take_name": blend_take, "source_model_guid": blend_source_guid,
                                    "time": blend_time, "weight": blend_weight, "loop": self._blend_from_loop,
-                                   "bone_mask": blend_mask})
+                                   "bone_mask": list(blend_mask)})
                 if take_name:
                     layers.append({"take_name": take_name, "source_model_guid": source_guid,
                                    "time": float(self._elapsed), "weight": 1.0 - blend_weight,
-                                   "loop": loop, "bone_mask": current_mask})
+                                   "loop": loop, "bone_mask": list(current_mask)})
                 cpp.submit_pose_stack(layers)
             else:
                 cpp.submit_animation_pose(

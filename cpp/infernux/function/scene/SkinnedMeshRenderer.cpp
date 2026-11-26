@@ -230,6 +230,7 @@ std::vector<Transform *> SkinnedMeshRenderer::GetBones() const
     std::vector<Transform *> result;
     if (m_skeleton) {
         const auto bones = m_skeleton->GetBones();
+        result.reserve(m_skinBoneNodes.size());
         for (auto node : m_skinBoneNodes)
             result.push_back(bones.at(node));
     }
@@ -321,6 +322,7 @@ SkinnedMeshRenderer::GetSkeletonNodeWorldMatrices(const std::vector<std::string>
     if (!m_skeleton)
         throw std::logic_error("SkinnedMeshRenderer has no owning skeleton");
     std::vector<glm::mat4> matrices;
+    matrices.reserve(nodeNames.size());
     for (const auto &name : nodeNames) {
         auto *bone = m_skeleton->GetBoneTransform(name);
         if (!bone)
@@ -612,6 +614,11 @@ void SkinnedMeshRenderer::OnMeshAssetEvent(const std::string &guid, AssetEvent e
 
 void SkinnedMeshRenderer::UpdateAnimationDependencies()
 {
+    const auto &geometry = GetSourceModelGuid();
+    if (m_animationSourceGuid.empty() && m_blendAnimationSourceGuid.empty() && m_poseStack.empty() &&
+        m_animationDependencies.empty() && geometry == m_dependencyGeometryGuid)
+        return;
+
     std::unordered_set<std::string> sources;
     const auto add = [&](const std::string &guid) {
         if (!guid.empty())
@@ -621,7 +628,6 @@ void SkinnedMeshRenderer::UpdateAnimationDependencies()
     add(m_blendAnimationSourceGuid);
     for (const auto &layer : m_poseStack)
         add(layer.sourceModelGuid);
-    const auto &geometry = GetSourceModelGuid();
     if (sources == m_animationDependencies && geometry == m_dependencyGeometryGuid)
         return;
     auto &graph = AssetDependencyGraph::Instance();

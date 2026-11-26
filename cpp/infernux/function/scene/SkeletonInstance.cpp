@@ -431,21 +431,29 @@ void SkeletonInstance::PublishRenderPoses()
         m_poseDirty = false;
         return;
     }
-    SkeletonPhysicsPoseRead reading(GetBones(), SkeletonPhysicsPoseRead::Space::Local);
+    SkeletonPhysicsPoseRead reading(m_registeredBones, SkeletonPhysicsPoseRead::Space::Local);
     const auto matrices = GetRootSpaceMatrices();
     for (auto *renderer : m_renderers)
         renderer->PublishSkeletonPalette(matrices);
     m_poseDirty = false;
 }
 
+Transform *SkeletonInstance::ResolveBoundBone(size_t index) const
+{
+    const auto *scene = GetGameObject()->GetScene();
+    if (index >= m_nodes.size())
+        (void)m_nodes.at(index);
+    Transform *bone = scene && index < m_registeredBones.size() ? m_registeredBones[index] : nullptr;
+    auto *owner = bone ? bone->GetGameObject() : nullptr;
+    if (!owner || owner->IsDestroying() || scene->IsPendingDestroy(owner))
+        throw std::runtime_error("Skeleton bone was removed; rebuild the hierarchy before using this skeleton");
+    return bone;
+}
+
 Transform *SkeletonInstance::ResolveBone(size_t index) const
 {
     EnsureBindings();
-    const auto *scene = GetGameObject()->GetScene();
-    auto *bone = scene ? dynamic_cast<Transform *>(scene->ResolveComponent(m_nodes.at(index))) : nullptr;
-    if (!bone)
-        throw std::runtime_error("Skeleton bone was removed; rebuild the hierarchy before using this skeleton");
-    return bone;
+    return ResolveBoundBone(index);
 }
 
 Transform *SkeletonInstance::GetRootBone() const
@@ -479,16 +487,18 @@ std::vector<Transform *> SkeletonInstance::GetBones() const
     std::vector<Transform *> bones;
     bones.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        bones.push_back(ResolveBone(index));
+        bones.push_back(ResolveBoundBone(index));
     return bones;
 }
 
 std::vector<std::string> SkeletonInstance::GetBoneNames() const
 {
     std::vector<std::string> names;
-    if (m_model)
+    if (m_model) {
+        names.reserve(m_model->skeleton.nodes.size());
         for (const auto &node : m_model->skeleton.nodes)
             names.push_back(node.name);
+    }
     return names;
 }
 
@@ -496,18 +506,26 @@ std::vector<int> SkeletonInstance::GetParentIndices() const
 {
     EnsureBindings();
     std::vector<int> parents;
-    if (m_model)
+    if (m_model) {
+        parents.reserve(m_model->skeleton.nodes.size());
         for (const auto &node : m_model->skeleton.nodes)
             parents.push_back(node.parent);
+    }
     return parents;
 }
 
 std::vector<glm::mat4> SkeletonInstance::GetBindLocalMatrices() const
 {
     std::vector<glm::mat4> matrices;
-    for (const auto &pose : m_bindPose)
-        matrices.push_back(glm::translate(glm::mat4(1), pose.translation) * glm::mat4_cast(pose.rotation) *
-                           glm::scale(glm::mat4(1), pose.scale));
+    matrices.reserve(m_bindPose.size());
+    for (const auto &pose : m_bindPose) {
+        glm::mat4 local = glm::mat4_cast(pose.rotation);
+        local[0] *= pose.scale.x;
+        local[1] *= pose.scale.y;
+        local[2] *= pose.scale.z;
+        local[3] = glm::vec4(pose.translation, 1.0f);
+        matrices.push_back(local);
+    }
     return matrices;
 }
 
@@ -515,8 +533,9 @@ std::vector<glm::mat4> SkeletonInstance::GetWorldMatrices() const
 {
     EnsureBindings();
     std::vector<glm::mat4> matrices;
+    matrices.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        matrices.push_back(ResolveBone(index)->GetWorldMatrix());
+        matrices.push_back(ResolveBoundBone(index)->GetWorldMatrix());
     return matrices;
 }
 
@@ -526,7 +545,7 @@ std::vector<glm::mat4> SkeletonInstance::GetLocalMatrices() const
     std::vector<glm::mat4> matrices;
     matrices.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        matrices.push_back(ResolveBone(index)->GetLocalMatrix());
+        matrices.push_back(ResolveBoundBone(index)->GetLocalMatrix());
     return matrices;
 }
 
@@ -546,7 +565,7 @@ void SkeletonInstance::ResetToBindPose()
     EnsureBindings();
     m_animationPose = m_bindPose;
     for (size_t index = 0; index < m_nodes.size(); ++index)
-        ApplyPose(*ResolveBone(index), m_bindPose[index]);
+        ApplyPose(*ResolveBoundBone(index), m_bindPose[index]);
     ++m_poseEpoch;
 }
 

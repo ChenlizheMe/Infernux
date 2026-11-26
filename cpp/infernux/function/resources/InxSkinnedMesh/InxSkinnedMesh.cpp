@@ -38,7 +38,12 @@ static void HashCombine(size_t &seed, size_t value)
 
 static glm::mat4 MakeTRS(const glm::vec3 &t, const glm::quat &r, const glm::vec3 &s)
 {
-    return glm::translate(glm::mat4(1.0f), t) * glm::toMat4(r) * glm::scale(glm::mat4(1.0f), s);
+    glm::mat4 m = glm::toMat4(r);
+    m[0] *= s.x;
+    m[1] *= s.y;
+    m[2] *= s.z;
+    m[3] = glm::vec4(t, 1.0f);
+    return m;
 }
 
 template <typename T> static size_t FindKeySpan(const std::vector<std::pair<double, T>> &keys, double t)
@@ -532,16 +537,16 @@ size_t InxSkinnedMesh::GetRuntimeMemoryBytes() const noexcept
     bytes += m_gpuPaletteCache.bucket_count() * sizeof(void *);
     for (const auto &[key, pose] : m_gpuPaletteCache) {
         bytes += sizeof(decltype(m_gpuPaletteCache)::value_type) + key.takeName.capacity() +
-                 key.blendTakeName.capacity() + key.animationSourceKey.capacity() +
-                 key.blendAnimationSourceKey.capacity();
+                 key.blendTakeName.capacity() + key.animationSourceIdentity.capacity() +
+                 key.blendAnimationSourceIdentity.capacity();
         if (pose)
             bytes += sizeof(*pose) + (pose->palette.capacity() + pose->nodeGlobals.capacity()) * sizeof(glm::mat4) +
                      pose->localPoses.capacity() * sizeof(SkinnedNodePose);
     }
-    bytes += m_gpuPaletteCacheOrder.capacity() * sizeof(PaletteCacheKey);
+    bytes += m_gpuPaletteCacheOrder.size() * sizeof(PaletteCacheKey);
     for (const auto &key : m_gpuPaletteCacheOrder)
-        bytes += key.takeName.capacity() + key.blendTakeName.capacity() + key.animationSourceKey.capacity() +
-                 key.blendAnimationSourceKey.capacity();
+        bytes += key.takeName.capacity() + key.blendTakeName.capacity() + key.animationSourceIdentity.capacity() +
+                 key.blendAnimationSourceIdentity.capacity();
     return bytes;
 }
 
@@ -699,8 +704,10 @@ size_t InxSkinnedMesh::PaletteCacheKeyHash::operator()(const PaletteCacheKey &ke
     HashCombine(seed, std::hash<int64_t>{}(key.timeMicros));
     HashCombine(seed, std::hash<bool>{}(key.loop));
     HashCombine(seed, std::hash<std::string>{}(key.blendTakeName));
-    HashCombine(seed, std::hash<std::string>{}(key.animationSourceKey));
-    HashCombine(seed, std::hash<std::string>{}(key.blendAnimationSourceKey));
+    HashCombine(seed, std::hash<uintptr_t>{}(key.animationSourcePtr));
+    HashCombine(seed, std::hash<std::string>{}(key.animationSourceIdentity));
+    HashCombine(seed, std::hash<uintptr_t>{}(key.blendAnimationSourcePtr));
+    HashCombine(seed, std::hash<std::string>{}(key.blendAnimationSourceIdentity));
     HashCombine(seed, std::hash<int64_t>{}(key.blendTimeMicros));
     HashCombine(seed, std::hash<int32_t>{}(key.blendWeightMicros));
     return seed;
@@ -715,14 +722,15 @@ InxSkinnedMesh::PaletteCacheKey InxSkinnedMesh::MakePaletteCacheKey(const Skinne
     key.timeMicros = QuantizeSeconds(request.timeSeconds);
     key.loop = request.loop;
     key.blendTakeName = request.blendTakeName;
-    const auto sourceKey = [](const InxSkinnedMesh *source) -> std::string {
-        if (!source)
-            return {};
-        const std::string &identity = !source->guid.empty() ? source->guid : source->sourcePath;
-        return identity + "@" + std::to_string(reinterpret_cast<uintptr_t>(source));
-    };
-    key.animationSourceKey = sourceKey(animationSource);
-    key.blendAnimationSourceKey = sourceKey(blendAnimationSource);
+    if (animationSource) {
+        key.animationSourcePtr = reinterpret_cast<uintptr_t>(animationSource);
+        key.animationSourceIdentity = !animationSource->guid.empty() ? animationSource->guid : animationSource->sourcePath;
+    }
+    if (blendAnimationSource) {
+        key.blendAnimationSourcePtr = reinterpret_cast<uintptr_t>(blendAnimationSource);
+        key.blendAnimationSourceIdentity =
+            !blendAnimationSource->guid.empty() ? blendAnimationSource->guid : blendAnimationSource->sourcePath;
+    }
     key.blendTimeMicros = QuantizeSeconds(request.blendTimeSeconds);
     key.blendWeightMicros = QuantizeUnitFloat(request.blendWeight);
     return key;
@@ -935,28 +943,36 @@ std::vector<glm::mat4> InxSkinnedMesh::EvaluateNodeGlobals(const SkinnedSampleRe
     const float w = blendAnim ? glm::clamp(request.blendWeight, 0.0f, 1.0f) : 0.0f;
     const SkeletonRetargetMap activeMapping =
         anim && activeSource != this ? BuildRetargetMap(*activeSource, *anim) : SkeletonRetargetMap{};
-    const SkeletonRetargetMap blendMapping =
-        blendAnim && blendSource != this ? BuildRetargetMap(*blendSource, *blendAnim) : SkeletonRetargetMap{};
-    const std::vector<SkinnedNodePose> activePoses =
+    std::vector<SkinnedNodePose> activePoses =
         BuildRetargetedLocalPoses(activeSource->skeleton, anim, activeMapping, tTicks);
-    const std::vector<SkinnedNodePose> blendPoses =
-        BuildRetargetedLocalPoses(blendSource->skeleton, blendAnim, blendMapping, blendTicks);
 
     std::vector<glm::mat4> globals(skeleton.nodes.size(), glm::mat4(1.0f));
-    if (localPoses) {
-        localPoses->clear();
-        localPoses->reserve(skeleton.nodes.size());
-    }
-    for (size_t ni = 0; ni < skeleton.nodes.size(); ++ni) {
-        const SkinnedRuntimeNode &node = skeleton.nodes[ni];
-        SkinnedNodePose pose = activePoses[ni];
-        if (w > 0.0f)
-            pose = BlendNodePose(pose, blendPoses[ni], w);
-
+    if (w > 0.0f) {
+        const SkeletonRetargetMap blendMapping =
+            blendSource != this ? BuildRetargetMap(*blendSource, *blendAnim) : SkeletonRetargetMap{};
+        const std::vector<SkinnedNodePose> blendPoses =
+            BuildRetargetedLocalPoses(blendSource->skeleton, blendAnim, blendMapping, blendTicks);
+        if (localPoses) {
+            localPoses->clear();
+            localPoses->reserve(skeleton.nodes.size());
+        }
+        for (size_t ni = 0; ni < skeleton.nodes.size(); ++ni) {
+            const SkinnedRuntimeNode &node = skeleton.nodes[ni];
+            const SkinnedNodePose pose = BlendNodePose(activePoses[ni], blendPoses[ni], w);
+            if (localPoses)
+                localPoses->push_back(pose);
+            const glm::mat4 local = MakeTRS(pose.translation, pose.rotation, pose.scale);
+            globals[ni] = (node.parent >= 0) ? globals[static_cast<size_t>(node.parent)] * local : local;
+        }
+    } else {
+        for (size_t ni = 0; ni < skeleton.nodes.size(); ++ni) {
+            const SkinnedRuntimeNode &node = skeleton.nodes[ni];
+            const SkinnedNodePose &pose = activePoses[ni];
+            const glm::mat4 local = MakeTRS(pose.translation, pose.rotation, pose.scale);
+            globals[ni] = (node.parent >= 0) ? globals[static_cast<size_t>(node.parent)] * local : local;
+        }
         if (localPoses)
-            localPoses->push_back(pose);
-        glm::mat4 local = MakeTRS(pose.translation, pose.rotation, pose.scale);
-        globals[ni] = (node.parent >= 0) ? globals[static_cast<size_t>(node.parent)] * local : local;
+            *localPoses = std::move(activePoses);
     }
 
     return globals;
@@ -1180,7 +1196,7 @@ InxSkinnedMesh::GetOrBuildEvaluatedPose(const SkinnedSampleRequest &request, con
 
     while (m_gpuPaletteCacheOrder.size() > kMaxGpuPaletteCacheEntries) {
         m_gpuPaletteCache.erase(m_gpuPaletteCacheOrder.front());
-        m_gpuPaletteCacheOrder.erase(m_gpuPaletteCacheOrder.begin());
+        m_gpuPaletteCacheOrder.pop_front();
     }
 
     return pose;
@@ -1267,18 +1283,20 @@ bool InxSkinnedMesh::ComputeSkinnedBounds(const std::vector<glm::mat4> &palette,
 
     outMin = glm::vec3(std::numeric_limits<float>::max());
     outMax = glm::vec3(std::numeric_limits<float>::lowest());
+    const size_t paletteSize = palette.size();
     const auto includeVertex = [&](size_t vertexIndex) {
         const glm::vec3 basePosition = baseVertices[vertexIndex].pos;
         glm::vec4 skinnedPosition(0.0f);
         float totalWeight = 0.0f;
         if (vertexIndex < influences.size()) {
+            const glm::vec4 basePos4(basePosition, 1.0f);
             const SkinInfluence &influence = influences[vertexIndex];
             for (uint32_t component = 0; component < kMaxSkinInfluences; ++component) {
                 const float weight = influence.weight[component];
                 const uint32_t boneIndex = influence.boneIndex[component];
-                if (weight <= 0.0f || boneIndex >= palette.size())
+                if (weight <= 0.0f || boneIndex >= paletteSize)
                     continue;
-                skinnedPosition += weight * (palette[boneIndex] * glm::vec4(basePosition, 1.0f));
+                skinnedPosition += weight * (palette[boneIndex] * basePos4);
                 totalWeight += weight;
             }
         }

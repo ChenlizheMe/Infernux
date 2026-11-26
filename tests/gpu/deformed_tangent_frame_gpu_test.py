@@ -8,6 +8,7 @@ import numpy as np
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, InxMaterial, SceneManager, Vector3
+from renderer_fixture import GameFrames
 
 VERTEX = '''import infernux.shader as shader
 
@@ -124,10 +125,13 @@ def main():
                     renderer.set_mesh_asset_guid(imported_mesh.guid)
                 renderer.set_material(0, material)
                 objects.append(obj)
-            plan = phase = frame = changed = 0
+            world = SceneManager.instance()._authoring_runtime_world_id
+            plan = phase = frame = 0
+            changed_seq = 0
             ticket = baseline = None
 
             def apply_phase():
+                nonlocal changed_seq
                 _, scale, handedness = phases[phase]
                 for key, value in zip(('scale_x', 'scale_y', 'scale_z'), scale):
                     material.set_float(key, value)
@@ -142,6 +146,8 @@ def main():
                         obj.get_component('SkinnedMeshRenderer').submit_animation_pose('Scale', pose_time, pose_time/3., loop=False)
                     else:
                         obj.transform.local_scale = Vector3(*scale)
+                SceneManager.instance().mark_temporal_discontinuity()
+                changed_seq = native._game_screen_status(world)['accepted_sequence']
 
             def set_pipeline():
                 nonlocal pipeline
@@ -152,17 +158,28 @@ def main():
                 pipeline.shadow_resolution = 256
                 if base is not inx.renderstack.DefaultDeferredPipeline:
                     pipeline.msaa_samples = samples
+                else:
+                    pipeline.temporal_aa = False
                 frontend.set_render_pipeline(pipeline)
 
             set_pipeline()
             apply_phase()
             native.set_game_camera_enabled(True)
+            game_frames = GameFrames(native)
 
             def after_draw():
-                nonlocal plan, phase, frame, changed, ticket, baseline, complete
+                nonlocal plan, phase, frame, changed_seq, ticket, baseline, complete
                 try:
+                    native.request_full_speed_frame()
+                    screen = native._game_screen_status(world)
+                    if not game_frames.advance() or native.pending_mesh_gpu_upload_count > 0:
+                        changed_seq = screen['accepted_sequence']
+                        return
                     frame += 1
-                    if ticket is None and frame >= changed + 10:
+                    delta_seq = screen['completed_sequence'] - changed_seq
+                    snap = native.renderer_frame_snapshot
+                    temporal_aligned = snap['game_temporal_history_count'] == 0 or delta_seq % 8 == 0
+                    if ticket is None and delta_seq >= 16 and temporal_aligned:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().astype(np.float32)
@@ -191,15 +208,15 @@ def main():
                             phase = 0
                             set_pipeline()
                         apply_phase()
-                        changed = frame
                         ticket = None
-                    if frame > 600:
+                    if frame > 1400:
                         raise AssertionError('Tangent frame GPU audit timed out')
                 except BaseException as error:
                     failures.append(error)
                     native.exit()
 
             native.set_post_draw_callback(after_draw)
+            native.set_play_mode_rendering(True)
             native.run()
             if failures:
                 raise failures[0]

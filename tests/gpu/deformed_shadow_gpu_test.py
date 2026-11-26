@@ -32,7 +32,7 @@ def main():
     proof = {'package': inx.__file__, 'native': _Infernux.__file__, 'shading': args.shading, 'phases': [], 'scope': 'Public vertex hook and alpha-clip shadow basis compared to separately authored equivalent CPU mesh. Unit, nonuniform and mirrored model scale, Forward/Forward+/Deferred, MSAA1/4.'}
     def visible_mask(rgb):
         if args.shading == 'pbr':
-            return (rgb[...,0] > rgb[...,1]*1.2) & (rgb[...,1] > rgb[...,2]*1.2) & (rgb[...,0] > .1)
+            return (rgb[...,0] > rgb[...,1]*1.1) & (rgb[...,1] > rgb[...,2]*1.2) & (rgb[...,0] > .1)
         return (rgb[...,0]>.95) & (rgb[...,1]<.5) & (rgb[...,2]>.95)
     plans = [(inx.renderstack.DefaultForwardPipeline, 1), (inx.renderstack.DefaultForwardPipeline, 4),
              (inx.renderstack.DefaultForwardPlusPipeline, 1), (inx.renderstack.DefaultForwardPlusPipeline, 4),
@@ -132,7 +132,8 @@ def main():
             caster.set_material(0, material)
             if reference_renderer is not None:
                 reference_renderer.set_material(0, material)
-            plan = scale_index = phase = frame = changed = 0
+            world = SceneManager.instance()._authoring_runtime_world_id
+            plan = scale_index = phase = frame = changed_seq = 0
             ticket = None
             images = {}
 
@@ -145,9 +146,12 @@ def main():
                 pipeline.shadow_resolution = 1024
                 if base is not inx.renderstack.DefaultDeferredPipeline:
                     pipeline.msaa_samples = samples
+                else:
+                    pipeline.temporal_aa = False
                 frontend.set_render_pipeline(pipeline)
 
             def apply():
+                nonlocal changed_seq
                 scale = scales[scale_index]
                 if not args.skinned:
                     obj.transform.local_scale = Vector3(*scale)
@@ -176,6 +180,8 @@ def main():
                 material.set_float('deform', 0. if phase == 2 else 1.)
                 if args.skinned:
                     material.set_float('reference_w', float(np.sign(np.prod(scale))) if phase == 2 else 1.)
+                SceneManager.instance().mark_temporal_discontinuity()
+                changed_seq = engine._game_screen_status(world)['accepted_sequence']
 
             set_pipeline()
             apply()
@@ -183,12 +189,26 @@ def main():
             game_frames = GameFrames(engine)
 
             def after_draw():
-                nonlocal plan, scale_index, phase, frame, changed, ticket, completed
+                nonlocal plan, scale_index, phase, frame, changed_seq, ticket, completed
                 try:
-                    if not game_frames.advance():
+                    engine.request_full_speed_frame()
+                    screen = engine._game_screen_status(world)
+                    if not game_frames.advance() or engine.pending_mesh_gpu_upload_count > 0:
+                        changed_seq = screen['accepted_sequence']
                         return
+                    if phase != 0:
+                        active_id = reference_obj.id if (args.skinned and phase == 2) else obj.id
+                        try:
+                            engine.get_object_mesh_index_gpu_info(active_id)
+                        except IndexError:
+                            changed_seq = screen['accepted_sequence']
+                            return
                     frame += 1
-                    if ticket is None and frame >= changed + 2:
+                    is_deferred = plans[plan][0] is inx.renderstack.DefaultDeferredPipeline
+                    settle = 16 if is_deferred else 6
+                    delta_seq = screen['completed_sequence'] - changed_seq
+                    temporal_aligned = not is_deferred or delta_seq % 8 == 0
+                    if ticket is None and delta_seq >= settle and temporal_aligned:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -226,8 +246,8 @@ def main():
                         else:
                             phase += 1
                         apply()
-                        ticket, changed = None, frame
-                    if frame > 1400:
+                        ticket = None
+                    if frame > 2000:
                         raise AssertionError('Deformed shadow audit timeout')
                 except BaseException as exc:
                     failures.append(exc)

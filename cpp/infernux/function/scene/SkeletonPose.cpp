@@ -47,11 +47,11 @@ bool SkeletonInstance::PhysicsControlsPose() const
 void SkeletonInstance::CaptureAnimationPose()
 {
     EnsureBindings();
-    SkeletonPhysicsPoseRead reading(GetBones(), SkeletonPhysicsPoseRead::Space::Local);
+    SkeletonPhysicsPoseRead reading(m_registeredBones, SkeletonPhysicsPoseRead::Space::Local);
     m_animationPose.clear();
     m_animationPose.reserve(m_nodes.size());
     for (size_t index = 0; index < m_nodes.size(); ++index) {
-        const auto *bone = ResolveBone(index);
+        const auto *bone = ResolveBoundBone(index);
         m_animationPose.push_back({bone->GetLocalPosition(), bone->GetLocalRotation(), bone->GetLocalScale()});
     }
 }
@@ -75,6 +75,17 @@ void SkeletonInstance::ApplyAnimationPose()
 
     const auto controlledTransforms = GetPhysicsControlledTransforms();
     SkeletonPhysicsPoseRead reading(controlledTransforms, SkeletonPhysicsPoseRead::Space::World);
+    if (controlledTransforms.empty()) {
+        for (size_t index = 0; index < m_nodes.size(); ++index) {
+            auto *bone = ResolveBoundBone(index);
+            const auto &local = m_animationPose[index];
+            bone->SetLocalPosition(local.translation);
+            bone->SetLocalRotation(local.rotation);
+            bone->SetLocalScale(local.scale);
+        }
+        return;
+    }
+
     struct PhysicalPose
     {
         Transform *transform;
@@ -82,7 +93,9 @@ void SkeletonInstance::ApplyAnimationPose()
         glm::quat rotation;
     };
     std::vector<PhysicalPose> physical;
+    physical.reserve(controlledTransforms.size());
     std::unordered_set<Transform *> controlled, physicalScale;
+    controlled.reserve(controlledTransforms.size());
     // Capture the already presented world pose, including sleeping bodies and
     // frames without a solver step. This also retains explicit earlier script
     // edits. Animation must not turn these values into a teleport or a wake-up.
@@ -96,7 +109,7 @@ void SkeletonInstance::ApplyAnimationPose()
         }
     }
     for (size_t index = 0; index < m_nodes.size(); ++index) {
-        auto *bone = ResolveBone(index);
+        auto *bone = ResolveBoundBone(index);
         const auto &local = m_animationPose[index];
         if (!controlled.count(bone)) {
             bone->SetLocalPosition(local.translation);
@@ -123,8 +136,11 @@ std::vector<glm::mat4> SkeletonInstance::GetAnimationWorldMatrices() const
     const auto root = GetGameObject()->GetTransform()->GetWorldMatrix();
     for (size_t index = 0; index < m_nodes.size(); ++index) {
         const auto &pose = m_animationPose[index];
-        const auto local = glm::translate(glm::mat4(1), pose.translation) * glm::mat4_cast(pose.rotation) *
-                           glm::scale(glm::mat4(1), pose.scale);
+        glm::mat4 local = glm::mat4_cast(pose.rotation);
+        local[0] *= pose.scale.x;
+        local[1] *= pose.scale.y;
+        local[2] *= pose.scale.z;
+        local[3] = glm::vec4(pose.translation, 1.0f);
         const int parent = m_model->skeleton.nodes[index].parent;
         matrices.push_back((parent < 0 ? root : matrices[parent]) * local);
     }
@@ -149,9 +165,11 @@ std::vector<glm::quat> SkeletonInstance::GetAnimationWorldRotations() const
 void SkeletonInstance::AlignAnimationRoot(Transform *physicalRoot, const glm::vec3 &physicalPosition,
                                           const glm::quat &physicalRotation)
 {
-    const auto bones = GetBones();
-    const auto found = std::find(bones.begin(), bones.end(), physicalRoot);
-    if (found == bones.end() || !HasAnimationPose())
+    EnsureBindings();
+    for (size_t index = 0; index < m_nodes.size(); ++index)
+        (void)ResolveBoundBone(index);
+    const auto found = std::find(m_registeredBones.begin(), m_registeredBones.end(), physicalRoot);
+    if (found == m_registeredBones.end() || !HasAnimationPose())
         return;
     // An independent dynamic owner keeps its own pose authority. Otherwise
     // relocating the origin is an ordinary authored move, including any root collider.

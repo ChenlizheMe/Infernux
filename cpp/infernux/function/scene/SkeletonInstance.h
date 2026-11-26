@@ -92,6 +92,7 @@ class SkeletonInstance final : public Component
     void RefreshBindings() const;
     void EnsureBindings() const;
     void RetireHierarchy(const std::string &guid);
+    Transform *ResolveBoundBone(size_t index) const;
     Transform *ResolveBone(size_t index) const;
     std::vector<Transform *> GetPhysicsControlledTransforms() const;
     std::string m_sourceModelGuid;
