@@ -91,6 +91,14 @@ struct PhysicsDomain final
         bool sleeping, fixed;
     };
     std::vector<CpuPose> cpuPoses;
+    struct CpuPoseTarget
+    {
+        Rigidbody *body = nullptr;
+        uint32_t id = UINT32_MAX;
+        const CpuPose *sample = nullptr;
+    };
+    // Publication scratch, bucketed by hierarchy depth and reused across Fixed steps.
+    std::vector<std::vector<CpuPoseTarget>> cpuPoseLevels;
     std::unordered_set<uint32_t> cpuInterpolated;
     std::optional<float> publishedCpuInterpolationAlpha;
     bool cpuFixedAdmitted = false;

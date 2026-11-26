@@ -1026,15 +1026,16 @@ void Rigidbody::CacheCpuPhysicsPose(const glm::vec3 &position, const glm::quat &
 
 bool Rigidbody::HasPendingPhysicsTarget(uint8_t channels) const
 {
-    const auto *owner = GetGameObject();
-    const auto *transform = owner ? owner->GetTransform() : nullptr;
-    const auto bodyId = GetBodyId();
     const auto &sources = Data().physicsTargetSources;
     for (size_t channel = 0; channel < sources.size(); ++channel) {
         if ((channels & (1u << channel)) == 0)
             continue;
         const auto *author = sources[channel].Get();
-        if (author && author->bodyId == bodyId && author->rigidbody.GetComponent() == this &&
+        if (!author)
+            continue;
+        const auto *owner = GetGameObject();
+        const auto *transform = owner ? owner->GetTransform() : nullptr;
+        if (author->bodyId == GetBodyId() && author->rigidbody.GetComponent() == this &&
             author->ownerTransform.GetComponent() == transform)
             return true;
     }

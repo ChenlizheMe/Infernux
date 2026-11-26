@@ -392,14 +392,14 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
 
     auto &store = PhysicsECSStore::Instance();
     TransformECSStore::PhysicsPoseReadScope publishing(TransformECSStore::Instance());
-    struct PoseTarget
-    {
-        Rigidbody *body = nullptr;
-        uint32_t id = UINT32_MAX;
-        const PhysicsDomain::CpuPose *sample = nullptr;
-    };
-    std::vector<std::vector<PoseTarget>> byDepth(1);
-    byDepth.front().reserve(domain.cpuPoses.size() + (advanceInterpolation ? domain.cpuInterpolated.size() : 0));
+    using PoseTarget = PhysicsDomain::CpuPoseTarget;
+    // Depth buckets persist across publications so a large root-only scene
+    // reuses their capacity instead of reallocating every Fixed.
+    auto &byDepth = domain.cpuPoseLevels;
+    for (auto &level : byDepth)
+        level.clear();
+    if (byDepth.empty())
+        byDepth.resize(1);
     const auto collect = [&](PoseTarget target) {
         size_t depth = 0;
         for (auto *parent = target.body->GetGameObject()->GetParent(); parent; parent = parent->GetParent())

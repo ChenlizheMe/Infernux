@@ -3480,11 +3480,11 @@ void SceneManager::InvalidatePhysicsSkeletonPoses()
 void SceneManager::NotifySkeletonBoneChanged(Transform *bone)
 {
     auto *ownerScene = bone && bone->GetGameObject() ? bone->GetGameObject()->GetScene() : nullptr;
-    if (!ownerScene || !ownerScene->GetRuntimeWorld())
+    auto *world = ownerScene ? ownerScene->GetRuntimeWorld() : nullptr;
+    if (!world)
         return;
-    const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    if (const auto found = CurrentWorld().render.skeletonBoneOwners.find(bone);
-        found != CurrentWorld().render.skeletonBoneOwners.end())
+    auto &owners = world->render.skeletonBoneOwners;
+    if (const auto found = owners.find(bone); found != owners.end())
         found->second->MarkPoseDirty();
 }
 
