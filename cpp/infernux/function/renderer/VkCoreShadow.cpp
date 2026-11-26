@@ -273,7 +273,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         m_shadowScratchStatic =
             !m_shadowDrawScratch.empty() &&
             std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc && draw.dc->isStatic && !draw.dc->skinBoneMatrices;
+                return draw.dc && !draw.dc->skinBoneMatrices &&
+                       (draw.dc->isStatic || draw.dc->devicePose.value != nullptr);
             });
         m_shadowScratchHasSkins =
             std::any_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
@@ -310,18 +311,16 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         };
         m_shadowRunEnd.resize(m_shadowDrawScratch.size());
         for (size_t index = m_shadowDrawScratch.size(); index-- > 0;)
-            m_shadowRunEnd[index] =
-                index + 1 < m_shadowDrawScratch.size() &&
-                        extendsBatch(m_shadowDrawScratch[index], m_shadowDrawScratch[index + 1])
-                    ? m_shadowRunEnd[index + 1]
-                    : static_cast<uint32_t>(index + 1);
+            m_shadowRunEnd[index] = index + 1 < m_shadowDrawScratch.size() &&
+                                            extendsBatch(m_shadowDrawScratch[index], m_shadowDrawScratch[index + 1])
+                                        ? m_shadowRunEnd[index + 1]
+                                        : static_cast<uint32_t>(index + 1);
         m_shadowScratchDrawListActivation = m_drawListActivation;
         m_shadowScratchMaterialPublicationGeneration = shadowMaterialPublicationGeneration;
         m_shadowScratchDepthFormat = depthFormat;
         m_shadowScratchQueueMin = queueMin;
         m_shadowScratchQueueMax = queueMax;
-        m_shadowScratchValid = !m_shadowDrawScratch.empty() &&
-                               (m_shadowScratchStatic || !hasRendererParameters) &&
+        m_shadowScratchValid = !m_shadowDrawScratch.empty() && (m_shadowScratchStatic || !hasRendererParameters) &&
                                (hasShadowListMetadata || usesMainDrawListMetadata);
     }
 
@@ -334,26 +333,33 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
     uint64_t issuedDraws = 0;
     std::optional<uint32_t> sharedFullSequenceWriteBase;
 
-    // Static shadow cache eligibility is intentionally strict. A single
-    // dynamic or skinned entry keeps the original per-view cull/upload path,
-    // while a fully static submission is validated field-for-field before any
-    // cached visibility is reused. This also catches edits made to objects
-    // that are still marked static.
+    // Shadow submission cache eligibility covers static casters and non-skinned
+    // GPU device-pose casters whose host-uploaded auxiliary descriptors remain
+    // invariant while live transforms are read directly from device pose buffers.
     const bool staticShadowSubmission = m_shadowScratchStatic;
     auto &staticShadowCache = cameraResources.staticSubmissionCache;
     auto stateMatches = [](const ShadowCameraResources::StaticShadowDrawState &cached, const ShadowDraw &current) {
         const DrawCall &draw = *current.dc;
-        return cached.objectId == draw.objectId && cached.layerMask == draw.layerMask &&
-               cached.receivesShadows == draw.receivesShadows &&
-               std::memcmp(&cached.worldMatrix, &draw.worldMatrix, sizeof(glm::mat4)) == 0 &&
-               cached.worldBounds.min.x == draw.worldBounds.min.x &&
-               cached.worldBounds.min.y == draw.worldBounds.min.y &&
-               cached.worldBounds.min.z == draw.worldBounds.min.z &&
-               cached.worldBounds.max.x == draw.worldBounds.max.x &&
-               cached.worldBounds.max.y == draw.worldBounds.max.y &&
-               cached.worldBounds.max.z == draw.worldBounds.max.z && cached.vertexBuffer == current.vertexBuf &&
-               cached.indexBuffer == current.indexBuf && cached.indexFormat == current.indexFormat &&
-               cached.pipeline == current.shadowPipeline &&
+        const bool hasDevicePose = draw.devicePose.value != nullptr;
+        if (cached.objectId != draw.objectId || cached.layerMask != draw.layerMask ||
+            cached.receivesShadows != draw.receivesShadows || cached.hasDevicePose != hasDevicePose)
+            return false;
+        if (hasDevicePose) {
+            if (cached.devicePoseElement != draw.devicePose.element ||
+                !(cached.poseAllocations == PoseAllocations(draw.devicePose)))
+                return false;
+        } else {
+            if (std::memcmp(&cached.worldMatrix, &draw.worldMatrix, sizeof(glm::mat4)) != 0 ||
+                cached.worldBounds.min.x != draw.worldBounds.min.x ||
+                cached.worldBounds.min.y != draw.worldBounds.min.y ||
+                cached.worldBounds.min.z != draw.worldBounds.min.z ||
+                cached.worldBounds.max.x != draw.worldBounds.max.x ||
+                cached.worldBounds.max.y != draw.worldBounds.max.y ||
+                cached.worldBounds.max.z != draw.worldBounds.max.z)
+                return false;
+        }
+        return cached.vertexBuffer == current.vertexBuf && cached.indexBuffer == current.indexBuf &&
+               cached.indexFormat == current.indexFormat && cached.pipeline == current.shadowPipeline &&
                cached.materialDescriptor == current.shadowMaterialDescSet && cached.indexStart == draw.indexStart &&
                cached.indexCount == draw.indexCount && cached.vertexStart == draw.vertexStart;
     };
@@ -363,8 +369,13 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         state.objectId = draw.objectId;
         state.layerMask = draw.layerMask;
         state.receivesShadows = draw.receivesShadows;
-        state.worldMatrix = draw.worldMatrix;
-        state.worldBounds = draw.worldBounds;
+        state.hasDevicePose = draw.devicePose.value != nullptr;
+        state.devicePoseElement = draw.devicePose.element;
+        state.poseAllocations = PoseAllocations(draw.devicePose);
+        if (!state.hasDevicePose) {
+            state.worldMatrix = draw.worldMatrix;
+            state.worldBounds = draw.worldBounds;
+        }
         state.vertexBuffer = current.vertexBuf;
         state.indexBuffer = current.indexBuf;
         state.indexFormat = current.indexFormat;
@@ -541,10 +552,10 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             const bool cheapUniformFullSequence = m_shadowScratchUniformBatch && m_shadowAllVisible.size() >= 4096 &&
                                                   fullSequenceIndexWork <= kSimpleStaticShadowIndexBudget &&
                                                   m_shadowViewVisible.size() * 4 >= m_shadowAllVisible.size();
-            const bool useFullStaticSequence =
-                staticShadowSubmission && everyCasterLayerAccepted && !m_shadowAllVisible.empty() &&
+            const bool useFullOrderedSequence =
+                everyCasterLayerAccepted && !m_shadowAllVisible.empty() &&
                 (m_shadowViewVisible.size() * 5 >= m_shadowAllVisible.size() * 4 || cheapUniformFullSequence);
-            visibleIndices = useFullStaticSequence ? &m_shadowAllVisible : &m_shadowViewVisible;
+            visibleIndices = useFullOrderedSequence ? &m_shadowAllVisible : &m_shadowViewVisible;
             if (staticShadowSubmission) {
                 // Adaptive CSM may move the light-space matrix by tiny amounts
                 // while selecting the exact same static casters. Preserve the
@@ -552,14 +563,14 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
                 // stream can reuse its already uploaded matrix range.
                 const bool sameVisibility = cachedView.valid && cachedView.cullingMask == shadowView.cullingMask &&
                                             cachedView.type == shadowView.type &&
-                                            cachedView.fullSequence == useFullStaticSequence &&
-                                            (useFullStaticSequence || cachedView.visibleIndices == m_shadowViewVisible);
+                                            cachedView.fullSequence == useFullOrderedSequence &&
+                                            (useFullOrderedSequence || cachedView.visibleIndices == m_shadowViewVisible);
                 cachedView.viewProjection = shadowView.viewProjection;
                 cachedView.cullingMask = shadowView.cullingMask;
                 cachedView.type = shadowView.type;
                 if (!sameVisibility) {
-                    cachedView.fullSequence = useFullStaticSequence;
-                    if (useFullStaticSequence)
+                    cachedView.fullSequence = useFullOrderedSequence;
+                    if (useFullOrderedSequence)
                         cachedView.visibleIndices.clear();
                     else
                         cachedView.visibleIndices = m_shadowViewVisible;
@@ -603,7 +614,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             staticUpload.visibilityGeneration == cachedView.generation && staticUpload.firstInstance == writeBase &&
             staticUpload.instanceCount == visibleCount && staticUpload.instanceBuffer == instanceBuffer &&
             staticUpload.skinInstanceBuffer == skinInstanceBuffer;
-        const bool reuseSharedFullSequence = !reuseStaticUpload && isFullOrderedSequence && sharedFullSequenceWriteBase.has_value();
+        const bool reuseSharedFullSequence =
+            !reuseStaticUpload && isFullOrderedSequence && sharedFullSequenceWriteBase.has_value();
         if (reuseSharedFullSequence) {
             writeBase = *sharedFullSequenceWriteBase;
         } else if (!reuseStaticUpload) {
@@ -726,14 +738,13 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
 
             const VkBuffer vb = sd.vertexBuf;
 
-            bool canExtend =
-                batchCount > 0 &&
-                sd.shadowPipeline == batchPipeline && vb == currentVertexBuffer && sd.indexBuf == currentIndexBuffer &&
-                sd.indexFormat == currentIndexFormat && sd.shadowMaterialDescSet == batchShadowMaterialDescSet &&
-                sd.dc->indexStart == batchIdxStart && sd.dc->indexCount == batchIdxCount &&
-                sd.dc->vertexStart == batchVtxStart &&
-                (sd.dc->devicePose.value == batchPose->value ||
-                 PoseAllocations(sd.dc->devicePose) == batchPoseAllocations);
+            bool canExtend = batchCount > 0 && sd.shadowPipeline == batchPipeline && vb == currentVertexBuffer &&
+                             sd.indexBuf == currentIndexBuffer && sd.indexFormat == currentIndexFormat &&
+                             sd.shadowMaterialDescSet == batchShadowMaterialDescSet &&
+                             sd.dc->indexStart == batchIdxStart && sd.dc->indexCount == batchIdxCount &&
+                             sd.dc->vertexStart == batchVtxStart &&
+                             (sd.dc->devicePose.value == batchPose->value ||
+                              PoseAllocations(sd.dc->devicePose) == batchPoseAllocations);
 
             if (canExtend) {
                 ++batchCount;

@@ -42,9 +42,10 @@
 namespace infernux
 {
 
-void SceneRenderGraph::ValidateFullscreenHistories(const FullscreenProgram &program, const FullscreenParameters &parameters,
-                                 const GraphCommandDesc &command, const GraphPassDesc &pass,
-                                 const RenderGraphDescription &graph)
+void SceneRenderGraph::ValidateFullscreenHistories(const FullscreenProgram &program,
+                                                   const FullscreenParameters &parameters,
+                                                   const GraphCommandDesc &command, const GraphPassDesc &pass,
+                                                   const RenderGraphDescription &graph)
 {
     if (parameters.histories.empty())
         return;
@@ -188,8 +189,8 @@ void SceneRenderGraph::PrepareFullscreenPasses()
         if (pass.type != GraphPassType::Raster || !command || command->type != GraphCommandType::FullscreenQuad)
             continue;
         const auto attachments = ResolveMaterialPass(m_pythonGraphDesc, pass, view);
-        prepared[index] = cache->PreparePipeline(
-            GraphFullscreenPipelineKey(pass, *command, attachments, command->fullscreenProgram));
+        prepared[index] =
+            cache->PreparePipeline(GraphFullscreenPipelineKey(pass, *command, attachments, command->fullscreenProgram));
     }
     m_fullscreenPipelineView = view;
     m_fullscreenPassPipelines = std::move(prepared);
@@ -409,6 +410,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         }
     }
 
+    m_backbufferDirtySinceResolve = true;
     if (!m_hasPythonGraph) {
         return;
     }
@@ -953,6 +955,40 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
             std::any_of(m_pythonGraphDesc.textures.begin(), m_pythonGraphDesc.textures.end(),
                         [](const auto &texture) { return texture.role == GraphTextureRole::Persistent; });
         const bool trackMaterialTextures = !m_materialTextureReads.empty();
+        const auto passTouchesBackbuffer = [&](const GraphPassDesc &candidate) -> bool {
+            if (m_pythonCallbacks.find(candidate.name) == m_pythonCallbacks.end())
+                return false;
+            const GraphCommandDesc *cmd = candidate.PrimaryCommand();
+            if (candidate.type == GraphPassType::Copy) {
+                if (!cmd || !cmd->CopiesToTexture())
+                    return false;
+                const auto it = texDescMap.find(cmd->destinationResource);
+                return it != texDescMap.end() && it->second->IsViewColor();
+            }
+            if (candidate.type == GraphPassType::Compute || candidate.type == GraphPassType::Present)
+                return false;
+            for (const auto &[slot, texName] : candidate.writeColors) {
+                (void)slot;
+                if (texName.empty())
+                    continue;
+                const auto it = texDescMap.find(texName);
+                if (it != texDescMap.end() && it->second->IsViewColor())
+                    return true;
+            }
+            const bool shadowAction = cmd && cmd->type == GraphCommandType::DrawShadowCasters;
+            const bool depthOnlyMat = cmd && cmd->type == GraphCommandType::DrawRenderers &&
+                                      (cmd->shaderTarget == ShaderCompileTarget::Depth ||
+                                       cmd->shaderTarget == ShaderCompileTarget::Shadow);
+            return candidate.writeColors.empty() && candidate.writeDepth.empty() && !shadowAction && !depthOnlyMat;
+        };
+        std::optional<size_t> lastBackbufferWriterPassIndex;
+        if (m_renderView.kind != rhi::RenderViewKind::Scene && !m_viewportGeneration &&
+            m_sceneTarget->IsMsaaEnabled() && m_importedColorTarget.IsValid() && m_importedResolveTarget.IsValid()) {
+            for (size_t candidateIndex = 0; candidateIndex < sortedPasses.size(); ++candidateIndex) {
+                if (passTouchesBackbuffer(sortedPasses[candidateIndex]))
+                    lastBackbufferWriterPassIndex = candidateIndex;
+            }
+        }
         for (size_t passIndex = 0; passIndex < sortedPasses.size(); ++passIndex) {
             const auto &passDesc = sortedPasses[passIndex];
             const auto trackAuthorPass = [&](vk::PassHandle pass, std::optional<size_t> dispatch = std::nullopt) {
@@ -1042,8 +1078,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                     return custom->second;
                 return {};
             };
-            const auto sunMaskInput = sunMasks[passIndex].empty() ? vk::ResourceHandle{}
-                                                                   : resolveTextureHandle(sunMasks[passIndex]);
+            const auto sunMaskInput =
+                sunMasks[passIndex].empty() ? vk::ResourceHandle{} : resolveTextureHandle(sunMasks[passIndex]);
             if (passDesc.type == GraphPassType::Copy && command) {
                 auto transferView = m_renderView;
                 transferView.width = width;
@@ -1499,136 +1535,148 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                 const auto fsPassWidth = fsPassExtent.first;
                 const auto fsPassHeight = fsPassExtent.second;
 
+                bool fusedFinalBackbufferResolve = false;
+                if (!resolveTarget.IsValid() && lastBackbufferWriterPassIndex == passIndex && writesBackbuffer &&
+                    colorTargets.size() == 1 && colorTargets.count(0) == 1 && fsPassWidth == width &&
+                    fsPassHeight == height && m_importedResolveTarget.IsValid() &&
+                    std::none_of(fsReadInputs.begin(), fsReadInputs.end(), [&](const auto &input) {
+                        return !input.storageBuffer && input.handle.id == m_importedResolveTarget.id;
+                    })) {
+                    resolveTarget = m_importedResolveTarget;
+                    fusedFinalBackbufferResolve = true;
+                }
+
                 vk::ResourceHandle fsResolvedVersion;
                 const auto fullscreenPipeline = m_fullscreenPassPipelines[passIndex];
                 if (!fullscreenPipeline->Entry().pipeline.IsValid())
                     m_pendingFullscreenPipelines.push_back(fullscreenPipeline);
-                const auto pass = m_renderGraph->AddPass(passDesc.name, [=, &fsWrittenVersions, &fsResolvedVersion,
-                                                                         &fsWrittenDepthVersion](
-                                                                            vk::PassBuilder &builder) {
-                    builder.SetSideEffect(passDesc.sideEffect || writesPersistent);
-                    // Declare read dependencies for DAG edges + barriers
-                    for (const auto &input : fsReadInputs) {
-                        if (input.storageBuffer) {
-                            if (input.frameLocal) {
-                                for (const auto handle : input.frameHandles) {
-                                    if (handle.IsValid())
-                                        builder.ReadStorageBuffer(handle, rhi::PipelineStage::FragmentShader);
-                                }
-                            } else {
-                                builder.ReadStorageBuffer(input.handle, rhi::PipelineStage::FragmentShader);
-                            }
-                        } else if (input.depthRead) {
-                            builder.ReadSampledDepth(input.handle);
-                        } else {
-                            builder.Read(input.handle);
-                        }
-                    }
-                    if (viewShadowInput.IsValid() &&
-                        std::none_of(fsReadInputs.begin(), fsReadInputs.end(),
-                                     [&](const auto &input) { return input.handle == viewShadowInput; })) {
-                        builder.ReadSampledDepth(viewShadowInput);
-                    }
-                    if (sunMaskInput.IsValid() &&
-                        std::none_of(fsReadInputs.begin(), fsReadInputs.end(),
-                                     [&](const auto &input) { return input.handle == sunMaskInput; }))
-                        builder.Read(sunMaskInput);
-                    if (authorProgram->UsesViewBinding(2) || authorProgram->UsesViewBinding(3)) {
-                        for (const auto &resources : forwardPlusResources) {
-                            if (!resources.canonicalLights.IsValid() || !resources.headers.IsValid() ||
-                                !resources.lightMasks.IsValid()) {
-                                continue;
-                            }
-                            builder.ReadStorageBuffer(resources.canonicalLights, rhi::PipelineStage::FragmentShader);
-                            builder.ReadStorageBuffer(resources.headers, rhi::PipelineStage::FragmentShader);
-                            builder.ReadStorageBuffer(resources.lightMasks, rhi::PipelineStage::FragmentShader);
-                        }
-                    }
-                    for (const auto &[slot, target] : colorTargets)
-                        fsWrittenVersions[slot] = builder.WriteColor(target, slot);
-                    if (resolveTarget.IsValid())
-                        fsResolvedVersion = builder.WriteResolve(resolveTarget);
-                    if (fsDepthTarget.IsValid())
-                        fsWrittenDepthVersion = builder.WriteDepth(fsDepthTarget);
-                    else if (fsReadOnlyDepth.IsValid())
-                        builder.ReadDepth(fsReadOnlyDepth);
-                    builder.SetDepthTest(fsDepthTest);
-                    // Replacement passes fully define color. Partial coverage
-                    // and blending load the preceding graph version unless the
-                    // author explicitly clears it; never load a new transient.
-                    if (clearColor)
-                        builder.SetClearColor(clearColorR, clearColorG, clearColorB, clearColorA);
-                    else if (GraphFullscreenReplacesColor(command))
-                        builder.SetClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-                    if (clearDepth && fsDepthTarget.IsValid())
-                        builder.SetClearDepth(clearDepthVal, 0);
-                    builder.SetRenderArea(fsPassWidth, fsPassHeight);
-                    return [=](vk::RenderContext &ctx) {
-                        // Resolve input texture views using a stack path for the common case.
-                        FullscreenResourceInput inputsStack[8] = {};
-                        std::vector<FullscreenResourceInput> inputsHeap;
-                        FullscreenResourceInput *inputs = inputsStack;
-                        if (fsReadInputs.size() > 8) {
-                            inputsHeap.resize(fsReadInputs.size());
-                            inputs = inputsHeap.data();
-                        }
-                        const uint32_t inputCount = static_cast<uint32_t>(fsReadInputs.size());
-                        for (uint32_t i = 0; i < inputCount; ++i) {
-                            const auto &input = fsReadInputs[i];
+                const auto pass =
+                    m_renderGraph->AddPass(passDesc.name, [=, &fsWrittenVersions, &fsResolvedVersion,
+                                                           &fsWrittenDepthVersion](vk::PassBuilder &builder) {
+                        builder.SetSideEffect(passDesc.sideEffect || writesPersistent);
+                        // Declare read dependencies for DAG edges + barriers
+                        for (const auto &input : fsReadInputs) {
                             if (input.storageBuffer) {
-                                auto resource = input.handle;
-                                auto byteSize = input.byteSize;
                                 if (input.frameLocal) {
-                                    const auto slot =
-                                        m_vkCore->GetCurrentFrameSlot() % EngineConfig::kFrameSlotCapacity;
-                                    resource = input.frameHandles[slot];
-                                    byteSize = m_cameraCanonicalLights.Frame(slot).capacityBytes;
+                                    for (const auto handle : input.frameHandles) {
+                                        if (handle.IsValid())
+                                            builder.ReadStorageBuffer(handle, rhi::PipelineStage::FragmentShader);
+                                    }
+                                } else {
+                                    builder.ReadStorageBuffer(input.handle, rhi::PipelineStage::FragmentShader);
                                 }
-                                inputs[i].buffer = ctx.GetBufferHandle(resource);
-                                inputs[i].byteOffset = input.byteOffset;
-                                inputs[i].byteSize = byteSize;
-                                inputs[i].dataByteOffset = input.dataByteOffset;
-                                if (!inputs[i].buffer.IsValid()) {
+                            } else if (input.depthRead) {
+                                builder.ReadSampledDepth(input.handle);
+                            } else {
+                                builder.Read(input.handle);
+                            }
+                        }
+                        if (viewShadowInput.IsValid() &&
+                            std::none_of(fsReadInputs.begin(), fsReadInputs.end(),
+                                         [&](const auto &input) { return input.handle == viewShadowInput; })) {
+                            builder.ReadSampledDepth(viewShadowInput);
+                        }
+                        if (sunMaskInput.IsValid() &&
+                            std::none_of(fsReadInputs.begin(), fsReadInputs.end(),
+                                         [&](const auto &input) { return input.handle == sunMaskInput; }))
+                            builder.Read(sunMaskInput);
+                        if (authorProgram->UsesViewBinding(2) || authorProgram->UsesViewBinding(3)) {
+                            for (const auto &resources : forwardPlusResources) {
+                                if (!resources.canonicalLights.IsValid() || !resources.headers.IsValid() ||
+                                    !resources.lightMasks.IsValid()) {
+                                    continue;
+                                }
+                                builder.ReadStorageBuffer(resources.canonicalLights,
+                                                          rhi::PipelineStage::FragmentShader);
+                                builder.ReadStorageBuffer(resources.headers, rhi::PipelineStage::FragmentShader);
+                                builder.ReadStorageBuffer(resources.lightMasks, rhi::PipelineStage::FragmentShader);
+                            }
+                        }
+                        for (const auto &[slot, target] : colorTargets)
+                            fsWrittenVersions[slot] = builder.WriteColor(target, slot);
+                        if (resolveTarget.IsValid())
+                            fsResolvedVersion = builder.WriteResolve(resolveTarget);
+                        if (fsDepthTarget.IsValid())
+                            fsWrittenDepthVersion = builder.WriteDepth(fsDepthTarget);
+                        else if (fsReadOnlyDepth.IsValid())
+                            builder.ReadDepth(fsReadOnlyDepth);
+                        builder.SetDepthTest(fsDepthTest);
+                        // Replacement passes fully define color. Partial coverage
+                        // and blending load the preceding graph version unless the
+                        // author explicitly clears it; never load a new transient.
+                        if (clearColor)
+                            builder.SetClearColor(clearColorR, clearColorG, clearColorB, clearColorA);
+                        else if (GraphFullscreenReplacesColor(command))
+                            builder.SetClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+                        if (clearDepth && fsDepthTarget.IsValid())
+                            builder.SetClearDepth(clearDepthVal, 0);
+                        builder.SetRenderArea(fsPassWidth, fsPassHeight);
+                        return [=](vk::RenderContext &ctx) {
+                            // Resolve input texture views using a stack path for the common case.
+                            FullscreenResourceInput inputsStack[8] = {};
+                            std::vector<FullscreenResourceInput> inputsHeap;
+                            FullscreenResourceInput *inputs = inputsStack;
+                            if (fsReadInputs.size() > 8) {
+                                inputsHeap.resize(fsReadInputs.size());
+                                inputs = inputsHeap.data();
+                            }
+                            const uint32_t inputCount = static_cast<uint32_t>(fsReadInputs.size());
+                            for (uint32_t i = 0; i < inputCount; ++i) {
+                                const auto &input = fsReadInputs[i];
+                                if (input.storageBuffer) {
+                                    auto resource = input.handle;
+                                    auto byteSize = input.byteSize;
+                                    if (input.frameLocal) {
+                                        const auto slot =
+                                            m_vkCore->GetCurrentFrameSlot() % EngineConfig::kFrameSlotCapacity;
+                                        resource = input.frameHandles[slot];
+                                        byteSize = m_cameraCanonicalLights.Frame(slot).capacityBytes;
+                                    }
+                                    inputs[i].buffer = ctx.GetBufferHandle(resource);
+                                    inputs[i].byteOffset = input.byteOffset;
+                                    inputs[i].byteSize = byteSize;
+                                    inputs[i].dataByteOffset = input.dataByteOffset;
+                                    if (!inputs[i].buffer.IsValid()) {
+                                        INXLOG_ERROR("FullscreenQuad '", shaderName,
+                                                     "': input buffer is unavailable at binding ", i);
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                inputs[i].view = ctx.GetTextureView(input.handle);
+                                inputs[i].sampler = input.sampler;
+                                inputs[i].format = input.format;
+                                inputs[i].depthRead = input.depthRead;
+                                inputs[i].historyValid = input.historyValidity && *input.historyValidity;
+                                if (!inputs[i].view.IsValid()) {
                                     INXLOG_ERROR("FullscreenQuad '", shaderName,
-                                                 "': input buffer is unavailable at binding ", i);
+                                                 "': input texture view is unavailable at binding ", i);
                                     return;
                                 }
-                                continue;
                             }
-                            inputs[i].view = ctx.GetTextureView(input.handle);
-                            inputs[i].sampler = input.sampler;
-                            inputs[i].format = input.format;
-                            inputs[i].depthRead = input.depthRead;
-                            inputs[i].historyValid = input.historyValidity && *input.historyValidity;
-                            if (!inputs[i].view.IsValid()) {
-                                INXLOG_ERROR("FullscreenQuad '", shaderName,
-                                             "': input texture view is unavailable at binding ", i);
-                                return;
+
+                            const auto &entry = fullscreenPipeline->Entry();
+
+                            const auto *values = parameterBlock.empty()
+                                                     ? nullptr
+                                                     : m_submittedParameterBlocks.at(parameterBlock).values->data();
+                            const auto &frame = m_perViewFrames[m_vkCore->GetCurrentFrameSlot()];
+                            const auto *perView = &frame.fullscreenBindings;
+                            FullscreenViewBindings passBindings;
+                            if (sunMaskInput.IsValid()) {
+                                passBindings = *perView;
+                                passBindings.textures[kSunShadowMaskViewBinding] =
+                                    SunShadowMaskBinding(ctx.GetTextureView(sunMaskInput));
+                                perView = &passBindings;
                             }
-                        }
-
-                        const auto &entry = fullscreenPipeline->Entry();
-
-                        const auto *values = parameterBlock.empty()
-                                                 ? nullptr
-                                                 : m_submittedParameterBlocks.at(parameterBlock).values->data();
-                        const auto &frame = m_perViewFrames[m_vkCore->GetCurrentFrameSlot()];
-                        const auto *perView = &frame.fullscreenBindings;
-                        FullscreenViewBindings passBindings;
-                        if (sunMaskInput.IsValid()) {
-                            passBindings = *perView;
-                            passBindings.textures[kSunShadowMaskViewBinding] =
-                                SunShadowMaskBinding(ctx.GetTextureView(sunMaskInput));
-                            perView = &passBindings;
-                        }
-                        const FullscreenViewResources viewResources{
-                            {0, rhi::BindingType::UniformBuffer, frame.globals.buffer, 0, sizeof(EngineGlobalsUBO)},
-                            perView,
+                            const FullscreenViewResources viewResources{
+                                {0, rhi::BindingType::UniformBuffer, frame.globals.buffer, 0, sizeof(EngineGlobalsUBO)},
+                                perView,
+                            };
+                            fsRenderer->DrawProgram(ctx.GetGraphicsCommandEncoder(), entry, inputs, authorParameters,
+                                                    values, viewResources);
                         };
-                        fsRenderer->DrawProgram(ctx.GetGraphicsCommandEncoder(), entry, inputs, authorParameters,
-                                                values, viewResources);
-                    };
-                });
+                    });
                 trackAuthorPass(pass);
                 for (const auto version : fsWrittenVersions)
                     publishResourceVersion(version);
@@ -1640,7 +1688,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                 }
 
                 if (writesBackbuffer) {
-                    backbufferDirtySinceResolve = true;
+                    backbufferDirtySinceResolve = !fusedFinalBackbufferResolve;
                 }
                 continue;
             }
@@ -1659,8 +1707,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
             vk::ResourceHandle writtenDepthVersion;
             vk::ResourceHandle writtenResolveVersion;
             const bool usesShadowRendererList = command && command->type == GraphCommandType::DrawShadowCasters;
-            const bool usesMeshVisibility = command && UsesUnorderedSceneMeshBatches(*command) &&
-                                            m_meshVisibility && m_meshVisibility->active;
+            const bool usesMeshVisibility =
+                command && UsesUnorderedSceneMeshBatches(*command) && m_meshVisibility && m_meshVisibility->active;
             const bool usesVisibleRendererList = command && (command->type == GraphCommandType::DrawRenderers ||
                                                              command->type == GraphCommandType::DrawSkybox);
             VkFormat shadowDepthFormat = VK_FORMAT_D32_SFLOAT;
@@ -1775,6 +1823,22 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                 if (writesBackbuffer)
                     backbufferDirtySinceResolve = true;
                 continue;
+            }
+            const auto prePassExtent = ResolveGraphPassExtent(m_pythonGraphDesc, passDesc, width, height);
+            bool fusedFinalBackbufferResolve = false;
+            if (!resolveTarget.IsValid() && lastBackbufferWriterPassIndex == passIndex && writesBackbuffer &&
+                colorTargets.size() == 1 && colorTargets.count(0) == 1 && prePassExtent.first == width &&
+                prePassExtent.second == height && !rendererListHandle.IsValid() &&
+                !(command && command->type == GraphCommandType::DrawShadowCasters) &&
+                m_importedResolveTarget.IsValid() &&
+                std::none_of(colorReadHandles.begin(), colorReadHandles.end(),
+                             [&](const auto &h) { return h.id == m_importedResolveTarget.id; }) &&
+                std::none_of(drawTextureReads.begin(), drawTextureReads.end(),
+                             [&](const auto &h) { return h.id == m_importedResolveTarget.id; }) &&
+                std::none_of(inputBindingHandles.begin(), inputBindingHandles.end(),
+                             [&](const auto &b) { return b.handle.id == m_importedResolveTarget.id; })) {
+                resolveTarget = m_importedResolveTarget;
+                fusedFinalBackbufferResolve = true;
             }
             const auto pass = m_renderGraph->AddPass(passDesc.name, [=, &sharedDepth, &writtenColorVersions,
                                                                      &writtenDepthVersion,
@@ -2052,8 +2116,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                         CommitShadowAtlasUpdate();
                         return;
                     }
-                    const auto sunMask = sunMaskInput.IsValid() ? ctx.GetTextureView(sunMaskInput)
-                                                                : rhi::TextureViewHandle{};
+                    const auto sunMask =
+                        sunMaskInput.IsValid() ? ctx.GetTextureView(sunMaskInput) : rhi::TextureViewHandle{};
                     if (callback)
                         callback(ctx, passWidth, passHeight, GetSunMaskViewGroup(sunMask, false));
                     if (!particlePackets.empty()) {
@@ -2106,12 +2170,20 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
             }
 
             if (writesBackbuffer) {
-                backbufferDirtySinceResolve = true;
+                backbufferDirtySinceResolve = !fusedFinalBackbufferResolve;
             }
         }
+        m_backbufferDirtySinceResolve = backbufferDirtySinceResolve || m_renderView.kind == rhi::RenderViewKind::Scene;
 
         // ====================================================================
         // Persistent outputs remain observable even when not used by the screen.
+        struct SampledExportTexture
+        {
+            vk::ResourceHandle output;
+            bool isDepth = false;
+        };
+        std::vector<SampledExportTexture> sampledExportTextures;
+        std::vector<vk::ResourceHandle> exportBuffers;
         for (const auto &texture : m_pythonGraphDesc.textures) {
             if (texture.role != GraphTextureRole::Persistent && texture.role != GraphTextureRole::TemporalRead &&
                 texture.role != GraphTextureRole::TemporalWrite)
@@ -2122,30 +2194,42 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                 texture.samples == 1 &&
                 (!texture.IsDepth() || texture.AcquireRenderTextureGeneration()->description.sampledDepth);
             const auto output = customRTHandles.at(texture.name);
-            m_renderGraph->AddPass("__Export/" + texture.name,
-                                   [output, isDepth = texture.IsDepth(), sampleable](vk::PassBuilder &builder) {
-                                       if (!sampleable && isDepth)
-                                           builder.PrepareDepthStencilAttachment(output);
-                                       else if (!sampleable)
-                                           builder.PrepareColorAttachment(output);
-                                       else if (isDepth)
-                                           builder.ReadSampledDepth(output, rhi::RenderTextureSampleStages);
-                                       else
-                                           builder.Read(output, rhi::RenderTextureSampleStages);
+            if (!sampleable) {
+                m_renderGraph->AddPass("__Export/" + texture.name,
+                                       [output, isDepth = texture.IsDepth()](vk::PassBuilder &builder) {
+                                           if (isDepth)
+                                               builder.PrepareDepthStencilAttachment(output);
+                                           else
+                                               builder.PrepareColorAttachment(output);
+                                           builder.SetSideEffect();
+                                           return [](vk::RenderContext &) {};
+                                       });
+                continue;
+            }
+            sampledExportTextures.push_back({output, texture.IsDepth()});
+        }
+
+        for (const auto &buffer : m_pythonGraphDesc.buffers) {
+            if (buffer.exportLayout)
+                exportBuffers.push_back(bufferHandles.at(buffer.name));
+        }
+
+        if (!sampledExportTextures.empty() || !exportBuffers.empty()) {
+            m_renderGraph->AddPass("__ExportResources",
+                                   [sampledExportTextures = std::move(sampledExportTextures),
+                                    exportBuffers = std::move(exportBuffers)](vk::PassBuilder &builder) {
+                                       for (const auto &tex : sampledExportTextures) {
+                                           if (tex.isDepth)
+                                               builder.ReadSampledDepth(tex.output, rhi::RenderTextureSampleStages);
+                                           else
+                                               builder.Read(tex.output, rhi::RenderTextureSampleStages);
+                                       }
+                                       for (const auto &value : exportBuffers)
+                                           builder.ReadStorageBuffer(value, rhi::PipelineStage::AllCommands);
                                        builder.SetSideEffect();
                                        return [](vk::RenderContext &) {};
                                    });
         }
-
-        for (const auto &buffer : m_pythonGraphDesc.buffers)
-            if (buffer.exportLayout) {
-                const auto value = bufferHandles.at(buffer.name);
-                m_renderGraph->AddPass("__ExportBuffer/" + buffer.name, [value](vk::PassBuilder &builder) {
-                    builder.ReadStorageBuffer(value, rhi::PipelineStage::AllCommands);
-                    builder.SetSideEffect();
-                    return [](vk::RenderContext &) {};
-                });
-            }
 
         // Terminal Scene raster stage. Only resolve and publication follow.
         if (m_renderView.kind == rhi::RenderViewKind::Scene) {

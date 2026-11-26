@@ -138,6 +138,10 @@ def main():
             def after_draw():
                 nonlocal phase,frame,changed,ticket,complete
                 try:
+                    if phase==0 and frame==0:
+                        snap=native.renderer_frame_snapshot
+                        if not native.game_presentation_ready or snap['game_valid_temporal_history_count']<2:
+                            return
                     frame+=1
                     if ticket is None and frame>=changed+(1 if phase in (3,5) else 8):ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:

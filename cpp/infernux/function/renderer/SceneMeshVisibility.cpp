@@ -24,13 +24,24 @@ namespace
 constexpr uint32_t TileSize = 64;
 constexpr uint32_t PosePipeline = 3;
 constexpr auto InstancePipeline = static_cast<size_t>(SceneVisibilityStage::InitializeInstances);
-constexpr std::array<std::string_view, 5> EntryNames{
-    "classify_tiles", "prepare_draws", "scatter_visible_sources", "classify_pose_tiles", "initialize_instances"};
+constexpr std::array<std::string_view, 5> EntryNames{"classify_tiles", "prepare_draws", "scatter_visible_sources",
+                                                     "classify_pose_tiles", "initialize_instances"};
 using BufferOwner = std::unique_ptr<rhi::BufferResource>;
 
-constexpr std::array<std::string_view, BufferCount> BufferNames{
-    "view",          "candidates", "batches", "tiles", "candidate_ranks", "tile_visibility", "visible_sources",
-    "draw_arguments", "pose_range", "pose_bounds", "instance_seeds", "instance_models", "instance_skins", "instance_aux"};
+constexpr std::array<std::string_view, BufferCount> BufferNames{"view",
+                                                                "candidates",
+                                                                "batches",
+                                                                "tiles",
+                                                                "candidate_ranks",
+                                                                "tile_visibility",
+                                                                "visible_sources",
+                                                                "draw_arguments",
+                                                                "pose_range",
+                                                                "pose_bounds",
+                                                                "instance_seeds",
+                                                                "instance_models",
+                                                                "instance_skins",
+                                                                "instance_aux"};
 
 struct alignas(16) VisibilityView
 {
@@ -127,9 +138,9 @@ bool IsSceneMeshVisibilityMaterial(const InxMaterial &material) noexcept
 
 bool SceneMeshBatchKey::operator==(const SceneMeshBatchKey &other) const noexcept
 {
-    return std::tie(material, parameters, pose, vertices, indices, indexFormat, indexCount, firstIndex,
-                    baseVertex) == std::tie(other.material, other.parameters, other.pose, other.vertices, other.indices,
-                                            other.indexFormat, other.indexCount, other.firstIndex, other.baseVertex);
+    return std::tie(material, parameters, pose, vertices, indices, indexFormat, indexCount, firstIndex, baseVertex) ==
+           std::tie(other.material, other.parameters, other.pose, other.vertices, other.indices, other.indexFormat,
+                    other.indexCount, other.firstIndex, other.baseVertex);
 }
 
 void SceneMeshVisibilityPlan::Clear() noexcept
@@ -178,8 +189,10 @@ SceneMeshInstanceSeed MakeSceneMeshInstanceSeedFromPrevious(const DrawCall &draw
                       (draw.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows);
     auxiliary.poseIndices.w = draw.surfaceId;
     ApplyDevicePose(auxiliary, draw.devicePose, previous ? &previous->devicePose : nullptr);
-    return {pack(draw.worldMatrix), pack(previous ? previous->model : draw.worldMatrix),
-            {id.x, id.y, auxiliary.flags, draw.layerMask}, auxiliary.poseIndices};
+    return {pack(draw.worldMatrix),
+            pack(previous ? previous->model : draw.worldMatrix),
+            {id.x, id.y, auxiliary.flags, draw.layerMask},
+            auxiliary.poseIndices};
 }
 
 SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const RenderInstanceHistory *history)
@@ -313,7 +326,8 @@ struct SceneMeshVisibilityFrame::Impl
     {
         const auto &owner = *program->m_impl;
         for (size_t index = 0; index < groups.size(); ++index) {
-            if (groups[index].IsValid() || index == PosePipeline || (index == InstancePipeline && !buffers[InstanceSeeds]))
+            if (groups[index].IsValid() || index == PosePipeline ||
+                (index == InstancePipeline && !buffers[InstanceSeeds]))
                 continue;
             groups[index] = Bind(*owner.pipelines[index]);
         }
@@ -327,9 +341,20 @@ struct SceneMeshVisibilityFrame::Impl
         }
         using Record = std::array<uint32_t, 4>;
         const auto stride = std::max<uint64_t>(sizeof(Record), caps.limits.minStorageBufferOffsetAlignment);
-        Reserve(PoseRanges, stride * ranges.size(), rhi::BufferUsageFlags::Storage |
-                rhi::BufferUsageFlags::TransferDestination, rhi::BufferMemory::Upload);
-        ClearPoseBindings();
+        Reserve(PoseRanges, stride * ranges.size(),
+                rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination, rhi::BufferMemory::Upload);
+        bool canReuseBindings = poseBindings.size() == ranges.size();
+        for (size_t index = 0; canReuseBindings && index < ranges.size(); ++index) {
+            const auto &range = ranges[index];
+            const auto &cached = poseBindings[index];
+            canReuseBindings = cached.group.IsValid() && cached.boundsBuffer == range.bounds->GetBuffer() &&
+                               cached.boundsByteSize == range.bounds->GetByteSize() &&
+                               cached.rangeOffset == stride * index;
+        }
+        if (!canReuseBindings)
+            ClearPoseBindings();
+        else
+            poseInputs.clear();
         const auto &pipeline = *program->m_impl->pipelines[PosePipeline];
         for (size_t index = 0; index < ranges.size(); ++index) {
             const auto &range = ranges[index];
@@ -337,10 +362,14 @@ struct SceneMeshVisibilityFrame::Impl
             const Record record{range.firstTile, range.tileCount, grid[0], 0};
             const auto offset = stride * index;
             Write(PoseRanges, &record, sizeof(record), offset);
-            poseBindings.push_back({Bind(pipeline, range.bounds.get(), offset), grid});
-            if (std::none_of(poseInputs.begin(), poseInputs.end(), [&](const auto &input) {
-                    return input->GetBuffer() == range.bounds->GetBuffer();
-                }))
+            if (canReuseBindings) {
+                poseBindings[index].grid = grid;
+            } else {
+                poseBindings.push_back({Bind(pipeline, range.bounds.get(), offset), grid, range.bounds->GetBuffer(),
+                                        range.bounds->GetByteSize(), offset});
+            }
+            if (std::none_of(poseInputs.begin(), poseInputs.end(),
+                             [&](const auto &input) { return input->GetBuffer() == range.bounds->GetBuffer(); }))
                 poseInputs.push_back(range.bounds);
         }
     }
@@ -349,6 +378,9 @@ struct SceneMeshVisibilityFrame::Impl
     {
         rhi::BindGroupHandle group;
         std::array<uint32_t, 2> grid;
+        rhi::BufferHandle boundsBuffer;
+        uint64_t boundsByteSize = 0;
+        uint64_t rangeOffset = 0;
     };
     std::shared_ptr<const SceneMeshVisibilityProgram> program;
     uint64_t uploadBytes = 0;
@@ -528,8 +560,9 @@ uint64_t SceneMeshVisibilityFrame::GetBufferSize(visibility::Buffer slot) const 
 void SceneMeshVisibilityFrame::Record(SceneVisibilityStage stage, const rhi::ComputeCommandEncoder &encoder) const
 {
     const auto &frame = *m_impl;
-    const auto &size = stage == SceneVisibilityStage::InitializeInstances ? frame.instanceGrid :
-                       stage == SceneVisibilityStage::PrepareDraws ? frame.batchGrid : frame.tileGrid;
+    const auto &size = stage == SceneVisibilityStage::InitializeInstances ? frame.instanceGrid
+                       : stage == SceneVisibilityStage::PrepareDraws      ? frame.batchGrid
+                                                                          : frame.tileGrid;
     if (size[0] == 0)
         return;
     const auto index = static_cast<size_t>(stage);

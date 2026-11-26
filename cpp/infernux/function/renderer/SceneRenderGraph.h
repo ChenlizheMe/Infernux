@@ -542,8 +542,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
     /// preparedByVisible requires this complete source to be a subset of the
     /// graph's already prepared visible list. The ready binding revision still
     /// gates that proof at use time.
-    void SetCachedShadowRendererList(RendererList rendererList, uint64_t meshIdentity = 0,
-                                     uint64_t sourceRevision = 0, bool preparedByVisible = false)
+    void SetCachedShadowRendererList(RendererList rendererList, uint64_t meshIdentity = 0, uint64_t sourceRevision = 0,
+                                     bool preparedByVisible = false)
     {
         m_hasCachedShadowDrawCalls = !rendererList.Empty();
         m_cachedShadowRenderers = std::move(rendererList);
@@ -907,7 +907,6 @@ class SceneRenderGraph : public NativeLifetimeOwner
     std::shared_ptr<rhi::ComputeBuffer> ResolveGraphBufferOwner(const GraphBufferDesc &buffer) const;
 
     [[nodiscard]] MaterialPassPipelineDescriptor GetEditorOverlayMaterialPass() const;
-
 
     vk::ResourceHandle AppendGizmoPass(const char *name, vk::ResourceHandle colorTarget, vk::ResourceHandle depthTarget,
                                        int queueMin, int queueMax, const char *sortMode = "");
@@ -1287,6 +1286,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     lighting::ForwardPlusLightGrid m_forwardPlusGeometryGrid;
     lighting::ForwardPlusLightGrid m_forwardPlusParticleGrid;
     bool m_forwardPlusParticlesRequired = false;
+    bool m_backbufferDirtySinceResolve = true;
 };
 
 } // namespace infernux

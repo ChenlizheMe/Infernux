@@ -24,8 +24,7 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
 {
     output.active = nullptr;
     const bool reuseInputs = output.drawOwner && &output.drawOwner->DrawCalls().drawCalls == &draws &&
-                             output.geometryRevision == m_objectBufferRevision &&
-                             output.historySource == &history &&
+                             output.geometryRevision == m_objectBufferRevision && output.historySource == &history &&
                              output.historyRevision == history.AcceptedRevision() &&
                              output.renderMetaRevision == m_shaderCache.GetRenderMetaRevision() &&
                              output.materialRoutingRevision == InxMaterial::GetRoutingPublicationRevision();
@@ -38,14 +37,24 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
         output.sources.reserve(draws.size());
         output.resolvedPreviousPoses.reserve(draws.size());
 
-        const bool canUseCachedDrawMetadata =
-            m_drawListMetadataSource == &draws && m_drawListMetadata.size() == draws.size() &&
-            m_drawListBufferRevision == m_objectBufferRevision;
+        const bool canUseCachedDrawMetadata = m_drawListMetadataSource == &draws &&
+                                              m_drawListMetadata.size() == draws.size() &&
+                                              m_drawListBufferRevision == m_objectBufferRevision;
+
+        struct PendingVisibilityDraw
+        {
+            size_t drawIndex;
+            SceneMeshBatchKey key;
+            SortableDrawCall source;
+            const void *previous;
+        };
+        std::vector<PendingVisibilityDraw> pending;
+        pending.reserve(draws.size());
 
         for (size_t drawIndex = 0; drawIndex < draws.size(); ++drawIndex) {
             const auto &draw = draws[drawIndex];
-            if (!draw.material || !draw.indexCount || draw.skinBoneMatrices || !IsSceneMeshVisibilityMaterial(*draw.material)) {
-                output.plan.BreakBatch();
+            if (!draw.material || !draw.indexCount || draw.skinBoneMatrices ||
+                !IsSceneMeshVisibilityMaterial(*draw.material)) {
                 continue;
             }
 
@@ -58,7 +67,6 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 const auto &meta = m_drawListMetadata[drawIndex];
                 if (!meta.requestedGeometryReady || !meta.HasVertexBuffer() || !meta.indexBuffer ||
                     uint64_t(draw.indexStart) + draw.indexCount > meta.indexCapacity) {
-                    output.plan.BreakBatch();
                     continue;
                 }
                 vertex = meta.GetVertexHandle();
@@ -71,39 +79,88 @@ void InxVkCoreModular::PrepareMeshVisibility(VkSceneMeshVisibility &output, cons
                 if (found == m_perObjectBuffers.end() || !found->second.requestedGeometryReady ||
                     !found->second.HasVertexBuffer() || !found->second.indexBuffer ||
                     uint64_t(draw.indexStart) + draw.indexCount > found->second.indexCount) {
-                    output.plan.BreakBatch();
                     continue;
                 }
                 const auto &geometry = found->second;
                 vertex = geometry.GetVertexHandle();
                 index = geometry.indexBuffer->GetBuffer();
                 indexFormat = geometry.indexFormat;
-                vertexUpload =
-                    geometry.residentVertexHandle ? rhi::SubmissionTicket{} : geometry.vertexBuffer->GetUploadSubmission();
+                vertexUpload = geometry.residentVertexHandle ? rhi::SubmissionTicket{}
+                                                             : geometry.vertexBuffer->GetUploadSubmission();
                 indexUpload = geometry.indexBuffer->GetUploadSubmission();
             }
 
             const auto *previous = history.Previous(draw.identity, draw.skinContinuity, draw.devicePose);
             const auto &previousPose = previous ? previous->devicePose : draw.devicePose;
+            const SceneMeshBatchKey key{draw.material.get(),
+                                        draw.parameterBlock.get(),
+                                        PoseAllocations(draw.devicePose, previousPose),
+                                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vertex)),
+                                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(index)),
+                                        indexFormat,
+                                        draw.indexCount,
+                                        draw.indexStart,
+                                        draw.vertexStart};
+            const SortableDrawCall source{&draw,
+                                          0.f,
+                                          std::hash<const InxMaterial *>{}(draw.material.get()),
+                                          vertex,
+                                          index,
+                                          &draw.material,
+                                          draw.material.get(),
+                                          0,
+                                          &draw.parameterBlock,
+                                          indexFormat,
+                                          vertexUpload,
+                                          indexUpload};
+            pending.push_back({drawIndex, key, source, previous});
+        }
+
+        // Coalesce unordered visibility draws sharing identical batch state so
+        // interleaved material rows emit one indirect draw per unique batch.
+        const auto batchKeyLess = [](const PendingVisibilityDraw &lhs, const PendingVisibilityDraw &rhs) noexcept {
+            const auto &a = lhs.key;
+            const auto &b = rhs.key;
+            if (a.material != b.material)
+                return std::less<const InxMaterial *>{}(a.material, b.material);
+            if (a.parameters != b.parameters)
+                return std::less<const RendererParameterBlock *>{}(a.parameters, b.parameters);
+            if (a.vertices != b.vertices)
+                return a.vertices < b.vertices;
+            if (a.indices != b.indices)
+                return a.indices < b.indices;
+            if (a.indexFormat != b.indexFormat)
+                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
+            if (a.indexCount != b.indexCount)
+                return a.indexCount < b.indexCount;
+            if (a.firstIndex != b.firstIndex)
+                return a.firstIndex < b.firstIndex;
+            if (a.baseVertex != b.baseVertex)
+                return a.baseVertex < b.baseVertex;
+            if (a.pose.models != b.pose.models)
+                return SceneMeshBufferKey(a.pose.models) < SceneMeshBufferKey(b.pose.models);
+            if (a.pose.previousModels != b.pose.previousModels)
+                return SceneMeshBufferKey(a.pose.previousModels) < SceneMeshBufferKey(b.pose.previousModels);
+            return SceneMeshBufferKey(a.pose.bounds) < SceneMeshBufferKey(b.pose.bounds);
+        };
+        if (!std::is_sorted(pending.begin(), pending.end(), batchKeyLess))
+            std::stable_sort(pending.begin(), pending.end(), batchKeyLess);
+
+        for (const auto &item : pending) {
+            const auto &draw = *item.source.dc;
             const auto instance = static_cast<uint32_t>(output.sources.size());
-            const auto location =
-                output.plan.Add(draw, instance,
-                                {draw.material.get(), draw.parameterBlock.get(), PoseAllocations(draw.devicePose, previousPose),
-                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vertex)),
-                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(index)), indexFormat,
-                                 draw.indexCount, draw.indexStart, draw.vertexStart});
-            output.sources.push_back(
-                {&draw, 0.f, std::hash<const InxMaterial *>{}(draw.material.get()), vertex, index, &draw.material,
-                 draw.material.get(), 0, &draw.parameterBlock, indexFormat, vertexUpload, indexUpload});
-            output.resolvedPreviousPoses.push_back(previous);
-            output.InsertInstance(drawIndex, draw.identity);
+            const auto location = output.plan.Add(draw, instance, item.key);
+            output.sources.push_back(item.source);
+            output.resolvedPreviousPoses.push_back(item.previous);
+            output.InsertInstance(item.drawIndex, draw.identity);
             if (location.head)
                 output.heads.push_back({instance, location.batch});
         }
         output.seeds.clear();
         output.seeds.reserve(output.sources.size());
         for (size_t i = 0; i < output.sources.size(); ++i)
-            output.seeds.push_back(MakeSceneMeshInstanceSeedFromPrevious(*output.sources[i].dc, output.resolvedPreviousPoses[i]));
+            output.seeds.push_back(
+                MakeSceneMeshInstanceSeedFromPrevious(*output.sources[i].dc, output.resolvedPreviousPoses[i]));
         // History's table can move while passes record this execution. No cached
         // input may retain a pointer into that table after seed packing.
         output.resolvedPreviousPoses.clear();
@@ -143,14 +200,14 @@ void SceneRenderGraph::RecordMeshStatistics(VkCommandBuffer commandBuffer, GameS
     auto &visibility = *m_meshVisibility;
     auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
     const uint64_t bytes = visibility.plan.batches.size() * SceneMeshVisibilityFrame::ArgumentStride;
-    const auto readback = device.CreateBuffer(
-        {bytes, rhi::BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback});
+    const auto readback =
+        device.CreateBuffer({bytes, rhi::BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback});
     if (!readback.IsValid()) {
         capture.totals->meshCountsComplete = false;
         return;
     }
     capture.meshReadbacks.push_back({std::make_shared<rhi::BufferResource>(device, readback, bytes),
-                                      std::move(visibility.submittedBatches), visibility.plan.candidates.size()});
+                                     std::move(visibility.submittedBatches), visibility.plan.candidates.size()});
 
     const auto source = device.Resolve(visibility.active->Arguments());
     const auto destination = device.Resolve(readback);
@@ -165,12 +222,12 @@ void SceneRenderGraph::RecordMeshStatistics(VkCommandBuffer commandBuffer, GameS
         access.size = bytes;
         vkCmdPipelineBarrier(commandBuffer, from, to, 0, 0, nullptr, 1, &access, 0, nullptr);
     };
-    barrier(source, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(source, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT);
     const VkBufferCopy copy{0, 0, bytes};
     vkCmdCopyBuffer(commandBuffer, source, destination, 1, &copy);
-    barrier(destination, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    barrier(destination, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_HOST_READ_BIT);
 }
 
 void GameScreenStatisticsCapture::ResolveMeshReadbacks(rhi::Device &device)
@@ -281,10 +338,11 @@ void SceneRenderGraph::DeclareMeshVisibility()
         return;
 
     constexpr const char *names[]{
-        "MeshVisibility/View",  "MeshVisibility/Candidates",     "MeshVisibility/Batches", "MeshVisibility/Tiles",
-        "MeshVisibility/Ranks", "MeshVisibility/TileVisibility", "MeshVisibility/Visible", "MeshVisibility/Arguments",
-        "MeshVisibility/PoseRanges", "MeshVisibility/PoseBounds", "MeshVisibility/InstanceSeeds",
-        "MeshVisibility/InstanceModels", "MeshVisibility/InstanceSkins", "MeshVisibility/InstanceAux"};
+        "MeshVisibility/View",          "MeshVisibility/Candidates",    "MeshVisibility/Batches",
+        "MeshVisibility/Tiles",         "MeshVisibility/Ranks",         "MeshVisibility/TileVisibility",
+        "MeshVisibility/Visible",       "MeshVisibility/Arguments",     "MeshVisibility/PoseRanges",
+        "MeshVisibility/PoseBounds",    "MeshVisibility/InstanceSeeds", "MeshVisibility/InstanceModels",
+        "MeshVisibility/InstanceSkins", "MeshVisibility/InstanceAux"};
     auto &buffers = meshes.imports;
     for (uint32_t slot = 0; slot < buffers.size(); ++slot) {
         const auto buffer = static_cast<visibility::Buffer>(slot);
@@ -299,10 +357,10 @@ void SceneRenderGraph::DeclareMeshVisibility()
     }
     for (const auto &pose : meshes.active->PoseInputs()) {
         const auto writer = pose->GetAllocation()->GetLastWriterQueue();
-        const auto input = m_renderGraph->ImportBuffer("MeshVisibility/PoseBounds", pose->GetBuffer(),
-                                                       pose->GetByteSize());
+        const auto input =
+            m_renderGraph->ImportBuffer("MeshVisibility/PoseBounds", pose->GetBuffer(), pose->GetByteSize());
         m_renderGraph->SetResourceInitialState(input, rhi::TextureLayout::Undefined, rhi::Access::MemoryWrite,
-                                              rhi::PipelineStage::AllCommands, writer);
+                                               rhi::PipelineStage::AllCommands, writer);
         meshes.poseImports.push_back({input, pose->GetBuffer(), writer, false});
     }
 
@@ -313,7 +371,8 @@ void SceneRenderGraph::DeclareMeshVisibility()
         for (uint32_t index = 0; index < meshes.instanceStreams.size(); ++index)
             meshes.instanceStreams[index] = builder.WriteStorageBuffer(buffers[InstanceModels + index]);
         return [this](vk::RenderContext &context) {
-            m_meshVisibility->active->Record(SceneVisibilityStage::InitializeInstances, context.GetComputeCommandEncoder());
+            m_meshVisibility->active->Record(SceneVisibilityStage::InitializeInstances,
+                                             context.GetComputeCommandEncoder());
         };
     });
     vk::ResourceHandle ranks, tileCounts, tileOffsets;

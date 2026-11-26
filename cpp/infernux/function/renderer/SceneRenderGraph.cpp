@@ -6,6 +6,7 @@
  * No more imperative BeginRenderPass/EndRenderPass calls.
  */
 
+#include "SceneRenderGraph.h"
 #include "Frustum.h"
 #include "FullscreenRenderer.h"
 #include "GameScreenOutput.h"
@@ -17,10 +18,9 @@
 #include "RenderViewUniforms.h"
 #include "RendererSelection.h"
 #include "SceneDrawRouting.h"
+#include "SceneRenderTarget.h"
 #include "SceneShadowMeshDemand.h"
 #include "VkSceneMeshVisibility.h"
-#include "SceneRenderGraph.h"
-#include "SceneRenderTarget.h"
 #include "gui/InxScreenUIRenderer.h"
 #include "gui/WorldUIDepthReplay.h"
 #include "particle/ParticleGpuBounds.h"
@@ -446,8 +446,7 @@ bool SceneRenderGraph::HasPendingBufferInputs(bool forStep) const
     // must not withhold this view. Retry the retained plan after uploads finish
     // rather than publishing a clear-only image as the completed World frame.
     return !m_pendingFullscreenPipelines.empty() || m_particlePipelinesPending || m_worldRayPending ||
-           (m_hasCachedDrawCalls && m_cachedObjectBufferRevision == 0) ||
-           HasPendingResultInputs(forStep);
+           (m_hasCachedDrawCalls && m_cachedObjectBufferRevision == 0) || HasPendingResultInputs(forStep);
 }
 
 bool SceneRenderGraph::HasPendingResultInputs(bool forStep) const
@@ -1414,15 +1413,15 @@ bool SceneRenderGraph::PrepareScreenUIPipelines(bool authoring)
         const auto contract = m_renderGraph->GetPassRenderingContract(pass.name);
         const bool live = willDraw && contract.found && !contract.culled;
         const auto list = command->screenUIList == 0 ? ScreenUIList::Camera : ScreenUIList::Overlay;
-        ready &= m_screenUIRenderer->PrepareScreenPipelines(
-            list, descriptor->second.RenderingSignature(), m_screenUISnapshot, warm, live);
+        ready &= m_screenUIRenderer->PrepareScreenPipelines(list, descriptor->second.RenderingSignature(),
+                                                            m_screenUISnapshot, warm, live);
     }
     return ready;
 }
 
-void SceneRenderGraph::PrepareAuthoringParticlePipelines(
-    particle::ParticleGpuSystemManager &manager, const std::vector<particle::GpuParticleOutputProgram> &outputs,
-    uint64_t revision)
+void SceneRenderGraph::PrepareAuthoringParticlePipelines(particle::ParticleGpuSystemManager &manager,
+                                                         const std::vector<particle::GpuParticleOutputProgram> &outputs,
+                                                         uint64_t revision)
 {
     if (!m_graphBuilt || (m_preparedAuthoringParticleRevision == revision &&
                           m_preparedAuthoringGraphRevision == m_resourceAccessRevision))
@@ -1485,8 +1484,8 @@ bool SceneRenderGraph::PrepareParticlePipelines()
         const auto &pass = entry->second;
         for (const auto &[layer, renderer] : pass.outputs) {
             if (pass.shadow || (layer & m_cachedCameraView.cullingMask) != 0)
-                ready &= renderer->PrepareDrawPipeline(pass.descriptor, m_perViewLayout, pass.sceneDepthIsDepth,
-                                                       prepare);
+                ready &=
+                    renderer->PrepareDrawPipeline(pass.descriptor, m_perViewLayout, pass.sceneDepthIsDepth, prepare);
         }
     }
     return ready;
@@ -1557,7 +1556,8 @@ void SceneRenderGraph::EnsureGraphBuilt()
              std::equal(m_preparedShadowViews.begin(), m_preparedShadowViews.end(), shadowFrame.views.begin(),
                         [](const auto &prepared, const auto &view) {
                             return prepared.cullingMask == view.cullingMask &&
-                                   prepared.directional == (view.type == lighting::ShadowViewType::DirectionalCascade) &&
+                                   prepared.directional ==
+                                       (view.type == lighting::ShadowViewType::DirectionalCascade) &&
                                    std::memcmp(&prepared.viewProjection, &view.viewProjection, sizeof(glm::mat4)) == 0;
                         }));
         if (!resident) {
@@ -1572,8 +1572,8 @@ void SceneRenderGraph::EnsureGraphBuilt()
             m_preparedShadowViews.clear();
             if (ready && m_preparedShadowMeshIdentity != 0 && m_preparedShadowSourceRevision != 0)
                 for (const auto &view : shadowFrame.views)
-                    m_preparedShadowViews.push_back(
-                        {view.viewProjection, view.cullingMask, view.type == lighting::ShadowViewType::DirectionalCascade});
+                    m_preparedShadowViews.push_back({view.viewProjection, view.cullingMask,
+                                                     view.type == lighting::ShadowViewType::DirectionalCascade});
         }
     }
 
@@ -1786,9 +1786,9 @@ void SceneRenderGraph::EnsureGraphBuilt()
     if (m_graphBuilt) {
         try {
             m_particlePipelinesPending = !PrepareParticlePipelines();
-            const auto pending = std::remove_if(m_pendingFullscreenPipelines.begin(),
-                                                m_pendingFullscreenPipelines.end(),
-                                                [](const auto &pipeline) { return pipeline->TryPublish(); });
+            const auto pending =
+                std::remove_if(m_pendingFullscreenPipelines.begin(), m_pendingFullscreenPipelines.end(),
+                               [](const auto &pipeline) { return pipeline->TryPublish(); });
             m_pendingFullscreenPipelines.erase(pending, m_pendingFullscreenPipelines.end());
         } catch (const std::exception &error) {
             INXLOG_ERROR("Scene graphics pipeline preparation rejected: ", error.what());
@@ -2462,35 +2462,57 @@ void SceneRenderGraph::ImportTemporalHistoryResources(std::unordered_map<std::st
 {
     auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
     PrepareGraphTemporalHistory(m_temporalHistories, device, m_pythonGraphDesc, m_width, m_height);
+    if (m_temporalHistories.empty())
+        return;
+
+    struct HistoryInitEntry
+    {
+        std::string key;
+        std::string readName;
+        vk::ResourceHandle readHandle;
+    };
+    std::vector<HistoryInitEntry> entries;
+    entries.reserve(m_temporalHistories.size());
     for (auto &[key, history] : m_temporalHistories) {
         const auto read = history.Read();
         const auto write = history.Write();
         history.readHandle = m_renderGraph->ImportRenderTexture(history.readName, read).color;
         history.writeHandle = m_renderGraph->ImportRenderTexture(history.writeName, write).color;
-
-        // The first read after creation/cut is defined zero, not uninitialized
-        // device memory. The declared write carries ordering/layout hazards on
-        // every execution; clearing itself occurs only when history is invalid.
-        vk::ResourceHandle initializedRead;
-        const auto readHandle = history.readHandle;
-        m_renderGraph->AddTransferPass(
-            "__HistoryInit/" + key, [this, key, readHandle, &initializedRead](vk::PassBuilder &builder) {
-                initializedRead = builder.TransferWrite(readHandle);
-                builder.SetQueueRole(rhi::QueueRole::Graphics);
-                return [this, key, readHandle](vk::RenderContext &ctx) {
-                    if (m_temporalHistories.at(key).valid)
-                        return;
-                    const VkClearColorValue zero{};
-                    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    const auto image =
-                        m_vkCore->GetDeviceContext().GetRhiDevice().Resolve(ctx.GetTextureHandle(readHandle));
-                    vkCmdClearColorImage(ctx.GetCommandBuffer(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
-                                         &range);
-                };
-            });
-        handles[history.readName] = initializedRead;
         handles[history.writeName] = history.writeHandle;
+        entries.push_back({key, history.readName, history.readHandle});
     }
+
+    // Batch all temporal history first-read clears into a single transfer pass
+    // gated by drawCondition so steady-state frames skip callback dispatch and
+    // avoid N separate pass/barrier phases without triggering graph rebuilds.
+    std::vector<vk::ResourceHandle> initializedReads(entries.size());
+    m_renderGraph->AddTransferPass("__HistoryInit", [this, &entries, &initializedReads](vk::PassBuilder &builder) {
+        builder.SetQueueRole(rhi::QueueRole::Graphics);
+        builder.SetDrawCondition([this] {
+            return std::any_of(m_temporalHistories.begin(), m_temporalHistories.end(),
+                               [](const auto &item) { return !item.second.valid; });
+        });
+        for (size_t i = 0; i < entries.size(); ++i)
+            initializedReads[i] = builder.TransferWrite(entries[i].readHandle);
+        std::vector<std::pair<std::string, vk::ResourceHandle>> clearTargets;
+        clearTargets.reserve(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i)
+            clearTargets.emplace_back(entries[i].key, initializedReads[i]);
+        return [this, clearTargets = std::move(clearTargets)](vk::RenderContext &ctx) {
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            auto &rhiDevice = m_vkCore->GetDeviceContext().GetRhiDevice();
+            for (const auto &[key, target] : clearTargets) {
+                if (m_temporalHistories.at(key).valid)
+                    continue;
+                const auto image = rhiDevice.Resolve(ctx.GetTextureHandle(target));
+                vkCmdClearColorImage(ctx.GetCommandBuffer(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
+                                     &range);
+            }
+        };
+    });
+    for (size_t i = 0; i < entries.size(); ++i)
+        handles[entries[i].readName] = initializedReads[i];
 }
 
 void SceneRenderGraph::BindTemporalHistoryResources()

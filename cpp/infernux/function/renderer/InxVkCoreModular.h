@@ -12,15 +12,15 @@
 #include "VulkanFrameSubmission.h"
 #include "rhi/GpuRetirementQueue.h"
 #include "rhi/RhiComputeBuffer.h"
+#include "vk/GpuTimestampQueries.h"
 #include "vk/ViewGlobalsBinding.h"
 #include "vk/VkCore.h"
 #include "vk/VulkanBindlessTextureTable.h"
 #include "vk/VulkanComputeQueue.h"
 #include "vk/VulkanSubmissionExecutor.h"
-#include <function/renderer/shader/ShaderViewBindings.h>
-#include "vk/GpuTimestampQueries.h"
-#include <core/types/InxApplication.h>
 #include <core/threading/JobSystem.h>
+#include <core/types/InxApplication.h>
+#include <function/renderer/shader/ShaderViewBindings.h>
 #include <function/scene/LightingData.h>
 
 #include <array>
@@ -310,7 +310,10 @@ class InxVkCoreModular
                                  std::array<double, 6> *phaseTimings = nullptr, bool asynchronous = false);
     PresentationTiming PollQueuedPresentation();
     void WaitForPresentation();
-    [[nodiscard]] bool HasQueuedPresentation() const noexcept { return m_presentJob.IsValid(); }
+    [[nodiscard]] bool HasQueuedPresentation() const noexcept
+    {
+        return m_presentJob.IsValid();
+    }
 
     /// Consume a platform-surface loss reported by acquire or present. A
     /// surface loss is stronger than an out-of-date swapchain: Android may
@@ -382,8 +385,7 @@ class InxVkCoreModular
                            const ShadowViewDrawCallback &additionalDraws = {});
 
     /// @brief Set draw calls for multi-material rendering (stores pointer, no copy)
-    void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false,
-                      uint64_t bufferIdentity = 0);
+    void SetDrawCalls(const std::vector<DrawCall> *drawCalls, bool forceRefresh = false, uint64_t bufferIdentity = 0);
     [[nodiscard]] const std::shared_ptr<InxMaterial> &GetDrawMaterial(const DrawCall &draw);
     void SetDrawBufferBindings(const rhi::ComputeBufferBindings *bindings) noexcept
     {
@@ -705,8 +707,8 @@ class InxVkCoreModular
     void CaptureResidentGeometryReads(const std::vector<DrawCall> &draws, const std::vector<DrawCall> &shadowDraws);
     /// Alias a published pose's storage into the same geometry ABI used by all passes.
     [[nodiscard]] VkDescriptorSet ResolvePoseGlobalsBinding(VkDescriptorSet base, const RenderPoseBinding &current,
-                                                             const RenderPoseBinding &previous = {},
-                                                             const SceneMeshVisibilityFrame *instances = nullptr);
+                                                            const RenderPoseBinding &previous = {},
+                                                            const SceneMeshVisibilityFrame *instances = nullptr);
 
     /// Optional GPU work that precedes scene rendering. It is submitted as a
     /// typed Compute batch when Compute aliases the Graphics native lane; the
@@ -1802,6 +1804,9 @@ class InxVkCoreModular
             uint64_t objectId = 0;
             uint32_t layerMask = 0;
             bool receivesShadows = true;
+            bool hasDevicePose = false;
+            uint32_t devicePoseElement = 0;
+            RenderPoseAllocations poseAllocations{};
             glm::mat4 worldMatrix{1.0f};
             AABB worldBounds;
             VkBuffer vertexBuffer = VK_NULL_HANDLE;

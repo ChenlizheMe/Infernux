@@ -1,8 +1,8 @@
-#include "SceneRenderGraph.h"
 #include "InxVkCoreModular.h"
 #include "MsaaPolicy.h"
 #include "OutlineRenderer.h"
 #include "RenderViewUniforms.h"
+#include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
 #include "vk/RhiVulkanTypes.h"
 #include "vk/VulkanRhiDevice.h"
@@ -209,7 +209,8 @@ void SceneRenderGraph::FinalizeGraphOutput(const std::unordered_map<std::string,
     vk::ResourceHandle displayTarget = m_importedColorTarget;
     vk::ResourceHandle msaaSource = m_importedColorTarget;
     vk::ResourceHandle exportDepth = m_importedDepthTarget;
-    if (m_sceneTarget->IsMsaaEnabled() && msaaSource.IsValid() && m_importedResolveTarget.IsValid()) {
+    if (m_backbufferDirtySinceResolve && m_sceneTarget->IsMsaaEnabled() && msaaSource.IsValid() &&
+        m_importedResolveTarget.IsValid()) {
         const auto resolveDestination = m_importedResolveTarget;
         const uint32_t width = m_viewportColorPublished ? m_viewport.Output()->description.width : m_width;
         const uint32_t height = m_viewportColorPublished ? m_viewport.Output()->description.height : m_height;
@@ -231,6 +232,8 @@ void SceneRenderGraph::FinalizeGraphOutput(const std::unordered_map<std::string,
             m_importedResolveTarget = resolvedVersion;
             displayTarget = resolvedVersion;
         }
+    } else if (!m_backbufferDirtySinceResolve && m_sceneTarget->IsMsaaEnabled() && m_importedResolveTarget.IsValid()) {
+        displayTarget = m_importedResolveTarget;
     }
 
     if (!graphOutput.IsValid())
