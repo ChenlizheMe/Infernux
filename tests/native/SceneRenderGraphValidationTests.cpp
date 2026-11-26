@@ -656,6 +656,7 @@ void CheckFullscreenOutputs()
     auto program = std::make_shared<FullscreenProgram>();
     program->shaderId = "tests/mrt";
     program->code = code;
+    program->schema = R"({"domain":"fullscreen","inputs":[],"parameters":[]})";
     RenderGraphDescription graph;
     graph.textures = {{"first", integer[0]}, {"second", integer[1]}};
     GraphPassDesc pass;
@@ -682,6 +683,33 @@ void CheckFullscreenOutputs()
     broken = graph;
     broken.passes[0].commands[0].alphaBlend = true;
     assert(!ValidateRenderGraphDescription(broken, 1));
+
+    // An integer input must be rejected before any backend prepares the raster pass.
+    ShaderResourceLayout sourceBinding;
+    sourceBinding.name = "source_tex";
+    sourceBinding.binding.type = rhi::BindingType::SampledTexture;
+    sourceBinding.binding.sampleType = rhi::TextureSampleType::Uint;
+    code->resources.push_back(sourceBinding);
+    program->schema = R"({"domain":"fullscreen","inputs":[{"name":"source_tex","kind":"UInt2D"}],"parameters":[]})";
+    graph.textures.push_back({"source", Format::RGBA32UInt});
+    graph.passes[0].readTextures = {"source"};
+    graph.passes[0].commands[0].inputBindings = {{"source_tex", "source"}};
+    GraphPassDesc producer;
+    producer.name = "Input producer";
+    producer.clearColor = true;
+    producer.writeColors = {{0, "source"}};
+    graph.passes.insert(graph.passes.begin(), producer);
+    assert(ValidateRenderGraphDescription(graph, 1));
+    broken = graph;
+    broken.textures.back().format = Format::RGBA16SFloat;
+    assert(!ValidateRenderGraphDescription(broken, 1));
+    broken = graph;
+    broken.textures.back().samples = 4;
+    assert(!ValidateRenderGraphDescription(broken, 1));
+    sourceBinding.binding.multisampled = true;
+    code->resources.back() = sourceBinding;
+    assert(ValidateRenderGraphDescription(broken, 1));
+    assert(!ValidateRenderGraphDescription(graph, 1));
 
     FullscreenPipelineKey key;
     key.colorCount = 2;

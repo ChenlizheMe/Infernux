@@ -2,6 +2,7 @@
 #include "MaterialPassPipeline.h"
 #include "MsaaPolicy.h"
 #include "RenderGraphDescription.h"
+#include "RenderGraphFullscreen.h"
 #include "RenderGraphTransfer.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiCommand.h"
@@ -989,6 +990,16 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             try {
                 ValidateFullscreenColorOutputs(*command->fullscreenProgram, formats.data(),
                                                static_cast<uint32_t>(pass.writeColors.size()));
+                const auto &program = *command->fullscreenProgram;
+                const auto parameters = FullscreenRenderer::PrepareParameters(program, command->parameters);
+                for (const auto &input : PrepareGraphFullscreenInputs(desc, pass, *command, program, parameters)) {
+                    if (!input.texture)
+                        continue;
+                    const auto &binding = input.resource->binding;
+                    const auto format = input.texture->EffectiveFormat(view);
+                    input.texture->ValidateSampledInput(binding, format, input.resource->name);
+                    (void)input.texture->NeedsSampleResolve(frameSamples, binding.multisampled, format);
+                }
             } catch (const std::invalid_argument &error) {
                 INXLOG_ERROR("Fullscreen pass '", pass.name, "': ", error.what());
                 return false;
