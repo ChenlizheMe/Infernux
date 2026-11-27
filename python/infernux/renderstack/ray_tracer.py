@@ -82,6 +82,7 @@ class RayTracingResult:
     raw: PassResult
     denoised: PassResult
     scene_color: TextureHandle | None = None
+    _mobile_sh_bundle: tuple | None = None
 
 
 @dataclass
@@ -103,6 +104,7 @@ class RayTracingContext:
     ssao_strength: float = 0.0
     gi_saturation: float = 1.0
     ssao_contrast: float = 1.0
+    use_ambient_visibility: bool = True
 
     @cached_property
     def world(self) -> RayTracingWorld:
@@ -115,6 +117,8 @@ class RayTracingContext:
     @cached_property
     def ambient_visibility(self) -> TextureHandle | None:
         """Screen-space visibility shared by diffuse reconstruction and lighting."""
+        if not self.use_ambient_visibility:
+            return None
         source = self.surface
         if self.geometry is not None and (source is None or not source.has("ambient_visibility")):
             source = self.geometry
@@ -142,6 +146,7 @@ class RayTracingContext:
         from infernux.renderstack._pipeline_common import (
             SUN_SHADOW_MASK_TEXTURE, bind_deferred_surface, deferred_surface_inputs,
         )
+        from infernux.renderstack._platform_quality import mobile_profile_active
 
         if result.scene_color is not None:
             if target is not result.scene_color:
@@ -154,6 +159,7 @@ class RayTracingContext:
         surface = deferred_surface_inputs(self.surface)
         visibility = self.ambient_visibility
         sun_shadow = self.graph.get_texture(SUN_SHADOW_MASK_TEXTURE)
+        mobile_bundle = result._mobile_sh_bundle if mobile_profile_active() else None
         with self.graph.add_pass(name) as p:
             # The lighting shader reads the mask through its view bindings.
             if sun_shadow is not None:
@@ -166,8 +172,20 @@ class RayTracingContext:
             p.set_param("diffuse_saturation", self.gi_saturation)
             p.set_param("ssao_strength", self.ssao_strength if visibility is not None else 0.0)
             p.set_param("ssao_contrast", max(0.25, self.ssao_contrast))
-            p.set_texture("diffuse_irradiance", result.denoised.sample("diffuse_irradiance"))
-            p.fullscreen_quad("infernux/internal/deferred_linear_lighting")
+            if mobile_bundle is not None:
+                filtered_sh, sh_state, _, _ = mobile_bundle
+                p.set_textures({
+                    "red_sh": filtered_sh[0],
+                    "green_sh": filtered_sh[1],
+                    "blue_sh": filtered_sh[2],
+                    "sh_state": sh_state,
+                })
+                p.fullscreen_quad("infernux/internal/deferred_linear_lighting_mobile")
+            else:
+                if mobile_profile_active():
+                    p.set_param("mobile_fast", True)
+                p.set_texture("diffuse_irradiance", result.denoised.sample("diffuse_irradiance"))
+                p.fullscreen_quad("infernux/internal/deferred_linear_lighting")
 
     def publish(
         self, *, raw: Mapping[str, TextureHandle | RayTracingSignal | Callable[[], TextureHandle]] | None = None,
@@ -193,7 +211,13 @@ class RayTracingContext:
         for name, value in (denoised or {}).items():
             if isinstance(value, TextureHandle):
                 _require_camera_signal(name, value)
-        return RayTracingResult(self._publish_layers("raw", raw), self._publish_layers("denoised", denoised), scene_color)
+        mobile_bundle = getattr((denoised or {}).get("diffuse_irradiance"), "_mobile_sh_bundle", None)
+        return RayTracingResult(
+            self._publish_layers("raw", raw),
+            self._publish_layers("denoised", denoised),
+            scene_color,
+            mobile_bundle,
+        )
 
 
 def _require_camera_signal(name, texture):

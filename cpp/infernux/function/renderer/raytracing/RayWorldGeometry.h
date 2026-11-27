@@ -47,6 +47,7 @@ class RayWorldGeometry final
                                                   std::shared_ptr<const RayWorldGeometryPublication> &publication);
 
   private:
+    bool TryPublishInlineInstances(const std::shared_ptr<RayWorldGeometryPublication> &publication);
     void Observe();
     void CollectReceipt();
     void CollectDeformationReceipt();

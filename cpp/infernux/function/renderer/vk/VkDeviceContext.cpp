@@ -905,8 +905,8 @@ bool VkDeviceContext::CreateLogicalDevice(const DeviceConfig &config)
 
     VkPhysicalDevicePresentWaitFeaturesKHR presentWait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     VkPhysicalDevicePresentIdFeaturesKHR presentId{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
-    if (config.presentation && CheckDeviceExtensionSupport(
-                                   m_physicalDevice, {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME})) {
+    if (config.presentation && CheckDeviceExtensionSupport(m_physicalDevice, {VK_KHR_PRESENT_ID_EXTENSION_NAME,
+                                                                              VK_KHR_PRESENT_WAIT_EXTENSION_NAME})) {
         VkPhysicalDeviceFeatures2 presentationFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         presentationFeatures.pNext = &presentWait;
         presentWait.pNext = &presentId;
@@ -1026,6 +1026,7 @@ void VkDeviceContext::BuildCapabilities()
     std::copy_n(limits.maxComputeWorkGroupCount, 3, capabilities.limits.maxComputeWorkgroupCount);
     std::copy_n(limits.maxComputeWorkGroupSize, 3, capabilities.limits.maxComputeWorkgroupSize);
     capabilities.limits.maxComputeWorkgroupInvocations = limits.maxComputeWorkGroupInvocations;
+    capabilities.limits.maxComputeWorkgroupStorageSize = limits.maxComputeSharedMemorySize;
 
     capabilities.features.samplerAnisotropy = m_deviceFeatures.samplerAnisotropy == VK_TRUE;
     capabilities.features.fillModeNonSolid = m_deviceFeatures.fillModeNonSolid == VK_TRUE;
@@ -1182,7 +1183,8 @@ QueueFamilyIndices VkDeviceContext::FindQueueFamilies(VkPhysicalDevice device) c
     }
 
     if (indices.presentFamily && indices.presentFamily == indices.graphicsFamily) {
-        const uint32_t firstAvailable = indices.computeFamily == indices.presentFamily ? indices.computeQueueIndex + 1 : 1;
+        const uint32_t firstAvailable =
+            indices.computeFamily == indices.presentFamily ? indices.computeQueueIndex + 1 : 1;
         if (queueFamilies[*indices.presentFamily].queueCount > firstAvailable)
             indices.presentQueueIndex = firstAvailable;
     }

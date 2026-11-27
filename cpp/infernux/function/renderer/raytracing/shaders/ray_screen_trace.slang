@@ -150,7 +150,7 @@ internal bool inx_march_diffuse_segment(float3 start, float3 end, InxUInt2DGathe
             penetration = sample.penetration;
         }
         clear = lerp(start, end, before);
-        if (penetration < thickness && back_clearance < thickness)
+        if (penetration < thickness && -back_clearance < thickness)
         {
             crossing = lerp(start, end, after);
             return true;

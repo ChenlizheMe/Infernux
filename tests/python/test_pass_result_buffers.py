@@ -764,3 +764,43 @@ def test_declarative_pipeline_propagates_effect_result_revision():
     effect_result = graph.get_pass_result("effect:stylized")
     assert effect_result is not None
     assert effect_result.sample("color").name == "stylized_color"
+
+
+def test_mobile_render_profile_fuses_quarter_res_sh_lighting_and_scales_gi_budgets(monkeypatch):
+    monkeypatch.setenv("INFERNUX_RENDER_PROFILE", "mobile")
+
+    low_pipeline = DefaultDeferredPipeline()
+    low_pipeline.global_illumination = True
+    low_pipeline.ray_quality = RayTracingQuality.LIGHTWEIGHT
+    low_graph = RenderGraph("mobile low gi")
+    low_pipeline.define_topology(low_graph)
+    low_graph.build()
+    low_passes = {p.name: p for p in low_graph._passes}
+
+    assert "Ray Diffuse Resolved Irradiance" not in low_passes
+    assert low_passes["DeferredLightingPass"]._shader_name == "infernux/internal/deferred_linear_lighting_mobile"
+    assert {"red_sh", "green_sh", "blue_sh", "sh_state"} <= set(low_passes["DeferredLightingPass"]._input_bindings)
+    assert "primary" not in low_passes["DeferredLightingPass"]._input_bindings
+    assert low_passes["gbuffer/Sun Shadow"]._parameters["mobile_fast"] is True
+    assert low_passes["gbuffer/Sun Shadow"]._parameters["mobile_low"] is True
+    assert low_passes["TAA_Resolve"]._parameters["mobile_fast"] is True
+    assert low_graph.get_texture("shadow_map").size == (512, 512)
+    assert low_graph.get_texture("ray/diffuse/observation").size_divisor == 20
+    assert low_graph.get_texture(low_passes["DeferredLightingPass"]._input_bindings["red_sh"]).size_divisor == 4
+
+    high_pipeline = DefaultDeferredPipeline()
+    high_pipeline.global_illumination = True
+    high_pipeline.ray_quality = RayTracingQuality.HIGH
+    high_graph = RenderGraph("mobile high gi")
+    high_pipeline.define_topology(high_graph)
+    high_graph.build()
+    high_passes = {p.name: p for p in high_graph._passes}
+
+    assert "Ray Diffuse Resolved Irradiance" not in high_passes
+    assert high_passes["DeferredLightingPass"]._shader_name == "infernux/internal/deferred_linear_lighting_mobile"
+    assert high_passes["gbuffer/Sun Shadow"]._parameters["mobile_fast"] is True
+    assert high_passes["gbuffer/Sun Shadow"]._parameters.get("mobile_low", False) is False
+    assert high_graph.get_texture("shadow_map").size == (1024, 1024)
+    assert high_graph.get_texture("ray/diffuse/observation").size_divisor == 12
+    assert high_graph.get_texture(high_passes["DeferredLightingPass"]._input_bindings["red_sh"]).size_divisor == 4
+

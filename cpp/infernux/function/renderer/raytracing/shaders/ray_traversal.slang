@@ -4,8 +4,8 @@ import inx_ray_layout;
 // deformed BVH2 nodes. Static traversal reads the wide hierarchy in the mesh page.
 static const uint ray_leaf_bit = 0x80000000u;
 static const uint ray_invalid_index = 0xffffffffu;
-// Near-first BVH2 traversal stack capacity; 32 entries bound depth while reducing per-lane VGPR/scratch spill.
-static const uint ray_stack_capacity = 32u;
+// Near-first BVH2 traversal stack capacity; 16 entries bound depth while avoiding VGPR/scratch spill on mobile GPUs.
+static const uint ray_stack_capacity = 16u;
 static const uint ray_page_ready = 1u;
 
 StructuredBuffer<uint4> world_ray_geometry;
@@ -186,7 +186,8 @@ uint2 ray_next_leaf(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, floa
             if (left && right)
             {
                 bool left_first = left_entry <= right_entry;
-                cursor.pending[cursor.count++] = left_first ? right_record : left_record;
+                if (cursor.count < ray_stack_capacity)
+                    cursor.pending[cursor.count++] = left_first ? right_record : left_record;
                 cursor.current = left_first ? left_record : right_record;
                 continue;
             }
@@ -325,7 +326,7 @@ RayPage ray_deformed_page(RayPage page, uint tagged_root)
     return page;
 }
 
-void trace_deformed_instance<Policy : RayHitPolicy>(
+[noinline] void trace_deformed_instance<Policy : RayHitPolicy>(
     RayPage page, TraceRay world_ray, TraceRay local_ray, uint instance_index, RayInstance instance,
     bool stop_on_first_hit, Policy policy, inout RayHit hit)
 {
@@ -361,8 +362,8 @@ void trace_deformed_instance<Policy : RayHitPolicy>(
     }
 }
 
-// Wide 8-ary BVH pushes at most one sibling-mask word per tree level (8^24 > 10^21 leaves).
-static const uint ray_wide_stack_capacity = 24u;
+// Wide 8-ary BVH pushes at most one sibling-mask word per tree level (8^12 > 6.8e10 leaves).
+static const uint ray_wide_stack_capacity = 12u;
 
 // Hit bits of one compressed node: inner children in bits 24-31, permuted by the
 // ray octant so the highest bit is the nearest child; leaf triangles in 0-23.

@@ -88,7 +88,7 @@ void WritePrograms(const std::filesystem::path &output, const char *accessor, un
     file.close();
 }
 
-void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget target,
+void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget target, bool outlineSolverHelpers,
                           const std::filesystem::path &output)
 {
     const auto directory = root / "cpp/infernux/function/scene/physics/inxphygpu";
@@ -111,6 +111,8 @@ void CookInxPhyGpuPhysics(const std::filesystem::path &root, ShaderCodeTarget ta
         std::string prefix;
         if (target == ShaderCodeTarget::Wgsl)
             prefix += "#define INX_SHADER_TARGET_WGSL 1\n";
+        if (outlineSolverHelpers)
+            prefix += "#define INX_OUTLINE_SOLVER_HELPERS 1\n";
         if (program.packedWorlds)
             prefix += "#define INX_AWAKE_SOLVER_WORLDS 1\n";
         if (!prefix.empty())
@@ -219,17 +221,18 @@ void CookParticles(ShaderCodeTarget target, const std::filesystem::path &output)
 int main(int argc, char **argv)
 try {
     if (argc != 5)
-        throw std::invalid_argument(
-            "Usage: InfernuxBuiltinShaderCook <inxphygpu|ui|scene|particle> <engine-source> <spirv|wgsl> <output.c>");
+        throw std::invalid_argument("Usage: InfernuxBuiltinShaderCook <inxphygpu|ui|scene|particle> <engine-source> "
+                                    "<spirv|spirv-mobile|wgsl> <output.c>");
     const std::string_view kind = argv[1];
     const auto root = std::filesystem::u8path(argv[2]);
     const std::string_view format = argv[3];
-    if (format != "spirv" && format != "wgsl")
+    if (format != "spirv" && format != "spirv-mobile" && format != "wgsl")
         throw std::invalid_argument("Unknown shader target");
-    const auto target = format == "spirv" ? ShaderCodeTarget::SpirV : ShaderCodeTarget::Wgsl;
+    const auto target = format == "wgsl" ? ShaderCodeTarget::Wgsl : ShaderCodeTarget::SpirV;
+    const bool outlineSolverHelpers = format == "wgsl" || format == "spirv-mobile";
     const auto output = std::filesystem::u8path(argv[4]);
     if (kind == "inxphygpu")
-        CookInxPhyGpuPhysics(root, target, output);
+        CookInxPhyGpuPhysics(root, target, outlineSolverHelpers, output);
     else if (kind == "ui")
         CookUI(root, target, output);
     else if (kind == "scene")

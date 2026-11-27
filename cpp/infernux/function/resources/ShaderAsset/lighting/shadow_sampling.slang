@@ -79,7 +79,8 @@ float shadow_disc_pcf(float2 atlas_uv, float2 receiver_texel, float receiver_dep
 // temporal: the caller accumulates frames (the Sun's screen mask), so the footprint may be a
 // per-pixel rotated disc. Every other caller gets a deterministic spatial filter.
 float2 shadow_view_moments(uint view_index, float3 world_pos, float3 normal,
-                           float4 shadow_params, bool soft_filter, int hard_taps = 4, bool temporal = false) {
+                           float4 shadow_params, bool soft_filter, int hard_taps = 4, bool temporal = false,
+                           int mobile_tier = 0) {
     if (view_index >= lighting.shadow_view_header.x) return float2(-1.0);
     InxShadowView shadow_view = lighting.shadow_views[view_index];
     float4 clip = mul(shadow_view.view_projection, float4(world_pos, 1.0));
@@ -99,15 +100,16 @@ float2 shadow_view_moments(uint view_index, float3 world_pos, float3 normal,
     float2 gradient = shadow_params.z * shadow_receiver_gradient(
         shadow_view.view_projection, ndc, normalize(normal), 2.0 * texel / atlas_scale);
     float receiver_depth = ndc.z + shadow_params.y * mad(ndc.z, shadow_view.split_data.z, shadow_view.split_data.w);
-    // Temporal: rotate the disc per pixel and frame; the Sun mask's history integrates it.
-    // Spatial: a fixed blue-noise rotation per pixel, identical in every frame.
-    float2 rotation = temporal ? shadow_rotation(float(view_index)) : shadow_blue_rotation(float(view_index));
     int taps = hard_taps;
     float2 radius = float2(1.0);
+    float2 rotation = float2(1.0, 0.0);
     bool orthographic = abs(shadow_view.view_projection[3][3] - 1.0) < 1.0e-4 &&
                         all(abs(shadow_view.view_projection[3].xyz) < float3(1.0e-6));
     if (soft_filter) {
-        taps = 8;
+        // Temporal: rotate the disc per pixel and frame; the Sun mask's history integrates it.
+        // Spatial: a fixed blue-noise rotation per pixel, identical in every frame.
+        rotation = temporal ? shadow_rotation(float(view_index)) : shadow_blue_rotation(float(view_index));
+        taps = (temporal && mobile_tier > 0) ? (mobile_tier >= 2 ? 2 : 4) : 8;
         radius = float2(shadow_view.depth_texel.w);
         if (orthographic) {
             // Percentage-closer soft shadows of a distant disc: the penumbra radius is the
@@ -119,8 +121,9 @@ float2 shadow_view_moments(uint view_index, float3 world_pos, float3 normal,
                                       float2(length(shadow_view.view_projection[0].xyz),
                                              length(shadow_view.view_projection[1].xyz));
             float2 search = clamp((angle * SHADOW_BLOCKER_REACH) * texels_per_world, 1.5, 24.0);
-            // The spatial search uses 16 blue-noise rotated points (64 gathered texels).
-            int search_taps = temporal ? 8 : 16;
+            // The spatial search uses 16 blue-noise rotated points (64 gathered texels);
+            // temporal search uses 12 points (6 on mobile high, 4 on mobile lightweight with 24x temporal integration).
+            int search_taps = temporal ? (mobile_tier >= 2 ? 4 : (mobile_tier == 1 ? 6 : 12)) : 16;
             float separation_sum = 0.0;
             float blockers = 0.0;
             for (int tap = 0; tap < search_taps; ++tap) {
@@ -195,7 +198,8 @@ uint select_directional_view(uint first_view, uint view_count, float view_depth)
 // Mean and second moment of the visibility, after strength and the far fade.
 // Temporal sampling feeds the primary directional light's screen mask.
 float2 directional_view_moments(uint first_view, uint view_count, float4 shadow_params,
-                                float3 world_pos, float3 normal, float view_depth, bool temporal = false) {
+                                float3 world_pos, float3 normal, float view_depth, bool temporal = false,
+                                int mobile_tier = 0) {
     uint available_views = lighting.shadow_view_header.x;
     if (view_count == 0u || first_view >= available_views || shadow_params.w < 0.5 || shadow_params.x <= 0.0)
         return float2(1.0);
@@ -214,9 +218,11 @@ float2 directional_view_moments(uint first_view, uint view_count, float4 shadow_
             if (remaining < overlap && shadow_noise(31.0) > smoothstep(0.0, overlap, remaining))
                 sample_view += 1u;
         }
-        moments = shadow_view_moments(first_view + sample_view, world_pos, normal, shadow_params, soft, 4, true);
+        moments = shadow_view_moments(first_view + sample_view, world_pos, normal, shadow_params, soft, 4, true,
+                                      mobile_tier);
         if (moments.x < 0.0 && sample_view != selected)
-            moments = shadow_view_moments(first_view + selected, world_pos, normal, shadow_params, soft, 4, true);
+            moments = shadow_view_moments(first_view + selected, world_pos, normal, shadow_params, soft, 4, true,
+                                          mobile_tier);
         if (moments.x < 0.0) moments = float2(1.0);
     } else {
         moments = shadow_view_moments(first_view + selected, world_pos, normal, shadow_params, soft);
@@ -242,7 +248,7 @@ float2 directional_view_moments(uint first_view, uint view_count, float4 shadow_
     float mean = 1.0 - keep * (1.0 - moments.x);
     return float2(mean, mean * mean + keep * keep * max(moments.y - moments.x * moments.x, 0.0));
 }
-float sample_directional_views(uint first_view, uint view_count, float4 shadow_params,
+[noinline] float sample_directional_views(uint first_view, uint view_count, float4 shadow_params,
                              float3 world_pos, float3 normal, float view_depth) {
     if (!receives_shadows) return 1.0;
     return directional_view_moments(first_view, view_count, shadow_params, world_pos, normal, view_depth).x;
@@ -254,7 +260,14 @@ float screen_sun_visibility(float view_depth) {
     int2 texel = int2(pixel_position);
     if (width < 2u || any(texel < int2(0)) || texel.x >= int(width) || texel.y >= int(height)) return -1.0;
     float2 mask = sun_shadow_mask.Load(int3(texel, 0));
-    return abs(mask.y - view_depth) <= 0.01 * view_depth + 0.001 ? saturate(mask.x) : -1.0;
+    return abs(mask.y - view_depth) <= 0.015 * view_depth + 0.002 ? saturate(mask.x) : -1.0;
+}
+float screen_sun_visibility_fast() {
+    uint width, height;
+    sun_shadow_mask.GetDimensions(width, height);
+    int2 texel = int2(pixel_position);
+    if (width < 2u || any(texel < int2(0)) || texel.x >= int(width) || texel.y >= int(height)) return 1.0;
+    return saturate(sun_shadow_mask.Load(int3(texel, 0)).x);
 }
 uint point_shadow_face(float3 direction_from_light) {
     float3 a = abs(direction_from_light);
@@ -262,7 +275,7 @@ uint point_shadow_face(float3 direction_from_light) {
     if (a.y >= a.z) return direction_from_light.y >= 0.0 ? 2u : 3u;
     return direction_from_light.z >= 0.0 ? 4u : 5u;
 }
-float sample_local_shadow(uint first_view, uint view_count, uint light_type, float4 shadow_params,
+[noinline] float sample_local_shadow(uint first_view, uint view_count, uint light_type, float4 shadow_params,
                         float3 light_position, float3 world_pos, float3 normal) {
     if (!receives_shadows) return 1.0;
     uint available_views = lighting.shadow_view_header.x;

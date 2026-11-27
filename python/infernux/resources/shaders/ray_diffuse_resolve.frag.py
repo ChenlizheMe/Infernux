@@ -19,6 +19,7 @@ class RayDiffuseResolve(shader.fullscreen):
     previous_primary = shader.input("previous_primary", shader.UInt2D)
     previous_resolved = shader.input("previous_resolved", shader.History2D)
     divisor = shader.parameter.int(default=2)
+    mobile_fast = shader.parameter.bool(default=False)
 
     def confidence(self, cell: shader.ivec2) -> float:
         # Downweight newly seeded half-resolution cells when reconstructing
@@ -91,9 +92,12 @@ class RayDiffuseResolve(shader.fullscreen):
         green = shader.vec4(0.0)
         blue = shader.vec4(0.0)
         total = 0.0
+        grid_pos = (shader.vec2(pixel) + 0.5) / shader.float(self.divisor)
+        bilinear_base = shader.ivec2(shader.floor(grid_pos - 0.5))
         for tap in range(9):
-            offset = shader.ivec2(tap % 3 - 1, int(tap / 3) - 1)
-            at = cell + offset
+            if self.mobile_fast and tap >= 4:
+                break
+            at = bilinear_base + shader.ivec2(tap & 1, tap >> 1) if self.mobile_fast else cell + shader.ivec2(tap % 3 - 1, int(tap / 3) - 1)
             if shader.any(at < shader.ivec2(0)) or shader.any(at >= extent):
                 continue
             # The 2× and 4× coefficient grids map to the even raster positions
@@ -112,7 +116,7 @@ class RayDiffuseResolve(shader.fullscreen):
                 continue
             # Filter around the coefficient cell centers. The raster phase can
             # validate a donor, but does not move the reconstruction footprint.
-            radius = shader.vec2(offset) + 0.5 - subpixel
+            radius = shader.vec2(at) + 0.5 - grid_pos if self.mobile_fast else shader.vec2(at - cell) + 0.5 - subpixel
             relative_depth = shader.abs(1.0 - other_depth * inverse_depth)
             # Near a crease the other face also lies close to this plane. Its estimate only
             # holds the hemisphere of that face and reads dark when turned to this normal.
@@ -131,13 +135,21 @@ class RayDiffuseResolve(shader.fullscreen):
         if total >= 1.0e-3:
             norm = 1.0 / total
             irradiance = sh_diffuse_irradiance(red * norm, green * norm, blue * norm, shading)
+            if self.mobile_fast:
+                return shader.vec4(irradiance, 1.0)
             return self.stabilize_edge(irradiance, total, normal, pixel, full)
         # Thin strips and bevels have no coplanar estimate. Borrow the nearest depth in a
         # wider ring, each evaluated halfway toward the normal it was gathered for.
         irradiance = shader.vec3(0.0)
         total = 0.0
         for tap in range(25):
-            offset = shader.ivec2(tap % 5 - 2, int(tap / 5) - 2)
+            if self.mobile_fast and tap >= 5:
+                break
+            offset = (shader.ivec2(0, 0) if tap == 0 else
+                      shader.ivec2(-1, 0) if tap == 1 else
+                      shader.ivec2(1, 0) if tap == 2 else
+                      shader.ivec2(0, -1) if tap == 3 else
+                      shader.ivec2(0, 1)) if self.mobile_fast else shader.ivec2(tap % 5 - 2, int(tap / 5) - 2)
             at = cell + offset
             if shader.any(at < shader.ivec2(0)) or shader.any(at >= extent):
                 continue
@@ -157,4 +169,6 @@ class RayDiffuseResolve(shader.fullscreen):
                                                 shader.load(self.blue_sh, cell, 0), shading)
         else:
             irradiance /= total
+        if self.mobile_fast:
+            return shader.vec4(irradiance, 1.0)
         return self.stabilize_edge(irradiance, 0.0, normal, pixel, full)

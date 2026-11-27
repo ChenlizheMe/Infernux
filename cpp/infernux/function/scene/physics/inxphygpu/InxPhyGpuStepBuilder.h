@@ -545,7 +545,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
                                    InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver &solver,
                                    float timestep, const ContactDynamics &dyn, const std::vector<MassSolve> &massSolves,
-                                   uint32_t factors, bool contactReports, uint32_t substeps, uint32_t maxStorageBuffers,
+                                   uint32_t factors, bool contactReports, uint32_t substeps,
+                                   const rhi::DeviceLimits &deviceLimits,
                                    const SceneWakeWork &wake, uint32_t sceneJoints,
                                    const std::vector<InxPhyGpuStateHandoff::PoseTarget> &poseTargets,
                                    SweptContactReports swept, bool independentScene);

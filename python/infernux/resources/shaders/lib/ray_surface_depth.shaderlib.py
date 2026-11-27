@@ -30,6 +30,15 @@ def ray_previous_eye_depth(motion_depth: shader.uint) -> float:
     return shader.as_float(motion_depth & shader.uint(0x7FFF0000))
 
 
+def previous_device_depth(motion_depth: shader.uint, fallback_depth: float, camera: shader.CameraContext) -> float:
+    eye_depth = ray_previous_eye_depth(motion_depth)
+    if eye_depth <= 1.0e-5:
+        return fallback_depth
+    if shader.abs(camera.projection_matrix[3][3]) > 0.5:
+        return (camera.projection_params.y - eye_depth) / (camera.projection_params.y - camera.projection_params.x)
+    return (1.0 / eye_depth - camera.depth_params.w) / camera.depth_params.z
+
+
 def diffuse_previous_uv_delta(packed: shader.uint) -> shader.vec2:
     return shader.vec2(shader.as_int(packed << 16) >> 16, shader.as_int(packed) >> 16) / 32767.0
 

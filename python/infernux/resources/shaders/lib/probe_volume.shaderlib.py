@@ -117,7 +117,7 @@ def probe_irradiance(meta: shader.Color2D, shift: shader.Color2D, irradiance: sh
     """Irradiance / pi in rgb and the probe coverage in a (0 without a valid probe)."""
     counts = shader.ivec3(size.xyz)
     cell_size = grid.w
-    g = (position + normal * (0.3 * cell_size)) / cell_size - 0.5
+    g = (position + normal * (0.05 * cell_size)) / cell_size - 0.5
     base = shader.floor(g)
     f = g - base
     sum = shader.vec3(0.0)
@@ -138,16 +138,16 @@ def probe_irradiance(meta: shader.Color2D, shift: shader.Color2D, irradiance: sh
         # A probe behind the tangent plane cannot stand for light reaching the front:
         # outdoor probes beside a thin wall are far brighter than the room behind it.
         facing = shader.saturate(shader.dot(toward, normal))
-        from_probe = position + normal * (0.2 * cell_size) - probe
+        from_probe = position + normal * (0.05 * cell_size) - probe
         distance = shader.length(from_probe)
         visible = probe_visibility(depth, texel, size, from_probe / shader.max(distance, 1.0e-6), distance)
-        weight = facing * shader.max(visible, 1.0e-4)
+        weight = facing * visible
         # Crush tiny weights so nearly invisible probes cannot tint the result.
         if weight < 0.2:
             weight *= weight * weight * 25.0
         weight *= trilinear.x * trilinear.y * trilinear.z
         sum += weight * shader.sample_level(irradiance, probe_tile_uv(texel, size, normal), 0.0).rgb
         total += weight
-    if total <= 1.0e-4:
+    if total <= 1.0e-3:
         return shader.vec4(0.0)
     return shader.vec4(sum / total, shader.saturate(total * 8.0))

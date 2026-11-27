@@ -70,15 +70,15 @@ def sh_guide_pixel(cell: shader.ivec2, full: shader.ivec2, phase: shader.ivec2) 
 def sh_trace_pixel(cell: shader.ivec2, divisor: int, full: shader.ivec2, index: shader.uint) -> shader.ivec2:
     # Advance through the half-resolution guide cells before repeating the ray footprint.
     # Each cell shares the guide's four-phase full-resolution sample pattern.
-    stride = divisor >> 1
-    if stride == 3:
-        # Medium's 3x3 footprint covers all nine guide sites before repeating.
-        phase = (index >> 2) % shader.uint(9)
-        offset = shader.ivec2(phase // shader.uint(3), phase % shader.uint(3))
-    else:
-        phase = (index >> 2) & shader.uint(stride * stride - 1)
+    stride = shader.max(divisor >> 1, 1)
+    footprint = shader.uint(stride * stride)
+    if (stride & (stride - 1)) == 0:
+        phase = (index >> 2) & (footprint - shader.uint(1))
         phase ^= phase >> 1
         offset = shader.ivec2(phase // shader.uint(stride), phase & shader.uint(stride - 1))
+    else:
+        phase = (index >> 2) % footprint
+        offset = shader.ivec2(phase // shader.uint(stride), phase % shader.uint(stride))
     guide = shader.min(cell * stride + offset, shader.max(full >> 1, shader.ivec2(1)) - 1)
     return shader.min(2 * guide + sh_guide_phase(index), full - 1)
 

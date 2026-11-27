@@ -159,6 +159,7 @@ struct DeviceLimits
     uint32_t maxComputeWorkgroupCount[3] = {};
     uint32_t maxComputeWorkgroupSize[3] = {};
     uint32_t maxComputeWorkgroupInvocations = 0;
+    uint32_t maxComputeWorkgroupStorageSize = 0;
 };
 
 struct DeviceFeatures

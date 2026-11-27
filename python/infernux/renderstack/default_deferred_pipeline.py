@@ -181,7 +181,8 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
         temporal_aa = self.global_illumination or self.temporal_aa
         graph._builtin_anti_aliasing = True
 
-        shadow_res = effective_shadow_resolution(self.shadow_resolution)
+        quality_name = getattr(self.ray_quality, "name", "") if self.global_illumination else ""
+        shadow_res = effective_shadow_resolution(self.shadow_resolution, quality_name)
 
         # ---- GBuffer textures (MRT) ----
         create_main_scene_targets(
@@ -218,8 +219,12 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
             clear=True,
         )
         raw_gbuffer = current
+        # Plan ray surface reprojection ahead of the Sun shadow mask when GI is active so
+        # Ray Surface Witness fuses reprojection and Sun Shadow Temporal avoids raster motion.
+        if self.global_illumination and type(self.ray_tracer).build is DefaultRayTracer.build:
+            raw_gbuffer.sample("ray_surface_reprojection")
         # Every lit pass reads the Sun's screen shadow mask through the per-view lighting bindings.
-        sun_shadow = add_sun_shadow_mask(graph, raw_gbuffer)
+        sun_shadow = add_sun_shadow_mask(graph, raw_gbuffer, quality_name=quality_name)
         lit_reads = (sun_shadow,)
 
         with graph.pass_result(current):

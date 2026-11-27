@@ -90,7 +90,7 @@ std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> CreateInxPhyGpuRuntim
     const uint64_t perShapeContacts = largeWorldBatch ? 8ull : 16ull;
     // physicsMaxContactConstraints bounds 4-point manifolds on CPU; scale point-contact capacity accordingly.
     const uint64_t maxPointContacts =
-        std::max(uint64_t{64}, uint64_t{config.physicsMaxContactConstraints} * (largeWorldBatch ? 1ull : 4ull));
+        std::max(uint64_t{64}, uint64_t{config.physicsMaxContactConstraints} * (largeWorldBatch ? 1u : 4u));
     const auto contacts = std::clamp(shapes * perShapeContacts, uint64_t{64}, maxPointContacts);
     const auto rows = contacts * 4 + model.jointBindings.size() * 6;
     if (rows > UINT32_MAX / 12)

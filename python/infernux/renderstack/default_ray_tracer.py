@@ -7,7 +7,8 @@ from functools import partial
 
 from infernux.rendergraph.graph import Format, TextureHandle
 from infernux.renderstack import _diffuse_irradiance
-from infernux.renderstack._pipeline_common import DEPTH_TEXTURE, draw_deferred_geometry
+from infernux.renderstack._pipeline_common import DEPTH_TEXTURE, MOTION_TEXTURE, draw_deferred_geometry
+from infernux.renderstack._platform_quality import mobile_profile_active
 from infernux.renderstack.pass_result import PassResult
 from infernux.renderstack.ray_tracer import RayTracer, RayTracingContext
 
@@ -82,11 +83,16 @@ def provide_ray_primary_surface(context, *, previous=None):
     result = graph.get_texture(f"{stem}/write")
     if result is None:
         result = graph.create_texture(f"{stem}/witness", format=Format.RGBA32_UINT, samples=1)
+    fuse_motion = previous is not None and mobile_profile_active() and not context.has(MOTION_TEXTURE)
     if previous is not None:
         mask = graph.create_texture(f"_result/{context.source}/ray_surface_reprojection",
                                     format=Format.RG32_UINT, samples=1)
         context.publish("ray_previous_primary_surface", previous)
         context.publish("ray_surface_reprojection", mask)
+        if fuse_motion:
+            motion_out = graph.create_texture(f"_result/{context.source}/{MOTION_TEXTURE}",
+                                              format=Format.RG16_SFLOAT, samples=1)
+            context.publish(MOTION_TEXTURE, motion_out)
     with graph.add_pass(f"{context.source}/Ray Surface Witness") as render_pass:
         render_pass.write_color(result)
         render_pass.set_textures({
@@ -98,6 +104,11 @@ def provide_ray_primary_surface(context, *, previous=None):
         })
         if previous is None:
             render_pass.fullscreen_quad("infernux/internal/ray_primary_surface")
+        elif fuse_motion:
+            render_pass.set_texture("previous_primary", previous)
+            render_pass.write_color(mask, slot=1)
+            render_pass.write_color(motion_out, slot=2)
+            render_pass.fullscreen_quad("infernux/internal/ray_surface_reproject_motion")
         else:
             render_pass.set_texture("previous_primary", previous)
             render_pass.write_color(mask, slot=1)

@@ -43,16 +43,16 @@ struct CgWorld
 [[vk::binding(16, 0)]] RWStructuredBuffer<CgWorld> worlds;
 [[vk::binding(17, 0)]] RWStructuredBuffer<float2> massProducts; // M * acceleration, M * direction
 
-#ifdef INX_SHADER_TARGET_WGSL
+// Outline large solver helpers on WGSL and mobile SPIR-V targets where deep
+// inlining triggers register spills or mobile driver miscompilation, while
+// keeping full inlining on desktop SPIR-V for fast pipeline builds and peak occupancy.
+#if defined(INX_SHADER_TARGET_WGSL) || defined(INX_OUTLINE_SOLVER_HELPERS)
 #define INX_WGSL_NOINLINE [noinline]
 #else
 #define INX_WGSL_NOINLINE
 #endif
 
 groupshared float4 cgReduction[LargeCgWidth];
-#ifndef INX_SHADER_TARGET_WGSL
-groupshared float4 cgReductionAux[2][LargeCgWidth];
-#endif
 groupshared uint uniformStatus;
 
 float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
@@ -84,35 +84,10 @@ float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
 void reduceCgTriple(float3 a, float3 b, float3 c, uint lane, uint width,
                     out float3 outA, out float3 outB, out float3 outC)
 {
-    cgReduction[lane] = float4(a, b.x);
-    cgReductionAux[0][lane] = float4(b.yz, c.xy);
-    cgReductionAux[1][lane] = float4(c.z, 0.0, 0.0, 0.0);
-    GroupMemoryBarrierWithGroupSync();
-    const uint treeWidth = 1u << uint(firstbithigh(width));
-    if (treeWidth != width)
-    {
-        if (lane < width - treeWidth)
-        {
-            cgReduction[lane] += cgReduction[lane + treeWidth];
-            cgReductionAux[0][lane] += cgReductionAux[0][lane + treeWidth];
-            cgReductionAux[1][lane] += cgReductionAux[1][lane + treeWidth];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    for (uint stride = treeWidth / 2u; stride > 0u; stride >>= 1u)
-    {
-        if (lane < stride)
-        {
-            cgReduction[lane] += cgReduction[lane + stride];
-            cgReductionAux[0][lane] += cgReductionAux[0][lane + stride];
-            cgReductionAux[1][lane] += cgReductionAux[1][lane + stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    const float4 r0 = cgReduction[0];
-    const float4 r1 = cgReductionAux[0][0];
-    const float4 r2 = cgReductionAux[1][0];
-    GroupMemoryBarrierWithGroupSync();
+    // Reuse cgReduction so cooperative island kernels fit within 32 KB shared memory on mobile GPUs.
+    const float4 r0 = reduceCg(float4(a, b.x), lane, width);
+    const float4 r1 = reduceCg(float4(b.yz, c.xy), lane, width);
+    const float4 r2 = reduceCg(float4(c.z, 0.0, 0.0, 0.0), lane, width);
     outA = r0.xyz;
     outB = float3(r0.w, r1.xy);
     outC = float3(r1.zw, r2.x);

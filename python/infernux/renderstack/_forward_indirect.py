@@ -16,6 +16,7 @@ from infernux.renderstack._pipeline_common import (
     opaque_queue_range,
     write_deferred_gbuffer,
 )
+from infernux.renderstack._platform_quality import mobile_profile_active
 from infernux.renderstack.default_ray_tracer import DefaultRayTracer
 
 
@@ -42,24 +43,32 @@ def capture_forward_surface(pipeline, graph, *, sun_shadows):
         buffers={**buffers, "depth": surface_depth, "shadow_map": graph.get_texture(SHADOW_MAP_TEXTURE)},
         queue_range=queues, clear=True, materialize_requirements=False,
     )
+    if sun_shadows and pipeline.global_illumination:
+        surface.sample("ray_surface_reprojection")
     mask = add_sun_shadow_mask(graph, surface) if sun_shadows else None
     return ForwardSurface(surface_depth, buffers, surface, mask)
 
 
-def add_sun_shadow_mask(graph, surface):
+def add_sun_shadow_mask(graph, surface, *, quality_name: str = ""):
     """Produce filtered screen-space visibility for the primary directional light."""
     stem = f"_result/{surface.source}/sun_shadow"
     raw = graph.create_texture(f"{stem}/raw", format=Format.RGBA16_SFLOAT, samples=1)
+    mobile = mobile_profile_active()
     with graph.add_pass(f"{surface.source}/Sun Shadow") as p:
         p.set_texture("normal_tex", surface.sample("surface_frame"))
         p.set_texture("surface_tex", surface.sample("surface"))
         p.set_texture("depth_tex", surface.sample(DEPTH_TEXTURE))
         p.set_buffer(SURFACE_RECORDS_BUFFER, surface.sample(SURFACE_RECORDS_BUFFER))
+        if mobile:
+            p.set_param("contact_shadows", False)
+            p.set_param("mobile_fast", True)
+            if quality_name.strip().upper() == "LIGHTWEIGHT":
+                p.set_param("mobile_low", True)
         p.write_color(raw)
         p.fullscreen_quad("infernux/internal/sun_shadow")
     reprojection = surface.has("ray_surface_reprojection")
     motion = surface.sample("ray_surface_reprojection" if reprojection else "motion")
-    previous, current = graph.create_temporal_history(f"{stem}/history", format=Format.R16_SFLOAT)
+    previous, current = graph.create_temporal_history(f"{stem}/history", format=Format.RGBA16_SFLOAT)
     mask = graph.create_texture(SUN_SHADOW_MASK_TEXTURE, format=Format.RG16_SFLOAT, samples=1)
     with graph.add_pass(f"{surface.source}/Sun Shadow Temporal") as p:
         # The packed input is unsigned even when raster motion is selected.
@@ -67,6 +76,8 @@ def add_sun_shadow_mask(graph, surface):
                         "reprojection": motion if reprojection else surface.sample("surface"),
                         "motion": raw if reprojection else motion})
         p.set_param("use_reprojection", reprojection)
+        if mobile:
+            p.set_param("mobile_fast", True)
         p.write_color(mask, slot=0)
         p.write_color(current, slot=1)
         p.fullscreen_quad("infernux/internal/sun_shadow_temporal")

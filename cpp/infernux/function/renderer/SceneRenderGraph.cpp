@@ -584,7 +584,7 @@ void SceneRenderGraph::ReplaceSceneTarget(SceneRenderTarget *sceneTarget)
     InvalidateTemporalHistory();
 }
 
-void SceneRenderGraph::InvalidateTemporalHistory()
+void SceneRenderGraph::InvalidateTemporalHistory(bool preserveWorldProbes)
 {
     // Several discontinuities before the next accepted view begin one new history.
     if (!m_historyResetPending) {
@@ -596,7 +596,8 @@ void SceneRenderGraph::InvalidateTemporalHistory()
     m_temporalSampleIndex = 0;
     UpdateTemporalProjection();
     for (auto &[key, history] : m_temporalHistories) {
-        (void)key;
+        if (preserveWorldProbes && key.find("/probes/") != std::string::npos)
+            continue;
         history.Invalidate();
     }
 }
@@ -1127,8 +1128,13 @@ void SceneRenderGraph::SetCachedCameraView(const RenderViewData &camera)
 {
     const auto &view = camera.view;
     const auto &proj = camera.projection;
-    if (m_hasCachedCameraVP && IsRenderViewCut(m_cachedCameraView, camera))
-        InvalidateTemporalHistory();
+    if (m_hasCachedCameraVP && IsRenderViewCut(m_cachedCameraView, camera)) {
+        const bool sameSceneAndEpoch =
+            m_cachedCameraView.worldId == camera.worldId &&
+            m_cachedCameraView.simulationEpoch == camera.simulationEpoch &&
+            m_cachedCameraView.temporalHistoryRevision == camera.temporalHistoryRevision;
+        InvalidateTemporalHistory(sameSceneAndEpoch);
+    }
 
     m_cachedCameraView = camera;
     m_cachedView = view;

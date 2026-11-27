@@ -1,6 +1,8 @@
 import infernux.shader as shader
 from infernux.shader.lib.ambient_visibility import adjust_diffuse_lighting, ambient_occlusion_factor
-from infernux.shader.lib.deferred_surface import decode_deferred_surface, deferred_raster_context
+from infernux.shader.lib.deferred_surface import (
+    decode_deferred_surface, deferred_raster_context, deferred_shading_context,
+)
 
 
 class DeferredLinearLighting(shader.fullscreen):
@@ -18,6 +20,7 @@ class DeferredLinearLighting(shader.fullscreen):
     diffuse_saturation = shader.parameter.float(default=1.0)
     ssao_strength = shader.parameter.float(default=0.0)
     ssao_contrast = shader.parameter.float(default=1.0)
+    mobile_fast = shader.parameter.bool(default=False)
 
     def main(self, ctx: shader.fragment_input) -> shader.vec4:
         pixel = shader.ivec2(ctx.position.xy)
@@ -29,7 +32,9 @@ class DeferredLinearLighting(shader.fullscreen):
         frame = shader.load(self.normal_tex, pixel, 0)
         surface = decode_deferred_surface(shader.load(self.albedo_tex, pixel, 0), frame,
                                           shader.load(self.emission_tex, pixel, 0), packed.y)
-        shading = deferred_raster_context(ctx.uv, ctx.position.xy, depth, surface.normal_ws, metadata, self.depth_tex)
+        shading = (deferred_shading_context(ctx.uv, ctx.position.xy, depth, surface.normal_ws, metadata)
+                   if self.mobile_fast else
+                   deferred_raster_context(ctx.uv, ctx.position.xy, depth, surface.normal_ws, metadata, self.depth_tex))
         diffuse = shader.load(self.diffuse_irradiance, pixel, 0)
         diffuse = adjust_diffuse_lighting(diffuse, self.diffuse_intensity, self.diffuse_saturation)
         surface.occlusion *= ambient_occlusion_factor(

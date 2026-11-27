@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from infernux.rendergraph.graph import Format, TextureHandle
 from infernux.renderstack._pipeline_common import bind_ray_world
+from infernux.renderstack._platform_quality import effective_probe_grid
 from infernux.renderstack.ray_tracer import RayTracingQuality
 
 # Keep the same world coverage at every quality level.
@@ -50,7 +51,9 @@ def _history(graph, name, format, size):
 def update_probe_volume(ctx, surface_records) -> ProbeVolume:
     """Trace this frame's probe updates; returns the volume consumers read (last frame's)."""
     graph = ctx.graph
-    (count_x, count_y, height), cell_size = _PROBE_GRIDS[ctx.quality]
+    (count_x, count_y, height), cell_size = effective_probe_grid(
+        *_PROBE_GRIDS[ctx.quality], getattr(ctx.quality, "name", "")
+    )
     width = count_x * count_y
     tiles = (width * PROBE_TILE, height * PROBE_TILE)
     meta, meta_out = _history(graph, f"{ctx.name}/probes/meta", Format.RGBA16_SFLOAT, (width, height))

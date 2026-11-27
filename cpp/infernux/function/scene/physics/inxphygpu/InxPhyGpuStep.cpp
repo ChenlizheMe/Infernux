@@ -514,7 +514,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
             }
             response = AddContactResponse(b, model, *contactSlots, capacity, *solver, substepDt, dynamics, massSolves,
                                           factors, contactReports, substeps,
-                                          host.device.GetCapabilities().limits.maxStorageBuffersPerStage, wake,
+                                          host.device.GetCapabilities().limits, wake,
                                           sceneJointDescriptors, handoff.poseTargets, swept, independentScene);
         } else if (controlSlots) {
             AddSceneWakeWork(b, model, dynamics, wake);

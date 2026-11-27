@@ -31,45 +31,6 @@ static const uint SuperStateWords = 11; // 11 uint4 records per super-island
 groupshared float superSharedGrad[SuperDofGroup];
 groupshared float superSharedPrecond[SuperDofGroup];
 groupshared uint superScanBuf[2][SuperDofGroup];
-groupshared float4 superWaveScratch[SuperRowGroup];
-
-float4 reduceSuperGroup(float4 val, uint lane, uint width)
-{
-    __target_switch
-    {
-    case spirv:
-        const float4 wsum = WaveActiveSum(val);
-        const uint wsize = WaveGetLaneCount();
-        if (wsize >= width)
-            return wsum;
-        if (WaveIsFirstLane())
-            superWaveScratch[lane / wsize] = wsum;
-        GroupMemoryBarrierWithGroupSync();
-        const uint waves = (width + wsize - 1u) / wsize;
-        const float4 partial = lane < waves ? superWaveScratch[lane] : float4(0.0);
-        const float4 total = WaveActiveSum(partial);
-        if (lane == 0u)
-            superWaveScratch[0] = total;
-        GroupMemoryBarrierWithGroupSync();
-        const float4 result = superWaveScratch[0];
-        // The first wave writes slot 0 again in the next reduction; every wave must read this total first.
-        GroupMemoryBarrierWithGroupSync();
-        return result;
-    default:
-        superWaveScratch[lane] = val;
-        GroupMemoryBarrierWithGroupSync();
-        for (uint s = width / 2u; s > 0u; s >>= 1u)
-        {
-            if (lane < s && lane + s < width)
-                superWaveScratch[lane] += superWaveScratch[lane + s];
-            GroupMemoryBarrierWithGroupSync();
-        }
-        const float4 outVal = superWaveScratch[0];
-        GroupMemoryBarrierWithGroupSync();
-        return outVal;
-    }
-}
-
 struct SuperIslandDesc
 {
     uint world;
@@ -206,7 +167,7 @@ void super_zero_cursors(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         const uint massBase = d.world * cgOptions[0].z;
         trace = massMatrix[massBase + origBlock * sceneMassRow(SceneBlockDofs) + sceneMassRow(axis) + axis];
     }
-    const float4 tileSums = reduceSuperGroup(float4(trace, 0.0, gaussWarm, 0.0), lane, SuperDofGroup);
+    const float4 tileSums = reduceCg(float4(trace, 0.0, gaussWarm, 0.0), lane, SuperDofGroup);
     if (lane == 0u)
         superPartials[d.dofTileOffset + group.x] = tileSums;
 }
@@ -276,7 +237,7 @@ void super_count_and_init_rows(uint3 group : SV_GroupID, uint lane : SV_GroupInd
             }
         }
     }
-    const float tileDeltaCost = reduceSuperGroup(float4(rowDeltaCost, 0.0, 0.0, 0.0), lane, SuperRowGroup).x;
+    const float tileDeltaCost = reduceCg(float4(rowDeltaCost, 0.0, 0.0, 0.0), lane, SuperRowGroup).x;
     if (lane == 0u)
         superPartials[superRowPartialBase() + 4u * (d.rowTileOffset + group.x) + 0u] =
             float4(tileDeltaCost, 0.0, 0.0, 0.0);
@@ -339,7 +300,7 @@ void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_Gr
     float2 dofPart = float2(0.0);
     for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
         dofPart += superPartials[d.dofTileOffset + t].xz;
-    const float2 dofTotals = reduceSuperGroup(float4(dofPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
+    const float2 dofTotals = reduceCg(float4(dofPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
     const float trace = dofTotals.x;
     const float gaussWarm = dofTotals.y;
 
@@ -347,7 +308,7 @@ void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_Gr
     float rowDeltaPart = 0.0;
     for (uint t = lane; t < d.rowTileCount; t += SuperReduceGroup)
         rowDeltaPart += superPartials[rowBase + 4u * (d.rowTileOffset + t) + 0u].x;
-    const float rowDeltaCost = reduceSuperGroup(float4(rowDeltaPart, 0.0, 0.0, 0.0), lane, SuperReduceGroup).x;
+    const float rowDeltaCost = reduceCg(float4(rowDeltaPart, 0.0, 0.0, 0.0), lane, SuperReduceGroup).x;
 
     // Sequential prefix across tile totals in chunks of 256 tiles (256 * 192 = 49,152 DOFs per chunk!).
     uint runningOffset = 0u;
@@ -355,7 +316,7 @@ void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_Gr
     {
         const uint t = base + lane;
         const uint tileTotal = t < d.dofTileCount ? asuint(superPartials[d.dofTileOffset + t].y) : 0u;
-        superWaveScratch[lane].x = asfloat(tileTotal);
+        cgReduction[lane].x = asfloat(tileTotal);
         GroupMemoryBarrierWithGroupSync();
         if (lane == 0u)
         {
@@ -363,18 +324,18 @@ void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_Gr
             const uint limit = min(SuperReduceGroup, d.dofTileCount - base);
             for (uint i = 0u; i < limit; ++i)
             {
-                const uint c = asuint(superWaveScratch[i].x);
-                superWaveScratch[i].y = asfloat(acc);
+                const uint c = asuint(cgReduction[i].x);
+                cgReduction[i].y = asfloat(acc);
                 acc += c;
             }
-            superWaveScratch[0].z = asfloat(acc);
+            cgReduction[0].z = asfloat(acc);
         }
         GroupMemoryBarrierWithGroupSync();
-        runningOffset = asuint(superWaveScratch[0].z);
+        runningOffset = asuint(cgReduction[0].z);
         if (t < d.dofTileCount)
         {
             float4 slot = superPartials[d.dofTileOffset + t];
-            slot.w = superWaveScratch[lane].y; // Tile exclusive base offset in transposeEntries
+            slot.w = cgReduction[lane].y; // Tile exclusive base offset in transposeEntries
             superPartials[d.dofTileOffset + t] = slot;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -608,7 +569,7 @@ void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group
         const float2 prev = directionHistory[worldDofBase + globalDof].xy;
         partial = float4(g * (pg - prev.y), prev.x * prev.y, g * g, g * pg);
     }
-    const float4 tileSum = reduceSuperGroup(partial, lane, SuperDofGroup);
+    const float4 tileSum = reduceCg(partial, lane, SuperDofGroup);
     if (lane == 0u)
         superPartials[d.dofTileOffset + group.x] = tileSum;
 }
@@ -652,7 +613,7 @@ void super_finalize_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     float4 part = float4(0.0);
     for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
         part += superPartials[d.dofTileOffset + t];
-    const float4 sums = reduceSuperGroup(part, lane, SuperReduceGroup);
+    const float4 sums = reduceCg(part, lane, SuperReduceGroup);
 
     if (lane == 0u)
     {
@@ -744,7 +705,7 @@ void super_update_dir_and_mass_ray(uint3 group : SV_GroupID, uint lane : SV_Grou
         massProducts[idx] = float2(ma, mv);
         terms = float3(dir * dir, dir * (ma - smoothForce[idx]), dir * mv);
     }
-    const float4 tileTerms = reduceSuperGroup(float4(terms, 0.0), lane, SuperDofGroup);
+    const float4 tileTerms = reduceCg(float4(terms, 0.0), lane, SuperDofGroup);
     if (lane == 0u)
         superPartials[d.dofTileOffset + group.x] = tileTerms;
 }
@@ -802,8 +763,8 @@ void super_write_ray_and_eval_origin(uint3 group : SV_GroupID, uint lane : SV_Gr
             }
         }
     }
-    const float4 sum0 = reduceSuperGroup(val0, lane, SuperRowGroup);
-    const float4 eqSum = reduceSuperGroup(float4(eq, 0.0, 0.0), lane, SuperRowGroup);
+    const float4 sum0 = reduceCg(val0, lane, SuperRowGroup);
+    const float4 eqSum = reduceCg(float4(eq, 0.0, 0.0), lane, SuperRowGroup);
     if (lane == 0u)
     {
         const uint rowSlot = superRowPartialBase() + 4u * (d.rowTileOffset + group.x);
@@ -829,7 +790,7 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     float3 dofPart = float3(0.0);
     for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
         dofPart += superPartials[d.dofTileOffset + t].xyz;
-    const float3 dofSums = reduceSuperGroup(float4(dofPart, 0.0), lane, SuperReduceGroup).xyz;
+    const float3 dofSums = reduceCg(float4(dofPart, 0.0), lane, SuperReduceGroup).xyz;
 
     const uint rowBase = superRowPartialBase();
     float4 origPart = float4(0.0);
@@ -840,8 +801,8 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         origPart += superPartials[slot + 0u];
         eqPart += superPartials[slot + 3u].xy;
     }
-    const float4 rowOrig = reduceSuperGroup(origPart, lane, SuperReduceGroup);
-    const float2 eqSums = reduceSuperGroup(float4(eqPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
+    const float4 rowOrig = reduceCg(origPart, lane, SuperReduceGroup);
+    const float2 eqSums = reduceCg(float4(eqPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
 
     if (lane == 0u)
     {
@@ -914,9 +875,9 @@ void super_eval_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             eval3 = evalPreloadedRowRay(p, alphas.w).xyz;
         }
     }
-    const float4 s0 = reduceSuperGroup(float4(eval0, eval1.x), lane, SuperRowGroup);
-    const float4 s1 = reduceSuperGroup(float4(eval1.yz, eval2.xy), lane, SuperRowGroup);
-    const float4 s2 = reduceSuperGroup(float4(eval2.z, eval3), lane, SuperRowGroup);
+    const float4 s0 = reduceCg(float4(eval0, eval1.x), lane, SuperRowGroup);
+    const float4 s1 = reduceCg(float4(eval1.yz, eval2.xy), lane, SuperRowGroup);
+    const float4 s2 = reduceCg(float4(eval2.z, eval3), lane, SuperRowGroup);
     if (lane == 0u)
     {
         const uint slot = superRowPartialBase() + 4u * (d.rowTileOffset + group.x);
@@ -955,9 +916,9 @@ void super_step_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         p1 += superPartials[slot + 1u];
         p2 += superPartials[slot + 2u];
     }
-    const float4 r0 = reduceSuperGroup(p0, lane, SuperReduceGroup);
-    const float4 r1 = reduceSuperGroup(p1, lane, SuperReduceGroup);
-    const float4 r2 = reduceSuperGroup(p2, lane, SuperReduceGroup);
+    const float4 r0 = reduceCg(p0, lane, SuperReduceGroup);
+    const float4 r1 = reduceCg(p1, lane, SuperReduceGroup);
+    const float4 r2 = reduceCg(p2, lane, SuperReduceGroup);
     const float3 sum0 = r0.xyz;
     const float3 sum1 = float3(r0.w, r1.xy);
     const float3 sum2 = float3(r1.zw, r2.x);

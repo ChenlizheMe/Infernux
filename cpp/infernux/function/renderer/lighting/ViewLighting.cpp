@@ -1,5 +1,6 @@
 #include "ViewLighting.h"
 
+#include <cmath>
 #include <function/renderer/RenderWorld.h>
 #include <limits>
 
@@ -49,11 +50,13 @@ ShadowDepthRange VisibleShadowDepthRange(const RenderViewData &camera,
     if (farthest <= 0.0f || nearest == std::numeric_limits<float>::max())
         return result;
 
-    // These are geometry bounds. ComputeShadowVP intersects them with the
-    // effective projection; dormant authored clipping planes do not apply.
+    // Quantize bounds to logarithmic steps so minor camera or receiver motion
+    // does not rescale cascade projections on every frame.
     const float span = std::max(farthest - nearest, 0.001f);
-    result.nearDepth = nearest;
-    result.farDepth = farthest + span * 0.05f;
+    const float quantizedNear = std::max(0.001f, std::exp2(std::floor(std::log2(nearest) * 4.0f) * 0.25f));
+    const float paddedFar = std::max(farthest + span * 0.05f, quantizedNear + 0.001f);
+    result.nearDepth = quantizedNear;
+    result.farDepth = std::exp2(std::ceil(std::log2(paddedFar) * 8.0f) * 0.125f);
     return result;
 }
 } // namespace

@@ -886,17 +886,23 @@ PreloadedRowRay preloadRowRay(uint index, uint contactBase, bool elliptic, float
         p.tangentCount = count - 1u;
         const float before = min(p.start, 0.0);
         p.oldCost = 0.5 * p.diagonal * before * before;
-        for (uint j = 1u; j < count; ++j)
+        [ForceUnroll]
+        for (uint k = 0u; k < 5u; ++k)
         {
-            const ConstraintSolveState stateJ = constraintState[index + j];
-            p.uu[j - 1u] = stateJ.residual;
-            p.vv[j - 1u] = stateJ.ray;
-            p.dd[j - 1u] = rows[index + j].diagonal;
-            p.bb[j - 1u] = stateJ.bound;
+            if (k + 1u < count)
+            {
+                const ConstraintSolveState stateJ = constraintState[index + k + 1u];
+                p.uu[k] = stateJ.residual;
+                p.vv[k] = stateJ.ray;
+                p.dd[k] = rows[index + k + 1u].diagonal;
+                p.bb[k] = stateJ.bound;
+            }
         }
         p.oldCost += coulombPairCost(float2(p.uu[0], p.tangentCount > 1u ? p.uu[1] : 0.0), p.dd[0], p.bb[0]);
-        for (uint j = 2u; j < p.tangentCount; ++j)
-            p.oldCost += evaluateFriction(p.uu[j], p.dd[j], p.bb[j]).cost;
+        [ForceUnroll]
+        for (uint j = 2u; j < 5u; ++j)
+            if (j < p.tangentCount)
+                p.oldCost += evaluateFriction(p.uu[j], p.dd[j], p.bb[j]).cost;
         return p;
     }
     if (contactBlock && count > 1u)
@@ -909,20 +915,24 @@ PreloadedRowRay preloadRowRay(uint index, uint contactBase, bool elliptic, float
             p.quadratic = p.diagonal * float3(0.5 * p.start * p.start, p.start * p.direction, p.direction * p.direction);
             p.tangentStart = float2(0.0);
             p.tangentZz = 0.0;
-            for (uint j = 1u; j < contact.geometry.z; ++j)
+            [ForceUnroll]
+            for (uint k = 0u; k < 5u; ++k)
             {
-                const ConstraintSolveState stateJ = constraintState[index + j];
-                const float u = stateJ.residual;
-                const float v = stateJ.ray;
-                const float d = rows[index + j].diagonal;
-                const float muj = contactFriction(contact, j - 1u);
-                p.quadratic += d * float3(0.5 * u * u, u * v, v * v);
-                const float uu = muj * u;
-                const float vv = muj * v;
-                p.uu[j - 1u] = uu;
-                p.vv[j - 1u] = vv;
-                p.tangentStart += float2(uu * uu, uu * vv);
-                p.tangentZz += vv * vv;
+                if (k + 1u < contact.geometry.z)
+                {
+                    const ConstraintSolveState stateJ = constraintState[index + k + 1u];
+                    const float u = stateJ.residual;
+                    const float v = stateJ.ray;
+                    const float d = rows[index + k + 1u].diagonal;
+                    const float muj = contactFriction(contact, k);
+                    p.quadratic += d * float3(0.5 * u * u, u * v, v * v);
+                    const float uu = muj * u;
+                    const float vv = muj * v;
+                    p.uu[k] = uu;
+                    p.vv[k] = vv;
+                    p.tangentStart += float2(uu * uu, uu * vv);
+                    p.tangentZz += vv * vv;
+                }
             }
             p.dm = p.diagonal / max(CgMinValue, p.mu * p.mu * (1.0 + p.mu * p.mu));
             p.n0 = p.mu * p.start;
@@ -966,23 +976,31 @@ float4 evalPreloadedRowRay(PreloadedRowRay p, float alpha)
         const float2 pairRay = float2(p.vv[0], p.tangentCount > 1u ? p.vv[1] : 0.0);
         const float3 pair = coulombPairRay(pairStart + alpha * pairRay, pairRay, p.dd[0], p.bb[0]);
         value += float3(pair.x - coulombPairCost(pairStart, p.dd[0], p.bb[0]), pair.yz);
-        for (uint j = 2u; j < p.tangentCount; ++j)
+        [ForceUnroll]
+        for (uint j = 2u; j < 5u; ++j)
         {
-            const float rayDelta = alpha * p.vv[j];
-            const ConstraintEvaluation spin = evaluateFriction(p.uu[j] + rayDelta, p.dd[j], p.bb[j]);
-            value += float3(frictionRayCostChange(p.uu[j], rayDelta, p.bb[j], p.bb[j] / p.dd[j], p.dd[j]),
-                            -spin.force * p.vv[j],
-                            spin.state == QuadraticConstraint ? p.dd[j] * p.vv[j] * p.vv[j] : 0.0);
+            if (j < p.tangentCount)
+            {
+                const float rayDelta = alpha * p.vv[j];
+                const ConstraintEvaluation spin = evaluateFriction(p.uu[j] + rayDelta, p.dd[j], p.bb[j]);
+                value += float3(frictionRayCostChange(p.uu[j], rayDelta, p.bb[j], p.bb[j] / p.dd[j], p.dd[j]),
+                                -spin.force * p.vv[j],
+                                spin.state == QuadraticConstraint ? p.dd[j] * p.vv[j] * p.vv[j] : 0.0);
+            }
         }
         return float4(value, p.oldCost);
     }
     if (p.mode == PreloadRowCone)
     {
         float2 tangentXY = float2(0.0);
-        for (uint j = 0u; j < p.tangentCount; ++j)
+        [ForceUnroll]
+        for (uint j = 0u; j < 5u; ++j)
         {
-            const float tv = p.uu[j] + alpha * p.vv[j];
-            tangentXY += float2(tv * tv, tv * p.vv[j]);
+            if (j < p.tangentCount)
+            {
+                const float tv = p.uu[j] + alpha * p.vv[j];
+                tangentXY += float2(tv * tv, tv * p.vv[j]);
+            }
         }
         const float3 tangent = float3(tangentXY, p.tangentZz);
         const float n = p.mu * end;
@@ -1031,9 +1049,142 @@ float4 evalPreloadedRowRay(PreloadedRowRay p, float alpha)
                   end < 0.0 ? p.diagonal * p.direction * p.direction : 0.0, p.oldCost);
 }
 
+float4 unilateralRay(float start, float direction, float diagonal, float alpha)
+{
+    const float delta = alpha * direction;
+    const float end = start + delta;
+    const float before = min(start, 0.0);
+    const float after = min(end, 0.0);
+    const float displacement = start < 0.0 && end < 0.0 ? delta : after - before;
+    return float4(0.5 * diagonal * displacement * (after + before), diagonal * after * direction,
+                  end < 0.0 ? diagonal * direction * direction : 0.0, 0.5 * diagonal * before * before);
+}
+
+float4 boundedFrictionRay(float start, float direction, float diagonal, float bound, float alpha)
+{
+    const float delta = alpha * direction;
+    const ConstraintEvaluation after = evaluateFriction(start + delta, diagonal, bound);
+    return float4(frictionRayCostChange(start, delta, bound, bound / diagonal, diagonal),
+                  -after.force * direction,
+                  after.state == QuadraticConstraint ? diagonal * direction * direction : 0.0,
+                  evaluateFriction(start, diagonal, bound).cost);
+}
+
+float4 coulombContactRay(uint index, uint count, float4 result, float alpha)
+{
+    const ConstraintSolveState first = constraintState[index + 1u];
+    const float diagonal = rows[index + 1u].diagonal;
+    float2 start = float2(first.residual, 0.0);
+    float2 direction = float2(first.ray, 0.0);
+    if (count > 2u)
+    {
+        const ConstraintSolveState second = constraintState[index + 2u];
+        start.y = second.residual;
+        direction.y = second.ray;
+    }
+    const float3 pair = coulombPairRay(start + alpha * direction, direction, diagonal, first.bound);
+    const float oldCost = coulombPairCost(start, diagonal, first.bound);
+    result += float4(pair.x - oldCost, pair.yz, oldCost);
+    for (uint j = 3u; j < count; ++j)
+    {
+        const ConstraintSolveState spin = constraintState[index + j];
+        result += boundedFrictionRay(spin.residual, spin.ray, rows[index + j].diagonal, spin.bound, alpha);
+    }
+    return result;
+}
+
+float4 ellipticContactRay(uint index, Contact contact, float inverseFrictionRatio,
+                          float start, float direction, float diagonal, float alpha)
+{
+    float3 quadratic = diagonal * float3(0.5 * start * start, start * direction, direction * direction);
+    float2 tangentStart = float2(0.0);
+    float3 tangent = float3(0.0);
+    for (uint j = 1u; j < contact.geometry.z; ++j)
+    {
+        const ConstraintSolveState state = constraintState[index + j];
+        const float u = state.residual;
+        const float v = state.ray;
+        const float d = rows[index + j].diagonal;
+        const float friction = contactFriction(contact, j - 1u);
+        quadratic += d * float3(0.5 * u * u, u * v, v * v);
+        const float uu = friction * u;
+        const float vv = friction * v;
+        const float tv = uu + alpha * vv;
+        tangentStart += float2(uu * uu, uu * vv);
+        tangent += float3(tv * tv, tv * vv, vv * vv);
+    }
+
+    const float mu = contact.friction.x * inverseFrictionRatio;
+    const float dm = diagonal / max(CgMinValue, mu * mu * (1.0 + mu * mu));
+    const float n0 = mu * start;
+    const float t0 = sqrt(tangentStart.x);
+    const uint previous = coneRegion(n0, t0, mu);
+    const float previousGap = n0 - mu * t0;
+    const float oldCost = previous == ConeQuadratic ? quadratic.x :
+                          previous == ConeMiddle ? 0.5 * dm * previousGap * previousGap : 0.0;
+
+    const float delta = alpha * direction;
+    const float n = mu * (start + delta);
+    const float t = sqrt(tangent.x);
+    const uint next = coneRegion(n, t, mu);
+    const float quadraticDelta = alpha * (quadratic.y + 0.5 * alpha * quadratic.z);
+    if (next == ConeSatisfied)
+        return float4(-oldCost, 0.0, 0.0, oldCost);
+    if (next == ConeQuadratic)
+    {
+        float change = quadraticDelta;
+        if (previous == ConeMiddle)
+        {
+            const float boundary = mu * n0 + t0;
+            change += 0.5 * dm * boundary * boundary;
+        }
+        else if (previous == ConeSatisfied)
+            change = 0.5 * dm * (1.0 + mu * mu) * (n * n + tangent.x);
+        return float4(change, quadratic.y + alpha * quadratic.z, quadratic.z, oldCost);
+    }
+
+    const float tSlope = tangent.y / t;
+    const float tCurvature = max(0.0, tangent.z - tSlope * tSlope) / t;
+    const float gap = n - mu * t;
+    const float gapSlope = mu * (direction - tSlope);
+    float change = 0.5 * dm * gap * gap;
+    if (previous == ConeMiddle)
+    {
+        const float tDelta = alpha * (2.0 * tangentStart.y + alpha * tangent.z) / (t + t0);
+        const float gapDelta = mu * (delta - tDelta);
+        change = 0.5 * dm * gapDelta * (2.0 * previousGap + gapDelta);
+    }
+    else if (previous == ConeQuadratic)
+    {
+        const float boundary = mu * n + t;
+        change = quadraticDelta - 0.5 * dm * boundary * boundary;
+    }
+    return float4(change, dm * gap * gapSlope,
+                  dm * (gapSlope * gapSlope - gap * mu * tCurvature), oldCost);
+}
+
 float4 cgRowRay(uint index, uint contactBase, bool elliptic, float inverseFrictionRatio, float alpha)
 {
-    return evalPreloadedRowRay(preloadRowRay(index, contactBase, elliptic, inverseFrictionRatio), alpha);
+    const ConstraintRow row = rows[index];
+    const uint kind = row.kind;
+    const bool contactBlock = elliptic && kind == ContactRow;
+    if (kind == EqualityRow || kind == ContactFrictionRow || (contactBlock && row.layout.w != 0u))
+        return float4(0.0);
+
+    const ConstraintSolveState state = constraintState[index];
+    if (isFrictionConstraint(kind))
+        return boundedFrictionRay(state.residual, state.ray, row.diagonal, row.frictionLoss, alpha);
+    const float4 normal = unilateralRay(state.residual, state.ray, row.diagonal, alpha);
+    if (!contactBlock)
+        return normal;
+
+    const Contact contact = contacts[contactBase + row.layout.z];
+    const uint count = contact.geometry.z;
+    if (count <= 1u)
+        return normal;
+    if ((settings[1].w & CoulombFriction) != 0u)
+        return coulombContactRay(index, count, normal, alpha);
+    return ellipticContactRay(index, contact, inverseFrictionRatio, state.residual, state.ray, row.diagonal, alpha);
 }
 
 float2 equalityRayTerms<let Island : bool, let Serial : bool>(uint world, uint rowCount, uint lane, CgRegion region)
@@ -1072,42 +1223,6 @@ float4 evaluateCgRay<let Island : bool, let Serial : bool>(
                       state.gauss.x + alpha * state.gauss.y, state.gauss.y);
     return sum;
 }
-
-#ifndef INX_SHADER_TARGET_WGSL
-void evaluateCgRayTriple<let Island : bool, let Serial : bool>(
-    CgWorld state, uint world, uint lane, float3 alphas, CgRegion region, uint ownerCount,
-    out float3 val0, out float3 val1, out float3 val2)
-{
-    const uint4 limit = settings[0];
-    const bool elliptic = (settings[1].w & EllipticCone) != 0;
-    const float ratio = asfloat(settings[2 + world].y);
-    const uint stride = Serial ? 1u : region.width;
-    const uint rowBase = world * limit.z;
-    const uint contactBase = world * limit.y;
-    const uint count = activeRowCount(state, ownerCount);
-    float3 sum0 = float3(0.0);
-    float3 sum1 = float3(0.0);
-    float3 sum2 = float3(0.0);
-    for (uint row = lane; row < count; row += stride)
-    {
-        const PreloadedRowRay p = preloadRowRay(rowBase + activeRowIndex<Island>(region, ownerCount, row), contactBase, elliptic, ratio);
-        if (p.mode != PreloadRowSkipped)
-        {
-            sum0 += evalPreloadedRowRay(p, alphas.x).xyz;
-            sum1 += evalPreloadedRowRay(p, alphas.y).xyz;
-            sum2 += evalPreloadedRowRay(p, alphas.z).xyz;
-        }
-    }
-    if (!Serial)
-        reduceCgTriple(sum0, sum1, sum2, lane, region.width, sum0, sum1, sum2);
-    val0 = sum0 + float3(alphas.x * (state.gauss.x + 0.5 * alphas.x * state.gauss.y),
-                         state.gauss.x + alphas.x * state.gauss.y, state.gauss.y);
-    val1 = sum1 + float3(alphas.y * (state.gauss.x + 0.5 * alphas.y * state.gauss.y),
-                         state.gauss.x + alphas.y * state.gauss.y, state.gauss.y);
-    val2 = sum2 + float3(alphas.z * (state.gauss.x + 0.5 * alphas.z * state.gauss.y),
-                         state.gauss.x + alphas.z * state.gauss.y, state.gauss.y);
-}
-#endif
 
 struct RayPoint
 {
@@ -1174,89 +1289,6 @@ void syncCgRows<let Local : bool>()
 
 #include "contact_island_plan.slang"
 
-#ifndef INX_SHADER_TARGET_WGSL
-// Register-resident cooperative line search when each lane holds at most one preloaded owner row.
-void searchProjectedRayPreloaded(
-    uint world, uint lane, uint width, CgWorld ray, float4 initial, PreloadedRowRay myRay, inout CgWorld state)
-{
-    const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - ray.gauss.y)) +
-                                     abs(ray.gauss.x));
-    const float2 tolerances = asfloat(settings[2 + world].zw);
-    const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
-    RayPoint best = {0.0, float3(0.0)};
-    bool finished = abs(initial.y) <= noise;
-    if (!finished)
-    {
-        const RayPoint origin = {0.0, initial.xyz};
-        const float alpha = newtonAlpha(origin);
-        const float3 tPart = myRay.mode != PreloadRowSkipped ? evalPreloadedRowRay(myRay, alpha).xyz : float3(0.0);
-        const float3 tSum = reduceCg(float4(tPart, 0.0), lane, width).xyz +
-                            float3(alpha * (ray.gauss.x + 0.5 * alpha * ray.gauss.y),
-                                   ray.gauss.x + alpha * ray.gauss.y, ray.gauss.y);
-        const RayPoint trial = {alpha, tSum};
-        finished = acceptRay(best, trial, tolerance);
-        if (trial.value.x < best.value.x)
-            best = trial;
-        RayPoint lo = trial.value.y < origin.value.y ? trial : origin;
-        RayPoint hi = trial.value.y < origin.value.y ? origin : trial;
-        const uint iterationLimit = cgOptions[0].y;
-        for (uint i = 0u; i < iterationLimit && !finished; ++i)
-        {
-            const float left = newtonAlpha(lo);
-            const float right = newtonAlpha(hi);
-            const float mid = 0.5 * (lo.alpha + hi.alpha);
-            float3 p0 = float3(0.0), p1 = float3(0.0), p2 = float3(0.0);
-            if (myRay.mode != PreloadRowSkipped)
-            {
-                p0 = evalPreloadedRowRay(myRay, left).xyz;
-                p1 = evalPreloadedRowRay(myRay, right).xyz;
-                p2 = evalPreloadedRowRay(myRay, mid).xyz;
-            }
-            float3 s0, s1, s2;
-            reduceCgTriple(p0, p1, p2, lane, width, s0, s1, s2);
-            const RayPoint leftPoint = {left, s0 + float3(left * (ray.gauss.x + 0.5 * left * ray.gauss.y),
-                                                          ray.gauss.x + left * ray.gauss.y, ray.gauss.y)};
-            const RayPoint rightPoint = {right, s1 + float3(right * (ray.gauss.x + 0.5 * right * ray.gauss.y),
-                                                            ray.gauss.x + right * ray.gauss.y, ray.gauss.y)};
-            const RayPoint midPoint = {mid, s2 + float3(mid * (ray.gauss.x + 0.5 * mid * ray.gauss.y),
-                                                        ray.gauss.x + mid * ray.gauss.y, ray.gauss.y)};
-            RayPoint accepted = {0.0, float3(0.0)};
-            const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
-            const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
-            const bool acceptMid = acceptRay(accepted, midPoint, tolerance);
-            if (acceptLeft || acceptRight || acceptMid)
-            {
-                best = accepted;
-                finished = true;
-            }
-            else
-            {
-                const bool loLeft = tightenRay(lo, leftPoint);
-                const bool loMid = tightenRay(lo, midPoint);
-                const bool loRight = tightenRay(lo, rightPoint);
-                const bool overshoot = hi.value.y < 0.0 && rightPoint.value.y > 0.0;
-                const bool hiRight = tightenRay(hi, rightPoint);
-                if (overshoot)
-                    hi = rightPoint;
-                const bool hiMid = tightenRay(hi, midPoint);
-                const bool hiLeft = tightenRay(hi, leftPoint);
-                const bool bracketDone = lo.value.y < 0.0 && hi.value.y > 0.0 && hi.alpha > lo.alpha &&
-                                         (hi.alpha - lo.alpha) <= 1.0e-5 * max(1.0, hi.alpha);
-                finished = bracketDone || !(loLeft || loMid || loRight || overshoot || hiRight || hiMid || hiLeft);
-                if (lo.value.x < best.value.x)
-                    best = lo;
-                if (hi.value.x < best.value.x)
-                    best = hi;
-            }
-        }
-    }
-    state.progress.x += 1;
-    if (!finished)
-        state.progress.w |= LineSearchLimit;
-    state.search.xy = float2(best.alpha, -best.value.x);
-}
-#endif
-
 INX_WGSL_NOINLINE
 void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
     uint world, uint lane, CgRegion region, uint ownerCount, CgWorld ray, float4 initial, inout CgWorld state)
@@ -1285,18 +1317,9 @@ void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
             const float left = newtonAlpha(lo);
             const float right = newtonAlpha(hi);
             const float mid = 0.5 * (lo.alpha + hi.alpha);
-#ifdef INX_SHADER_TARGET_WGSL
             const RayPoint leftPoint = {left, evaluateCgRay<Island, Serial>(ray, world, lane, left, region, ownerCount).xyz};
             const RayPoint rightPoint = {right, evaluateCgRay<Island, Serial>(ray, world, lane, right, region, ownerCount).xyz};
             const RayPoint midPoint = {mid, evaluateCgRay<Island, Serial>(ray, world, lane, mid, region, ownerCount).xyz};
-#else
-            float3 evalLeft, evalRight, evalMid;
-            evaluateCgRayTriple<Island, Serial>(ray, world, lane, float3(left, right, mid), region, ownerCount,
-                                                evalLeft, evalRight, evalMid);
-            const RayPoint leftPoint = {left, evalLeft};
-            const RayPoint rightPoint = {right, evalRight};
-            const RayPoint midPoint = {mid, evalMid};
-#endif
             RayPoint accepted = {0.0, float3(0.0)};
             const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
             const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
@@ -1350,52 +1373,6 @@ void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region,
     const bool elliptic = (settings[1].w & EllipticCone) != 0u;
     const float ratio = asfloat(settings[2u + world].y);
     const uint count = activeRowCount(state, ownerCount);
-
-#ifndef INX_SHADER_TARGET_WGSL
-    // Fast path: when all owner rows fit in one wave-wide pass per lane, preload each lane's
-    // ray struct once in registers so trial and all bisection rounds perform zero VRAM loads.
-    if (ownerCount <= region.width)
-    {
-        PreloadedRowRay myRay = {};
-        float2 eq = float2(0.0);
-        float4 val0 = float4(0.0);
-        if (lane < ownerCount)
-        {
-            const uint index = base + localOwnerRows[lane];
-            const ConstraintRow row = rows[index];
-            if (ownsContactBlock(row))
-            {
-                const Contact contact = contacts[contactBase + row.layout.z];
-                writeConstraintRay(world, index, row);
-                for (uint j = 1u; j < contact.geometry.z; ++j)
-                    writeConstraintRay(world, index + j, rows[index + j]);
-                myRay = preloadRowRay(index, contactBase, elliptic, ratio);
-                val0 = evalPreloadedRowRay(myRay, 0.0);
-            }
-            else if (row.kind != ContactFrictionRow)
-            {
-                writeConstraintRay(world, index, row);
-                if (row.kind == EqualityRow)
-                {
-                    const float dir = constraintState[index].ray;
-                    eq = (row.diagonal * dir) * float2(constraintState[index].residual, dir);
-                }
-                else
-                {
-                    myRay = preloadRowRay(index, contactBase, elliptic, ratio);
-                    val0 = evalPreloadedRowRay(myRay, 0.0);
-                }
-            }
-        }
-        float3 rowOrigXyz, eqXyz, unusedZ;
-        reduceCgTriple(val0.xyz, float3(val0.w, eq), float3(0.0), lane, region.width, rowOrigXyz, eqXyz, unusedZ);
-        CgWorld ray = state;
-        ray.gauss += eqXyz.yz;
-        const float4 initial = float4(rowOrigXyz.x, rowOrigXyz.y + ray.gauss.x, rowOrigXyz.z + ray.gauss.y, eqXyz.x);
-        searchProjectedRayPreloaded(world, lane, region.width, ray, initial, myRay, state);
-        return;
-    }
-#endif
 
     float2 eq = float2(0.0);
     float4 val0 = float4(0.0);

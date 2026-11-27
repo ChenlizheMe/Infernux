@@ -102,19 +102,25 @@ uint blockHessianFactorOffset(uint world, uint block)
 void factorBlockHessianInRegisters(uint world, uint block, inout float hessian[BlockHessianWords])
 {
     const uint massBase = world * cgOptions[0].z + block * sceneMassRow(SceneBlockDofs);
+    [ForceUnroll]
     for (uint i = 0u; i < SceneBlockDofs; ++i)
+        [ForceUnroll]
         for (uint k = i; k < SceneBlockDofs; ++k)
             hessian[i * SceneBlockDofs + k] += massMatrix[massBase + sceneMassRow(k) + i];
+    [ForceUnroll]
     for (uint i = 0u; i < SceneBlockDofs; ++i)
     {
         float pivot = hessian[i * SceneBlockDofs + i];
+        [ForceUnroll]
         for (uint k = 0u; k < i; ++k)
             pivot -= hessian[k * SceneBlockDofs + i] * hessian[k * SceneBlockDofs + i];
         const float diagonal = sqrt(max(pivot, CgMinValue));
         hessian[i * SceneBlockDofs + i] = diagonal;
+        [ForceUnroll]
         for (uint j = i + 1u; j < SceneBlockDofs; ++j)
         {
             float value = hessian[i * SceneBlockDofs + j];
+            [ForceUnroll]
             for (uint k = 0u; k < i; ++k)
                 value -= hessian[k * SceneBlockDofs + i] * hessian[k * SceneBlockDofs + j];
             hessian[i * SceneBlockDofs + j] = value / diagonal;
@@ -124,17 +130,21 @@ void factorBlockHessianInRegisters(uint world, uint block, inout float hessian[B
 
 void solveRegisterBlockHessian(float hessian[BlockHessianWords], inout float values[SmallMassWidth])
 {
+    [ForceUnroll]
     for (uint i = 0u; i < SceneBlockDofs; ++i)
     {
         float value = values[i];
+        [ForceUnroll]
         for (uint k = 0u; k < i; ++k)
             value -= hessian[k * SceneBlockDofs + i] * values[k];
         values[i] = value / hessian[i * SceneBlockDofs + i];
     }
+    [ForceUnroll]
     for (uint i = SceneBlockDofs; i != 0u; --i)
     {
         const uint column = i - 1u;
         float value = values[column];
+        [ForceUnroll]
         for (uint k = i; k < SceneBlockDofs; ++k)
             value -= hessian[column * SceneBlockDofs + k] * values[k];
         values[column] = value / hessian[column * SceneBlockDofs + column];
@@ -144,7 +154,9 @@ void solveRegisterBlockHessian(float hessian[BlockHessianWords], inout float val
 void writeBlockHessianUpper(uint world, uint block, float hessian[BlockHessianWords])
 {
     const uint factor = blockHessianFactorOffset(world, block);
+    [ForceUnroll]
     for (uint i = 0u; i < SceneBlockDofs; ++i)
+        [ForceUnroll]
         for (uint j = i; j < SceneBlockDofs; ++j)
             hessianFactors[factor + i * SceneBlockDofs + j] = hessian[i * SceneBlockDofs + j];
 }

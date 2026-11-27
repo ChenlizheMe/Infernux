@@ -14,13 +14,61 @@ class TemporalAA(shader.fullscreen):
     depth_tex = shader.input("depth", shader.Depth2D)
     motion_tex = shader.input("motion", shader.Color2D)
     feedback = shader.parameter.float(default=0.875, range=(0.0, 0.98))
+    mobile_fast = shader.parameter.bool(default=False)
 
     def main(self, ctx: shader.fragment_input) -> tuple[shader.vec4, shader.vec4]:
+        uv_fwidth = shader.fwidth(ctx.uv)
+        if self.mobile_fast:
+            extent_m = shader.ivec2(shader.dimensions(self.source_tex, 0))
+            source_size_m = shader.vec2(extent_m)
+            pixel_m = shader.clamp(shader.ivec2(ctx.uv * source_size_m), shader.ivec2(0), extent_m - 1)
+            c0 = taa_color_to_ycbcr(shader.load(self.source_tex, pixel_m, 0))
+            c1 = taa_color_to_ycbcr(shader.load(self.source_tex, shader.max(pixel_m - shader.ivec2(1, 0), shader.ivec2(0)), 0))
+            c2 = taa_color_to_ycbcr(shader.load(self.source_tex, shader.min(pixel_m + shader.ivec2(1, 0), extent_m - 1), 0))
+            c3 = taa_color_to_ycbcr(shader.load(self.source_tex, shader.max(pixel_m - shader.ivec2(0, 1), shader.ivec2(0)), 0))
+            c4 = taa_color_to_ycbcr(shader.load(self.source_tex, shader.min(pixel_m + shader.ivec2(0, 1), extent_m - 1), 0))
+            mean_m = (c0 + c1 + c2 + c3 + c4) * 0.2
+            moment_sq_m = (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4) * 0.2
+            deviation_m = shader.sqrt(shader.max(moment_sq_m - mean_m * mean_m, 0.0))
+            color_min_m = shader.min(c0, shader.min(shader.min(c1, c2), shader.min(c3, c4)))
+            color_max_m = shader.max(c0, shader.max(shader.max(c1, c2), shader.max(c3, c4)))
+            current_m = shader.mix(c0, mean_m, 0.15)
+            guide_out = shader.vec4(6.0, 0.0, 0.0, 0.0)
+            if self.feedback <= 0.0 or not self.history_tex.valid:
+                return (taa_ycbcr_to_color(current_m), guide_out)
+            motion_extent_m = shader.ivec2(shader.dimensions(self.motion_tex, 0))
+            motion_pixel_m = shader.clamp(shader.ivec2(ctx.uv * shader.vec2(motion_extent_m)), shader.ivec2(0), motion_extent_m - 1)
+            motion_m = shader.load(self.motion_tex, motion_pixel_m, 0).xy
+            previous_uv_m = ctx.uv - motion_m
+            if shader.all(motion_m == shader.vec2(0.0)):
+                depth_extent_m = shader.ivec2(shader.dimensions(self.depth_tex, 0))
+                depth_pixel_m = shader.clamp(shader.ivec2(ctx.uv * shader.vec2(depth_extent_m)), shader.ivec2(0), depth_extent_m - 1)
+                if shader.load(self.depth_tex, depth_pixel_m, 0) <= 0.0:
+                    camera_m = shader.camera()
+                    if shader.abs(camera_m.projection_matrix[3][3]) < 0.5:
+                        jitter_uv_m = shader._view_jitter_pixels() / shader.view().size
+                        far_point_m = world_position(ctx.uv + jitter_uv_m, 0.0, camera_m)
+                        direction_m = far_point_m - shader.view().camera_position_ws
+                        previous_sky_m = camera_m.previous_view_projection_matrix @ shader.vec4(direction_m, 0.0)
+                        if previous_sky_m.w <= 0.0:
+                            return (taa_ycbcr_to_color(current_m), guide_out)
+                        previous_sky_ndc_m = previous_sky_m.xy / previous_sky_m.w
+                        previous_uv_m = (shader.vec2(previous_sky_ndc_m.x, -previous_sky_ndc_m.y) * 0.5 + 0.5
+                                         - jitter_uv_m + shader._view_jitter_delta_uv())
+            if shader.any(previous_uv_m < 0.0) or shader.any(previous_uv_m >= 1.0):
+                return (taa_ycbcr_to_color(current_m), guide_out)
+            history_m = taa_color_to_ycbcr(shader.sample_level(self.history_tex, previous_uv_m, 0.0))
+            lo_m = shader.max(mean_m - deviation_m * 1.25, color_min_m - deviation_m * 0.25)
+            hi_m = shader.min(mean_m + deviation_m * 1.25, color_max_m + deviation_m * 0.25)
+            clipped_m = shader.clamp(history_m, lo_m, hi_m)
+            speed_m = shader.length((ctx.uv - previous_uv_m) * source_size_m)
+            blend_m = shader.mix(1.0 - self.feedback, 0.25, shader.smoothstep(0.5, 4.0, speed_m))
+            return (taa_ycbcr_to_color(shader.mix(clipped_m, current_m, blend_m)), guide_out)
         extent = shader.ivec2(shader.dimensions(self.source_tex, 0))
         source_size = shader.vec2(extent)
         source_position = ctx.uv * source_size
         pixel = shader.ivec2(source_position)
-        source_to_output = source_size * shader.fwidth(ctx.uv)
+        source_to_output = source_size * uv_fwidth
         # The projection displacement moves geometry across the raster.
         # The corresponding sample lies on the opposite side of its pixel center.
         sample_offset = ((shader.vec2(pixel) + 0.5 - source_position) / source_to_output

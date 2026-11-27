@@ -69,11 +69,11 @@ bool VkSwapchainManager::Create(const VkDeviceContext &context, uint32_t width, 
 {
     // Resolve the process loader only after the device has initialized (Volk
     // does not publish its device functions during this owner's construction).
-    const auto waitForPresent = reinterpret_cast<PFN_vkWaitForPresentKHR>(
-        vkGetDeviceProcAddr(context.GetDevice(), "vkWaitForPresentKHR"));
-    const Dispatch dispatch{vkCreateSwapchainKHR,  vkGetSwapchainImagesKHR, vkCreateImageView,  vkCreateSemaphore,
-                            vkAcquireNextImageKHR, vkDestroySwapchainKHR,   vkDestroyImageView, vkDestroySemaphore,
-                            waitForPresent};
+    const auto waitForPresent =
+        reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(context.GetDevice(), "vkWaitForPresentKHR"));
+    const Dispatch dispatch{vkCreateSwapchainKHR, vkGetSwapchainImagesKHR, vkCreateImageView,
+                            vkCreateSemaphore,    vkAcquireNextImageKHR,   vkDestroySwapchainKHR,
+                            vkDestroyImageView,   vkDestroySemaphore,      waitForPresent};
     return Create(context, width, height, dispatch);
 }
 
@@ -361,7 +361,15 @@ SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t
     const uint64_t presentId = m_generation.presentId + 1;
     const bool fifo = m_generation.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                       m_generation.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-    const bool trackDisplay = paceDisplay && fifo && m_dispatch.waitForPresent;
+#if defined(__ANDROID__)
+    // Android SurfaceFlinger signals vkWaitForPresentKHR only after hardware scanout
+    // (1-2 VSyncs after GPU completion), which serializes rendering to one frame in flight.
+    const bool allowDisplayWait = false;
+#else
+    const bool allowDisplayWait = m_preferredPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                                  m_preferredPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+#endif
+    const bool trackDisplay = paceDisplay && fifo && allowDisplayWait && m_dispatch.waitForPresent;
     VkPresentIdKHR idInfo{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
     if (trackDisplay) {
         idInfo.swapchainCount = 1;
@@ -392,8 +400,8 @@ SwapchainResult VkSwapchainManager::WaitForDisplaySlot(uint64_t timeoutNanosecon
 {
     if (!m_generation.awaitingDisplay)
         return SwapchainResult::Success;
-    const VkResult result = m_dispatch.waitForPresent(m_device, m_generation.swapchain, m_generation.presentId,
-                                                      timeoutNanoseconds);
+    const VkResult result =
+        m_dispatch.waitForPresent(m_device, m_generation.swapchain, m_generation.presentId, timeoutNanoseconds);
     if (result == VK_TIMEOUT)
         return SwapchainResult::SkipFrame;
     m_generation.awaitingDisplay = false;
@@ -461,10 +469,18 @@ VkPresentModeKHR VkSwapchainManager::ChoosePresentMode(const std::vector<VkPrese
         }
     }
 
-    // Fallback chain: MAILBOX → FIFO (always available)
+    // Fallback chain: MAILBOX -> FIFO_RELAXED (when low-latency/uncapped was requested) -> FIFO
     for (const auto &mode : modes) {
         if (mode == VK_PRESENT_MODE_MAILBOX_KHR) {
             return mode;
+        }
+    }
+    if (m_preferredPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+        m_preferredPresentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
+        for (const auto &mode : modes) {
+            if (mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+                return mode;
+            }
         }
     }
 

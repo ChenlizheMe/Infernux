@@ -43,6 +43,12 @@ bool inx_evaluate_ray_lit_hit(RaySurfaceHit attributes, uint surface_id, float l
     return inx_evaluate_ray_lit_hit(attributes, surface_id, inx_ray_material_header(surface_id), lod, surface);
 }
 
+[noinline] bool inx_accept_alpha_clipped_hit(RayPage page, TraceRay ray, RayHit candidate, uint4 header, float lod)
+{
+    InxSurfaceData surface;
+    return inx_evaluate_ray_lit_hit(ray_surface_at_hit_fast(page, ray, candidate), candidate.surface_id, header, lod, surface);
+}
+
 struct InxRayLitHitPolicy : RayHitPolicy
 {
     float lod;
@@ -54,8 +60,7 @@ struct InxRayLitHitPolicy : RayHitPolicy
             return header.x != inx_ray_material_excluded;
         if (!(asfloat(header.w) > 0.0))
             return true;
-        InxSurfaceData surface;
-        return inx_evaluate_ray_lit_hit(ray_surface_at_hit_fast(page, ray, candidate), candidate.surface_id, header, lod, surface);
+        return inx_accept_alpha_clipped_hit(page, ray, candidate, header, lod);
     }
 };
 
@@ -195,7 +200,7 @@ TraceRay inx_ray_light_visibility(float3 origin, InxTransportLight light)
     return inx_ray_open_segment(origin, to_light);
 }
 
-float3 inx_ray_direct_radiance<let UseDirectionalAtlas : bool>(
+[noinline] float3 inx_ray_direct_radiance<let UseDirectionalAtlas : bool>(
     RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
     uint4 metadata, InxBuffer_uint4 records, float3 outgoing, uint seed)
 {
@@ -327,7 +332,7 @@ bool inx_ray_emitter_visible(RayPage page, float3 origin, InxRayEmitterSample sa
     return trace_visibility(page, inx_ray_open_segment(origin, segment), 0xffffffffu, material);
 }
 
-float3 inx_ray_emissive_direct(RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
+[noinline] float3 inx_ray_emissive_direct(RayPage page, RaySurfaceHit attributes, InxSurfaceData surface,
     float3 outgoing, float3 geometric, uint seed, float maximum)
 {
     let sample = inx_ray_emitter_sample(page, attributes.position_ws, inx_ray_uniform3(seed ^ 0x39aa145du), maximum);
@@ -391,13 +396,13 @@ int3 inx_probe_generation(int3 cell, int3 size)
 }
 
 // Irradiance / pi at a surface, or -1 when no valid probe surrounds it.
-float3 inx_probe_irradiance(InxProbeVolume probes, float3 position, float3 normal)
+[noinline] float3 inx_probe_irradiance(InxProbeVolume probes, float3 position, float3 normal)
 {
     if (!(probes.size.w > 0.0))
         return float3(-1.0);
     int3 size = int3(probes.size.xyz);
     float cell_size = probes.grid.w;
-    float3 g = (position + normal * (0.3 * cell_size)) / cell_size - 0.5;
+    float3 g = (position + normal * (0.05 * cell_size)) / cell_size - 0.5;
     float3 base = floor(g);
     float3 f = g - base;
     int3 base_cell = int3(base);
@@ -432,12 +437,12 @@ float3 inx_probe_irradiance(InxProbeVolume probes, float3 position, float3 norma
         float facing = saturate(dot(toward, normal));
         if (facing <= 0.0)
             continue;
-        float3 from_probe = position + normal * (0.2 * cell_size) - probe;
+        float3 from_probe = position + normal * (0.05 * cell_size) - probe;
         float distance = length(from_probe);
         float2 tile_start = float2(texel) * 8.0 + 1.0;
         float2 depth_uv = (tile_start + inx_probe_octahedral(from_probe / max(distance, 1.0e-6)) * 6.0) / atlas_extent;
         float visible = inx_probe_visibility(probes, depth_uv, distance);
-        float weight = facing * max(visible, 1.0e-4);
+        float weight = facing * visible;
         // Crush tiny weights so nearly invisible probes cannot tint the result.
         if (weight < 0.2)
             weight *= weight * weight * 25.0;
@@ -446,7 +451,7 @@ float3 inx_probe_irradiance(InxProbeVolume probes, float3 position, float3 norma
                                                               (tile_start + irradiance_offset) / atlas_extent, 0.0).rgb;
         total += weight;
     }
-    return total > 1.0e-4 ? sum / total : float3(-1.0);
+    return total > 1.0e-3 ? sum / total : float3(-1.0);
 }
 
 public struct InxProbeHit
@@ -609,9 +614,6 @@ InxDiffuseIncident inx_screen_diffuse_candidate(TraceRay ray, InxUInt2DGather de
             if (light.radiance.a > 0.0)
                 return inx_diffuse_incident_light(light.radiance.rgb, light.witness);
         }
-        // The marched interval stayed in front of every visible surface; only
-        // geometry hidden from the camera inside it can be skipped.
-        world_minimum = max(ray.minimum, 0.9 * screen.clear);
     }
     return (InxDiffuseIncident)0;
 }

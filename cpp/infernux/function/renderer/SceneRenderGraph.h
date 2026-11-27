@@ -821,7 +821,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     }
 
     /// Drop accumulated temporal color history for this view.
-    void InvalidateTemporalHistory();
+    void InvalidateTemporalHistory(bool preserveWorldProbes = false);
 
     /// @brief Get per-graph shadow descriptor set (set 1) for the current frame-in-flight
     [[nodiscard]] VkDescriptorSet GetPerViewDescriptorSet() const;

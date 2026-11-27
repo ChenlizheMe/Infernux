@@ -642,27 +642,36 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                 break;
             [[fallthrough]];
         case Step::UpdateShadows:
-            if (shadowChanges->Advance(window)) {
-                shadowHistory = shadowChanges->Take();
-                shadowChanges.reset();
-                emissiveBuild = std::make_unique<RayEmissiveBuild>(
-                    emissiveSources, (meshCandidate ? meshCandidate : sharedMeshes)->referenceAreas, instancePage,
-                    surfaceCount);
-                step = Step::BuildEmissiveTable;
-            }
-            break;
-        case Step::BuildEmissiveTable:
-            if (emissiveBuild->Advance(window)) {
-                emissiveBuild.reset();
-                if (sharedMeshes && NeedsDeformation()) {
-                    step = Step::Deform;
+            do {
+                uint32_t shadowBudget = window;
+                if (shadowChanges->Advance(shadowBudget)) {
+                    shadowHistory = shadowChanges->Take();
+                    shadowChanges.reset();
+                    emissiveBuild = std::make_unique<RayEmissiveBuild>(
+                        emissiveSources, (meshCandidate ? meshCandidate : sharedMeshes)->referenceAreas, instancePage,
+                        surfaceCount);
+                    step = Step::BuildEmissiveTable;
                     break;
                 }
-                StartUpload(meshCandidate ? RayPageUpload(meshPage)
-                                          : RayPageUpload(instancePage, RayGeometryStatus::Ready, shadowHistory.serial,
-                                                          shadowHistory.stamps));
-                step = Step::Upload;
-            }
+            } while (window == FullBuild);
+            if (window != FullBuild)
+                break;
+            [[fallthrough]];
+        case Step::BuildEmissiveTable:
+            do {
+                if (emissiveBuild->Advance(window)) {
+                    emissiveBuild.reset();
+                    if (sharedMeshes && NeedsDeformation()) {
+                        step = Step::Deform;
+                        break;
+                    }
+                    StartUpload(meshCandidate ? RayPageUpload(meshPage)
+                                              : RayPageUpload(instancePage, RayGeometryStatus::Ready,
+                                                              shadowHistory.serial, shadowHistory.stamps));
+                    step = Step::Upload;
+                    break;
+                }
+            } while (window == FullBuild);
             break;
         case Step::Upload:
         case Step::Deform:
@@ -802,8 +811,9 @@ RayWorldGeometryBinding RayWorldGeometry::Acquire(const std::shared_ptr<const Re
             if (!value->meshes)
                 value->skinBasis = std::move(skinBasis);
             m_publications.emplace_back(value);
+            if (!TryPublishInlineInstances(value))
+                m_owner.Wake(m_source);
             publication = std::move(value);
-            m_owner.Wake(m_source);
         }
     }
     if (publication->buffer)
@@ -834,6 +844,77 @@ std::shared_ptr<RayWorldGeometryPublication> RayWorldGeometry::FindPending() con
             return value;
     }
     return {};
+}
+
+bool RayWorldGeometry::TryPublishInlineInstances(const std::shared_ptr<RayWorldGeometryPublication> &publication)
+{
+    if (m_active || m_job.IsValid() || !publication->meshes || !publication->meshes->refit.meshes.empty() ||
+        publication->meshes->draws.size() > InlineWorkWindow) {
+        return false;
+    }
+    if (!m_owner.CanAdmitResource(FrameWorkResource::Cpu, 0, true))
+        return false;
+
+    uint64_t workspace = 3 * sizeof(RayGeometryWord);
+    workspace = AddStorage(
+        workspace,
+        publication->meshes->draws.size() * (512u + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource)) +
+            publication->meshes->shadowHistory.stamps.size() * 2u * sizeof(RayGeometryWord));
+    for (const auto &draw : publication->meshes->draws)
+        workspace = AddStorage(workspace, uint64_t{draw.triangleCount} * sizeof(RayGeometryWord));
+    if (workspace > m_owner.CpuStorageLimit())
+        return false;
+    auto storage = m_owner.TryReserveCpuStorage(workspace);
+    if (!storage)
+        return false;
+
+    auto build = std::make_shared<RayWorldGeometryBuild>();
+    build->publication = publication;
+    build->world = std::move(publication->world);
+    build->sharedMeshes = publication->meshes;
+    build->workspace = workspace;
+    build->storage = std::move(storage);
+    build->step = RayWorldGeometryBuild::Step::CollectInstances;
+
+    const auto opportunity = m_owner.Opportunity();
+    const auto cpuGrant = m_owner.RecordAcceptedResource(FrameWorkResource::Cpu, 0);
+    build->Run(FullBuild);
+    m_owner.ObserveResource(FrameWorkResource::Cpu, build->elapsed, opportunity, cpuGrant);
+
+    if (build->failure) {
+        try {
+            std::rethrow_exception(build->failure);
+        } catch (const std::exception &error) {
+            INXLOG_ERROR("World ray geometry preparation failed: ", error.what());
+        }
+        publication->status = RayGeometryStatus::Unavailable;
+        return true;
+    }
+
+    if (build->step == RayWorldGeometryBuild::Step::Upload) {
+        const auto bytes = build->UploadBytes(m_owner.ResourceRemaining(FrameWorkResource::Transfer));
+        if (bytes > 0 && m_owner.CanAdmitResource(FrameWorkResource::Transfer, bytes, true)) {
+            try {
+                const bool done = build->Upload(m_device, bytes);
+                m_owner.RecordAcceptedResource(FrameWorkResource::Transfer,
+                                               bytes + std::exchange(build->topologyUploadBytes, 0));
+                if (done) {
+                    publication->buffer = std::move(build->buffer);
+                    publication->visibilitySerial = build->VisibilitySerial();
+                    publication->meshes = build->PublishedMeshes();
+                    publication->status = RayGeometryStatus::Ready;
+                    return true;
+                }
+            } catch (const std::exception &error) {
+                INXLOG_ERROR("World ray geometry upload failed: ", error.what());
+                publication->status = RayGeometryStatus::Unavailable;
+                return true;
+            }
+        }
+    }
+
+    m_active = std::move(build);
+    return false;
 }
 
 void RayWorldGeometry::Observe()

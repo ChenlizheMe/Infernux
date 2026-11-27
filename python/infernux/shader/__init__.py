@@ -538,6 +538,7 @@ class _Lighting:
     """
 
     shade = staticmethod(_gpu_intrinsic("lighting.shade"))
+    _shade_ray_mobile = staticmethod(_gpu_intrinsic("lighting._shade_ray_mobile"))
     _indirect_delta = staticmethod(_gpu_intrinsic("lighting._indirect_delta"))
     pbr = staticmethod(_gpu_intrinsic("lighting.pbr"))
     pbr_indirect = staticmethod(_gpu_intrinsic("lighting.pbr_indirect"))
@@ -558,6 +559,8 @@ class _Lighting:
     sky_gradient = staticmethod(_gpu_intrinsic("lighting.sky_gradient"))
     sky = staticmethod(_gpu_intrinsic("lighting.sky"))
     _sun_shadow = staticmethod(_gpu_intrinsic("lighting._sun_shadow"))
+    _sun_shadow_fast = staticmethod(_gpu_intrinsic("lighting._sun_shadow_fast"))
+    _sun_shadow_low = staticmethod(_gpu_intrinsic("lighting._sun_shadow_low"))
 
 
 lighting = _Lighting()

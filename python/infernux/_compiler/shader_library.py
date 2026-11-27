@@ -104,9 +104,13 @@ _ENGINE_FUNCTIONS = {"frame_time": ("inx_frame_time", "float", ()),
 _ENGINE_FUNCTIONS.update({
     "lighting._shade_ray": ("inx_evaluate_material_ray", "float3", (
         "InxSurfaceData", "InxShadingContext", "uint", "float4")),
+    "lighting._shade_ray_mobile": ("inx_evaluate_material_ray_mobile", "float3", (
+        "InxSurfaceData", "InxShadingContext", "uint", "float4")),
     "lighting._indirect_delta": ("inx_evaluate_indirect_delta", "float3", (
         "InxSurfaceData", "InxShadingContext", "uint", "float", "float4")),
     "lighting._sun_shadow": ("inx_sun_shadow_moments", "float3", ("float3", "float3", "float", "float2")),
+    "lighting._sun_shadow_fast": ("inx_sun_shadow_moments_fast", "float3", ("float3", "float3", "float", "float2")),
+    "lighting._sun_shadow_low": ("inx_sun_shadow_moments_low", "float3", ("float3", "float3", "float", "float2")),
     "lighting.sun": ("inx_sun", "float4", ()),
     "lighting.sun_radiance": ("inx_sun_radiance", "float3", ()),
     "lighting.time_of_day": ("inx_time_of_day", "float", ()),
@@ -128,7 +132,8 @@ _ENGINE_MODULES = {"inx_ui_context": ("UIContext", "WorldUIContext"),
                                  "_ray_lighting_changed", "_ray_proposals_changed", "_view_jitter_delta_uv",
                                  "_view_jitter_pixels", "_view_sample_index", "view", "ViewContext"),
                    "inx_camera": ("camera", "CameraContext"),
-                   "inx_lighting": ("lighting._sun_shadow", "lighting.sun", "lighting.sun_radiance",
+                   "inx_lighting": ("lighting._sun_shadow", "lighting._sun_shadow_fast", "lighting._sun_shadow_low",
+                                    "lighting.sun", "lighting.sun_radiance",
                                     "lighting.time_of_day", "lighting.sky_horizon", "lighting.sky_zenith",
                                     "lighting.sky_ground", "lighting.sky_tint", "lighting.sun_disc",
                                     "lighting.sky_gradient", "lighting.sky"),
@@ -152,7 +157,9 @@ def engine_imports(body, alias, *, graph, owner):
         from .shader import _world_ray_module
 
         modules.append(_world_ray_module(graph, owner, ray_use).name)
-    if any(alias + "." + name in names for name in ("lighting.shade", "lighting._shade_ray", "lighting._indirect_delta")):
+    if any(alias + "." + name in names for name in (
+        "lighting.shade", "lighting._shade_ray", "lighting._shade_ray_mobile", "lighting._indirect_delta",
+    )):
         from .shading_model import surface_lighting_module
 
         modules.append(surface_lighting_module(graph, owner, body[0]).name)
@@ -162,7 +169,8 @@ def engine_imports(body, alias, *, graph, owner):
 def uses_surface_lighting(body, alias, functions):
     return any(function.lighting_specialization for function in functions.values()) or any(
         isinstance(node, ast.Call) and qualified(node.func) in {
-            alias + ".lighting.shade", alias + ".lighting._shade_ray", alias + ".lighting._indirect_delta",
+            alias + ".lighting.shade", alias + ".lighting._shade_ray", alias + ".lighting._shade_ray_mobile",
+            alias + ".lighting._indirect_delta",
             alias + ".lighting.particle_pbr",
             alias + ".lighting.six_way_smoke"}
         for declaration in body for node in ast.walk(declaration)
@@ -355,7 +363,8 @@ class ShaderEmitter(SlangEmitter):
                 if self.infer(value) != kind:
                     self.error(value, "shader." + operation + " requires " + kind, code="author.type")
             specialization = "<" + self.lighting_mode + ">" if operation in {
-                "lighting._shade_ray", "lighting.particle_pbr", "lighting.six_way_smoke"} else ""
+                "lighting._shade_ray", "lighting._shade_ray_mobile",
+                "lighting.particle_pbr", "lighting.six_way_smoke"} else ""
             return symbol + specialization + "(" + ", ".join(self.visit(value) for value in node.args) + ")"
         if operation == "SurfaceData" and operation != qualified(node.func):
             values = {keyword.arg: keyword.value for keyword in node.keywords}

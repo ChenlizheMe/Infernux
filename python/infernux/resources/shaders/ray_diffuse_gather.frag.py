@@ -5,7 +5,7 @@ from infernux.shader.lib.ray_sh_filter import (
     sh_history_error_limit, sh_history_mismatch, sh_trace_pixel,
 )
 from infernux.shader.lib.ray_moments import sample_direction, sh_coefficients
-from infernux.shader.lib.ray_surface_depth import diffuse_previous_uv_delta
+from infernux.shader.lib.ray_surface_depth import diffuse_previous_uv_delta, previous_device_depth
 from infernux.shader.lib.surface import decode_octahedral_normal
 
 
@@ -21,23 +21,29 @@ class RayDiffuseGather(shader.fullscreen):
     reprojection = shader.input("reprojection", shader.UInt2D)
     use_visibility = shader.parameter.bool(default=False)
     trace_divisor = shader.parameter.int(default=4)
+    sh_divisor = shader.parameter.int(default=2)
+    mobile_fast = shader.parameter.bool(default=False)
 
     def main(self, ctx: shader.fragment_input) -> tuple[shader.vec4, shader.vec4, shader.vec4]:
         cell = shader.ivec2(ctx.position.xy)
         observed = shader.ivec2(shader.dimensions(self.observations, 0))
         full = shader.ivec2(shader.dimensions(self.primary, 0))
-        extent = shader.ivec2(shader.dimensions(self.guide, 0))
+        guide_extent = shader.ivec2(shader.dimensions(self.guide, 0))
+        extent = shader.ivec2(shader.dimensions(self.old_state, 0))
         index = shader._view_sample_index()
-        source = sh_guide_pixel(cell, full, sh_guide_phase(index))
-        geometry = shader.load(self.guide, cell, 0)
+        phase = sh_guide_phase(index)
+        source = sh_guide_pixel(cell, full, phase) if self.sh_divisor == 2 else shader.min(cell * self.sh_divisor + phase, full - 1)
+        guide_cell = shader.min(cell * shader.max(self.sh_divisor >> 1, 1), guide_extent - 1)
+        geometry = shader.load(self.guide, guide_cell, 0)
         depth = shader.as_float(geometry.x)
         if depth <= 0.0:
             return (shader.vec4(0.0), shader.vec4(0.0), shader.vec4(0.0))
         view_normal = sh_guide_normal(geometry.y)
-        n = (shader.transpose(shader.camera().view_matrix) @ shader.vec4(view_normal, 0.0)).xyz
+        camera = shader.camera()
+        n = (shader.transpose(camera.view_matrix) @ shader.vec4(view_normal, 0.0)).xyz
         trace_scale = shader.vec2(observed) / shader.vec2(full)
         anchor = (shader.vec2(cell) + 0.5) * shader.vec2(observed) / shader.vec2(extent)
-        footprint = 32.0 * trace_scale
+        footprint = shader.max(32.0 * trace_scale, shader.vec2(2.5))
         facing = sh_facing(view_normal)
         r = shader.vec4(0.0)
         g = shader.vec4(0.0)
@@ -55,13 +61,14 @@ class RayDiffuseGather(shader.fullscreen):
             old = shader.load(self.old_state, at_previous, 0)
             primary = shader.load(self.primary, source, 0)
             normal_here = decode_octahedral_normal(shader.unpack_half_2x16(primary.z))
-            if primary.x != 0 and sh_history_mismatch(old, depth, normal_here) <= sh_history_error_limit():
+            expected_depth = previous_device_depth(reproj.y, depth, camera)
+            if primary.x != 0 and sh_history_mismatch(old, expected_depth, normal_here) <= sh_history_error_limit():
                 age = old.x
-        taps = 8.0
+        taps = 6.0 if self.mobile_fast else 8.0
         if age < 4.0:
-            taps = 32.0
+            taps = 16.0 if self.mobile_fast else 32.0
         elif age < 16.0:
-            taps = 16.0
+            taps = 10.0 if self.mobile_fast else 16.0
         for i in range(32):
             if shader.float(i) >= taps:
                 break
