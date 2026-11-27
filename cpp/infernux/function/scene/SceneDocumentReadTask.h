@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SceneAuthoringIdentity.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -12,6 +13,13 @@
 namespace infernux
 {
 class InxMesh;
+
+struct SceneDocumentReadPayload
+{
+    nlohmann::json document;
+    SceneAuthoringIdentity identities;
+    std::vector<std::shared_ptr<InxMesh>> meshAssets;
+};
 
 class SceneDocumentReadTicket
 {
@@ -35,6 +43,7 @@ class SceneDocumentReadTicket
     [[nodiscard]] std::optional<AtomicFileState> GetFileState() const;
     bool Cancel();
     nlohmann::json TakeDocument();
+    SceneDocumentReadPayload TakePayload();
 
   private:
     struct State
@@ -45,6 +54,7 @@ class SceneDocumentReadTicket
         std::atomic<uint64_t> workerThread{0};
         mutable std::mutex mutex;
         nlohmann::json document;
+        SceneAuthoringIdentity identities;
         std::vector<std::shared_ptr<InxMesh>> meshAssets;
         std::optional<AtomicFileState> fileState;
         std::string error;

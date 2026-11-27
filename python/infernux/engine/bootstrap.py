@@ -145,9 +145,6 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         self._report_progress("Preparing scene system\u2026")
         self._setup_scene_change_cleanup()
 
-        self._report_progress("Loading scene\u2026")
-        self._load_initial_scene()
-
         self._report_progress("Refreshing project resources\u2026")
         if self.engine:
             resources = getattr(self.engine, "_resources_manager", None)
@@ -165,6 +162,10 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
             if self.plugin_manager is not None:
                 self.plugin_manager.catch_up_preloads()
             self._prewarm_inspector_metadata()
+
+        self._report_progress("Loading scene\u2026")
+        self._load_initial_scene()
+        self._warmup_initial_editor_scene()
 
         self._finish_progress()
 
@@ -649,3 +650,27 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         self.scene_file_manager.load_last_scene_or_default()
         if self.scene_file_manager.last_scene_load["status"] != "failed":
             self.scene_file_manager.restore_session_state(_panel_state.get("scene_session"))
+
+    def _warmup_initial_editor_scene(self) -> None:
+        """Complete startup scene work and pre-render the Scene View while hidden."""
+        if self.engine is None or self.scene_file_manager is None:
+            return
+        native = self.engine.get_native_engine()
+        if native is None or getattr(native, "exit_requested", False):
+            return
+        complete_startup = getattr(self.scene_file_manager, "complete_pending_startup_load", None)
+        if callable(complete_startup):
+            complete_startup()
+        if not getattr(native, "has_renderer", False):
+            return
+        try:
+            # Tick 0 builds the docked ImGui layout, resizes SceneRenderTarget
+            # to the real viewport dimensions, marks SceneView visible, and
+            # flushes initial physics broadphase while the window is still hidden.
+            # Tick 1 renders the initial Scene View texture at that final size
+            # so revealing the window never flashes "Loading scene...".
+            self.engine.tick(0.0)
+            if not native.exit_requested and self.engine.get_scene_texture_id() == 0:
+                self.engine.tick(0.0)
+        except Exception as exc:
+            Debug.log_suppressed("EditorBootstrap.warmup_initial_editor_scene", exc)

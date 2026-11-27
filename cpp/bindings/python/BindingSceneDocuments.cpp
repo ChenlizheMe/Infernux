@@ -1,13 +1,13 @@
 #include "BindingSceneInternal.h"
 #include "JsonPyBridge.h"
 #include "core/threading/JobSystem.h"
+#include "function/resources/AssetImporter/AssetImporter.h"
+#include "function/resources/InxMesh/SceneMeshArtifacts.h"
 #include "function/scene/GameObject.h"
 #include "function/scene/Scene.h"
 #include "function/scene/SceneAssetSavePreparation.h"
 #include "function/scene/SceneDocumentReadTask.h"
 #include "function/scene/SceneResourceDependencyPreflight.h"
-#include "function/resources/InxMesh/SceneMeshArtifacts.h"
-#include "function/resources/AssetImporter/AssetImporter.h"
 #include <string_view>
 
 namespace py = pybind11;
@@ -18,9 +18,70 @@ namespace infernux
 class ScenePlayModeSnapshot
 {
   public:
-    explicit ScenePlayModeSnapshot(nlohmann::json document) : m_document(std::move(document))
+    explicit ScenePlayModeSnapshot(nlohmann::json document, SceneAuthoringIdentity identities = {},
+                                   bool hasExplicitIdentities = false, bool prevalidatedSchema = false,
+                                   std::vector<std::shared_ptr<InxMesh>> meshAssets = {})
+        : m_document(std::move(document)), m_identities(std::move(identities)),
+          m_hasExplicitIdentities(hasExplicitIdentities), m_prevalidatedSchema(prevalidatedSchema),
+          m_meshAssets(meshAssets.empty() ? SceneMeshArtifacts::Preload(m_document) : std::move(meshAssets))
     {
-        m_meshAssets = SceneMeshArtifacts::Preload(m_document);
+    }
+
+    [[nodiscard]] py::object ToPythonDict() const
+    {
+        if (m_hasExplicitIdentities && !m_document.contains("authoring_identity")) {
+            nlohmann::json copy = m_document;
+            copy["authoring_identity"] = SerializeSceneAuthoringIdentity(m_identities);
+            return JsonToPython(copy);
+        }
+        return JsonToPython(m_document);
+    }
+
+    [[nodiscard]] bool HasModelReconciliationCandidates() const
+    {
+        const auto hasCandidate = [&](const auto &self, const nlohmann::json &object) -> bool {
+            if (!object.is_object())
+                return false;
+            if (object.contains("model_source"))
+                return true;
+            const auto componentsIt = object.find("components");
+            if (componentsIt != object.end() && componentsIt->is_array()) {
+                for (const auto &component : *componentsIt) {
+                    const auto typeIt = component.find("type_id");
+                    if (typeIt == component.end() || !typeIt->is_string())
+                        continue;
+                    const std::string &typeId = typeIt->get_ref<const std::string &>();
+                    if (typeId != "native:infernux.MeshRenderer" && typeId != "native:infernux.SkinnedMeshRenderer")
+                        continue;
+                    const auto dataIt = component.find("data");
+                    if (dataIt == component.end() || !dataIt->is_object())
+                        continue;
+                    const auto nodePathIt = dataIt->find("modelNodePath");
+                    if (nodePathIt != dataIt->end() && nodePathIt->is_string() &&
+                        !nodePathIt->get_ref<const std::string &>().empty())
+                        return true;
+                    const auto snakePathIt = dataIt->find("model_node_path");
+                    if (snakePathIt != dataIt->end() && snakePathIt->is_string() &&
+                        !snakePathIt->get_ref<const std::string &>().empty())
+                        return true;
+                }
+            }
+            const auto childrenIt = object.find("children");
+            if (childrenIt != object.end() && childrenIt->is_array()) {
+                for (const auto &child : *childrenIt)
+                    if (self(self, child))
+                        return true;
+            }
+            return false;
+        };
+
+        const auto objectsIt = m_document.find("objects");
+        if (objectsIt != m_document.end() && objectsIt->is_array()) {
+            for (const auto &object : *objectsIt)
+                if (hasCandidate(hasCandidate, object))
+                    return true;
+        }
+        return false;
     }
 
     [[nodiscard]] py::tuple GetPythonComponentRecords() const
@@ -98,11 +159,15 @@ class ScenePlayModeSnapshot
 
     [[nodiscard]] std::shared_ptr<SceneCommitToken> CommitRetainingWorld(Scene &scene, bool newInstanceIds) const
     {
-        return scene.CommitDocumentRetainingCurrentWorld(m_document, newInstanceIds);
+        return scene.CommitDocumentRetainingCurrentWorld(
+            m_document, newInstanceIds, m_hasExplicitIdentities ? &m_identities : nullptr, m_prevalidatedSchema);
     }
 
   private:
     nlohmann::json m_document;
+    SceneAuthoringIdentity m_identities;
+    bool m_hasExplicitIdentities = false;
+    bool m_prevalidatedSchema = false;
     std::vector<std::shared_ptr<InxMesh>> m_meshAssets;
 };
 
@@ -133,28 +198,44 @@ void BindSceneDocumentTypes(py::module_ &m)
         .def("cancel", &SceneDocumentReadTicket::Cancel)
         .def(
             "_take_document", [](SceneDocumentReadTicket &ticket) { return JsonToPython(ticket.TakeDocument()); },
-            "Consume and return the validated scene document");
+            "Consume and return the validated scene document")
+        .def(
+            "_take_snapshot",
+            [](SceneDocumentReadTicket &ticket) {
+                auto payload = ticket.TakePayload();
+                return std::make_shared<ScenePlayModeSnapshot>(
+                    std::move(payload.document), std::move(payload.identities), /*hasExplicitIdentities=*/true,
+                    /*prevalidatedSchema=*/true, std::move(payload.meshAssets));
+            },
+            "Consume and return an opaque native scene snapshot without crossing the Python JSON bridge");
     m.def("_schedule_scene_document_read", &ScheduleSceneDocumentRead, py::arg("path"),
           "Schedule scene file IO and structural validation on the native JobSystem");
-    m.def("_resolve_imported_scene_meshes", [](const std::string &path, py::handle document) {
-        auto projection = PythonToJson(document);
-        SceneMeshArtifacts::Apply(projection, SceneMeshArtifacts::Capture(path));
-        return JsonToPython(projection);
-    }, py::arg("path"), py::arg("document"));
-    m.def("_cook_scene_mesh_artifacts", [](py::handle document) {
-        auto projection = PythonToJson(document);
-        ImportArtifact artifact{InxResourceMeta{}};
-        {
-            py::gil_scoped_release release;
-            SceneMeshArtifacts::Cook(projection, artifact);
-            SceneMeshArtifacts::Apply(projection, nlohmann::json::parse(
-                artifact.metadata.GetDataAs<std::string>("inline_mesh_artifacts")).get<SceneMeshArtifacts::ComponentMap>());
-        }
-        py::dict products;
-        for (const auto &mesh : artifact.runtimeCpuArtifacts)
-            products[py::str(SceneMeshArtifacts::RelativePath(mesh.guid))] = py::bytes(mesh.bytes);
-        return py::make_tuple(JsonToPython(projection), std::move(products));
-    }, py::arg("document"), "Cook resolved scene/prefab geometry with the same importer used by Library");
+    m.def(
+        "_resolve_imported_scene_meshes",
+        [](const std::string &path, py::handle document) {
+            auto projection = PythonToJson(document);
+            SceneMeshArtifacts::Apply(projection, SceneMeshArtifacts::Capture(path));
+            return JsonToPython(projection);
+        },
+        py::arg("path"), py::arg("document"));
+    m.def(
+        "_cook_scene_mesh_artifacts",
+        [](py::handle document) {
+            auto projection = PythonToJson(document);
+            ImportArtifact artifact{InxResourceMeta{}};
+            {
+                py::gil_scoped_release release;
+                SceneMeshArtifacts::Cook(projection, artifact);
+                SceneMeshArtifacts::Apply(
+                    projection, nlohmann::json::parse(artifact.metadata.GetDataAs<std::string>("inline_mesh_artifacts"))
+                                    .get<SceneMeshArtifacts::ComponentMap>());
+            }
+            py::dict products;
+            for (const auto &mesh : artifact.runtimeCpuArtifacts)
+                products[py::str(SceneMeshArtifacts::RelativePath(mesh.guid))] = py::bytes(mesh.bytes);
+            return py::make_tuple(JsonToPython(projection), std::move(products));
+        },
+        py::arg("document"), "Cook resolved scene/prefab geometry with the same importer used by Library");
     m.def(
         "_validate_resolved_scene_document",
         [](py::handle document) { ValidateResolvedSceneDocument(PythonToJson(document)); }, py::arg("document"),
@@ -202,7 +283,9 @@ void BindSceneDocumentTypes(py::module_ &m)
     py::class_<ScenePlayModeSnapshot, std::shared_ptr<ScenePlayModeSnapshot>>(m, "_ScenePlayModeSnapshot")
         .def("_python_component_records", &ScenePlayModeSnapshot::GetPythonComponentRecords)
         .def("_preflight_resource_dependencies", &ScenePlayModeSnapshot::PreflightResourceDependencies)
-        .def("_resource_dependencies", &ScenePlayModeSnapshot::ResourceDependencies);
+        .def("_resource_dependencies", &ScenePlayModeSnapshot::ResourceDependencies)
+        .def("_to_dict", &ScenePlayModeSnapshot::ToPythonDict)
+        .def("_has_model_reconciliation_candidates", &ScenePlayModeSnapshot::HasModelReconciliationCandidates);
 }
 
 void BindSceneDocuments(NativeClass<Scene> &cls)
@@ -214,15 +297,17 @@ void BindSceneDocuments(NativeClass<Scene> &cls)
             [](const Scene &scene) { return JsonToPython(scene.SerializeAuthoringDocument()); },
             "Serialize a GUID Scene authoring document without runtime allocation state")
         .def(
-            "serialize_document", [](const Scene &scene) { return JsonToPython(scene.SerializeDocument()); },
+            "serialize_document", [](const Scene &scene) { return JsonToPython(scene.SerializeDocument(true)); },
             "Serialize scene to a Python document")
         .def(
             "_capture_play_mode_snapshot",
             [](const Scene &scene) {
                 const SceneMeshArtifacts::SnapshotScope geometry;
-                return std::make_shared<ScenePlayModeSnapshot>(scene.SerializeDocument());
+                return std::make_shared<ScenePlayModeSnapshot>(
+                    scene.SerializeDocument(/*includeAuthoringIdentity=*/false), scene.GetAuthoringIdentity(),
+                    /*hasExplicitIdentities=*/true, /*prevalidatedSchema=*/true);
             },
-            "Capture an opaque native scene document for Play Mode restoration")
+            "Capture an opaque native scene document for Play Mode and history restoration")
         .def(
             "_commit_document",
             [](Scene &scene, const PythonDocument &document) { return scene.DeserializeDocument(document.value); },

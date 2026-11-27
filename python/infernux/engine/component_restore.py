@@ -219,7 +219,12 @@ class PreparedPythonComponentGraph:
         self._closed = True
 
 
-def _collect_scene_document_python_descriptors(document: dict, *, object_id_field="id"):
+def _collect_scene_document_python_descriptors(document, *, object_id_field="id"):
+    if object_id_field == "id":
+        records = getattr(document, "_python_component_records", None)
+        if callable(records):
+            object_ids, native_types, raw_descriptors = records()
+            return set(object_ids), set(native_types), list(raw_descriptors)
     if not isinstance(document, dict) or not isinstance(document.get("objects"), list):
         raise PythonComponentRestoreError("Scene document requires an objects array")
 

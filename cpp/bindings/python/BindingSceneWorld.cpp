@@ -320,20 +320,31 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
             py::return_value_policy::reference, "Get all root-level GameObjects")
         .def("get_all_objects", &Scene::GetAllObjects, py::return_value_policy::reference,
              "Get all GameObjects in the scene")
+        .def("_get_roots_containing_prefab_instances", &Scene::GetRootsContainingPrefabInstances,
+             py::return_value_policy::reference,
+             "Get root GameObjects whose subtrees contain at least one linked prefab instance")
+        .def("_get_py_component_objects", &Scene::GetPyComponentObjects, py::return_value_policy::reference,
+             "Get GameObjects hosting one or more Python components")
+        .def("_get_model_instance_guids", &Scene::GetModelInstanceGuids,
+             "Get sorted unique compound model asset GUIDs referenced in this scene")
         .def(
             "find_objects_with_component",
             [](Scene &scene, const std::string &typeName) {
                 std::vector<GameObject *> result;
-                for (GameObject *object : scene.GetAllObjects()) {
+                const auto visit = [&](const auto &self, GameObject *object) -> void {
                     if (!object)
-                        continue;
+                        return;
                     for (const auto &component : object->GetAllComponents()) {
                         if (component && component->IsComponentType(typeName)) {
                             result.push_back(object);
                             break;
                         }
                     }
-                }
+                    for (const auto &child : object->GetChildren())
+                        self(self, child.get());
+                };
+                for (const auto &root : scene.GetRootObjects())
+                    visit(visit, root.get());
                 return result;
             },
             py::return_value_policy::reference, py::arg("type_name"),
@@ -623,13 +634,14 @@ void BindSceneManager(py::module_ &m)
             },
             py::arg("callback"), py::arg("tracked_world_work") = false,
             "Install the native runtime frame barrier bridge")
-        .def("_retain_runtime_transform_consumer", [](SceneManager &manager, uint64_t worldId) {
-            using Consumer = std::shared_ptr<const void>;
-            auto consumer = std::make_unique<Consumer>(manager.RetainRuntimeTransformConsumer(worldId));
-            py::capsule owner(consumer.get(), [](void *value) { delete static_cast<Consumer *>(value); });
-            consumer.release();
-            return owner;
-        })
+        .def("_retain_runtime_transform_consumer",
+             [](SceneManager &manager, uint64_t worldId) {
+                 using Consumer = std::shared_ptr<const void>;
+                 auto consumer = std::make_unique<Consumer>(manager.RetainRuntimeTransformConsumer(worldId));
+                 py::capsule owner(consumer.get(), [](void *value) { delete static_cast<Consumer *>(value); });
+                 consumer.release();
+                 return owner;
+             })
         .def(
             "set_runtime_result_consumer_callback",
             [](SceneManager &manager, py::object callback, bool trackedWorldWork) {

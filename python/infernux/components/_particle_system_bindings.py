@@ -108,7 +108,9 @@ class _ParticleGpuBindingMixin:
     @classmethod
     def _prepare_scene_graphics(cls, scene, engine) -> None:
         outputs = {}
-        for owner in scene.get_all_objects():
+        get_py_objects = getattr(scene, "_get_py_component_objects", None)
+        candidates = get_py_objects() if callable(get_py_objects) else scene.get_all_objects()
+        for owner in candidates:
             if not owner.is_active_in_hierarchy():
                 continue
             for component in owner.get_py_components():

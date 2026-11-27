@@ -170,6 +170,15 @@ class Scene : public NativeLifetimeOwner
     /// @brief Get all GameObjects in the scene (including children)
     [[nodiscard]] std::vector<GameObject *> GetAllObjects() const;
 
+    /// @brief Return top-level root GameObjects whose subtrees contain at least one linked prefab root.
+    [[nodiscard]] std::vector<GameObject *> GetRootsContainingPrefabInstances() const;
+
+    /// @brief Return all GameObjects in the scene that host one or more Python components.
+    [[nodiscard]] std::vector<GameObject *> GetPyComponentObjects() const;
+
+    /// @brief Return sorted unique model asset GUIDs referenced by compound model instances in this scene.
+    [[nodiscard]] std::vector<std::string> GetModelInstanceGuids() const;
+
     // ========================================================================
     // Finding objects
     // ========================================================================
@@ -345,7 +354,12 @@ class Scene : public NativeLifetimeOwner
     [[nodiscard]] std::string Serialize() const;
 
     /// @brief Build the structured current-schema document without text conversion.
-    [[nodiscard]] nlohmann::json SerializeDocument() const;
+    [[nodiscard]] nlohmann::json SerializeDocument(bool includeAuthoringIdentity = true) const;
+
+    [[nodiscard]] const SceneAuthoringIdentity &GetAuthoringIdentity() const noexcept
+    {
+        return m_authoringIdentity;
+    }
 
     /// Authoring asset boundary: persistent GUIDs, without runtime ID tables.
     [[nodiscard]] nlohmann::json SerializeAuthoringDocument() const;
@@ -370,13 +384,17 @@ class Scene : public NativeLifetimeOwner
     bool DeserializeDocument(const nlohmann::json &document,
                              std::unordered_map<uint64_t, uint64_t> *objectIdRemap = nullptr,
                              std::unordered_map<uint64_t, uint64_t> *componentIdRemap = nullptr,
-                             bool newInstanceIds = false);
+                             bool newInstanceIds = false,
+                             const SceneAuthoringIdentity *predecodedIdentity = nullptr,
+                             bool prevalidatedSchema = false);
 
     /// Commit a validated candidate while retaining the current native world.
     /// The returned token must be finalized after cross-language publish or
     /// rolled back to restore the exact previous GameObject/Component instances.
-    [[nodiscard]] std::shared_ptr<SceneCommitToken> CommitDocumentRetainingCurrentWorld(const nlohmann::json &document,
-                                                                                        bool newInstanceIds = false);
+    [[nodiscard]] std::shared_ptr<SceneCommitToken>
+    CommitDocumentRetainingCurrentWorld(const nlohmann::json &document, bool newInstanceIds = false,
+                                        const SceneAuthoringIdentity *predecodedIdentity = nullptr,
+                                        bool prevalidatedSchema = false);
 
     /// @brief Atomically save the scene to *path* through a same-directory temporary file.
     /// @return true on success; logs INXLOG_ERROR on failure.

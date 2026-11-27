@@ -430,6 +430,11 @@ void JoltCpuControl::AddBodies(std::vector<uint32_t> bodyIds)
     auto &state = *m_state;
     for (const auto id : bodyIds)
         state.RequireStaged(id);
+    if (!state.pending.empty() && std::holds_alternative<State::Add>(state.pending.back().data)) {
+        auto &existing = std::get<State::Add>(state.pending.back().data).bodies;
+        existing.insert(existing.end(), bodyIds.begin(), bodyIds.end());
+        return;
+    }
     state.pending.push_back({UINT32_MAX, State::Add{std::move(bodyIds)}});
 }
 

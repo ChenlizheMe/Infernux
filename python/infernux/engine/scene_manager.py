@@ -38,14 +38,48 @@ PREFAB_MODE_SCENE_NAME = "__PrefabMode__"
 PREFAB_RESTORE_SCENE_NAME = "__PrefabRestore__"
 
 
-@dataclass(slots=True)
 class _SceneRestoreSnapshot:
-    locator: Any
-    document: dict
-    resource_path: str
-    title: str
-    revision: int
-    saved_revision: int
+    __slots__ = (
+        "locator",
+        "_document",
+        "_native_snapshot",
+        "resource_path",
+        "title",
+        "revision",
+        "saved_revision",
+    )
+
+    def __init__(
+        self,
+        locator: Any,
+        document: Any,
+        resource_path: str,
+        title: str,
+        revision: int,
+        saved_revision: int,
+    ) -> None:
+        self.locator = locator
+        if isinstance(document, dict) or document is None:
+            self._document = document
+            self._native_snapshot = None
+        else:
+            self._document = None
+            self._native_snapshot = document
+        self.resource_path = resource_path
+        self.title = title
+        self.revision = revision
+        self.saved_revision = saved_revision
+
+    @property
+    def document(self) -> Optional[dict]:
+        if self._document is None and self._native_snapshot is not None:
+            to_dict = getattr(self._native_snapshot, "_to_dict", None)
+            if callable(to_dict):
+                self._document = to_dict()
+        return self._document
+
+    def transaction_document(self) -> Any:
+        return self._native_snapshot if self._native_snapshot is not None else self._document
 
 
 @dataclass(slots=True)
@@ -498,9 +532,13 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         document = registry.get(binding.document_id)
         if document is not None:
             locator = registry.locate(binding.document_id)
+            capture_snapshot = getattr(binding.scene, "_capture_play_mode_snapshot", None)
+            snapshot_payload = (
+                capture_snapshot() if callable(capture_snapshot) else binding.scene.serialize_document()
+            )
             self._scene_restore_snapshots[locator.stable_id] = _SceneRestoreSnapshot(
                 locator,
-                binding.scene.serialize_document(),
+                snapshot_payload,
                 (
                     ""
                     if locator.key_hint.identity_kind.value == "asset_guid"
@@ -542,7 +580,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         scene = manager.create_scene(snapshot.title)
         try:
             transaction = SceneDocumentTransaction(
-                scene, document=snapshot.document, asset_database=self._asset_database,
+                scene, document=snapshot.transaction_document(), asset_database=self._asset_database,
                 clear_registries=False, prefer_loaded_types=True,
             )
             transaction.run_to_completion(raise_on_failure=True)
@@ -972,8 +1010,16 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             document = registry.get(self._scene_document_id)
             locator = registry.locate(self._scene_document_id)
             scene = SceneManager.instance().get_active_scene()
-            payload = scene.serialize_document() if scene is not None else None
-            if document is None or locator is None or not isinstance(payload, dict):
+            capture_snapshot = getattr(scene, "_capture_play_mode_snapshot", None) if scene is not None else None
+            payload = (
+                capture_snapshot()
+                if callable(capture_snapshot)
+                else (scene.serialize_document() if scene is not None else None)
+            )
+            is_valid_payload = isinstance(payload, dict) or callable(
+                getattr(payload, "_python_component_records", None)
+            )
+            if document is None or locator is None or not is_valid_payload:
                 return None
             return _SceneRestoreSnapshot(
                 locator=locator,
@@ -1523,6 +1569,33 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         self._deferred_load_path = None
         self._deferred_new_scene = True
 
+    def complete_pending_startup_load(self) -> bool:
+        """Synchronously finish a deferred scene open queued during startup."""
+        if self._deferred_load_path is None and self._scene_transaction is None:
+            return False
+        if self._scene_transaction is None and self._deferred_load_path is not None:
+            path = self._deferred_load_path
+            self._deferred_load_path = None
+            return self._do_open_scene(path, record_navigation=False)
+        transaction = self._scene_transaction
+        path = self._scene_transaction_path
+        self._scene_transaction = None
+        self._scene_transaction_path = None
+        self._load_in_progress = False
+        transaction.run_to_completion(raise_on_failure=False)
+        if transaction.succeeded:
+            return self._finish_open_scene(
+                path,
+                record_navigation=False,
+                file_state=transaction.file_state,
+                document_reconciliation_count=transaction.document_reconciliation_count,
+                content_prepared=True,
+                content_reconciliation_count=transaction.content_reconciliation_count,
+            )
+        self._scene_load_failed(path or "", transaction.error)
+        self._cancel_scene_navigation()
+        return False
+
     def poll_deferred_load(self):
         """Execute a pending deferred scene load/new/prefab-exit.
 
@@ -1587,17 +1660,14 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
         if self._scene_transaction is not None:
             transaction = self._scene_transaction
-            from infernux.engine.scene_document_transaction import SceneDocumentTransactionState
+            from infernux.lib import _pump_inline_jobs
 
-            if (
-                transaction.state is SceneDocumentTransactionState.DOCUMENT_READY
-                and self._engine is not None
-                and self._engine.has_renderer
-            ):
-                # Opening an editor Scene is explicit foreground work. Finish
-                # the dependencies of the parsed document before publishing it.
-                transaction.run_to_completion(raise_on_failure=False)
-            elif not transaction.poll():
+            _pump_inline_jobs(64)
+            if not transaction.poll():
+                if self._engine is not None:
+                    request_frame = getattr(self._engine, "request_full_speed_frame", None)
+                    if callable(request_frame):
+                        request_frame()
                 return
             path = self._scene_transaction_path
             self._scene_transaction = None
@@ -1618,7 +1688,14 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
         if self._additive_scene_transaction is not None:
             transaction = self._additive_scene_transaction
+            from infernux.lib import _pump_inline_jobs
+
+            _pump_inline_jobs(64)
             if not transaction.poll():
+                if self._engine is not None:
+                    request_frame = getattr(self._engine, "request_full_speed_frame", None)
+                    if callable(request_frame):
+                        request_frame()
                 return
             path = self._additive_scene_transaction_path
             asset_guid = self._additive_scene_transaction_guid
@@ -2236,7 +2313,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
 
         transaction = SceneDocumentTransaction(
             scene,
-            document=snapshot.document if snapshot is not None else None,
+            document=snapshot.transaction_document() if snapshot is not None else None,
             path=None if snapshot is not None else path,
             asset_database=self._asset_database,
             native_engine=self._native_engine_for_close(),

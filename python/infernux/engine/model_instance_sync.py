@@ -1070,18 +1070,23 @@ def synchronize_scene_model_instances(scene: Any, *, mark_dirty: bool = True) ->
     editor_manager = SceneFileManager.instance()
     if editor_manager is not None and editor_manager._is_play_mode():
         return 0
-    guids: set[str] = set()
-    for obj in tuple(scene.get_all_objects() or ()):
-        source_guid = str(getattr(obj, "_model_source_guid", "") or "")
-        source_path = tuple(getattr(obj, "_model_source_path", ()) or ())
-        if source_guid and not source_path:
-            guids.add(source_guid)
-        for renderer_type in ("MeshRenderer", "SkinnedMeshRenderer"):
-            renderer = obj.get_component(renderer_type)
-            if renderer is not None and renderer.model_node_path and renderer.mesh_asset_guid:
-                guids.add(str(renderer.mesh_asset_guid))
+    fast_guids = getattr(scene, "_get_model_instance_guids", None)
+    if callable(fast_guids):
+        ordered_guids = tuple(fast_guids())
+    else:
+        guids: set[str] = set()
+        for obj in tuple(scene.get_all_objects() or ()):
+            source_guid = str(getattr(obj, "_model_source_guid", "") or "")
+            source_path = tuple(getattr(obj, "_model_source_path", ()) or ())
+            if source_guid and not source_path:
+                guids.add(source_guid)
+            for renderer_type in ("MeshRenderer", "SkinnedMeshRenderer"):
+                renderer = obj.get_component(renderer_type)
+                if renderer is not None and renderer.model_node_path and renderer.mesh_asset_guid:
+                    guids.add(str(renderer.mesh_asset_guid))
+        ordered_guids = tuple(sorted(guids))
     total = 0
-    for guid in sorted(guids):
+    for guid in ordered_guids:
         changed = synchronize_model_instances(scene, guid)
         if changed and mark_dirty:
             _mark_scene_dirty(scene)

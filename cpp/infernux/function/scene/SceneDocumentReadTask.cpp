@@ -1,11 +1,11 @@
 #include "SceneDocumentReadTask.h"
 
 #include <core/threading/JobSystem.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/scene/ComponentFactory.h>
 #include <function/scene/ComponentRecord.h>
 #include <function/scene/GameObject.h>
 #include <function/scene/SceneAuthoringIdentity.h>
-#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <functional>
 #include <stdexcept>
 #include <thread>
@@ -70,34 +70,35 @@ void ValidateNativeComponentRecord(const json &component, const std::string &pat
     componentTypes.emplace(id, type);
 }
 
-void ValidateUnifiedComponentRecord(const json &component, const std::string &path,
-                                    std::unordered_set<uint64_t> &componentIds,
-                                    std::unordered_map<uint64_t, std::string> &componentTypes)
+std::string ValidateUnifiedComponentRecord(const json &component, const std::function<std::string()> &makePath,
+                                           std::unordered_set<uint64_t> &componentIds,
+                                           std::unordered_map<uint64_t, std::string> &componentTypes)
 {
     DecodedComponentRecord record;
     try {
         record = DecodeComponentRecord(component);
     } catch (const std::exception &error) {
-        throw std::invalid_argument(path + ": " + error.what());
+        throw std::invalid_argument(makePath() + ": " + error.what());
     }
     if (!componentIds.insert(record.componentId).second)
-        throw std::invalid_argument(path + " duplicates component_id " + std::to_string(record.componentId));
+        throw std::invalid_argument(makePath() + " duplicates component_id " + std::to_string(record.componentId));
     if (record.kind == ComponentRecordKind::Python)
-        return;
+        return {};
     if (!ComponentFactory::IsRegistered(record.nativeTypeName)) {
-        throw std::invalid_argument(path + " references unregistered native component type '" + record.nativeTypeName +
-                                    "'");
+        throw std::invalid_argument(makePath() + " references unregistered native component type '" +
+                                    record.nativeTypeName + "'");
     }
     try {
         ComponentFactory::ValidateDocument(record.nativeTypeName, BuildNativeComponentDocument(record));
     } catch (const std::exception &error) {
-        throw std::invalid_argument(path + ": " + error.what());
+        throw std::invalid_argument(makePath() + ": " + error.what());
     }
     componentTypes.emplace(record.componentId, record.nativeTypeName);
+    return record.nativeTypeName;
 }
 
-void ValidateObject(const json &object, const std::string &path, std::unordered_set<uint64_t> &objectIds,
-                    std::unordered_set<uint64_t> &componentIds,
+void ValidateObject(const json &object, const std::function<std::string()> &makePath,
+                    std::unordered_set<uint64_t> &objectIds, std::unordered_set<uint64_t> &componentIds,
                     std::unordered_map<uint64_t, std::string> &componentTypes)
 {
     static const std::unordered_set<std::string> allowed = {
@@ -105,56 +106,92 @@ void ValidateObject(const json &object, const std::string &path, std::unordered_
         "layer",     "prefab_guid", "prefab_root", "prefab_source_id", "prefab_source",
         "transform", "components",  "children",    "model_source",
     };
-    RequireExactFields(object, allowed, path);
+    if (!object.is_object())
+        throw std::invalid_argument(makePath() + " must be an object");
+    for (const auto &[key, value] : object.items()) {
+        (void)value;
+        if (allowed.find(key) == allowed.end())
+            throw std::invalid_argument(makePath() + " contains unknown field '" + key + "'");
+    }
     if (!object.contains("name") || !object["name"].is_string() || !object.contains("active") ||
         !object["active"].is_boolean() || !object.contains("is_static") || !object["is_static"].is_boolean() ||
         !object.contains("tag") || !object["tag"].is_string() || !object.contains("layer") ||
         !object["layer"].is_number_integer() || !object.contains("transform") || !object.contains("components") ||
         !object["components"].is_array() || !object.contains("children") || !object["children"].is_array()) {
-        throw std::invalid_argument(path + " has invalid GameObject fields");
+        throw std::invalid_argument(makePath() + " has invalid GameObject fields");
     }
     const int layer = object["layer"].get<int>();
     if (object.contains("model_source"))
         GameObject::ValidateModelSourceDocument(object["model_source"]);
     if (layer < 0 || layer >= 32)
-        throw std::invalid_argument(path + ".layer must be in [0, 31]");
+        throw std::invalid_argument(makePath() + ".layer must be in [0, 31]");
     if (object.contains("prefab_guid") && !object["prefab_guid"].is_string())
-        throw std::invalid_argument(path + ".prefab_guid must be a string");
+        throw std::invalid_argument(makePath() + ".prefab_guid must be a string");
     if (object.contains("prefab_root") && !object["prefab_root"].is_boolean())
-        throw std::invalid_argument(path + ".prefab_root must be boolean");
+        throw std::invalid_argument(makePath() + ".prefab_root must be boolean");
     if (object.contains("prefab_source_id"))
-        RequirePositiveId(object, "prefab_source_id", path);
+        RequirePositiveId(object, "prefab_source_id", makePath());
     if (object.contains("prefab_source") &&
         (!object["prefab_source"].is_object() || !object.value("prefab_root", false) ||
          object.value("prefab_guid", std::string{}).empty()))
-        throw std::invalid_argument(path + ".prefab_source requires a linked prefab root and an object document");
+        throw std::invalid_argument(makePath() + ".prefab_source requires a linked prefab root and an object document");
 
-    const uint64_t objectId = RequirePositiveId(object, "id", path);
+    if (!object.contains("id") || !object["id"].is_number_unsigned())
+        throw std::invalid_argument(makePath() + ".id must be an unsigned integer");
+    const uint64_t objectId = object["id"].get<uint64_t>();
+    if (objectId == 0)
+        throw std::invalid_argument(makePath() + ".id must be non-zero");
     if (!objectIds.insert(objectId).second)
-        throw std::invalid_argument(path + " duplicates GameObject id " + std::to_string(objectId));
+        throw std::invalid_argument(makePath() + " duplicates GameObject id " + std::to_string(objectId));
 
-    ValidateNativeComponentRecord(object["transform"], path + ".transform", componentIds, componentTypes);
-    if (object["transform"].value("type", std::string()) != "Transform")
-        throw std::invalid_argument(path + ".transform must have type Transform");
-    for (size_t index = 0; index < object["components"].size(); ++index)
-        ValidateUnifiedComponentRecord(object["components"][index], path + ".components[" + std::to_string(index) + "]",
-                                       componentIds, componentTypes);
-
-    std::vector<std::string> attachedNativeTypes;
-    for (size_t index = 0; index < object["components"].size(); ++index) {
-        const DecodedComponentRecord record = DecodeComponentRecord(object["components"][index]);
-        if (record.kind != ComponentRecordKind::Native)
-            continue;
-        const auto blockers = ComponentFactory::GetAttachmentBlockers(record.nativeTypeName, attachedNativeTypes);
-        if (!blockers.empty()) {
-            throw std::invalid_argument(path + ".components[" + std::to_string(index) + "] rejects component '" +
-                                        record.nativeTypeName + "': " + blockers.front());
-        }
-        attachedNativeTypes.push_back(record.nativeTypeName);
+    const auto &transform = object["transform"];
+    if (!transform.is_object() || !transform.contains("type") || !transform["type"].is_string() ||
+        transform["type"].get_ref<const std::string &>() != "Transform" || !transform.contains("enabled") ||
+        !transform["enabled"].is_boolean() || !transform.contains("execution_order") ||
+        !transform["execution_order"].is_number_integer()) {
+        ValidateNativeComponentRecord(transform, makePath() + ".transform", componentIds, componentTypes);
+        throw std::invalid_argument(makePath() + ".transform must have type Transform");
     }
-    for (size_t index = 0; index < object["children"].size(); ++index)
-        ValidateObject(object["children"][index], path + ".children[" + std::to_string(index) + "]", objectIds,
-                       componentIds, componentTypes);
+    try {
+        ComponentFactory::ValidateDocument("Transform", transform);
+    } catch (const std::exception &error) {
+        throw std::invalid_argument(makePath() + ".transform: " + error.what());
+    }
+    if (!transform.contains("component_id") || !transform["component_id"].is_number_unsigned() ||
+        transform["component_id"].get<uint64_t>() == 0) {
+        (void)RequirePositiveId(transform, "component_id", makePath() + ".transform");
+    }
+    const uint64_t transformId = transform["component_id"].get<uint64_t>();
+    if (!componentIds.insert(transformId).second)
+        throw std::invalid_argument(makePath() + ".transform duplicates component_id " + std::to_string(transformId));
+    componentTypes.emplace(transformId, "Transform");
+
+    const auto &components = object["components"];
+    std::vector<std::string> attachedNativeTypes;
+    attachedNativeTypes.reserve(components.size());
+    for (size_t index = 0; index < components.size(); ++index) {
+        const auto componentPath = [&makePath, index]() {
+            return makePath() + ".components[" + std::to_string(index) + "]";
+        };
+        std::string nativeType =
+            ValidateUnifiedComponentRecord(components[index], componentPath, componentIds, componentTypes);
+        if (nativeType.empty())
+            continue;
+        const auto blockers = ComponentFactory::GetAttachmentBlockers(nativeType, attachedNativeTypes);
+        if (!blockers.empty()) {
+            throw std::invalid_argument(componentPath() + " rejects component '" + nativeType +
+                                        "': " + blockers.front());
+        }
+        attachedNativeTypes.push_back(std::move(nativeType));
+    }
+
+    const auto &children = object["children"];
+    for (size_t index = 0; index < children.size(); ++index) {
+        ValidateObject(
+            children[index],
+            [&makePath, index]() { return makePath() + ".children[" + std::to_string(index) + "]"; }, objectIds,
+            componentIds, componentTypes);
+    }
 }
 
 } // namespace
@@ -182,12 +219,18 @@ void ValidateResolvedSceneDocument(const nlohmann::json &document)
          (document["physics_backend"] != "cpu" && document["physics_backend"] != "gpu")))
         throw std::invalid_argument("Scene.physics_backend must be 'cpu' or 'gpu'");
 
+    const size_t rootCount = document["objects"].size();
     std::unordered_set<uint64_t> objectIds;
     std::unordered_set<uint64_t> componentIds;
     std::unordered_map<uint64_t, std::string> componentTypes;
-    for (size_t index = 0; index < document["objects"].size(); ++index)
-        ValidateObject(document["objects"][index], "Scene.objects[" + std::to_string(index) + "]", objectIds,
-                       componentIds, componentTypes);
+    objectIds.reserve(rootCount * 2u);
+    componentIds.reserve(rootCount * 4u);
+    componentTypes.reserve(rootCount * 4u);
+    for (size_t index = 0; index < rootCount; ++index) {
+        ValidateObject(
+            document["objects"][index], [index]() { return "Scene.objects[" + std::to_string(index) + "]"; }, objectIds,
+            componentIds, componentTypes);
+    }
 
     for (const auto &[key, identities] :
          {std::pair<const char *, const std::unordered_set<uint64_t> &>{"nextObjectId", objectIds},
@@ -275,6 +318,8 @@ bool SceneDocumentReadTicket::Cancel()
     }
     if (status == Status::Ready) {
         m_state->document = json();
+        m_state->identities = {};
+        m_state->meshAssets.clear();
         m_state->fileState.reset();
         m_state->status.store(Status::Cancelled, std::memory_order_release);
         return true;
@@ -282,16 +327,25 @@ bool SceneDocumentReadTicket::Cancel()
     return false;
 }
 
-nlohmann::json SceneDocumentReadTicket::TakeDocument()
+SceneDocumentReadPayload SceneDocumentReadTicket::TakePayload()
 {
     if (!m_state)
         throw std::logic_error("invalid scene document ticket");
     std::lock_guard<std::mutex> lock(m_state->mutex);
     if (m_state->status.load(std::memory_order_acquire) != Status::Ready)
         throw std::logic_error("scene document ticket is not ready");
-    json result = std::move(m_state->document);
+    SceneDocumentReadPayload payload{std::move(m_state->document), std::move(m_state->identities),
+                                     std::move(m_state->meshAssets)};
     m_state->status.store(Status::Consumed, std::memory_order_release);
-    return result;
+    return payload;
+}
+
+nlohmann::json SceneDocumentReadTicket::TakeDocument()
+{
+    SceneDocumentReadPayload payload = TakePayload();
+    if (!payload.document.contains("authoring_identity"))
+        payload.document["authoring_identity"] = SerializeSceneAuthoringIdentity(payload.identities);
+    return std::move(payload.document);
 }
 
 SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
@@ -320,11 +374,11 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
             // These are two explicit file contracts, never a legacy numeric
             // fallback. Editor assets and cooked Player artifacts share the
             // runtime staging/preflight path after this boundary.
+            SceneAuthoringIdentity identities;
             if (document.value("identity_format", json{}) == "runtime-v1") {
-                document = DecodeSceneRuntimeArtifact(document);
+                document = DecodeSceneRuntimeArtifactForRuntime(std::move(document), identities);
             } else {
-                SceneAuthoringIdentity identities;
-                document = DecodeSceneAuthoringDocument(document, identities);
+                document = DecodeSceneAuthoringDocumentForRuntime(std::move(document), identities);
             }
             ValidateResolvedSceneDocument(document);
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -333,6 +387,7 @@ SceneDocumentReadTicket ScheduleSceneDocumentRead(const std::string &path)
                 return;
             }
             state->document = std::move(document);
+            state->identities = std::move(identities);
             state->meshAssets = std::move(meshAssets);
             state->fileState = snapshot.state;
             state->status.store(SceneDocumentReadTicket::Status::Ready, std::memory_order_release);

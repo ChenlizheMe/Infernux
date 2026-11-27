@@ -254,6 +254,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     // across authoring-ID table growth and native-body replacement.
     std::vector<BodyRecord *> m_nativeRecords;
     std::vector<FastNativeBody> m_fastBodies;
+    uint32_t m_broadphaseDynamicCount = 0;
     struct PendingPoseUpdate
     {
         uint32_t bodyId;

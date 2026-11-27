@@ -1265,10 +1265,12 @@ class ResourceChangeHandler(FileSystemEventHandler):
 
         # Reparse current files together: a component may start importing a
         # helper in the same save, so the published edges alone are insufficient.
-        catalog = set(self._asset_database.get_all_asset_paths()) | roots
+        python_catalog = {
+            path for path in self._asset_database.get_all_asset_paths() if is_host_python_source(path)
+        } | roots
         sources = {}
         changed = {}
-        for path in sorted(catalog):
+        for path in sorted(python_catalog):
             if not is_host_python_source(path) or not graph.owns_path(path):
                 continue
             try:

@@ -293,7 +293,8 @@ class SceneDocumentTransaction:
         self._resource_dependencies = tuple(
             dependency for dependency in self._document_dependencies if dependency[1] == "Mesh"
         )
-        self._start_asset_preloads(prefer_published=admit)
+        prefer_published = bool(admit or (self._native_engine is not None and self._native_engine.has_renderer))
+        self._start_asset_preloads(prefer_published=prefer_published)
         self._model_meshes.clear()
         self._reset_linked_shader_preload()
 
@@ -321,7 +322,8 @@ class SceneDocumentTransaction:
     def _start_resource_preflight(self, *, admit: bool) -> None:
         self._state = SceneDocumentTransactionState.RESOURCE_PREFLIGHTING
         self._particle_texture_guids = ()
-        self._start_asset_preloads(prefer_published=admit)
+        prefer_published = bool(admit or (self._native_engine is not None and self._native_engine.has_renderer))
+        self._start_asset_preloads(prefer_published=prefer_published)
         self._start_particle_preload()
         if not self._asset_load_tickets and self._particle_preload is None and not self._particle_texture_guids:
             self._finish_resource_preflight()
@@ -529,7 +531,8 @@ class SceneDocumentTransaction:
                 if not self._ticket.is_ready:
                     self._fail(self._ticket.error or "scene document read failed")
                     return True
-                document = self._ticket._take_document()
+                take_snapshot = getattr(self._ticket, "_take_snapshot", None)
+                document = take_snapshot() if callable(take_snapshot) else self._ticket._take_document()
                 try:
                     self._file_state = self._ticket.file_state
                 except AttributeError:
@@ -539,7 +542,8 @@ class SceneDocumentTransaction:
                     if os.environ.get("INFERNUX_WEB_RUNTIME") != "1" and os.sys.platform != "emscripten":
                         raise
                     self._file_state = None
-                if not isinstance(document, dict):
+                is_snapshot = callable(getattr(document, "_python_component_records", None))
+                if not isinstance(document, dict) and not is_snapshot:
                     self._fail("native scene reader returned a non-object document")
                     return True
                 self._document = document
@@ -556,10 +560,14 @@ class SceneDocumentTransaction:
                 self._document_dependencies = tuple(
                     (str(guid), str(resource_type)) for guid, resource_type in dependencies
                 )
-                if isinstance(self._document, dict) and any(
-                    kind == "Mesh" for _, kind in self._document_dependencies
-                ):
-                    self._model_source_document = self._document
+                has_mesh_deps = any(kind == "Mesh" for _, kind in self._document_dependencies)
+                has_model_candidates = False
+                if has_mesh_deps:
+                    model_check = getattr(self._document, "_has_model_reconciliation_candidates", None)
+                    has_model_candidates = bool(model_check()) if callable(model_check) else isinstance(self._document, dict)
+                if has_model_candidates:
+                    to_dict = getattr(self._document, "_to_dict", None)
+                    self._model_source_document = to_dict() if callable(to_dict) else self._document
                     self._start_model_preflight(admit=admit_assets)
                 else:
                     self._resource_dependencies = self._document_dependencies

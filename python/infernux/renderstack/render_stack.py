@@ -153,7 +153,9 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             return None
         key = cls._scene_key(scene)
         cls._scene_instances.pop(key, None)
-        for obj in scene.get_all_objects() or ():
+        get_py_objects = getattr(scene, "_get_py_component_objects", None)
+        candidates = get_py_objects() if callable(get_py_objects) else (scene.get_all_objects() or ())
+        for obj in candidates:
             if not obj.is_active_in_hierarchy():
                 continue
             for component in obj.get_py_components() or ():

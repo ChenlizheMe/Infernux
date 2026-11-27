@@ -142,8 +142,13 @@ class Encoder
 class Decoder
 {
   public:
-    explicit Decoder(IdentityTable &identities) : m_identities(identities)
+    explicit Decoder(IdentityTable &identities, size_t expectedCapacity = 0) : m_identities(identities)
     {
+        if (expectedCapacity > 0) {
+            m_identities.reserve(expectedCapacity);
+            m_runtimeIds.reserve(expectedCapacity);
+            m_declared.reserve(expectedCapacity);
+        }
     }
 
     Json operator()(const Json &value, bool nullable, bool declaration)
@@ -197,6 +202,7 @@ SceneAuthoringIdentity DeserializeSceneAuthoringIdentity(const nlohmann::json &d
         IdentityTable table;
         table.reserve(value.size());
         std::unordered_set<std::string> guids;
+        guids.reserve(value.size());
         for (const auto &[key, entry] : value.items()) {
             uint64_t id = 0;
             const auto parsed = std::from_chars(key.data(), key.data() + key.size(), id);
@@ -218,7 +224,11 @@ SceneAuthoringIdentity RemapSceneAuthoringIdentity(const SceneAuthoringIdentity 
                                                    const std::unordered_map<uint64_t, uint64_t> &objectIdRemap,
                                                    const std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
 {
+    if (objectIdRemap.empty() && componentIdRemap.empty())
+        return identities;
     const auto remap = [](const IdentityTable &table, const auto &mapping) {
+        if (mapping.empty())
+            return table;
         IdentityTable result;
         result.reserve(table.size());
         for (const auto &[id, guid] : table) {
@@ -246,31 +256,48 @@ nlohmann::json EncodeSceneAuthoringDocument(const nlohmann::json &runtimeDocumen
     return result;
 }
 
-nlohmann::json DecodeSceneAuthoringDocument(const nlohmann::json &assetDocument, SceneAuthoringIdentity &identities)
+nlohmann::json DecodeSceneAuthoringDocumentForRuntime(nlohmann::json &&assetDocument,
+                                                      SceneAuthoringIdentity &identities)
 {
     if (!assetDocument.is_object() || assetDocument.value("identity_format", Json{}) != "guid-v1" ||
         assetDocument.contains("nextObjectId") || assetDocument.contains("nextComponentId") ||
         assetDocument.contains("authoring_identity"))
         throw std::invalid_argument("Expected the GUID scene authoring format without runtime watermarks");
-    Json result = assetDocument;
+    Json result = std::move(assetDocument);
+    const size_t rootCount =
+        result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
     SceneAuthoringIdentity candidate;
-    RewriteDocument(result, Decoder(candidate.objects), Decoder(candidate.components));
+    RewriteDocument(result, Decoder(candidate.objects, rootCount * 2u), Decoder(candidate.components, rootCount * 4u));
     result.erase("identity_format");
     result["nextObjectId"] = static_cast<uint64_t>(candidate.objects.size()) + 1;
     result["nextComponentId"] = static_cast<uint64_t>(candidate.components.size()) + 1;
+    identities = std::move(candidate);
+    return result;
+}
+
+nlohmann::json DecodeSceneAuthoringDocument(const nlohmann::json &assetDocument, SceneAuthoringIdentity &identities)
+{
+    SceneAuthoringIdentity candidate;
+    Json copy = assetDocument;
+    Json result = DecodeSceneAuthoringDocumentForRuntime(std::move(copy), candidate);
     result["authoring_identity"] = SerializeSceneAuthoringIdentity(candidate);
     identities = std::move(candidate);
     return result;
 }
 
-nlohmann::json DecodeSceneRuntimeArtifact(const nlohmann::json &artifactDocument)
+nlohmann::json DecodeSceneRuntimeArtifactForRuntime(nlohmann::json &&artifactDocument,
+                                                    SceneAuthoringIdentity &identities)
 {
     if (!artifactDocument.is_object() || artifactDocument.value("identity_format", Json{}) != "runtime-v1" ||
         artifactDocument.contains("authoring_identity") || artifactDocument.contains("nextObjectId") ||
         artifactDocument.contains("nextComponentId"))
         throw std::invalid_argument("Expected a cooked runtime-v1 Scene without authoring tables or watermarks");
-    Json result = artifactDocument;
-    SceneAuthoringIdentity identities;
+    Json result = std::move(artifactDocument);
+    const size_t rootCount =
+        result.contains("objects") && result["objects"].is_array() ? result["objects"].size() : 0u;
+    SceneAuthoringIdentity candidate;
+    candidate.objects.reserve(rootCount * 2u);
+    candidate.components.reserve(rootCount * 4u);
     uint64_t nextObject = 1, nextComponent = 1;
     const auto reserve = [](IdentityTable &table, uint64_t &next) {
         return [&table, &next](const Json &value, bool nullable, bool) -> Json {
@@ -285,10 +312,19 @@ nlohmann::json DecodeSceneRuntimeArtifact(const nlohmann::json &artifactDocument
             return id;
         };
     };
-    RewriteDocument(result, reserve(identities.objects, nextObject), reserve(identities.components, nextComponent));
+    RewriteDocument(result, reserve(candidate.objects, nextObject), reserve(candidate.components, nextComponent));
     result.erase("identity_format");
     result["nextObjectId"] = nextObject;
     result["nextComponentId"] = nextComponent;
+    identities = std::move(candidate);
+    return result;
+}
+
+nlohmann::json DecodeSceneRuntimeArtifact(const nlohmann::json &artifactDocument)
+{
+    SceneAuthoringIdentity identities;
+    Json copy = artifactDocument;
+    Json result = DecodeSceneRuntimeArtifactForRuntime(std::move(copy), identities);
     result["authoring_identity"] = SerializeSceneAuthoringIdentity(identities);
     return result;
 }

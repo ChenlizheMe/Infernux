@@ -21,9 +21,8 @@
 namespace infernux
 {
 JoltCpuExecution::JoltCpuExecution(const EngineConfig &config)
-    : m_scratch(config.physicsTempAllocatorSize), m_inlineJobs(config.physicsMaxJobs),
-      m_maxJobs(config.physicsMaxJobs), m_maxBarriers(config.physicsMaxBarriers),
-      m_configuredConcurrency(config.physicsMaxConcurrency)
+    : m_scratch(config.physicsTempAllocatorSize), m_inlineJobs(config.physicsMaxJobs), m_maxJobs(config.physicsMaxJobs),
+      m_maxBarriers(config.physicsMaxBarriers), m_configuredConcurrency(config.physicsMaxConcurrency)
 {
 }
 
@@ -33,8 +32,8 @@ JPH::EPhysicsUpdateError JoltCpuExecution::Step(JPH::PhysicsSystem &system, floa
     auto &jobs = JobSystem::Get();
     JPH::EPhysicsUpdateError result;
     const auto domainLimit = jobs.GetDomainConcurrency(JobDomain::Physics);
-    const auto concurrency = domainLimit ? domainLimit : (m_configuredConcurrency ? m_configuredConcurrency :
-                                                          jobs.GetWorkerCount() + 1);
+    const auto concurrency =
+        domainLimit ? domainLimit : (m_configuredConcurrency ? m_configuredConcurrency : jobs.GetWorkerCount() + 1);
     // Tiny rigid scenes do not have enough range work to amortize queueing.
     constexpr uint32_t inlineRigidBodyLimit = 128;
     const bool inlineStep = jobs.IsInline() || concurrency <= 1 ||
@@ -147,22 +146,38 @@ void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
     if (nativeIds.empty())
         return;
 
+    // Newly added bodies are activated below. WakeBodiesInBounds only affects
+    // pre-existing sleeping dynamic bodies already resident in broadphase.
+    bool hadSleepingDynamicInBroadphase = false;
+    if (m_broadphaseDynamicCount > 0) {
+        const auto &noLock = m_system.GetBodyLockInterfaceNoLock();
+        for (const auto &[existingId, record] : m_bodies) {
+            (void)existingId;
+            if (!record.authoredDynamic)
+                continue;
+            const auto *existingBody = noLock.TryGetBody(record.native);
+            if (existingBody && existingBody->IsInBroadPhase() && !existingBody->IsActive()) {
+                hadSleepingDynamicInBroadphase = true;
+                break;
+            }
+        }
+    }
+
     const auto count = static_cast<int>(nativeIds.size());
     const auto addState = bodies.AddBodiesPrepare(nativeIds.data(), count);
     // A standard Add explicitly wakes even a body that was sleeping during suspension.
     bodies.AddBodiesFinalize(nativeIds.data(), count, addState, JPH::EActivation::Activate);
+    const auto &noLock = m_system.GetBodyLockInterfaceNoLock();
     for (const auto native : nativeIds) {
-        uint32_t id;
-        JPH::AABox bounds;
-        {
-            JPH::BodyLockRead lock(m_system.GetBodyLockInterface(), native);
-            const auto &body = lock.GetBody();
-            id = static_cast<uint32_t>(body.GetUserData());
-            bounds = body.GetWorldSpaceBounds();
-        }
-        MarkPoseUpdate(id, NativeRecord(native));
+        const auto *body = noLock.TryGetBody(native);
+        const uint32_t id = static_cast<uint32_t>(body->GetUserData());
+        auto &record = NativeRecord(native);
+        if (record.authoredDynamic)
+            ++m_broadphaseDynamicCount;
+        MarkPoseUpdate(id, record);
         m_constraints.OnBodyResidenceChanged(id);
-        WakeBodiesInBounds(bounds, native);
+        if (hadSleepingDynamicInBroadphase)
+            WakeBodiesInBounds(body->GetWorldSpaceBounds(), native);
     }
 }
 
@@ -192,10 +207,13 @@ void JoltCpuScene::RemoveBodyFromBroadphase(uint32_t bodyId, bool preserveVeloci
         }
     }
     if (bounds) {
+        if (record.authoredDynamic && m_broadphaseDynamicCount > 0)
+            --m_broadphaseDynamicCount;
         // Both suspension modes retain native continuous force and torque.
         m_system.GetBodyInterface().RemoveBody(native, preserveVelocity);
         m_constraints.OnBodyResidenceChanged(bodyId);
-        WakeBodiesInBounds(*bounds);
+        if (m_broadphaseDynamicCount > 0)
+            WakeBodiesInBounds(*bounds);
     }
 }
 
@@ -211,6 +229,7 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
         throw std::logic_error("Retire the CPU body's constraints before destroying it");
     const auto &record = m_bodies.at(bodyId);
     const auto native = record.native;
+    const bool wasDynamic = record.authoredDynamic;
     auto &bodies = m_system.GetBodyInterface();
     const bool added = bodies.IsAdded(native);
     JPH::AABox oldBounds;
@@ -218,8 +237,11 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
         JPH::BodyLockRead lock(m_system.GetBodyLockInterface(), native);
         oldBounds = lock.GetBody().GetWorldSpaceBounds();
     }
-    if (added)
+    if (added) {
+        if (wasDynamic && m_broadphaseDynamicCount > 0)
+            --m_broadphaseDynamicCount;
         bodies.RemoveBody(native);
+    }
     bodies.DestroyBody(native);
     m_nativeRecords[native.GetIndex()] = nullptr;
     m_fastBodies[native.GetIndex()] = {};
@@ -230,7 +252,7 @@ void JoltCpuScene::DestroyBody(uint32_t bodyId)
         m_poseUpdates.pop_back();
     }
     m_bodies.erase(bodyId);
-    if (added)
+    if (added && m_broadphaseDynamicCount > 0)
         WakeBodiesInBounds(oldBounds);
 }
 
@@ -873,8 +895,10 @@ void JoltCpuScene::OnContactAdded(const JPH::Body &a, const JPH::Body &b, const 
     const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
     if (fastA.singleSurface && fastB.singleSurface) {
         settings.mIsSensor = (fastA.sensor | fastB.sensor) != 0;
-        settings.mCombinedFriction = CombineSurface(fastA.friction, fastB.friction, fastA.frictionCombine, fastB.frictionCombine);
-        settings.mCombinedRestitution = CombineSurface(fastA.restitution, fastB.restitution, fastA.bounceCombine, fastB.bounceCombine);
+        settings.mCombinedFriction =
+            CombineSurface(fastA.friction, fastB.friction, fastA.frictionCombine, fastB.frictionCombine);
+        settings.mCombinedRestitution =
+            CombineSurface(fastA.restitution, fastB.restitution, fastA.bounceCombine, fastB.bounceCombine);
         return;
     }
     const auto &surfaceA = NativeRecord(a.GetID()).GetSurface(manifold.mSubShapeID1);

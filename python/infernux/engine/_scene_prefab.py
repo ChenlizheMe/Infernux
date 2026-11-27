@@ -465,7 +465,19 @@ class ScenePrefabMixin:
                 affected_guids=affected_guids,
             )
 
-        self._sync_prefab_roots(((scene, _get_scene_root_objects(scene)) for scene in scenes), resolve)
+        def _prefab_candidate_roots(scene):
+            get_prefab_roots = getattr(scene, "_get_roots_containing_prefab_instances", None)
+            if callable(get_prefab_roots):
+                return get_prefab_roots()
+            return _get_scene_root_objects(scene)
+
+        batches = [
+            (scene, roots)
+            for scene in scenes
+            if (roots := tuple(_prefab_candidate_roots(scene)))
+        ]
+        if batches:
+            self._sync_prefab_roots(batches, resolve)
         return sources
 
     def _sync_prefab_roots(self, root_batches, resolve):

@@ -69,7 +69,9 @@ def reset_runtime_ui_state() -> None:
 
 def _prepare_authoring_screen_materials(scene, native_engine) -> None:
     materials = set()
-    for owner in scene.get_all_objects():
+    get_py_objects = getattr(scene, "_get_py_component_objects", None)
+    candidates = get_py_objects() if callable(get_py_objects) else scene.get_all_objects()
+    for owner in candidates:
         if not owner.is_active_in_hierarchy():
             continue
         for element in owner.get_py_components():

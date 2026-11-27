@@ -1,5 +1,4 @@
 #include "Scene.h"
-#include "SceneAssetSavePreparation.h"
 #include "Collider.h"
 #include "ComponentFactory.h"
 #include "ComponentRecord.h"
@@ -8,6 +7,7 @@
 #include "PyComponentProxy.h"
 #include "Ragdoll.h"
 #include "RuntimeWorld.h"
+#include "SceneAssetSavePreparation.h"
 #include "SceneManager.h"
 #include "SceneRenderExtractor.h"
 #include "SkeletonInstance.h"
@@ -484,8 +484,9 @@ void SceneCommitToken::ReleaseRetainedWorld()
     state.componentRegistryNodes.clear();
 }
 
-std::shared_ptr<SceneCommitToken> Scene::CommitDocumentRetainingCurrentWorld(const nlohmann::json &document,
-                                                                             bool newInstanceIds)
+std::shared_ptr<SceneCommitToken>
+Scene::CommitDocumentRetainingCurrentWorld(const nlohmann::json &document, bool newInstanceIds,
+                                           const SceneAuthoringIdentity *predecodedIdentity, bool prevalidatedSchema)
 {
     const WorldExecutionScope worldScope(m_runtimeWorld);
     RequireWritableWorld();
@@ -499,7 +500,8 @@ std::shared_ptr<SceneCommitToken> Scene::CommitDocumentRetainingCurrentWorld(con
         return nullptr;
 
     auto token = std::shared_ptr<SceneCommitToken>(new SceneCommitToken(*this, backend));
-    if (DeserializeDocument(document, &token->m_impl->objectIdRemap, &token->m_impl->componentIdRemap, newInstanceIds))
+    if (DeserializeDocument(document, &token->m_impl->objectIdRemap, &token->m_impl->componentIdRemap, newInstanceIds,
+                            predecodedIdentity, prevalidatedSchema))
         return token;
     if (!token->Rollback())
         INXLOG_ERROR("Scene candidate commit failed and retained world could not be restored");
@@ -916,6 +918,66 @@ std::vector<GameObject *> Scene::GetAllObjects() const
     return result;
 }
 
+std::vector<GameObject *> Scene::GetRootsContainingPrefabInstances() const
+{
+    std::vector<GameObject *> result;
+    const auto hasPrefab = [](const auto &self, const GameObject *object) -> bool {
+        if (!object)
+            return false;
+        if (object->IsPrefabRoot() && !object->GetPrefabGuid().empty())
+            return true;
+        for (const auto &child : object->GetChildren()) {
+            if (self(self, child.get()))
+                return true;
+        }
+        return false;
+    };
+    for (const auto &root : m_rootObjects) {
+        if (root && !IsPendingDestroy(root.get()) && hasPrefab(hasPrefab, root.get()))
+            result.push_back(root.get());
+    }
+    return result;
+}
+
+std::vector<GameObject *> Scene::GetPyComponentObjects() const
+{
+    std::vector<GameObject *> result;
+    const auto collect = [&](const auto &self, GameObject *object) -> void {
+        if (!object || IsPendingDestroy(object))
+            return;
+        if (object->m_hasPyProxy)
+            result.push_back(object);
+        for (const auto &child : object->GetChildren())
+            self(self, child.get());
+    };
+    for (const auto &root : m_rootObjects)
+        collect(collect, root.get());
+    return result;
+}
+
+std::vector<std::string> Scene::GetModelInstanceGuids() const
+{
+    std::unordered_set<std::string> guids;
+    const auto collect = [&](const auto &self, const GameObject *object) -> void {
+        if (!object || IsPendingDestroy(object))
+            return;
+        if (!object->GetModelSourceGuid().empty() && object->GetModelSourcePath().empty())
+            guids.insert(object->GetModelSourceGuid());
+        for (const auto &component : object->GetAllComponents()) {
+            const auto *renderer = dynamic_cast<const MeshRenderer *>(component.get());
+            if (renderer && !renderer->GetModelNodePath().empty() && !renderer->GetMeshAssetGuid().empty())
+                guids.insert(renderer->GetMeshAssetGuid());
+        }
+        for (const auto &child : object->GetChildren())
+            self(self, child.get());
+    };
+    for (const auto &root : m_rootObjects)
+        collect(collect, root.get());
+    std::vector<std::string> sorted(guids.begin(), guids.end());
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+}
+
 void Scene::CollectAllObjects(GameObject *obj, std::vector<GameObject *> &result) const
 {
     if (!obj)
@@ -1213,8 +1275,8 @@ void Scene::TraverseActiveObjects(GameObject *obj, float dt, void (GameObject::*
 {
     // Retain the original live traversal when callbacks change the hierarchy
     // or receiver set. A stale summary must never hide a newly added receiver.
-    if (obj && updateMethod == &GameObject::EditorUpdate &&
-        m_lifecycleObjectCacheVersion == m_structureVersion && !obj->m_hasEditorUpdateSubtreeReceivers)
+    if (obj && updateMethod == &GameObject::EditorUpdate && m_lifecycleObjectCacheVersion == m_structureVersion &&
+        !obj->m_hasEditorUpdateSubtreeReceivers)
         return;
     if (!obj || !obj->IsActiveInHierarchy() || IsPendingDestroy(obj))
         return;
@@ -1911,7 +1973,7 @@ GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, Insta
     return ptr;
 }
 
-nlohmann::json Scene::SerializeDocument() const
+nlohmann::json Scene::SerializeDocument(bool includeAuthoringIdentity) const
 {
     json j;
     j["name"] = m_name;
@@ -1970,7 +2032,7 @@ nlohmann::json Scene::SerializeDocument() const
     for (json &document : rootDocuments)
         if (!document.is_null())
             objects.push_back(std::move(document));
-    j["objects"] = objectsArray;
+    j["objects"] = std::move(objectsArray);
 
     for (const auto &[id, object] : m_objectsById) {
         m_nextDocumentObjectId = std::max(m_nextDocumentObjectId, id + 1);
@@ -1980,7 +2042,8 @@ nlohmann::json Scene::SerializeDocument() const
     }
     j["nextObjectId"] = m_nextDocumentObjectId;
     j["nextComponentId"] = m_nextDocumentComponentId;
-    j["authoring_identity"] = SerializeSceneAuthoringIdentity(m_authoringIdentity);
+    if (includeAuthoringIdentity)
+        j["authoring_identity"] = SerializeSceneAuthoringIdentity(m_authoringIdentity);
 
     return j;
 }
@@ -1992,7 +2055,7 @@ std::string Scene::Serialize() const
 
 nlohmann::json Scene::SerializeAuthoringDocument() const
 {
-    return EncodeSceneAuthoringDocument(SerializeDocument(), m_authoringIdentity);
+    return EncodeSceneAuthoringDocument(SerializeDocument(/*includeAuthoringIdentity=*/false), m_authoringIdentity);
 }
 
 std::string Scene::SerializeAuthoring() const
@@ -2014,8 +2077,10 @@ std::shared_ptr<InxMaterial> Scene::ResolveSkyboxMaterial() const
 }
 
 bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint64_t, uint64_t> *objectIdRemap,
-                                std::unordered_map<uint64_t, uint64_t> *componentIdRemap, bool newInstanceIds)
+                                std::unordered_map<uint64_t, uint64_t> *componentIdRemap, bool newInstanceIds,
+                                const SceneAuthoringIdentity *predecodedIdentity, bool prevalidatedSchema)
 {
+    (void)prevalidatedSchema;
     const WorldExecutionScope worldScope(m_runtimeWorld);
     RequireWritableWorld();
     try {
@@ -2031,10 +2096,12 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
                                        !m_hasCommittedDocument && !m_hasStarted && m_rootObjects.empty()))
             return false;
 
-        const bool hasAuthoringIdentity = j.contains("authoring_identity");
-        SceneAuthoringIdentity documentIdentity = hasAuthoringIdentity
-                                                      ? DeserializeSceneAuthoringIdentity(j.at("authoring_identity"))
-                                                      : SceneAuthoringIdentity{};
+        const bool hasAuthoringIdentity = predecodedIdentity != nullptr || j.contains("authoring_identity");
+        SceneAuthoringIdentity documentIdentity =
+            predecodedIdentity != nullptr
+                ? *predecodedIdentity
+                : (j.contains("authoring_identity") ? DeserializeSceneAuthoringIdentity(j.at("authoring_identity"))
+                                                    : SceneAuthoringIdentity{});
         // Reserve tombstones too. A subsequently allocated component must not
         // accidentally satisfy a reference to a deleted authoring target.
         for (const auto &[id, guid] : documentIdentity.objects) {

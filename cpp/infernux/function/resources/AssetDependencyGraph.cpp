@@ -233,21 +233,30 @@ void AssetDependencyGraph::RekeyRuntimeDependencies(const std::string &oldOwner,
         return;
     auto destination =
         m_runtimeDependencies.count(newOwner) ? m_runtimeDependencies.at(newOwner) : std::unordered_set<std::string>{};
-    std::vector<std::pair<std::unordered_set<std::string> *, std::unordered_set<std::string>>> reverseUpdates;
-    reverseUpdates.reserve(source->second.size());
-    for (const auto &asset : source->second) {
-        destination.insert(asset);
-        auto &dependents = m_runtimeDependents.at(asset);
-        auto updated = dependents;
-        updated.erase(oldOwner);
-        updated.insert(newOwner);
-        reverseUpdates.emplace_back(&dependents, std::move(updated));
+    destination.reserve(destination.size() + source->second.size());
+
+    std::vector<std::unordered_set<std::string> *> reverseSets;
+    std::vector<std::unordered_set<std::string> *> newlyInserted;
+    reverseSets.reserve(source->second.size());
+    newlyInserted.reserve(source->second.size());
+    try {
+        for (const auto &asset : source->second) {
+            destination.insert(asset);
+            auto &dependents = m_runtimeDependents.at(asset);
+            reverseSets.push_back(&dependents);
+            if (dependents.insert(newOwner).second)
+                newlyInserted.push_back(&dependents);
+        }
+        m_runtimeDependencies.insert_or_assign(newOwner, std::move(destination));
+    } catch (...) {
+        for (auto *dependents : newlyInserted)
+            dependents->erase(newOwner);
+        throw;
     }
-    // All allocation and invariant checks precede the mutation of either index.
-    m_runtimeDependencies.insert_or_assign(newOwner, std::move(destination));
-    for (auto &update : reverseUpdates)
-        update.first->swap(update.second);
-    m_runtimeDependencies.erase(oldOwner);
+
+    for (auto *dependents : reverseSets)
+        dependents->erase(oldOwner);
+    m_runtimeDependencies.erase(source);
 }
 
 void AssetDependencyGraph::RemoveAsset(const std::string &guid)

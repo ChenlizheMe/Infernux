@@ -31,8 +31,7 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
 
     def poll(self, *, admit_assets: bool = False) -> bool:
         if (
-            admit_assets
-            and self.state is SceneDocumentTransactionState.DOCUMENT_READY
+            self.state is SceneDocumentTransactionState.DOCUMENT_READY
             and self._native_engine is not None
             and self._native_engine.has_renderer
             and self._asset_database is not None

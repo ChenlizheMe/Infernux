@@ -61,9 +61,39 @@ bool PhysicsWorld::EnsureStaticBoundary(PhysicsDomain &domain, uint32_t id)
 
 bool PhysicsWorld::EnsureStaticBoundaries(PhysicsDomain &domain)
 {
-    while (!domain.pendingStatic.empty())
-        if (!EnsureStaticBoundary(domain, *domain.pendingStatic.begin()))
-            return false;
+    if (domain.pendingStatic.empty())
+        return true;
+    if (domain.UsesGpu()) {
+        while (!domain.pendingStatic.empty())
+            if (!EnsureStaticBoundary(domain, *domain.pendingStatic.begin()))
+                return false;
+        return true;
+    }
+
+    EnsureCpuReady(domain);
+    std::vector<uint32_t> pendingIds(domain.pendingStatic.begin(), domain.pendingStatic.end());
+    std::vector<uint32_t> residentIds;
+    residentIds.reserve(pendingIds.size());
+    for (const uint32_t id : pendingIds) {
+        auto &entry = m_bodyActors.at(id);
+        if (entry.backend != Backend::StaticBoundary)
+            throw std::logic_error("Only a collider-only actor can supply a static boundary");
+        if (entry.stagedOn) {
+            domain.pendingStatic.erase(id);
+            continue;
+        }
+        auto &boundary = *entry.staticModel;
+        auto &prepared = *boundary.pending;
+        boundary.ApplyPose(prepared);
+        domain.cpuControl->StageActor(id, entry.actor, prepared);
+        if (entry.staticResident)
+            residentIds.push_back(id);
+        entry.stagedOn = Backend::Cpu;
+        boundary.pending.reset();
+        domain.pendingStatic.erase(id);
+    }
+    if (!residentIds.empty())
+        domain.cpuControl->AddBodies(std::move(residentIds));
     return true;
 }
 uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorHandle handle, Backend backend,
@@ -594,7 +624,6 @@ void PhysicsWorld::ResetBodyMotionStates(const std::vector<PhysicsBodyMotionStat
         domain.MarkGpuPoseDiscontinuity(s.bodyId);
     }
 }
-
 
 void PhysicsWorld::EnsureSceneBodiesRegistered(Scene *scene)
 {
