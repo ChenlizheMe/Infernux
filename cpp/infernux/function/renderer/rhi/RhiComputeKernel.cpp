@@ -403,7 +403,6 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     for (const auto &buffer : buffers)
         if (!buffer || !buffer->GetHost().SharesServicesWith(m_host))
             throw std::invalid_argument("Compute kernel buffers must belong to its host");
-    if (proof) {
     if (!bufferSlices.empty()) {
         if (bufferSlices.size() != buffers.size())
             throw std::invalid_argument("Compute buffer slices must match the shader buffer bindings");
@@ -422,6 +421,7 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
             buffers[index]->ValidateRange(slice.offset, slice.byteSize);
         }
     }
+    if (proof) {
         const auto validate = [&](const auto &ranges, ComputeBufferAccess required) {
             for (const auto &range : ranges) {
                 if (range.binding >= buffers.size() ||
@@ -444,8 +444,8 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     }
     PreparedDispatch result;
     result.kernel = shared_from_this();
-    result.allocations.reserve(buffers.size());
     result.bufferSlices = std::move(bufferSlices);
+    result.allocations.reserve(buffers.size());
     for (size_t index = 0; index < buffers.size(); ++index) {
         const auto &buffer = buffers[index];
         if (buffer->IsFrozen() &&
@@ -1137,24 +1137,24 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     std::unordered_set<ComputeKernel *> kernels;
                     std::vector<std::shared_ptr<ComputeBufferAllocation>> retainedAllocations;
                     std::vector<std::shared_ptr<ComputeKernel>> retainedKernels;
+                    std::vector<std::shared_ptr<const void>> retainedBindings;
                     for (size_t i = range.first; i < end; ++i) {
                         const auto &work = *prepared[i].work;
-                    std::vector<std::shared_ptr<const void>> retainedBindings;
                         if (kernels.insert(work.kernel.get()).second)
                             retainedKernels.push_back(work.kernel);
-                        for (const auto &allocation : work.allocations)
-                            if (allocations.insert(allocation.get()).second)
                         if (work.retainedGroup)
                             retainedBindings.push_back(work.retainedGroup);
+                        for (const auto &allocation : work.allocations)
+                            if (allocations.insert(allocation.get()).second)
                                 retainedAllocations.push_back(allocation);
                     }
                     cache.commands = commands;
                     cache.indirectBarrier = batch.hasIndirect;
                     cache.allocations = std::move(retainedAllocations);
                     cache.kernels = std::move(retainedKernels);
+                    cache.bindingGroups = std::move(retainedBindings);
                 }
                 for (uint32_t repetition = 1; repetition < range.repetitions; ++repetition) {
-                    cache.bindingGroups = std::move(retainedBindings);
                     repeatBarrier();
                     if (!context.ExecuteComputeCommands(commands, recordRange))
                         return false;
@@ -1251,12 +1251,12 @@ void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::v
         signature.push_back(work.allocations[index]->GetByteSize());
         signature.push_back(static_cast<uint64_t>(work.bufferAccesses[index]));
     }
-}
-
     for (const auto &slice : work.bufferSlices) {
         signature.push_back(slice.offset);
         signature.push_back(slice.byteSize);
     }
+}
+
 PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                            std::vector<ComputeDispatchDesc> dispatches,
                                            std::vector<ComputeBufferRead> reads, std::vector<ComputeBufferCopy> copies,
@@ -2083,10 +2083,6 @@ std::vector<std::vector<uint8_t>> SubmitComputeBatchAndRead(ComputeHost &host, s
     return result;
 }
 
-BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &buffers)
-{
-    CollectBindingGroups();
-    for (const auto &entry : m_groups) {
 void ComputeKernel::BindDispatchStorage(PreparedDispatch &dispatch, std::shared_ptr<const ComputeGraphReads> reads)
 {
     if (m_graphReadBindings.empty() && dispatch.bufferSlices.empty()) {
@@ -2110,6 +2106,10 @@ void ComputeKernel::SetBufferBindings(BindGroupDesc &description,
     }
 }
 
+BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &buffers)
+{
+    CollectBindingGroups();
+    for (const auto &entry : m_groups) {
         bool matches = m_bufferBindings.size() == entry.allocations.size();
         for (size_t index = 0; matches && index < m_bufferBindings.size(); ++index) {
             const auto cached = entry.allocations[index].lock();
@@ -2646,11 +2646,11 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
         dispatch.groupCountX = operation.groupCountX;
         dispatch.groupCountY = operation.groupCountY;
         dispatch.groupCountZ = operation.groupCountZ;
+        dispatch.bufferSlices = WorkBufferSlices(operation.bindings);
         dispatch.proof.emplace();
         dispatch.proof->writes = operation.completeWrites;
         dispatch.proof->prefix = operation.prefix;
         if (operation.indirectArguments)
-        dispatch.bufferSlices = WorkBufferSlices(operation.bindings);
             dispatch.indirectArguments = ComputeIndirectArguments{m_buffers[operation.indirectArguments->slot],
                                                                   operation.indirectArguments->offset};
         dispatch.buffers.reserve(operation.bindings.size());

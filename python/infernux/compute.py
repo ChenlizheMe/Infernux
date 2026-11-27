@@ -3210,10 +3210,10 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     reflected ``[numthreads(x, y, z)]`` rounds each axis up to a whole workgroup.
     The shader handles tails and bounds its buffer indices.
 
-    ``graph_inputs`` names read-only structured buffers supplied by a
-    RenderGraph pass using ``set_buffer()``. Omit these buffers from the
-    positional arguments to ``prepare_work()``. The domain remains a
-    positional buffer. Record this Work through ``compute_work()``.
+    ``graph_inputs`` names read-only structured buffers, imported textures, or
+    their samplers. Use ``set_buffer()`` or ``set_texture()`` on the pass for
+    each reflected name. The domain and other buffer arguments remain
+    positional in ``prepare_work()``. Record this Work through ``compute_work()``.
 
     ``libraries`` maps Slang import names to project asset paths for the import
     closure. Preparation reads their source through the project asset catalog.
@@ -3230,10 +3230,10 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
         if not isinstance(entry_point, str) or not entry_point or not isinstance(domain, str) or not domain:
             raise TypeError("Slang compute kernels require an entry_point and a domain buffer name")
         if isinstance(graph_inputs, str):
-            raise TypeError("graph_inputs must be a collection of reflected buffer names")
+            raise TypeError("graph_inputs must be a collection of reflected resource names")
         inputs = tuple(graph_inputs)
         if any(not isinstance(name, str) or not name for name in inputs):
-            raise TypeError("graph_inputs must contain reflected buffer names")
+            raise TypeError("graph_inputs must contain reflected resource names")
         sources = dict(libraries) if libraries is not None else {}
         if any(not isinstance(name, str) or not name.isidentifier() for name in sources):
             raise ValueError("Slang compute library names must be module identifiers")

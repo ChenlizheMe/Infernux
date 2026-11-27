@@ -222,10 +222,10 @@ std::shared_ptr<const ShaderTargetCode> ResolveGraphRayLitProgram(const RenderGr
                         return resource.name == "ray_lit_materials";
                     }))
                     candidates.push_back(dispatch.kernel->GetGraphProgram());
-        }
             }
             if (candidates.empty())
                 throw std::invalid_argument("World ray Lit pass must read its material table: " + pass.name);
+        }
         for (const auto &candidate : candidates) {
             const auto reflected =
                 std::find_if(candidate->resources.begin(), candidate->resources.end(), [](const auto &r) {

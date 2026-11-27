@@ -1085,7 +1085,7 @@ def compile_slang_kernel(path, entry_point, domain, libraries, constants, graph_
 def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, graph_inputs):
     entry, = compiled["entries"]
     if entry["root_constants"] is not None:
-        raise ValueError("Slang compute entry resources must use structured storage buffers")
+        raise ValueError("Slang compute Work does not accept push constants")
 
     resources = {(item["set"], item["binding"]): item for item in compiled["resources"]}
     # ShaderProgramLayout.h supplies the value kind, scalar kind and vector width.
@@ -1095,9 +1095,16 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
     graph_bindings = set()
     for group, binding in sorted(entry["bindings"]):
         resource = resources[group, binding]
+        name = resource["name"]
+        graph_input = name in graph_inputs
+        # RhiDescriptors.h defines SampledTexture = 2 and Sampler = 4.
+        if graph_input and resource["type"] in (2, 4):
+            if group != 0 or resource["count"] != 1:
+                raise ValueError(f"Slang graph input '{name}' requires one texture or sampler in group 0")
+            graph_bindings.add(name)
+            continue
         value = resource["value"]
         dtype = dtypes.get((value["kind"], value["scalar"], value["columns"]))
-        name = resource["name"]
         if group != 0 or resource["type"] != 1 or resource["count"] != 1 or dtype is None:
             raise ValueError(f"Slang binding '{name}' requires a float32, int32, uint32, float2 or float4 "
                              "structured buffer in group 0")
@@ -1108,7 +1115,7 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
                              f"inx.buffer {dtype} requires {packed_stride}-byte elements")
         index = len(layouts)
         read_only = resource["read_only"]
-        if name in graph_inputs:
+        if graph_input:
             if not read_only:
                 raise ValueError(f"Slang graph input '{name}' must be a read-only structured buffer")
             graph_bindings.add(name)

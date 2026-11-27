@@ -28,7 +28,6 @@ const std::string &GraphReadResource(const GraphPassDesc &pass, const ShaderReso
     return binding->second;
 }
 
-std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass)
 rhi::ComputeGraphReads::Buffer GraphComputeBufferRead(const GraphPassDesc &pass, const GraphBufferDesc &buffer,
                                                      const ShaderResourceLayout &resource,
                                                      const rhi::ComputeBuffer &owner)
@@ -54,6 +53,7 @@ rhi::ComputeGraphReads::Buffer GraphComputeBufferRead(const GraphPassDesc &pass,
     return {allocation->GetBuffer(), buffer.byteOffset, buffer.byteSize, std::move(allocation)};
 }
 
+std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass)
 {
     const auto &work = *FindGraphWorkBinding(graph, pass.PrimaryCommand()->workBinding);
     const auto &slots = work.recipe->GetSlots();
@@ -208,9 +208,25 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                                                     "' requires a typed buffer: " + name);
                     reads->buffers.emplace(resource.name, GraphComputeBufferRead(pass, *buffer, resource, *owner->second));
                 } else {
+                    const auto texture = std::find_if(graph.textures.begin(), graph.textures.end(),
+                                                      [&](const auto &item) { return item.name == name; });
+                    if (texture == graph.textures.end() ||
+                        (!texture->IsSampledImport() && texture->role != GraphTextureRole::Persistent))
+                        throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
+                                                    "' requires an imported texture: " + name);
                     const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
                         return false;
+                    if (resource.binding.type == rhi::BindingType::SampledTexture) {
+                        texture->ValidateSampledInput(resource.binding, found->second.format, resource.name);
+                        if (texture->NeedsSampleResolve(1, resource.binding.multisampled, found->second.format))
+                            throw std::invalid_argument("Graph compute input '" + resource.name +
+                                                        "' requires the resolved attachment of '" + name + "'");
+                    } else if (!found->second.sampler.IsValid() ||
+                               resource.binding.samplerType == rhi::SamplerBindingType::Comparison) {
+                        throw std::invalid_argument("Graph compute input '" + resource.name +
+                                                    "' requires an ordinary sampler from '" + name + "'");
+                    }
                     reads->textures.emplace(resource.name, found->second);
                 }
             }
@@ -252,8 +268,9 @@ WorldRayGraphReadPublications(const RenderGraphDescription &graph,
         for (const auto &texture : graph.textures)
             if (texture.IsWorldRayPage()) {
                 const auto &owner = materials->pages[texture.role == GraphTextureRole::WorldRayDataPages ? 1 : 0];
-                result.textures.emplace(texture.name,
-                                        rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner});
+                result.textures.emplace(
+                    texture.name,
+                    rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner, owner->GetFormat()});
             }
     return result;
 }

@@ -54,6 +54,7 @@ struct ComputeGraphReads
         TextureViewHandle view;
         SamplerHandle sampler;
         std::shared_ptr<const void> owner;
+        PixelFormat format = PixelFormat::Undefined;
     };
     std::unordered_map<std::string, Buffer> buffers;
     std::unordered_map<std::string, Texture> textures;
@@ -288,6 +289,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<std::shared_ptr<ComputeBufferAllocation>> allocations;
         std::vector<std::shared_ptr<ComputeBufferState>> states;
         std::vector<ComputeBufferAccess> bufferAccesses;
+        std::vector<ComputeBufferSlice> bufferSlices;
         std::vector<uint8_t> pushConstants;
         uint32_t groupCountX = 1;
         uint32_t groupCountY = 1;
@@ -297,7 +299,6 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::optional<uint64_t> indirectOffset;
     };
 
-        std::vector<ComputeBufferSlice> bufferSlices;
     /// Prepare once for either a background compute batch or a frame graph.
     /// The caller supplies resource barriers, recording and completion ownership.
     [[nodiscard]] INFERNUX_RENDER_CORE_API PreparedDispatch PrepareDispatch(
@@ -373,6 +374,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::vector<std::weak_ptr<ComputeBufferAllocation>> allocations;
     };
 
+    void BindDispatchStorage(PreparedDispatch &dispatch, std::shared_ptr<const ComputeGraphReads> reads = {});
+    void SetBufferBindings(BindGroupDesc &description,
+                           const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
+                           const std::vector<ComputeBufferSlice> &slices) const;
     [[nodiscard]] BindGroupHandle
     ResolveBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations);
     [[nodiscard]] std::shared_ptr<const RetainedBindingGroup>
@@ -382,10 +387,6 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
                                                    std::vector<ComputeBufferAccess> bufferAccesses,
                                                    std::vector<uint8_t> pushConstants, uint32_t groupCountX,
                                                    uint32_t groupCountY, uint32_t groupCountZ,
-    void BindDispatchStorage(PreparedDispatch &dispatch, std::shared_ptr<const ComputeGraphReads> reads = {});
-    void SetBufferBindings(BindGroupDesc &description,
-                           const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
-                           const std::vector<ComputeBufferSlice> &slices) const;
                                                    std::optional<ComputeDispatchProof> proof,
                                                    std::optional<ComputeIndirectArguments> indirectArguments,
                                                    std::shared_ptr<const ComputeGraphReads> graphReads = {},
@@ -474,6 +475,7 @@ struct ComputeWorkBinding
 {
     ComputeWorkRange range;
     ComputeBufferAccess access = ComputeBufferAccess::Read;
+    bool bindSlice = false;
 };
 
 struct ComputeWorkDispatch
@@ -484,7 +486,6 @@ struct ComputeWorkDispatch
     /// with actual binding roles and bounded by their exact logical ranges.
     std::vector<ComputeBindingRange> completeWrites;
     std::vector<uint8_t> pushConstants;
-    bool bindSlice = false;
     uint32_t groupCountX = 1;
     uint32_t groupCountY = 1;
     uint32_t groupCountZ = 1;

@@ -1,11 +1,11 @@
-"""A device-produced prefix feeds dense storage and an authored fullscreen pass."""
+"""Native Work samples a RenderTexture and a device-produced buffer in the same graph."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
 import numpy as np
 
-from infernux import Engine, buffer, compute
+from infernux import Engine, RenderTexture, buffer, compute
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager
 from infernux.renderstack import RenderPipeline
@@ -30,9 +30,21 @@ class CountedColor(shader.fullscreen):
         return shader.vec4(float(value & 31) / 31.0, float(value >> 5) / 31.0, 0.0, 1.0)
 '''
 
+TEXTURE_SOURCE = '''import infernux.shader as shader
+
+class WorkTextureSource(shader.fullscreen):
+    shader_id = "tests/work_texture_source"
+    hidden = True
+
+    def main(self, uv: shader.vec2) -> shader.vec4:
+        return shader.vec4(1.0, 0.0, 0.0, 1.0)
+'''
+
 READ_GRAPH_BUFFER = f'''
 [vk::binding(0, 0)] StructuredBuffer<uint> frame_rows;
 [vk::binding(1, 0)] RWStructuredBuffer<uint> output_rows;
+[vk::binding(2, 0)] Texture2D<float4> frame_color;
+[vk::binding(3, 0)] SamplerState frame_sampler;
 
 [shader("compute")]
 [numthreads(8, 1, 1)]
@@ -40,8 +52,11 @@ void addBias(uint3 thread : SV_DispatchThreadID)
 {{
     uint length, stride;
     frame_rows.GetDimensions(length, stride);
+    uint width, height;
+    frame_color.GetDimensions(width, height);
+    float red = frame_color.SampleLevel(frame_sampler, float2(0.5, 0.5), 0).r;
     if (thread.x < length)
-        output_rows[thread.x] = frame_rows[thread.x] + {GRAPH_READ_BIAS};
+        output_rows[thread.x] = frame_rows[thread.x] + uint(round(red * {GRAPH_READ_BIAS})) + width;
 }}
 '''
 
@@ -73,16 +88,21 @@ def read_prefix(count, payload, result):
 class CountedWorkPipeline(RenderPipeline):
     name = "Device-counted work"
 
-    def __init__(self, work, reader, request):
+    def __init__(self, work, reader, request, texture):
         super().__init__()
         self.work, self.reader, self.request = work, reader, request
+        self.texture = texture
 
     def define_topology(self, graph):
         source = graph.import_buffer("request", self.request)
+        texture = graph.import_texture("source_color", self.texture, require_current_write=True)
+        graph.add_pass("TextureSource").write_color(texture).fullscreen_quad("tests/work_texture_source")
         binding = graph.bind_work("counted", self.work, inputs={"request": source})
         graph.add_compute_pass("CountedRows").compute_work(binding)
         reader = graph.bind_work("biased", self.reader)
-        graph.add_compute_pass("NativeGraphRead").set_buffer("frame_rows", binding.output("result")).compute_work(reader)
+        native_pass = graph.add_compute_pass("NativeGraphRead")
+        native_pass.set_buffer("frame_rows", binding.output("result"))
+        native_pass.set_textures({"frame_color": texture, "frame_sampler": texture}).compute_work(reader)
         color = graph.create_texture("color", camera_target=True)
         graph.add_pass("CountedColor").set_buffer("values", reader.output("result")).write_color(color).fullscreen_quad(
             "tests/counted_work",
@@ -119,11 +139,11 @@ def prepare(request, count, payload, result):
                                 outputs=dense)
 
 
-def expected_image(request):
+def expected_image(request, texture_width):
     expected = np.full(CAPACITY + 1, SENTINEL, dtype=np.uint32)
     active = min(CAPACITY, request)
     expected[:active] = 6 * np.arange(active, dtype=np.uint32) + 14
-    expected += GRAPH_READ_BIAS
+    expected += GRAPH_READ_BIAS + texture_width
     linear = np.stack((expected % 32, expected // 32, np.zeros_like(expected)), axis=-1) / 31.0
     return np.broadcast_to(linear, (HEIGHT, CAPACITY + 1, 3))
 
@@ -135,6 +155,8 @@ def main():
             (project / name).mkdir()
         shader = project / "Assets/counted_color.frag.py"
         shader.write_text(SHADER, encoding="ascii")
+        texture_source = project / "Assets/work_texture_source.frag.py"
+        texture_source.write_text(TEXTURE_SOURCE, encoding="ascii")
         native_shader = project / "Assets/read_rows.slang"
         native_shader.write_text(READ_GRAPH_BUFFER, encoding="ascii")
         frontend = Engine()
@@ -147,10 +169,10 @@ def main():
             native.set_editor_fps_cap(240)
             native.set_editor_idle_fps(0)
             native.set_game_camera_enabled(True)
-            imported = AssetManager.import_asset(str(shader), database=frontend.get_asset_database())
-            assert imported, imported.error
-            imported = AssetManager.import_asset(str(native_shader), database=frontend.get_asset_database())
-            assert imported, imported.error
+            database = frontend.get_asset_database()
+            for asset in (shader, texture_source, native_shader):
+                imported = AssetManager.import_asset(str(asset), database=database)
+                assert imported, imported.error
             scene = SceneManager.instance().get_active_scene()
             for node in scene.get_root_objects():
                 scene.destroy_game_object(node)
@@ -163,10 +185,11 @@ def main():
             work = prepare(request, count, payload, result)
             output = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
             read_rows = compute.kernel("Assets/read_rows.slang", entry_point="addBias", domain="output_rows",
-                                       graph_inputs=("frame_rows",))
+                                       graph_inputs=("frame_rows", "frame_color", "frame_sampler"))
             reader = compute.prepare_work(((reset_result, (output,)), (read_rows, (output,))),
                                           private_buffers=(output,), inputs={}, outputs={"result": output})
-            frontend.set_render_pipeline(CountedWorkPipeline(work, reader, request))
+            texture = RenderTexture(5, 3)
+            frontend.set_render_pipeline(CountedWorkPipeline(work, reader, request, texture))
             console = ConsolePanel()
             phase, frame, request_frame, ticket = 0, 0, 0, None
             failure = None
@@ -183,12 +206,16 @@ def main():
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy()[..., :3]
-                        np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase]), atol=.0005, rtol=0)
-                        print(f"Request {REQUESTS[phase]} matched all {CAPACITY + 1} work rows in the render target", flush=True)
+                        width = 5 if phase < 2 else 11
+                        np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width), atol=.0005, rtol=0)
+                        print(f"Request {REQUESTS[phase]} with a {width}-pixel source matched all "
+                              f"{CAPACITY + 1} work rows", flush=True)
                         phase += 1
                         if phase == len(REQUESTS):
                             native.exit()
                             return
+                        if phase == 2:
+                            assert texture.resize(11, 3)
                         request.set_data(np.array([REQUESTS[phase]], dtype=np.uint32))
                         ticket, request_frame = None, frame
                     if monotonic() >= deadline:

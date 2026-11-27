@@ -892,6 +892,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
     void RetireWorkInstances();
     bool ProveGraphBufferContents();
     bool PrepareGraphBuffers();
+    bool BindGraphWorkReads(RenderGraphWorkStorage &storage);
     [[nodiscard]] bool CanRetainEventBuffers(const GraphEventInterests &interests) const;
     void PublishGraphBuffers();
     [[nodiscard]] rhi::ComputeBufferBindings CaptureComputeBufferReads() const;
@@ -1075,6 +1076,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
         uint64_t contentGeneration = 0;
         /// Retained by the compiled graph's external allocation owner.
         const rhi::TextureResource *persistentAttachment = nullptr;
+        rhi::TextureViewHandle view;
+        std::shared_ptr<const void> owner;
         bool operator!=(const ImportedTextureBinding &other) const noexcept
         {
             return texture != other.texture || sampler != other.sampler || format != other.format ||

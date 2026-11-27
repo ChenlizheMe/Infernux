@@ -1084,8 +1084,16 @@ void RhiRenderGraph::PrepareWorkReads(const raytracing::RayWorldGeometryBinding 
     if (!s.workStorage->passInstances.empty() && s.workGeometry == geometry && s.workMaterials == materials)
         return;
     auto next = std::make_shared<RenderGraphWorkStorage>(*s.workStorage);
-    if (!BindRenderGraphWorkReads(*s.graph, *next, WorldRayGraphReadPublications(*s.graph, geometry, materials)))
-        throw std::logic_error("Graph compute requires its acquired World read publications");
+    auto publications = WorldRayGraphReadPublications(*s.graph, geometry, materials);
+    for (const auto &texture : s.graph->textures) {
+        if (texture.role != GraphTextureRole::Asset && texture.role != GraphTextureRole::Persistent)
+            continue;
+        const auto &owner = s.textures.at(texture.name);
+        publications.textures.emplace(
+            texture.name, rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner, owner->GetFormat()});
+    }
+    if (!BindRenderGraphWorkReads(*s.graph, *next, publications))
+        throw std::logic_error("Graph compute requires its acquired graph read publications");
     s.workGeometry = geometry;
     s.workMaterials = materials;
     s.workStorage = std::move(next);

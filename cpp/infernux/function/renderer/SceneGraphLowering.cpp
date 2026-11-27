@@ -102,7 +102,7 @@ bool SceneRenderGraph::RegisterGraphTextures(uint32_t width, uint32_t height,
                                 : attachments.color;
         customRTHandles[tex.name] = handle;
         bindings.emplace(tex.name, ImportedTextureBinding{image->GetTexture(), image->GetSampler(), image->GetFormat(),
-                                                          generation->revision, 0, image});
+                                                          generation->revision, 0, image, image->GetView(), generation});
     }
     const auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
     m_graphTexturePublications.reserve(assetTextures.size());
@@ -137,7 +137,8 @@ bool SceneRenderGraph::RegisterGraphTextures(uint32_t width, uint32_t height,
         customRTHandles[tex.name] = handle;
         bindings.emplace(tex.name, ImportedTextureBinding{publication->GetTexture(), publication->GetSampler(),
                                                           publication->GetFormat(), publication->GetRevision(),
-                                                          contentGeneration});
+                                                          contentGeneration, nullptr, publication->GetView(),
+                                                          publication});
     }
     const bool sourceReplaced = std::any_of(bindings.begin(), bindings.end(), [&](const auto &entry) {
         const auto previous = m_importedTextureBindings.find(entry.first);
@@ -429,6 +430,10 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     std::array<FrameBufferBinding, static_cast<size_t>(GraphFrameBuffer::Count)> frameBufferBindings;
     if (!m_pythonGraphDesc.passes.empty() && !RegisterGraphTextures(m_width, m_height, assetTextures, customRTHandles))
         return;
+    if (!BindGraphWorkReads(m_graphWork)) {
+        m_graphStorageDeferred = true;
+        return;
+    }
     ImportTemporalHistoryResources(customRTHandles);
     if (!m_pythonGraphDesc.passes.empty()) {
         std::unordered_map<std::string, const GraphTextureDesc *> texDescMap;

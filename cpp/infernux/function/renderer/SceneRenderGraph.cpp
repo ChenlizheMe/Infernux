@@ -715,6 +715,17 @@ bool SceneRenderGraph::ProveGraphBufferContents()
     return true;
 }
 
+bool SceneRenderGraph::BindGraphWorkReads(RenderGraphWorkStorage &storage)
+{
+    if (storage.instances.empty())
+        return true;
+    auto publications = WorldRayGraphReadPublications(m_pythonGraphDesc, m_worldRayBuffers, m_worldRayMaterial);
+    for (const auto &[name, texture] : m_importedTextureBindings)
+        publications.textures.emplace(
+            name, rhi::ComputeGraphReads::Texture{texture.view, texture.sampler, texture.owner, texture.format});
+    return BindRenderGraphWorkReads(m_pythonGraphDesc, storage, publications);
+}
+
 bool SceneRenderGraph::PrepareGraphBuffers()
 {
     m_graphStorageDeferred = false;
@@ -730,9 +741,7 @@ bool SceneRenderGraph::PrepareGraphBuffers()
             m_graphStorageDeferred = true;
             return false;
         }
-        if (!BindRenderGraphWorkReads(
-                m_pythonGraphDesc, *storage,
-                WorldRayGraphReadPublications(m_pythonGraphDesc, m_worldRayBuffers, m_worldRayMaterial))) {
+        if (!m_needsRebuild && !BindGraphWorkReads(*storage)) {
             m_graphStorageDeferred = true;
             return false;
         }
@@ -1370,9 +1379,7 @@ void SceneRenderGraph::SetWorldRayGeometry(const std::shared_ptr<const RenderWor
     m_worldRayBuffers = std::move(next);
     if (rebound && !m_graphWork.passInstances.empty()) {
         auto retired = std::move(m_graphWork.passInstances);
-        rebound = BindRenderGraphWorkReads(
-            m_pythonGraphDesc, m_graphWork,
-            WorldRayGraphReadPublications(m_pythonGraphDesc, m_worldRayBuffers, m_worldRayMaterial));
+        rebound = BindGraphWorkReads(m_graphWork);
         m_vkCore->GetRetirementQueue().Retire([retired = std::move(retired)]() mutable { retired.clear(); });
     }
     m_needsRebuild |= !rebound;
