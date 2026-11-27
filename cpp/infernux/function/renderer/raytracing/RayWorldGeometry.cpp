@@ -223,6 +223,7 @@ class RayWorldGeometryBuild final
     void Run(uint32_t window);
     [[nodiscard]] bool Upload(rhi::Device &device, uint64_t bytes);
     [[nodiscard]] FrameWorkResource Resource() const;
+    [[nodiscard]] uint64_t PredictWork(const FrameWorkOwner &owner, FrameWorkResource resource) const;
     [[nodiscard]] uint64_t UploadBytes(uint64_t remaining) const;
     [[nodiscard]] std::shared_ptr<const RayWorldMeshPage> PublishedMeshes();
     bool NeedsDeformation() const noexcept
@@ -262,6 +263,7 @@ class RayWorldGeometryBuild final
     std::exception_ptr failure;
     uint64_t workspace = 3 * sizeof(RayGeometryWord);
     uint64_t elapsed = 0;
+    uint64_t inlineCpuNanoseconds = 0;
     std::shared_ptr<RayDeformation> deformation;
     bool deformationSubmitted = false;
     uint64_t deformationTransferGrant = 0;
@@ -432,6 +434,15 @@ FrameWorkResource RayWorldGeometryBuild::Resource() const
         return FrameWorkResource::Gpu;
     }
     std::terminate();
+}
+
+uint64_t RayWorldGeometryBuild::PredictWork(const FrameWorkOwner &owner, FrameWorkResource resource) const
+{
+    if (resource == FrameWorkResource::Transfer)
+        return UploadBytes(owner.ResourceRemaining(resource));
+    if (resource == FrameWorkResource::Cpu)
+        return std::min(inlineCpuNanoseconds, owner.ResourceState(resource).limit);
+    return 0;
 }
 
 bool RayWorldGeometryBuild::BuildSlices(const std::vector<Slice> &work, uint32_t window)
@@ -969,11 +980,9 @@ FrameWorkFacts RayWorldGeometry::Describe()
         facts.workerBusy = m_job.IsValid();
         if (!facts.workerBusy) {
             const auto resource = m_active->Resource();
-            const auto prediction = resource == FrameWorkResource::Transfer
-                                        ? m_active->UploadBytes(m_owner.ResourceRemaining(resource))
-                                        : 0;
+            const auto prediction = m_active->PredictWork(m_owner, resource);
             facts.host.ready = m_active->publication.expired() || m_active->failure ||
-                               m_owner.CanAdmitResource(resource, prediction, true);
+                               m_owner.CanAdmitResource(resource, prediction, resource == FrameWorkResource::Transfer);
             facts.ioReady = facts.host.ready && resource == FrameWorkResource::Io;
         }
     } else if (FindPending()) {
@@ -1020,13 +1029,13 @@ bool RayWorldGeometry::Advance(bool gpu)
         if (m_active->failure)
             std::rethrow_exception(m_active->failure);
         const auto resource = m_active->Resource();
-        const auto bytes =
-            resource == FrameWorkResource::Transfer ? m_active->UploadBytes(m_owner.ResourceRemaining(resource)) : 0;
-        if (resource != FrameWorkResource::Gpu && !m_owner.CanAdmitResource(resource, bytes, true))
+        const auto prediction = m_active->PredictWork(m_owner, resource);
+        if (resource != FrameWorkResource::Gpu &&
+            !m_owner.CanAdmitResource(resource, prediction, resource == FrameWorkResource::Transfer))
             return false;
         if (resource == FrameWorkResource::Transfer) {
-            const bool done = m_active->Upload(m_device, bytes);
-            m_owner.RecordAcceptedResource(resource, bytes + std::exchange(m_active->topologyUploadBytes, 0));
+            const bool done = m_active->Upload(m_device, prediction);
+            m_owner.RecordAcceptedResource(resource, prediction + std::exchange(m_active->topologyUploadBytes, 0));
             if (done) {
                 if (m_active->NeedsDeformation()) {
                     m_active->step = RayWorldGeometryBuild::Step::Deform;
@@ -1113,9 +1122,15 @@ bool RayWorldGeometry::Advance(bool gpu)
                                   JobPriority::Low, JobAffinity::WorkerOnly);
         m_workResource = resource;
         m_submittedOpportunity = m_owner.Opportunity();
-        m_workGrant = m_owner.RecordAcceptedResource(resource, 0);
+        m_workGrant = m_owner.RecordAcceptedResource(resource, prediction);
         if (jobs.IsInline()) {
+            const auto step = m_active->step;
             m_active->Run(InlineWorkWindow);
+            // Price another slice from the observed cost only within this build stage.
+            // Unknown stages still use the owner's calibration allowance.
+            m_active->inlineCpuNanoseconds = resource == FrameWorkResource::Cpu && m_active->step == step
+                                                 ? std::max<uint64_t>(m_active->elapsed, 1)
+                                                 : 0;
             CollectReceipt();
         }
     } catch (const std::exception &error) {
