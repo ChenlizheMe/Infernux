@@ -326,6 +326,62 @@ def _work_artifacts(data):
     return [root / row['artifact'] for row in manifest['artifacts'] if row['function'] == 'Scripts.Work.Run.reduce']
 
 
+def test_native_slang_grid_launch_work_and_player_cook(project, engine, monkeypatch):
+    shader = '''
+[vk::binding(0, 0)] RWStructuredBuffer<uint> values;
+
+[shader("compute")]
+[numthreads(4, 2, 2)]
+void paint(uint3 point : SV_DispatchThreadID)
+{
+    uint length, stride;
+    values.GetDimensions(length, stride);
+    if (point.x < 7 && point.y < 5 && point.z < length / 35)
+        values[point.x + 7 * (point.y + 5 * point.z)] = point.x + 10 * point.y + 100 * point.z;
+}
+'''
+    source = f'from infernux import compute\npaint = compute.kernel({SOURCE_PATH!r}, entry_point="paint", domain="values")\n'
+    data = project / 'build/Data'
+    script = _freeze_work_sources(project, data, work_source=source, slang_source=shader)
+    author = ModuleType('Scripts.Work')
+    exec(compile(source, str(script), 'exec'), vars(author))
+    host = engine._acquire_compute_host()
+    monkeypatch.setattr(compute, '_native_compute_host', lambda: host)
+
+    with using_project_root(project), ExitStack() as resources:
+        resources.callback(host._release_lease)
+        resources.callback(author.paint._release_engine_resources)
+        for depth in (1, 3):
+            shape = (5, 7) if depth == 1 else (depth, 5, 7)
+            z, y, x = np.indices((depth, 5, 7), dtype=np.uint32)
+            expected = (100 * z + 10 * y + x).reshape(shape)
+            values = resources.enter_context(compute.buffer(shape=shape, dtype=np.uint32, device='gpu'))
+            compute.launch(author.paint, (values,))
+            with values.get_data() as result:
+                np.testing.assert_array_equal(result.numpy(), expected)
+
+            values.fill(999)
+            work = compute.prepare_work(((author.paint, (values,)),), private_buffers=(values,),
+                                        inputs={'seed': values}, outputs={'result': values})
+            resources.callback(work.close)
+            instance = work._native.instantiate({'seed': values._native})
+            compute._execute_work_instance(instance, host)
+            output_slot = next(slot for name, slot, _, _, _ in work._native.ports if name == 'result')
+            with compute.Buffer._from_native(instance.buffer(output_slot), shape=shape) as output, output.get_data() as result:
+                np.testing.assert_array_equal(result.numpy(), expected)
+
+    root = data / 'Library/Artifacts/Compute'
+    for player, target in (('Player/Windows', 'spirv'), ('Web/Player', 'wgsl')):
+        stage_compute_artifacts(project, (script,), data, target=player)
+        rows = json.loads((root / 'AotManifest.json').read_text(encoding='utf-8'))['artifacts']
+        selected = [row for row in rows if row['function'] == 'Scripts.Work.paint']
+        assert sorted(json.loads(row['specialization'])['parameters'][0][2] for row in selected) == [2, 3]
+        for row in selected:
+            _, artifact = _read_artifact(root / row['artifact'])
+            assert artifact.target == target
+            assert artifact.task_metadata[0]['workgroup_size'] == [4, 2, 2]
+
+
 @pytest.mark.parametrize(('player', 'target'), [('Player/Windows', 'spirv'), ('Web/Player', 'wgsl')])
 def test_stage_slang_work_matches_the_frozen_closure_and_player_target(project, player, target):
     data = project / 'build/Data'
@@ -403,6 +459,8 @@ def test_player_launches_the_prepared_slang_work_and_compiles_a_new_entry(projec
 
         monkeypatch.setattr(_Infernux, '_compile_shader_program', record_compile)
         monkeypatch.setattr(Application, 'is_player', staticmethod(lambda: True))
+        storage = project / 'PlayerData'
+        monkeypatch.setattr(Application, 'persistent_data_path', staticmethod(lambda: str(storage)))
         with using_project_root(data):
             set_runtime_asset_resolver(catalog.resolve_guid)
             set_runtime_asset_query(catalog.query_asset_guids)
@@ -423,6 +481,9 @@ def test_player_launches_the_prepared_slang_work_and_compiles_a_new_entry(projec
                 with scaled.get_data() as result:
                     np.testing.assert_array_equal(result.numpy(), 2 * values)
                 assert calls == [SOURCE_PATH]
+                cold_file = cold._executable((source, scaled)).artifact.identity + '.inxgpu'
+                assert (storage / 'Cache/Compute/GPU' / cold_file).is_file()
+                assert not (packed.parent / cold_file).exists()
             finally:
                 set_runtime_asset_resolver(None)
                 set_runtime_asset_query(None)

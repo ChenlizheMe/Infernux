@@ -2808,10 +2808,15 @@ class _KernelExecutable:
                                            (last - first) * value._dtype.itemsize))
                     else:
                         raise RuntimeError(f"Unsupported GPU compiler resource kind: {kind}")
-                count = domain.element_count if bounds is None else bounds[1] - bounds[0]
-                groups = (count + threads_per_group - 1) // threads_per_group
+                if native_dispatch:
+                    extent = (*reversed(domain.shape), 1, 1)[:3]
+                    workgroup = self.artifact.task_metadata[0]["workgroup_size"]
+                    groups = tuple((size + lanes - 1) // lanes for size, lanes in zip(extent, workgroup, strict=True))
+                else:
+                    count = domain.element_count if bounds is None else bounds[1] - bounds[0]
+                    groups = ((count + threads_per_group - 1) // threads_per_group, 1, 1)
                 proof = (reads, writes) if contract.eligible or native_dispatch or graph_dispatch else None
-                prepared.dispatches.append((native, resources, accesses, b"", groups, 1, 1, proof))
+                prepared.dispatches.append((native, resources, accesses, b"", *groups, proof))
             return prepared
         except Exception:
             prepared.clear()
@@ -3188,10 +3193,12 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     """Declare a Python work item or a compute entry in a project Slang asset.
 
     For Slang, pass an ``Assets/.../file.slang`` path, an ``entry_point`` and the
-    name of the ``domain`` buffer. Pass one complete scalar GPU buffer per
-    reflected group-0 binding, in binding order. The domain's element count and
-    reflected ``[numthreads(x, 1, 1)]`` select the dispatch size. The shader
-    handles any tail and bounds its other buffer indices.
+    name of the ``domain`` buffer. Pass one complete typed GPU buffer per
+    reflected group-0 binding, in binding order. A domain with shape
+    ``(width,)``, ``(height, width)`` or ``(depth, height, width)`` maps to
+    Slang's X, Y and Z axes, with missing axes treated as length one. The
+    reflected ``[numthreads(x, y, z)]`` rounds each axis up to a whole workgroup.
+    The shader handles tails and bounds its buffer indices.
 
     ``libraries`` maps Slang import names to project asset paths for the import
     closure. Preparation reads their source through the project asset catalog.

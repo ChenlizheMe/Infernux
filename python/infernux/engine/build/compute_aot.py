@@ -7,7 +7,6 @@ import __future__
 import json
 from dataclasses import dataclass
 from pathlib import Path
-import shutil
 import time
 
 import numpy as np
@@ -296,13 +295,11 @@ def _inspect_kernels(source_paths, project_root, target, source_snapshots):
 
 
 def _artifact_record(path: Path):
-    from infernux._compiler.gpu_artifact import _read_artifact
+    from infernux._compiler.gpu_artifact import _read_artifact_payload
 
     try:
-        result = _read_artifact(path)
-        if result is None:
-            raise FileNotFoundError(path)
-        header, artifact = result
+        payload = path.read_bytes()
+        header, artifact = _read_artifact_payload(payload, path=str(path))
         functions = tuple(
             str(item["function"])
             for item in artifact.diagnostic_locations
@@ -310,7 +307,9 @@ def _artifact_record(path: Path):
         )
         if not functions:
             raise ValueError("missing kernel identity")
-        return functions, header["specialization"], artifact
+        return functions, header["specialization"], artifact, payload
+    except FileNotFoundError:
+        return None
     except (KeyError, OSError, TypeError, UnicodeError, ValueError, RuntimeError) as error:
         raise ComputeAotBuildError(
             f"GPU AOT artifact is unreadable: {path}: {error}"
@@ -375,13 +374,16 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
     native_specializations: dict[tuple[str, str], set[str]] = {}
     for path in sorted(cache.glob("*.inxgpu")):
         try:
-            functions, specialization, artifact = _artifact_record(path)
+            record = _artifact_record(path)
         except ComputeAotBuildError as error:
             # Historical ABIs cannot describe this build's current closure.
             # Missing contracts/corrupt current artifacts still fail strictly.
             if isinstance(error.__cause__, ArtifactAbiMismatchError):
                 continue
             raise
+        if record is None:
+            continue
+        functions, specialization, artifact, _ = record
         if artifact.native_dispatch:
             entry = next(item for item in artifact.diagnostic_locations if item["role"] == "entry")
             native_specializations.setdefault((entry["path"], entry["entry_point"]), set()).add(specialization)
@@ -389,7 +391,7 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
             for name in set(functions).intersection(specializations):
                 specializations[name].add(specialization)
 
-    selected: dict[str, Path | bytes] = {}
+    selected: dict[str, bytes] = {}
     manifest = []
     missing: set[str] = set()
     declarations = set(expected)
@@ -402,13 +404,14 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
         name = f"{function.__module__}.{function.__qualname__}"
         options = dict(autodiff_mode=autodiff_mode, gradient_parameters=gradient_parameters)
         warmed = frontend._prepare_kernel_artifact(function, params, target=target, receiver_fields=bindings, **options)
-        if not warmed.path.is_file():
+        record = _artifact_record(warmed.path)
+        if record is None:
             return False
-        functions, specialization, _ = _artifact_record(warmed.path)
-        if name not in functions or specialization != warmed.specialization:
+        functions, specialization, artifact, payload = record
+        if name not in functions or specialization != warmed.specialization or artifact.identity != warmed.path.stem:
             raise ComputeAotBuildError(f"GPU AOT artifact identity disagrees with its source: {warmed.path}")
         if shader_target is None or target == shader_target:
-            publish(name, specialization, warmed.path.name, warmed.path)
+            publish(name, specialization, warmed.path.name, payload)
             return True
 
         try:
@@ -430,6 +433,7 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
         if not candidates:
             return False
         target = shader_target or "spirv"
+        published = set()
 
         def read_source(asset):
             return (data / asset).read_text(encoding="utf-8-sig")
@@ -439,34 +443,38 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
             for specialization in sorted(candidates, key=lambda value: (json.loads(value)["target"] != target, value)):
                 key = source.artifact_key(specialization)
                 warmed = cache / f"{key}.inxgpu"
-                if not warmed.is_file():
+                record = _artifact_record(warmed)
+                if record is None:
                     continue
                 params, request = _specialization_parameters(specialization)
-                _, recorded, artifact = _artifact_record(warmed)
+                _, recorded, artifact, warmed_payload = record
                 if recorded != specialization or artifact.identity != key or not artifact.native_dispatch:
                     raise ValueError(f"cached Slang artifact identity disagrees with its source: {warmed}")
-                layout = tuple(("buffer", entry["dtype"], 1) for entry in artifact.argument_layout["parameters"])
-                if parameter_key(params) != layout:
+                layout = tuple(("buffer", entry["dtype"]) for entry in artifact.argument_layout["parameters"])
+                if (tuple(key[:2] for key in parameter_key(params)) != layout
+                        or len(params[artifact.domain_parameter].shape) > 3):
                     continue  # A failed editor binding may have compiled a cache entry before validation.
 
                 target_specialization = _specialization_identity(params, target=target)
                 target_key = source.artifact_key(target_specialization)
                 filename = f"{target_key}.inxgpu"
+                if filename in published:
+                    continue
                 payload = selected.get(filename)
                 if payload is None:
                     if request["target"] == target:
-                        payload = warmed
+                        payload = warmed_payload
                     else:
                         target_artifact = source.compile(target, target_key)
                         if target_artifact.argument_layout != artifact.argument_layout:
                             raise ValueError(f"{target} bindings disagree with the prepared Slang buffer signature")
                         payload = _encode_artifact(target_artifact, target_specialization)
                 publish(name, target_specialization, filename, payload)
-                return True
+                published.add(filename)
         except (OSError, TypeError, ValueError, RuntimeError) as error:
             raise ComputeAotBuildError(f"GPU AOT cannot prepare Slang declaration {name}: {error}",
                                        diagnostics=getattr(error, "diagnostics", ())) from error
-        return False
+        return bool(published)
 
     with using_project_root(root), candidate_component_registration_scope():
         broker = BuildSourceImports()
@@ -610,10 +618,7 @@ def stage_compute_artifacts(
     _clear_staged_gpu_artifacts(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for filename, payload in selected.items():
-        if isinstance(payload, Path):
-            shutil.copy2(payload, destination / filename)
-        else:
-            (destination / filename).write_bytes(payload)
+        (destination / filename).write_bytes(payload)
     manifest_records.sort(key=lambda item: (item["function"], item["specialization"]))
     (destination / "AotManifest.json").write_text(
         json.dumps({"artifacts": manifest_records}, indent=2, sort_keys=True) + "\n",

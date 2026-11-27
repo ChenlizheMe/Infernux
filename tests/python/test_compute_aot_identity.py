@@ -1,7 +1,9 @@
 """Current-source AOT selection and actual source-less Vulkan execution."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import linecache
 import sys
+from threading import Barrier
 import types
 
 import numpy as np
@@ -116,6 +118,7 @@ def test_unwarmed_source_edit_is_prepared_from_cooked_player_source(tmp_path, mo
     path.unlink()
     linecache.clearcache()
     monkeypatch.setattr(Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(Application, "persistent_data_path", staticmethod(lambda: str(tmp_path / "runtime")))
     with using_project_root(data):
         artifact = frontend.compile_kernel(current.solve.function, (_gpu_buffer_descriptor((4,), np.int32),))
     assert artifact.target == 'spirv' and artifact.tasks
@@ -194,16 +197,49 @@ def test_same_source_has_same_artifact_identity_across_clean_project_roots(tmp_p
     assert binaries[0] == binaries[1]
 
 
+def test_concurrent_gpu_cache_publishers_use_private_staging_files(tmp_path, monkeypatch):
+    path = tmp_path / "Assets/Scripts/Work.py"
+    declaration = load_source(path, source_text(1)).solve
+    params = (_gpu_buffer_descriptor((4,), np.int32),)
+    with using_project_root(tmp_path):
+        request = frontend._prepare_kernel_artifact(declaration.function, params)
+        artifact = request.request.compile()
+
+    rename = frontend.os.rename
+    writers_ready = Barrier(2)
+
+    def publish(source, destination):
+        writers_ready.wait(timeout=10)
+        rename(source, destination)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(frontend.os, "rename", publish)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(request.store, (artifact, artifact)))
+    assert request.load().tasks == artifact.tasks
+    assert list(request.path.parent.iterdir()) == [request.path]
+
+
 def test_player_prepares_new_source_instead_of_reusing_an_old_program(tmp_path, monkeypatch):
     path = tmp_path / "Assets/Scripts/Work.py"
     old = warm(tmp_path, load_source(path, source_text(1)).solve)
     data = tmp_path / "build/Data"
     stage_compute_artifacts(tmp_path, (path,), data)
     current = load_source(path, source_text(2))
+    storage = tmp_path / "runtime"
     monkeypatch.setattr(Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(Application, "persistent_data_path", staticmethod(lambda: str(storage)))
+    params = (_gpu_buffer_descriptor((4,), np.int32),)
     with using_project_root(data):
-        prepared = frontend.compile_kernel(current.solve.function, (_gpu_buffer_descriptor((4,), np.int32),))
+        prepared = frontend.compile_kernel(current.solve.function, params)
+        monkeypatch.setattr(_Infernux, "_compile_shader_program",
+                            lambda *args, **kwargs: pytest.fail("Player did not read its runtime cache"))
+        reloaded = frontend.compile_kernel(current.solve.function, params)
     assert prepared.identity != old.identity and prepared.tasks != old.tasks
+    assert reloaded.identity == prepared.identity and reloaded.tasks == prepared.tasks
+    name = prepared.identity + ".inxgpu"
+    assert (storage / "Cache/Compute/GPU" / name).is_file()
+    assert not (data / "Library/Artifacts/Compute" / name).exists()
 
 
 def test_aot_uses_the_frozen_cooked_source_instead_of_a_later_disk_edit(tmp_path):

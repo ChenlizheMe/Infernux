@@ -133,12 +133,14 @@ class CompilerArtifact:
                 raise ValueError(f"Slang compute parameters must supply GPU buffers in binding order ({names})")
             for value, layout in zip(params, layouts, strict=True):
                 name, dtype = layout["name"], layout["dtype"]
-                if (not isinstance(value, Buffer) or value.device != "gpu" or value._dtype.name != dtype
-                        or len(value.shape) != 1):
-                    raise TypeError(f"Slang binding '{name}' requires a one-dimensional {dtype} GPU buffer")
+                if not isinstance(value, Buffer) or value.device != "gpu" or value._dtype.name != dtype:
+                    raise TypeError(f"Slang binding '{name}' requires a {dtype} GPU buffer")
                 value._require_open()
                 if value._byte_offset != 0 or value.nbytes != value._native.byte_size:
                     raise ValueError(f"Slang binding '{name}' requires the full GPU buffer allocation")
+            if len(params[self.domain_parameter].shape) > 3:
+                name = layouts[self.domain_parameter]["name"]
+                raise ValueError(f"Slang dispatch domain '{name}' must have at most three axes")
             return
         contract = self.continuation
         if not contract.eligible and not self.graph_dispatch:
@@ -356,9 +358,11 @@ def _read_artifact_payload(payload, *, specialization: str | None = None, path="
 
 
 def _read_artifact(path: Path, *, specialization: str | None = None) -> tuple[dict, CompilerArtifact] | None:
-    if not path.is_file():
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
         return None
-    return _read_artifact_payload(path.read_bytes(), specialization=specialization, path=str(path))
+    return _read_artifact_payload(payload, specialization=specialization, path=str(path))
 
 
 def _decode_artifact(path: Path, *, specialization: str | None = None) -> CompilerArtifact | None:

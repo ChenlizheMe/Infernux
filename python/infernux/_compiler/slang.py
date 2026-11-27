@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from types import ModuleType
 from typing import Callable
 
@@ -931,16 +932,39 @@ class _CachedArtifactRequest:
     request: _ArtifactRequest
     specialization: str
     path: Path
+    player: bool
+
+    def _cache_path(self):
+        if not self.player:
+            return self.path
+        from infernux.application import Application
+
+        return Path(Application.persistent_data_path()) / "Cache" / "Compute" / "GPU" / self.path.name
 
     def load(self):
-        return _decode_artifact(self.path, specialization=self.specialization)
+        artifact = _decode_artifact(self.path, specialization=self.specialization)
+        if artifact is None and self.player:
+            return _decode_artifact(self._cache_path(), specialization=self.specialization)
+        return artifact
 
     def store(self, artifact):
-        root = self.path.parent
+        path = self._cache_path()
+        root = path.parent
+        payload = _encode_artifact(artifact, self.specialization)
         root.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_bytes(_encode_artifact(artifact, self.specialization))
-        os.replace(temporary, self.path)
+        descriptor, name = tempfile.mkstemp(prefix="slang-", suffix=".tmp", dir=root)
+        temporary = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as destination:
+                destination.write(payload)
+            # The name identifies immutable content. On Windows a concurrent
+            # writer can win the rename while other processes already read it.
+            try:
+                temporary.rename(path)
+            except FileExistsError:
+                pass
+        finally:
+            temporary.unlink(missing_ok=True)
         prune_cache_files(root, "*.inxgpu", file_limit=128, byte_limit=256 * 1024 * 1024)
         return artifact
 
@@ -953,6 +977,13 @@ class _CachedArtifactRequest:
 
     def finish(self, result):
         return self.store(self.request.finalize(result["targets"][0]))
+
+
+def _cache_artifact_request(request, specialization, key):
+    from infernux.application import Application
+
+    path = compiler_cache_root() / (key + ".inxgpu")
+    return _CachedArtifactRequest(request, specialization, path, Application.is_player())
 
 
 def _prepare_kernel_artifact(function, params, *, target="spirv", receiver_fields=None, autodiff_mode="none",
@@ -968,7 +999,7 @@ def _prepare_kernel_artifact(function, params, *, target="spirv", receiver_field
     request = _ArtifactRequest(plan.generated_source, plan.work_item.origin.path, target,
                                plan.libraries, finalize, tuple(plan.lowering.source_ranges),
                                author_schema=plan.author_schema)
-    return _CachedArtifactRequest(request, specialization, compiler_cache_root() / (plan.artifact_key + ".inxgpu"))
+    return _cache_artifact_request(request, specialization, plan.artifact_key)
 
 
 def compile_kernel(function, params, **options):
@@ -976,6 +1007,7 @@ def compile_kernel(function, params, **options):
 
 
 _SLANG_CONSTANTS_MODULE = "inx_specialization"
+_SLANG_DISPATCH_ABI = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -998,7 +1030,7 @@ class _SlangKernelSource:
     def artifact_key(self, specialization):
         from infernux.lib import _Infernux
 
-        identity = (_CACHE_ABI, _Infernux._slang_version(), self.path, self.entry_point, self.domain,
+        identity = (_CACHE_ABI, _SLANG_DISPATCH_ABI, _Infernux._slang_version(), self.path, self.entry_point, self.domain,
                     self.source, self._linked_modules, specialization, True)
         return hashlib.blake2b(json.dumps(identity).encode(), digest_size=16).hexdigest()
 
@@ -1034,7 +1066,7 @@ def _prepare_slang_artifact(path, entry_point, domain, libraries, constants, par
     source = _read_slang_kernel_source(path, entry_point, domain, libraries, constants, read_source=_read_slang_asset)
     specialization = _specialization_identity(params, target=target)
     key = source.artifact_key(specialization)
-    return _CachedArtifactRequest(source._request(target, key), specialization, compiler_cache_root() / (key + ".inxgpu"))
+    return _cache_artifact_request(source._request(target, key), specialization, key)
 
 
 def compile_slang_kernel(path, entry_point, domain, libraries, constants, params, *, target):
@@ -1043,9 +1075,6 @@ def compile_slang_kernel(path, entry_point, domain, libraries, constants, params
 
 def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
     entry, = compiled["entries"]
-    width, height, depth = entry["workgroup_size"]
-    if width <= 0 or height != 1 or depth != 1:
-        raise ValueError(f"Slang compute entry '{entry_point}' requires [numthreads(x, 1, 1)]")
     if entry["root_constants"] is not None:
         raise ValueError("Slang compute entry resources must use structured storage buffers")
 
@@ -1083,7 +1112,8 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
     # indexing. Reflect its accesses and require complete incoming contents.
     contract = RangeContract(None, None, tuple(range(len(layouts))), tuple(writes), 0,
         (f"Slang entry '{entry_point}' executes as a whole dispatch",), ())
-    metadata = {"entry_point": entry["name"], "threads_per_group": width,
+    workgroup_size = entry["workgroup_size"]
+    metadata = {"entry_point": entry["name"], "threads_per_group": workgroup_size[0], "workgroup_size": workgroup_size,
                 "buffer_bindings": bindings, "task_type": "native_dispatch"}
     locations = ({"role": "entry", "path": path, "function": entry_point, "entry_point": entry_point, "line": 1, "column": 1},
                  *({"role": "library", "path": asset, "line": 1, "column": 1} for _, asset, _ in modules))
