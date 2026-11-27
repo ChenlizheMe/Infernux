@@ -543,8 +543,13 @@ std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
     const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
     const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram)
 {
+    const auto hasExternalWorkInput = [](const GraphWorkBindingDesc &binding) {
+        const auto &slots = binding.recipe->GetSlots();
+        return std::any_of(slots.begin(), slots.end(), [](const auto &slot) { return slot.external != nullptr; });
+    };
     const bool reusable =
-        source.sourceRevision != 0 && source.workBindings.empty() &&
+        source.sourceRevision != 0 &&
+        std::none_of(source.workBindings.begin(), source.workBindings.end(), hasExternalWorkInput) &&
         std::none_of(source.textures.begin(), source.textures.end(),
                      [](const auto &texture) {
                          return texture.role == GraphTextureRole::Persistent || texture.renderTexture ||
