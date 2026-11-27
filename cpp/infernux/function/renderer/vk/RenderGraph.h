@@ -613,6 +613,14 @@ struct RenderPassData
 /**
  * @brief Internal data structure for a resource
  */
+struct SampledTransientTexture
+{
+    rhi::TextureViewHandle view;
+    rhi::SamplerHandle sampler;
+    rhi::PixelFormat format;
+    rhi::SampleCount samples;
+};
+
 struct ResourceData
 {
     std::string name;
@@ -660,6 +668,7 @@ struct ResourceData
 
     // Only the physical owner holds the native allocation.
     VulkanRhiDevice::TextureAllocation transientTexture;
+    std::shared_ptr<const SampledTransientTexture> sampledTransient;
     VkImageUsageFlags allocatedUsage = 0;
     uint32_t transientOwner = UINT32_MAX;
 
@@ -1183,6 +1192,9 @@ class RenderGraph
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkImageView ResolveTextureView(ResourceHandle handle) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TextureViewHandle ResolveRhiTextureView(ResourceHandle handle) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TextureHandle ResolveRhiTexture(ResourceHandle handle) const;
+    /// Borrow the physical allocation of a compiled transient resource.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::shared_ptr<const SampledTransientTexture>
+    AcquireSampledTransientTexture(ResourceHandle handle);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API VkBuffer ResolveBuffer(ResourceHandle handle) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::BufferHandle ResolveRhiBuffer(ResourceHandle handle) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API const RendererList *ResolveRendererList(ResourceHandle handle) const;
@@ -1397,6 +1409,7 @@ class RenderGraph
         VkImageUsageFlags usage = 0;
         uint32_t graphicsLane = UINT32_MAX;
         VulkanRhiDevice::TextureAllocation storage;
+        std::shared_ptr<const SampledTransientTexture> sampledTransient;
     };
     std::vector<ReusableImage> m_reusableImages;
 

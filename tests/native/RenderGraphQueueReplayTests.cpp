@@ -707,6 +707,7 @@ static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQue
     description.queueAccess = rhi::QueueAccessFlags::Transfer;
     const auto readback = device.CreateBuffer(description);
     assert(readback.IsValid());
+    std::shared_ptr<const vk::SampledTransientTexture> sampled;
     {
         vk::RenderGraph graph;
         graph.Initialize(&context, nullptr, &queues);
@@ -763,6 +764,10 @@ static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQue
         if (!partialResolve) {
             assert(graph.GetTransientAllocationCount() == (multisampled ? 2 : 1));
             assert(graph.ResolveTextureView(images[0]) == graph.ResolveTextureView(images[1]));
+            if (!multisampled) {
+                sampled = graph.AcquireSampledTransientTexture(images[0]);
+                assert(sampled == graph.AcquireSampledTransientTexture(images[1]));
+            }
         }
         for (int frame = 0; frame < 3; ++frame) {
             ReplayAliasGraph(graph, context, queues, executor, fence, frame % 2);
@@ -770,6 +775,12 @@ static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQue
             assert(device.ReadBuffer(readback, 0, pixels.data(), pixels.size()));
             assert((pixels == std::array<uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
         }
+    }
+    if (sampled) {
+        const auto view = sampled->view;
+        assert(device.Resolve(view) != VK_NULL_HANDLE);
+        sampled.reset();
+        assert(device.Resolve(view) == VK_NULL_HANDLE);
     }
     device.Release(readback);
     if (partialResolve)

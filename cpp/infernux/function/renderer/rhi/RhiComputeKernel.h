@@ -55,6 +55,7 @@ struct ComputeGraphReads
         SamplerHandle sampler;
         std::shared_ptr<const void> owner;
         PixelFormat format = PixelFormat::Undefined;
+        SampleCount samples = SampleCount::One;
     };
     std::unordered_map<std::string, Buffer> buffers;
     std::unordered_map<std::string, Texture> textures;
@@ -580,9 +581,9 @@ class ComputeWorkInstance final
     {
         return m_buffers;
     }
-    /// Graphics recording needs immutable bindings; batch execution prepares
-    /// its own writer versions. Materialize these only for the recording path.
-    [[nodiscard]] INFERNUX_RENDER_CORE_API const std::vector<ComputeKernel::PreparedDispatch> &GetDispatches() const;
+    /// Materialize one live graph operation with immutable bindings. Batch
+    /// execution prepares its own writer versions.
+    [[nodiscard]] INFERNUX_RENDER_CORE_API const ComputeKernel::PreparedDispatch &GetDispatch(uint32_t index) const;
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<ComputeWorkRange> GetRequiredInputs() const;
     [[nodiscard]] const ComputeWorkRecipe &GetRecipe() const noexcept
     {
@@ -597,7 +598,7 @@ class ComputeWorkInstance final
     std::shared_ptr<const ComputeWorkRecipe> m_recipe;
     std::vector<std::shared_ptr<ComputeBuffer>> m_buffers;
     std::shared_ptr<const ComputeGraphReads> m_graphReads;
-    mutable std::vector<ComputeKernel::PreparedDispatch> m_dispatches;
+    mutable std::vector<std::optional<ComputeKernel::PreparedDispatch>> m_dispatches;
 };
 
 /// One accepted compute submission, independent of its originating batch.

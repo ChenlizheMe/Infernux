@@ -87,6 +87,8 @@ struct RhiRenderGraph::Impl
     std::unordered_map<std::string, GraphTemporalHistory> histories;
     raytracing::RayHistoryWorldState rayHistoryWorld;
     std::shared_ptr<RenderGraphWorkStorage> workStorage;
+    GraphWorkSchedule liveWork;
+    bool workReadsPrepared = false;
     std::array<std::shared_ptr<const rhi::BufferResource>, 2> workGeometry;
     std::shared_ptr<const raytracing::RayWorldMaterialPublication> workMaterials;
     RenderGraphResults results;
@@ -232,6 +234,7 @@ struct RhiRenderGraph::Impl
 
     void PrepareBuffers()
     {
+        workReadsPrepared = false;
         workGeometry = {};
         workMaterials.reset();
         if (std::all_of(graph->buffers.begin(), graph->buffers.end(),
@@ -419,8 +422,13 @@ struct RhiRenderGraph::Impl
             throw std::invalid_argument("Render graph contains a dependency cycle: " + graph->name);
         execution.clear();
         execution.reserve(schedule.order.size());
-        for (const auto step : schedule.order)
-            execution.push_back(steps[step]);
+        liveWork.assign(graph->passes.size(), {});
+        for (const auto index : schedule.order) {
+            const auto step = steps[index];
+            execution.push_back(step);
+            if (step.dispatch != UINT32_MAX)
+                liveWork[step.pass].push_back(step.dispatch);
+        }
         order.clear();
         std::vector<bool> seen(graph->passes.size());
         for (auto step = execution.rbegin(); step != execution.rend(); ++step) {
@@ -982,9 +990,9 @@ void RhiRenderGraph::Record(const rhi::CommandEncoder &encoder, const Fullscreen
             while (next < s.execution.size() && s.execution[next].pass == step.pass)
                 ++next;
             encoder.ComputePass(source.name.c_str(), [&](const rhi::ComputeCommandEncoder &commands) {
-                const auto &dispatches = s.workStorage->passInstances.at(source.name)->GetDispatches();
+                const auto &work = *s.workStorage->passInstances.at(source.name);
                 const auto record = [&](uint32_t dispatch) {
-                    if (!dispatches[dispatch].RecordOne(commands))
+                    if (!work.GetDispatch(dispatch).RecordOne(commands))
                         throw std::runtime_error("Prepared graph work could not record: " + source.name);
                 };
                 record(step.dispatch);
@@ -1081,22 +1089,26 @@ void RhiRenderGraph::PrepareWorkReads(const raytracing::RayWorldGeometryBinding 
     if (!s.workStorage)
         return;
     const std::array geometry{rays.buffer, rays.meshes};
-    if (!s.workStorage->passInstances.empty() && s.workGeometry == geometry && s.workMaterials == materials)
+    if (s.workReadsPrepared && s.workGeometry == geometry && s.workMaterials == materials)
         return;
     auto next = std::make_shared<RenderGraphWorkStorage>(*s.workStorage);
     auto publications = WorldRayGraphReadPublications(*s.graph, geometry, materials);
+    const auto used = CollectGraphWorkTextures(*s.graph, *next, s.liveWork);
     for (const auto &texture : s.graph->textures) {
-        if (texture.role != GraphTextureRole::Asset && texture.role != GraphTextureRole::Persistent)
+        if (!used.count(texture.name) || texture.IsWorldRayPage())
             continue;
         const auto &owner = s.textures.at(texture.name);
         publications.textures.emplace(
-            texture.name, rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner, owner->GetFormat()});
+            texture.name, rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner,
+                                                          owner->GetFormat(),
+                                                          static_cast<rhi::SampleCount>(texture.EffectiveSamples(s.samples))});
     }
-    if (!BindRenderGraphWorkReads(*s.graph, *next, publications))
+    if (!BindRenderGraphWorkReads(*s.graph, *next, publications, s.liveWork))
         throw std::logic_error("Graph compute requires its acquired graph read publications");
     s.workGeometry = geometry;
     s.workMaterials = materials;
     s.workStorage = std::move(next);
+    s.workReadsPrepared = true;
 }
 
 std::shared_ptr<void> RhiRenderGraph::RetainWorkStorage() const

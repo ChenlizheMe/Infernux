@@ -243,8 +243,11 @@ bool RenderGraph::ClaimReusableImage(uint32_t resourceIndex, const VkImageCreate
     });
     if (match == m_reusableImages.end())
         return false;
-    m_resources[resourceIndex].transientTexture = match->storage;
-    *match = m_reusableImages.back();
+    auto &resource = m_resources[resourceIndex];
+    resource.transientTexture = match->storage;
+    resource.sampledTransient = std::move(match->sampledTransient);
+    if (match != m_reusableImages.end() - 1)
+        *match = std::move(m_reusableImages.back());
     m_reusableImages.pop_back();
 
     // Contents are discarded (Undefined), but the first transition waits for
@@ -281,7 +284,9 @@ void RenderGraph::FreeResources()
     }
     auto *completionDomain = PrepareResourceRetirement(ownsTextures, ownsBuffers);
     for (auto &resource : m_resources) {
-        if (resource.transientTexture.texture.IsValid())
+        if (resource.sampledTransient)
+            resource.sampledTransient.reset();
+        else if (resource.transientTexture.texture.IsValid())
             m_rhiDevice->Release(std::exchange(resource.transientTexture, {}), completionDomain,
                                  completionDomain == nullptr);
         m_rhiDevice->Release(std::exchange(resource.rhiBuffer, {}), completionDomain);
@@ -338,7 +343,8 @@ void RenderGraph::RetainReusableImages()
         const auto &desc = resource.textureDesc;
         // FreeResources() still releases the RHI registrations of this generation.
         m_reusableImages.push_back({desc.format, desc.width, desc.height, desc.mipLevels, desc.arrayLayers,
-                                    desc.samples, resource.allocatedUsage, graphicsLane, resource.transientTexture});
+                                    desc.samples, resource.allocatedUsage, graphicsLane, resource.transientTexture,
+                                    std::move(resource.sampledTransient)});
         resource.transientTexture = {};
     }
 }
@@ -349,8 +355,61 @@ void RenderGraph::RetireReusableImages()
         return;
     auto *completionDomain = PrepareResourceRetirement(true, false);
     for (const auto &image : m_reusableImages)
-        m_rhiDevice->Release(image.storage, completionDomain, completionDomain == nullptr);
+        if (!image.sampledTransient)
+            m_rhiDevice->Release(image.storage, completionDomain, completionDomain == nullptr);
     m_reusableImages.clear();
+}
+
+std::shared_ptr<const SampledTransientTexture> RenderGraph::AcquireSampledTransientTexture(ResourceHandle handle)
+{
+    auto &resource = m_resources[ResourceStateIndex(handle.id)];
+    if (resource.sampledTransient)
+        return resource.sampledTransient;
+
+    const auto storage = resource.transientTexture;
+    const auto &description = resource.textureDesc;
+    const auto format = rhi::FromVkFormat(description.format);
+    const bool separateDepthView = rhi::IsDepthFormat(format) && rhi::IsStencilFormat(format);
+    auto view = storage.view;
+    if (separateDepthView) {
+        rhi::TextureViewDesc sampled;
+        sampled.texture = storage.texture;
+        sampled.format = format;
+        sampled.aspect = rhi::TextureAspect::Depth;
+        sampled.usage = rhi::TextureUsageFlags::Sampled;
+        view = m_rhiDevice->CreateTextureView(sampled);
+        if (!view.IsValid())
+            throw std::runtime_error("Could not create a sampled depth view for '" + resource.name + "'");
+    }
+    rhi::SamplerDesc sampling;
+    sampling.addressU = sampling.addressV = sampling.addressW = rhi::AddressMode::ClampToEdge;
+    if (rhi::IsDepthFormat(format) ||
+        !m_rhiDevice->GetCapabilities().CheckFormat(format, rhi::FormatFeature::FilterLinear).IsSupported())
+        sampling.minFilter = sampling.magFilter = sampling.mipFilter = rhi::FilterMode::Nearest;
+    const auto sampler = m_rhiDevice->CreateSampler(sampling);
+    if (!sampler.IsValid()) {
+        if (separateDepthView)
+            m_rhiDevice->Release(view);
+        throw std::runtime_error("Could not create a graph sampler for '" + resource.name + "'");
+    }
+
+    // The graph and Work descriptors share the physical image, including
+    // when this allocation is reused by a successor graph generation.
+    auto own = [device = m_rhiDevice, lifetime = m_rhiDevice->GetLifetime(), domain = m_deletionQueue,
+                storage](const SampledTransientTexture *published) {
+        const std::unique_ptr<const SampledTransientTexture> deletion(published);
+        std::shared_lock lock(lifetime->gate);
+        if (!lifetime->alive.load(std::memory_order_acquire))
+            return;
+        device->Release(published->sampler);
+        if (published->view != storage.view)
+            device->Release(published->view);
+        device->Release(storage, domain);
+    };
+    resource.sampledTransient = {new SampledTransientTexture{view, sampler, format,
+                                                            rhi::FromVkSampleCount(description.samples)},
+                                 std::move(own)};
+    return resource.sampledTransient;
 }
 
 uint64_t RenderGraph::GetTransientResidentBytes() const

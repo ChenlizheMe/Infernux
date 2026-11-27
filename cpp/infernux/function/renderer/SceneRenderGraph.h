@@ -991,6 +991,8 @@ class SceneRenderGraph : public NativeLifetimeOwner
     RenderGraphDescription m_pythonGraphDesc;
     std::unordered_set<std::string> m_authorShaderGuids;
     RenderGraphWorkStorage m_graphWork;
+    GraphWorkSchedule m_liveGraphWork;
+    std::unordered_map<std::string, vk::ResourceHandle> m_graphWorkTransientTextures;
     std::vector<std::pair<vk::ResourceHandle, size_t>> m_graphBufferImports;
     std::vector<std::pair<vk::ResourceHandle, const rhi::ComputeBuffer *>> m_materialBufferImports;
     GraphBufferContents m_graphBufferContents;

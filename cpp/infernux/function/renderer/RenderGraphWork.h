@@ -50,6 +50,9 @@ struct GraphWorkDispatchUse
     std::vector<std::string> sampledTextures;
 };
 
+/// The compiled graph stores the live operation indices for each authored pass.
+using GraphWorkSchedule = std::vector<std::vector<uint32_t>>;
+
 /// Allocations and immutable dispatch bindings prepared for one graph.
 /// The submitter retains them through the last GPU use.
 struct RenderGraphWorkStorage
@@ -71,7 +74,10 @@ struct RenderGraphWorkStorage
 /// unavailable World publication defers this execution without allocating
 /// another set of Work outputs.
 [[nodiscard]] bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWorkStorage &storage,
-                                            const rhi::ComputeGraphReads &publications);
+                                            const rhi::ComputeGraphReads &publications, const GraphWorkSchedule &live);
+[[nodiscard]] std::unordered_set<std::string_view>
+CollectGraphWorkTextures(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
+                         const GraphWorkSchedule &live);
 [[nodiscard]] rhi::ComputeGraphReads
 WorldRayGraphReadPublications(const RenderGraphDescription &graph,
                               const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,

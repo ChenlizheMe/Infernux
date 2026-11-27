@@ -460,6 +460,7 @@ void SceneRenderGraph::CacheLiveAuthorPasses()
 {
     m_executedEventPasses.clear();
     m_liveBufferInputs.clear();
+    m_liveGraphWork.assign(m_pythonGraphDesc.passes.size(), {});
     std::unordered_map<std::string_view, const GraphBufferDesc *> inputs;
     for (const auto &buffer : m_pythonGraphDesc.buffers) {
         const auto &storage = ResolveGraphBufferStorage(m_pythonGraphDesc, buffer);
@@ -489,6 +490,8 @@ void SceneRenderGraph::CacheLiveAuthorPasses()
             continue;
         const auto &record = author->second;
         const auto &pass = m_pythonGraphDesc.passes[record.index];
+        if (record.dispatch)
+            m_liveGraphWork[record.index].push_back(static_cast<uint32_t>(*record.dispatch));
         const bool firstLivePart = seen.insert(record.index).second;
         if (firstLivePart && !pass.events.empty())
             m_executedEventPasses.push_back(static_cast<uint32_t>(record.index));
@@ -720,10 +723,26 @@ bool SceneRenderGraph::BindGraphWorkReads(RenderGraphWorkStorage &storage)
     if (storage.instances.empty())
         return true;
     auto publications = WorldRayGraphReadPublications(m_pythonGraphDesc, m_worldRayBuffers, m_worldRayMaterial);
-    for (const auto &[name, texture] : m_importedTextureBindings)
-        publications.textures.emplace(
-            name, rhi::ComputeGraphReads::Texture{texture.view, texture.sampler, texture.owner, texture.format});
-    return BindRenderGraphWorkReads(m_pythonGraphDesc, storage, publications);
+    const auto used = CollectGraphWorkTextures(m_pythonGraphDesc, storage, m_liveGraphWork);
+    for (const auto &description : m_pythonGraphDesc.textures) {
+        const auto &name = description.name;
+        if (!used.count(name) || description.IsWorldRayPage())
+            continue;
+        if (const auto transient = m_graphWorkTransientTextures.find(name);
+            transient != m_graphWorkTransientTextures.end()) {
+            const auto texture = m_renderGraph->AcquireSampledTransientTexture(transient->second);
+            publications.textures.emplace(name, rhi::ComputeGraphReads::Texture{
+                                                   texture->view, texture->sampler, texture, texture->format,
+                                                   texture->samples});
+        } else if (const auto imported = m_importedTextureBindings.find(name);
+                   imported != m_importedTextureBindings.end()) {
+            const auto &texture = imported->second;
+            publications.textures.emplace(
+                name, rhi::ComputeGraphReads::Texture{texture.view, texture.sampler, texture.owner, texture.format,
+                                                      static_cast<rhi::SampleCount>(description.samples)});
+        }
+    }
+    return BindRenderGraphWorkReads(m_pythonGraphDesc, storage, publications, m_liveGraphWork);
 }
 
 bool SceneRenderGraph::PrepareGraphBuffers()
@@ -1788,6 +1807,16 @@ void SceneRenderGraph::EnsureGraphBuilt()
             return;
         }
         CacheLiveAuthorPasses();
+        try {
+            m_graphStorageDeferred = !BindGraphWorkReads(m_graphWork);
+            if (m_graphStorageDeferred)
+                return;
+        } catch (const std::exception &error) {
+            INXLOG_ERROR("Scene graph work preparation rejected: ", error.what());
+            m_rejectedFullscreenSourceRevision = m_pythonGraphSourceRevision;
+            m_graphBuilt = false;
+            return;
+        }
         ++m_resourceAccessRevision;
         const vk::ResourceHandle displayTarget =
             m_importedResolveTarget.IsValid() ? m_importedResolveTarget : m_importedColorTarget;

@@ -215,6 +215,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     m_particlePipelinePasses.clear();
     m_graphBuilt = false;
     m_authorPassIndices.clear();
+    m_graphWorkTransientTextures.clear();
     m_authorShaderGuids.clear();
     m_executedEventPasses.clear();
     m_graphBufferImports.clear();
@@ -430,10 +431,6 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
     std::array<FrameBufferBinding, static_cast<size_t>(GraphFrameBuffer::Count)> frameBufferBindings;
     if (!m_pythonGraphDesc.passes.empty() && !RegisterGraphTextures(m_width, m_height, assetTextures, customRTHandles))
         return;
-    if (!BindGraphWorkReads(m_graphWork)) {
-        m_graphStorageDeferred = true;
-        return;
-    }
     ImportTemporalHistoryResources(customRTHandles);
     if (!m_pythonGraphDesc.passes.empty()) {
         std::unordered_map<std::string, const GraphTextureDesc *> texDescMap;
@@ -1141,12 +1138,17 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                                  [&](const auto &output) { return output.id == handle.id; }))
                                     written.push_back(builder.WriteStorageBuffer(handle));
                             }
-                            for (const auto &name : dispatch.sampledTextures)
-                                builder.Read(resolveTextureHandle(name), rhi::PipelineStage::ComputeShader);
+                            for (const auto &name : dispatch.sampledTextures) {
+                                const auto handle = resolveTextureHandle(name);
+                                builder.Read(handle, rhi::PipelineStage::ComputeShader);
+                                if (texDescMap.at(name)->role == GraphTextureRole::Transient)
+                                    m_graphWorkTransientTextures.try_emplace(name, handle);
+                            }
                             builder.SetSideEffect(passDesc.sideEffect);
                             return [this, passName = passDesc.name, index](vk::RenderContext &ctx) {
                                 const auto &current = *m_graphWork.passInstances.at(passName);
-                                if (!current.GetDispatches()[index].RecordOne(ctx.GetComputeCommandEncoder()))
+                                if (!current.GetDispatch(static_cast<uint32_t>(index))
+                                         .RecordOne(ctx.GetComputeCommandEncoder()))
                                     throw std::runtime_error("Prepared common graph work could not record");
                                 const auto &dispatch = current.GetRecipe().GetDispatches()[index];
                                 if (dispatch.indirectArguments)

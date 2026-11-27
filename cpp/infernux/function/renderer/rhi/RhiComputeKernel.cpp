@@ -2581,30 +2581,28 @@ ComputeWorkRecipe::Bind(std::vector<ComputeWorkInput> inputs,
     return std::shared_ptr<ComputeWorkInstance>(new ComputeWorkInstance(shared_from_this(), std::move(buffers)));
 }
 
-const std::vector<ComputeKernel::PreparedDispatch> &ComputeWorkInstance::GetDispatches() const
+const ComputeKernel::PreparedDispatch &ComputeWorkInstance::GetDispatch(uint32_t index) const
 {
-    if (!m_dispatches.empty())
-        return m_dispatches;
-    std::vector<ComputeKernel::PreparedDispatch> prepared;
-    prepared.reserve(m_recipe->GetDispatches().size());
-    for (const auto &dispatch : m_recipe->GetDispatches()) {
-        std::vector<std::shared_ptr<ComputeBuffer>> resources;
-        std::vector<ComputeBufferAccess> accesses;
-        for (const auto &binding : dispatch.bindings) {
-            resources.push_back(m_buffers[binding.range.slot]);
-            accesses.push_back(binding.access);
-        }
-        std::optional<ComputeIndirectArguments> arguments;
-        if (dispatch.indirectArguments)
-            arguments = ComputeIndirectArguments{m_buffers[dispatch.indirectArguments->slot],
-                                                 dispatch.indirectArguments->offset};
-        prepared.push_back(dispatch.kernel->PrepareDispatch(
-            std::move(resources), std::move(accesses), dispatch.pushConstants, dispatch.groupCountX,
-            dispatch.groupCountY, dispatch.groupCountZ, {}, std::move(arguments), m_graphReads,
-            WorkBufferSlices(dispatch.bindings)));
+    if (m_dispatches.empty())
+        m_dispatches.resize(m_recipe->GetDispatches().size());
+    auto &prepared = m_dispatches[index];
+    if (prepared)
+        return *prepared;
+    const auto &dispatch = m_recipe->GetDispatches()[index];
+    std::vector<std::shared_ptr<ComputeBuffer>> resources;
+    std::vector<ComputeBufferAccess> accesses;
+    for (const auto &binding : dispatch.bindings) {
+        resources.push_back(m_buffers[binding.range.slot]);
+        accesses.push_back(binding.access);
     }
-    m_dispatches = std::move(prepared);
-    return m_dispatches;
+    std::optional<ComputeIndirectArguments> arguments;
+    if (dispatch.indirectArguments)
+        arguments = ComputeIndirectArguments{m_buffers[dispatch.indirectArguments->slot],
+                                             dispatch.indirectArguments->offset};
+    return prepared.emplace(dispatch.kernel->PrepareDispatch(
+        std::move(resources), std::move(accesses), dispatch.pushConstants, dispatch.groupCountX,
+        dispatch.groupCountY, dispatch.groupCountZ, {}, std::move(arguments), m_graphReads,
+        WorkBufferSlices(dispatch.bindings)));
 }
 
 ComputeWorkInstance::ComputeWorkInstance(std::shared_ptr<const ComputeWorkRecipe> recipe,

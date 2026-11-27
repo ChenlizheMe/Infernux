@@ -174,18 +174,35 @@ std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &h
     return next;
 }
 
+std::unordered_set<std::string_view>
+CollectGraphWorkTextures(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
+                         const GraphWorkSchedule &live)
+{
+    std::unordered_set<std::string_view> textures;
+    for (size_t index = 0; index < live.size(); ++index) {
+        if (live[index].empty())
+            continue;
+        const auto &uses = *storage.passUses.at(graph.passes[index].name);
+        for (const uint32_t dispatch : live[index])
+            textures.insert(uses[dispatch].sampledTextures.begin(), uses[dispatch].sampledTextures.end());
+    }
+    return textures;
+}
+
 bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWorkStorage &storage,
-                              const rhi::ComputeGraphReads &publications)
+                              const rhi::ComputeGraphReads &publications, const GraphWorkSchedule &live)
 {
     decltype(storage.passInstances) next;
-    for (const auto &pass : graph.passes) {
-        const auto *command = pass.PrimaryCommand();
-        if (!command || command->type != GraphCommandType::ComputeWork)
+    for (size_t index = 0; index < live.size(); ++index) {
+        const auto &operations = live[index];
+        if (operations.empty())
             continue;
-        const auto &base = storage.instances.at(command->workBinding);
+        const auto &pass = graph.passes[index];
+        const auto &base = storage.instances.at(pass.PrimaryCommand()->workBinding);
+        const auto &dispatches = base->GetRecipe().GetDispatches();
         std::shared_ptr<rhi::ComputeGraphReads> reads;
-        for (const auto &operation : base->GetRecipe().GetDispatches())
-            for (const auto &resource : operation.kernel->GetGraphReadBindings()) {
+        for (const uint32_t operation : operations)
+            for (const auto &resource : dispatches[operation].kernel->GetGraphReadBindings()) {
                 if (!reads)
                     reads = std::make_shared<rhi::ComputeGraphReads>();
                 const auto &name = GraphReadResource(pass, resource);
@@ -210,18 +227,20 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                 } else {
                     const auto texture = std::find_if(graph.textures.begin(), graph.textures.end(),
                                                       [&](const auto &item) { return item.name == name; });
-                    if (texture == graph.textures.end() ||
-                        (!texture->IsSampledImport() && texture->role != GraphTextureRole::Persistent))
+                    if (texture == graph.textures.end() || (!texture->IsSampledImport() &&
+                                                            texture->role != GraphTextureRole::Persistent &&
+                                                            texture->role != GraphTextureRole::Transient))
                         throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
-                                                    "' requires an imported texture: " + name);
+                                                    "' requires an imported or transient texture: " + name);
                     const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
                         return false;
                     if (resource.binding.type == rhi::BindingType::SampledTexture) {
                         texture->ValidateSampledInput(resource.binding, found->second.format, resource.name);
-                        if (texture->NeedsSampleResolve(1, resource.binding.multisampled, found->second.format))
+                        const bool multisampled = found->second.samples != rhi::SampleCount::One;
+                        if (resource.binding.multisampled != multisampled)
                             throw std::invalid_argument("Graph compute input '" + resource.name +
-                                                        "' requires the resolved attachment of '" + name + "'");
+                                                        "' does not match the sample count of '" + name + "'");
                     } else if (!found->second.sampler.IsValid() ||
                                resource.binding.samplerType == rhi::SamplerBindingType::Comparison) {
                         throw std::invalid_argument("Graph compute input '" + resource.name +
@@ -231,7 +250,8 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                 }
             }
         auto instance = reads ? base->WithGraphReads(std::move(reads)) : base;
-        (void)instance->GetDispatches();
+        for (const uint32_t operation : operations)
+            (void)instance->GetDispatch(operation);
         next.emplace(pass.name, std::move(instance));
     }
     storage.passInstances = std::move(next);
