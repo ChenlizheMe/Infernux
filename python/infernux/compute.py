@@ -2721,8 +2721,10 @@ class _KernelExecutable:
             key.extend(("buffer", gradients[index]._generation) for index in sorted(gradients))
         return tuple(key)
 
-    def prepare(self, params, *, gradients=None, begin=None, end=None, cache=True):
+    def prepare(self, params, *, gradients=None, begin=None, end=None, cache=True, for_graph=False):
         _collect_launch_retirements()
+        if self.artifact.graph_domain is not None and not for_graph:
+            raise ValueError("A graph texture domain requires prepared Work in a RenderGraph pass")
         bounds = self.artifact.range_bounds(params, begin=begin, end=end, host=self.host,
                                             _validate_resources=not cache)
         if gradients is not None:
@@ -2738,7 +2740,8 @@ class _KernelExecutable:
         prepared = self._prepared_launches.pop(launch_key, None) if cache else None
         if prepared is None:
             if cache:
-                size = params[self.artifact.domain_parameter].element_count
+                domain = self.artifact.domain_parameter
+                size = None if domain is None else params[domain].element_count
                 self.artifact.validate_resources(params, size, host=self.host)
             arguments = self.artifact.argument_bytes(params, bounds=bounds, gradients=gradients, host=self.host)
             prepared = self._prepare_launch(params, bounds, arguments, gradients=gradients)
@@ -2772,7 +2775,8 @@ class _KernelExecutable:
             dense_writes = self.artifact.count_parameter is None
             if not native_dispatch:
                 prepared.argument_buffer = self.host.create_buffer(max(1, (len(prepared.arguments) + 3) // 4), "uint32")
-            domain = params[self.artifact.domain_parameter]
+            domain_parameter = self.artifact.domain_parameter
+            domain = None if domain_parameter is None else params[domain_parameter]
             contract = self.artifact.continuation
             for native, bindings, threads_per_group in self.tasks:
                 resources = []
@@ -2811,9 +2815,12 @@ class _KernelExecutable:
                     else:
                         raise RuntimeError(f"Unsupported GPU compiler resource kind: {kind}")
                 if native_dispatch:
-                    extent = (*reversed(domain.shape), 1, 1)[:3]
-                    workgroup = self.artifact.task_metadata[0]["workgroup_size"]
-                    groups = tuple((size + lanes - 1) // lanes for size, lanes in zip(extent, workgroup, strict=True))
+                    groups = (1, 1, 1)
+                    if domain is not None:
+                        extent = (*reversed(domain.shape), 1, 1)[:3]
+                        workgroup = self.artifact.task_metadata[0]["workgroup_size"]
+                        groups = tuple((size + lanes - 1) // lanes
+                                       for size, lanes in zip(extent, workgroup, strict=True))
                     slices = tuple((value._byte_offset, value.nbytes)
                                    if value._byte_offset or value.nbytes != value._native.byte_size else (0, 0)
                                    for value in params)
@@ -2931,7 +2938,8 @@ class Kernel:
         gradient_parameters = _compilation_request(params, autodiff_mode, gradient_parameters)
 
         buffers = [value for value in params if isinstance(value, Buffer)]
-        if not buffers:
+        graph_domain = self._slang_source is not None and self._slang_source[2] in self._slang_source[5]
+        if not buffers and not graph_domain:
             raise TypeError("GPU kernel launch requires at least one GPU inx.buffer")
         if any(value.device != "gpu" for value in buffers):
             raise TypeError(
@@ -2942,7 +2950,7 @@ class Kernel:
         if differentiated:
             for value in buffers:
                 value._require_open()
-        host = buffers[0]._host
+        host = buffers[0]._host if buffers else _native_compute_host()
         host_identity = int(host.identity)
         if any(int(value._host.identity) != host_identity for value in buffers):
             raise ValueError("GPU kernel buffers must belong to the same Infernux compute host")
@@ -3201,7 +3209,7 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     """Declare a Python work item or a compute entry in a project Slang asset.
 
     For Slang, pass an ``Assets/.../file.slang`` path, an ``entry_point`` and the
-    name of the ``domain`` buffer. Pass one typed GPU buffer or contiguous
+    name of the ``domain`` buffer or graph texture. Pass one typed GPU buffer or contiguous
     view per reflected group-0 binding, in binding order. A view binds exactly
     its element range and its byte offset must meet the device's storage
     binding alignment. A domain with shape
@@ -3213,8 +3221,9 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     ``graph_inputs`` names graph-owned structured-buffer, image and sampler bindings.
     Images use the sampled or storage access reflected from Slang. Use
     ``set_buffer()`` or ``set_texture()`` for
-    each reflected name. The domain and other buffer arguments remain
-    positional in ``prepare_work()``. Record this Work through ``compute_work()``.
+    each reflected name. A domain named in ``graph_inputs`` uses the bound 2D or 3D
+    texture's current extent. Pass only the remaining buffer arguments to
+    ``prepare_work()`` and record through ``compute_work()``.
 
     ``libraries`` maps Slang import names to project asset paths for the import
     closure. Preparation reads their source through the project asset catalog.
@@ -3452,7 +3461,7 @@ def _admit_work_arguments(host, updates) -> None:
         packet = host = updates = None
 
 
-def prepare_work(operations, *, private_buffers, inputs, outputs) -> Work:
+def prepare_work(operations, *, private_buffers=(), inputs=None, outputs=None) -> Work:
     """Freeze finite ``(Kernel, params_tuple)`` operations without running them.
 
     Use fixed-shape native GPU work with a compiler row proof or a whole Slang
@@ -3471,6 +3480,9 @@ def prepare_work(operations, *, private_buffers, inputs, outputs) -> Work:
     with the pass's ``set_buffer`` and ``set_texture`` methods. Each pass
     captures its World publications; the numerical recipe stays reusable.
 
+    A Work recipe driven by a graph texture can omit numeric storage and
+    buffer ports. The render graph supplies the texture and dispatch extent.
+
     Cold argument initialization is ordered through the existing strict FIFO.
     This can wait for admission when that queue is full, but does not wait for
     the prepared work to execute, dispatch inference or read GPU results.
@@ -3485,9 +3497,10 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
     logical_slots = {} if logical_slots is None else logical_slots
     operations = tuple(operations)
     private_buffers = tuple(private_buffers)
-    inputs, outputs = dict(inputs), dict(outputs)
-    if not operations or not private_buffers or not outputs:
-        raise ValueError("prepare_work requires operations, private storage and an output port")
+    inputs = {} if inputs is None else dict(inputs)
+    outputs = {} if outputs is None else dict(outputs)
+    if not operations:
+        raise ValueError("prepare_work requires at least one operation")
     if set(inputs) & set(outputs) or any(not isinstance(name, str) or not name for name in (*inputs, *outputs)):
         raise ValueError("compute work port names must be nonempty and unique")
     for value in (*private_buffers, *inputs.values(), *outputs.values()):
@@ -3496,7 +3509,7 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
         value._require_open()
         if value.device != "gpu" or value._native is None:
             raise ComputeCapabilityError("compute work requires native GPU storage")
-    host = private_buffers[0]._host
+    host = private_buffers[0]._host if private_buffers else _native_compute_host()
     if any(int(value._host.identity) != int(host.identity)
            for value in (*private_buffers, *inputs.values(), *outputs.values())):
         raise ValueError("compute work storage must belong to one host")
@@ -3513,6 +3526,7 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
     argument_templates = {}
     private_views = list(private_buffers)
     slot_indices, updated = {}, set()
+    uses_texture_domain = False
     executable = native_recipe = declaration = effective = task = dispatch = resource = resources = None
     updates = dispatches = None
 
@@ -3548,11 +3562,13 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
                 diagnostics = "; ".join(artifact.continuation.diagnostics)
                 raise TypeError("compute work requires the shared forward row contract" +
                                 (": " + diagnostics if diagnostics else ""))
-            domain_count = int(effective[artifact.domain_parameter].element_count)
-            if domain_count <= 0:
+            texture_domain = artifact.graph_domain
+            uses_texture_domain |= texture_domain is not None
+            domain_count = None if texture_domain else int(effective[artifact.domain_parameter].element_count)
+            if domain_count is not None and domain_count <= 0:
                 raise ValueError("compute work execution domain must be positive")
             bounds = {"begin": 0, "end": domain_count} if ranged else {}
-            updates, dispatches = executable.prepare(effective, **bounds)
+            updates, dispatches = executable.prepare(effective, for_graph=True, **bounds)
             for update in updates:
                 key = id(update[0])
                 if key not in updated:
@@ -3594,7 +3610,11 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
                     if count_binding is None or payload_binding is None:
                         raise RuntimeError("Counted compute entry is missing the count or payload binding")
                     operation += (None, (count_binding, payload_binding, artifact.task_metadata[0]["workgroup_size"]))
+                elif texture_domain is not None:
+                    operation += (None, None, texture_domain)
                 work_dispatches.append(operation)
+        if not uses_texture_domain and (not private_buffers or not outputs):
+            raise ValueError("Buffer-domain Work requires private storage and an output port")
         if private_keys - set(slot_indices):
             raise ValueError("compute work private allocations must participate in its operations")
         for is_input, values in ((True, inputs), (False, outputs)):

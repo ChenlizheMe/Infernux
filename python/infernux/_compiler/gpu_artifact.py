@@ -65,7 +65,7 @@ class CompilerArtifact:
     target: str
     tasks: tuple[bytes, ...]
     task_metadata: tuple[dict, ...]
-    domain_parameter: int
+    domain_parameter: int | None
     argument_layout: dict
     required_capabilities: dict
     diagnostic_locations: tuple[dict, ...]
@@ -82,6 +82,10 @@ class CompilerArtifact:
     @property
     def graph_dispatch(self) -> bool:
         return len(self.task_metadata) == 1 and "graph_metadata" in self.task_metadata[0]
+
+    @property
+    def graph_domain(self) -> str | None:
+        return self.task_metadata[0].get("graph_domain") if self.native_dispatch else None
 
     @property
     def count_parameter(self) -> int | None:
@@ -136,7 +140,7 @@ class CompilerArtifact:
                 if not isinstance(value, Buffer) or value.device != "gpu" or value._dtype.name != dtype:
                     raise TypeError(f"Slang binding '{name}' requires a {dtype} GPU buffer")
                 value._require_open()
-            if len(params[self.domain_parameter].shape) > 3:
+            if self.domain_parameter is not None and len(params[self.domain_parameter].shape) > 3:
                 name = layouts[self.domain_parameter]["name"]
                 raise ValueError(f"Slang dispatch domain '{name}' must have at most three axes")
             return
@@ -340,7 +344,7 @@ def _read_artifact_payload(payload, *, specialization: str | None = None, path="
         target=header["target"],
         tasks=tuple(tasks),
         task_metadata=tuple(dict(item) for item in header["task_metadata"]),
-        domain_parameter=int(header["domain_parameter"]),
+        domain_parameter=None if header["domain_parameter"] is None else int(header["domain_parameter"]),
         argument_layout=dict(header["argument_layout"]),
         required_capabilities=dict(header["required_capabilities"]),
         diagnostic_locations=tuple(

@@ -4406,6 +4406,9 @@ _ComputeWorkDispatch = tuple[_ComputeKernel, Sequence[_ComputeWorkBinding], Sequ
 ] | tuple[
     _ComputeKernel, Sequence[_ComputeWorkBinding], Sequence[_ComputeBindingRange], bytes, int, int, int, None,
     tuple[int, int, Sequence[int]],
+] | tuple[
+    _ComputeKernel, Sequence[_ComputeWorkBinding], Sequence[_ComputeBindingRange], bytes, int, int, int, None,
+    None, str,
 ]
 _ComputeWorkPort = tuple[str, int, int, int, bool]
 

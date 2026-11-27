@@ -57,6 +57,7 @@ struct ComputeGraphReads
         PixelFormat format = PixelFormat::Undefined;
         SampleCount samples = SampleCount::One;
         bool storage = false;
+        std::array<uint32_t, 3> extent{};
     };
     std::unordered_map<std::string, Buffer> buffers;
     std::unordered_map<std::string, Texture> textures;
@@ -226,6 +227,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     {
         return m_graphProgram;
     }
+    [[nodiscard]] const std::array<uint32_t, 3> &GetGraphWorkgroupSize() const noexcept
+    {
+        return m_graphWorkgroupSize;
+    }
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t GetPushConstantBytes() const noexcept;
     [[nodiscard]] ComputeHost &GetHost() noexcept
     {
@@ -265,6 +270,10 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         [[nodiscard]] bool IsIndirect() const noexcept
         {
             return indirectOffset.has_value();
+        }
+        [[nodiscard]] std::array<uint32_t, 3> GetGroupCounts() const noexcept
+        {
+            return {groupCountX, groupCountY, groupCountZ};
         }
         [[nodiscard]] const std::vector<std::shared_ptr<ComputeBufferAllocation>> &GetAllocations() const noexcept
         {
@@ -436,6 +445,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     std::vector<BindingGroupEntry> m_groups;
     std::vector<std::weak_ptr<const RetainedBindingGroup>> m_retainedGroups;
     std::shared_ptr<const ShaderTargetCode> m_graphProgram;
+    std::array<uint32_t, 3> m_graphWorkgroupSize{1, 1, 1};
     std::vector<ShaderResourceLayout> m_graphReadBindings;
     std::vector<uint32_t> m_bufferBindings;
     std::vector<BindingType> m_bufferBindingTypes;
@@ -495,6 +505,8 @@ struct ComputeWorkDispatch
     std::optional<ComputeWorkRange> indirectArguments;
     /// A conditional dataflow fact local to this recipe's prepared batch.
     std::optional<ComputePrefixAccess> prefix;
+    /// Reflected graph texture whose current extent drives the dispatch.
+    std::string textureDomain;
 };
 
 struct ComputeWorkInput

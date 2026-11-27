@@ -51,56 +51,50 @@ void addBias(uint3 thread : SV_DispatchThreadID)
     frame_color.GetDimensions(width, height);
     uint graph_width, graph_height;
     graph_color.GetDimensions(graph_width, graph_height);
-    float red = frame_color.SampleLevel(frame_sampler, float2(0.5, 0.5), 0).r;
-    red *= graph_color.Load(int3(graph_width / 2, graph_height / 2, 0));
-    if (thread.x < length)
+    if (thread.x < length) {{
+        uint2 pixel = uint2(thread.x % width, (thread.x / width) % height);
+        float2 uv = (float2(pixel) + 0.5) / float2(width, height);
+        float red = frame_color.SampleLevel(frame_sampler, uv, 0).r;
+        int2 graph_pixel = int2(thread.x % graph_width, (thread.x / graph_width) % graph_height);
+        red *= graph_color.Load(int3(graph_pixel, 0));
         output_rows[thread.x] = frame_rows[thread.x] + uint(round(red * {GRAPH_READ_BIAS})) + width + graph_width;
+    }}
 }}
 '''
 
 WRITE_GRAPH_TEXTURE = '''
-[vk::binding(0, 0)] RWStructuredBuffer<uint> markers;
 [vk::binding(1, 0)] [format("r32f")] WTexture2D<float> seed_image;
 [vk::binding(2, 0)] [format("r32f")] RWTexture2D<float> update_image;
 [vk::binding(3, 0)] [format("rgba8")] WTexture2D<float4> persistent_image;
 
 [shader("compute")]
-[numthreads(8, 1, 1)]
+[numthreads(4, 2, 1)]
 void seed(uint3 thread : SV_DispatchThreadID)
 {
-    uint width, height, count, stride;
+    uint width, height;
     seed_image.GetDimensions(width, height);
-    markers.GetDimensions(count, stride);
-    if (thread.x < count)
-        markers[thread.x] = width;
-    if (thread.x < width * height)
-        seed_image.Store(int2(thread.x % width, thread.x / width), 0.25);
+    if (thread.x < width && thread.y < height)
+        seed_image.Store(int2(thread.xy), 0.25);
 }
 
 [shader("compute")]
-[numthreads(8, 1, 1)]
+[numthreads(4, 2, 1)]
 void update(uint3 thread : SV_DispatchThreadID)
 {
-    uint width, height, count, stride;
+    uint width, height;
     update_image.GetDimensions(width, height);
-    markers.GetDimensions(count, stride);
-    if (thread.x < count && thread.x < markers[thread.x] * height) {
-        uint2 pixel = uint2(thread.x % width, thread.x / width);
-        update_image[pixel] = update_image[pixel] + 0.75;
-    }
+    if (thread.x < width && thread.y < height)
+        update_image[thread.xy] = update_image[thread.xy] + 0.75;
 }
 
 [shader("compute")]
-[numthreads(8, 1, 1)]
+[numthreads(4, 2, 1)]
 void publishColor(uint3 thread : SV_DispatchThreadID)
 {
-    uint width, height, count, stride;
+    uint width, height;
     persistent_image.GetDimensions(width, height);
-    markers.GetDimensions(count, stride);
-    if (thread.x < count)
-        markers[thread.x] = width;
-    if (thread.x < width * height)
-        persistent_image.Store(int2(thread.x % width, thread.x / width), float4(1, 0, 0, 1));
+    if (thread.x < width && thread.y < height)
+        persistent_image.Store(int2(thread.xy), float4(1, 0, 0, 1));
 }
 '''
 
@@ -168,6 +162,24 @@ class CountedWorkPipeline(RenderPipeline):
             "tests/counted_work",
         )
         graph.set_output(color)
+
+
+class TextureOnlyWorkPipeline(RenderPipeline):
+    name = "Texture-only work"
+
+    def __init__(self, writer):
+        super().__init__()
+        self.writer = writer
+
+    def define_topology(self, graph):
+        image = graph.create_texture("work_color", size=(13, 9))
+        work = graph.bind_work("writer", self.writer)
+        graph.add_compute_pass("WriteColor").set_texture("persistent_image", image).compute_work(work)
+        output = graph.create_texture("color", camera_target=True)
+        graph.add_pass("Display").set_texture("source_tex", image).write_color(output).fullscreen_quad(
+            "infernux/internal/fullscreen_blit",
+        )
+        graph.set_output(output)
 
 
 def expect_rejected(operations, storage, inputs, outputs, message):
@@ -248,17 +260,15 @@ def main():
                                        graph_inputs=("frame_rows", "frame_color", "frame_sampler", "graph_color"))
             reader = compute.prepare_work(((reset_result, (output,)), (read_rows, (output,))),
                                           private_buffers=(output,), inputs={}, outputs={"result": output})
-            markers = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
-            seed = compute.kernel("Assets/write_image.slang", entry_point="seed", domain="markers",
+            seed = compute.kernel("Assets/write_image.slang", entry_point="seed", domain="seed_image",
                                   graph_inputs=("seed_image",))
-            update = compute.kernel("Assets/write_image.slang", entry_point="update", domain="markers",
+            update = compute.kernel("Assets/write_image.slang", entry_point="update", domain="update_image",
                                     graph_inputs=("update_image",))
-            writer = compute.prepare_work(((reset_result, (markers,)), (seed, (markers,)), (update, (markers,))),
-                                          private_buffers=(markers,), inputs={}, outputs={"markers": markers})
-            publish_color = compute.kernel("Assets/write_image.slang", entry_point="publishColor", domain="markers",
+            writer = compute.prepare_work(((seed, ()), (update, ())))
+            publish_color = compute.kernel("Assets/write_image.slang", entry_point="publishColor",
+                                           domain="persistent_image",
                                            graph_inputs=("persistent_image",))
-            color_writer = compute.prepare_work(((reset_result, (markers,)), (publish_color, (markers,))),
-                                                private_buffers=(markers,), inputs={}, outputs={"markers": markers})
+            color_writer = compute.prepare_work(((publish_color, ()),))
             texture = RenderTexture(5, 3, storage=True)
             frontend.set_render_pipeline(CountedWorkPipeline(work, reader, writer, color_writer, request, texture))
             console = ConsolePanel()
@@ -274,26 +284,38 @@ def main():
                               if entry["level"] in ("ERROR", "FATAL")]
                     assert not errors, errors
                     if ticket is None and native.game_presentation_ready and frame >= request_frame + 8:
-                        ticket = frontend.request_render_target_readback(True)
+                        if phase < len(REQUESTS) or "Display" in native.renderer_frame_snapshot[
+                            "game_render_graph_pass_names"
+                        ]:
+                            ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy()[..., :3]
+                        if phase == len(REQUESTS):
+                            assert pixels.shape == (9, 13, 3), pixels.shape
+                            expected = np.broadcast_to([1, 0, 0], pixels.shape)
+                            np.testing.assert_allclose(pixels, expected, atol=.0005, rtol=0)
+                            print("Texture-only Work rendered all 117 pixels without a graph buffer", flush=True)
+                            phase += 1
+                            native.exit()
+                            return
                         width = 5 if phase < 2 else 11
                         np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width), atol=.0005, rtol=0)
                         names = native.renderer_frame_snapshot["game_render_graph_pass_names"]
-                        producer_steps = [names.index(f"NativeGraphReadSource/{i}") for i in (1, 2)]
+                        producer_steps = [names.index(f"NativeGraphReadSource/{i}") for i in (0, 1)]
                         assert producer_steps[0] < producer_steps[1] < names.index("NativeGraphRead/1"), names
-                        assert names.index("PersistentStorage/1") < names.index("NativeGraphRead/1"), names
+                        assert names.index("PersistentStorage/0") < names.index("NativeGraphRead/1"), names
                         assert not any(name.startswith("CulledGraphRead") for name in names), names
                         print(f"Request {REQUESTS[phase]} matched {CAPACITY + 1} rows, wrote and sampled the storage image, "
                               f"{width}-pixel persistent sources, and culled the unused branch", flush=True)
                         phase += 1
+                        ticket, request_frame = None, frame
                         if phase == len(REQUESTS):
-                            native.exit()
+                            frontend.resize_game_render_target(13, 9)
+                            frontend.set_render_pipeline(TextureOnlyWorkPipeline(color_writer))
                             return
                         if phase == 2:
-                            assert texture.resize(11, 3)
+                            assert texture.resize(11, 5)
                         request.set_data(np.array([REQUESTS[phase]], dtype=np.uint32))
-                        ticket, request_frame = None, frame
                     if monotonic() >= deadline:
                         raise AssertionError(f"Counted work graph timed out in phase {phase}")
                 except BaseException as error:
@@ -304,7 +326,7 @@ def main():
             native.run()
             if failure is not None:
                 raise failure
-            assert phase == len(REQUESTS)
+            assert phase == len(REQUESTS) + 1
         finally:
             frontend.set_render_pipeline(None)
             if work is not None:

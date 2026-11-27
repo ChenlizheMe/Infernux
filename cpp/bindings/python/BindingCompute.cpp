@@ -200,9 +200,9 @@ std::vector<rhi::ComputeWorkDispatch> DecodeComputeWorkDispatches(py::iterable v
     std::vector<rhi::ComputeWorkDispatch> result;
     for (const auto value : values) {
         const auto dispatch = py::cast<py::tuple>(value);
-        if (dispatch.size() < 7 || dispatch.size() > 9)
+        if (dispatch.size() < 7 || dispatch.size() > 10)
             throw py::value_error("Compute work dispatch must contain kernel, bindings, complete writes, "
-                                  "constants, three group bounds and optional indirect arguments or counted payload");
+                                  "constants, three group bounds and optional indirect, counted or texture domain");
         rhi::ComputeWorkDispatch item;
         item.kernel = dispatch[0].cast<std::shared_ptr<rhi::ComputeKernel>>();
         for (const auto bindingValue : dispatch[1].cast<py::iterable>()) {
@@ -225,7 +225,7 @@ std::vector<rhi::ComputeWorkDispatch> DecodeComputeWorkDispatches(py::iterable v
             item.indirectArguments = rhi::ComputeWorkRange{arguments[0].cast<uint32_t>(), arguments[1].cast<uint64_t>(),
                                                            rhi::ComputeIndirectArguments::ByteSize};
         }
-        if (dispatch.size() == 9) {
+        if (dispatch.size() >= 9 && !dispatch[8].is_none()) {
             const auto prefix = dispatch[8].cast<py::tuple>();
             if (prefix.size() != 3)
                 throw py::value_error("Counted work requires count and payload bindings and a workgroup size");
@@ -240,6 +240,8 @@ std::vector<rhi::ComputeWorkDispatch> DecodeComputeWorkDispatches(py::iterable v
                                                    item.bindings[payload].access,
                                                    prefix[2].cast<std::array<uint32_t, 3>>()};
         }
+        if (dispatch.size() == 10)
+            item.textureDomain = dispatch[9].cast<std::string>();
         result.push_back(std::move(item));
     }
     return result;

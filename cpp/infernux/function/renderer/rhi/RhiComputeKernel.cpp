@@ -238,6 +238,7 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
                                         [&](const auto &value) { return value.name == entryPoint; });
         if (entry == m_graphProgram->entries.end())
             throw std::invalid_argument("Graph compute metadata is missing its entry: " + entryPoint);
+        m_graphWorkgroupSize = entry->workgroupSize;
         for (const auto &address : entry->bindings) {
             if (address[0] == 0 &&
                 std::find(m_bufferBindings.begin(), m_bufferBindings.end(), address[1]) != m_bufferBindings.end())
@@ -2381,8 +2382,11 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
 {
     if (!m_host.IsAlive())
         throw std::runtime_error("Compute work device is retired");
-    if (m_slots.empty() || m_dispatches.empty())
-        throw std::invalid_argument("Compute work requires storage and at least one dispatch");
+    if (m_dispatches.empty())
+        throw std::invalid_argument("Compute work requires at least one dispatch");
+    if (m_slots.empty() && std::any_of(m_dispatches.begin(), m_dispatches.end(),
+                                      [](const auto &dispatch) { return dispatch.textureDomain.empty(); }))
+        throw std::invalid_argument("Compute work requires buffer storage or a graph texture domain");
     std::vector<intervals::Set> initialized(m_slots.size());
     std::vector<uint64_t> identities(m_slots.size());
     for (size_t index = 0; index < m_slots.size(); ++index) {
@@ -2434,6 +2438,19 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
     for (const auto &dispatch : m_dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->GetHost().SharesServicesWith(m_host))
             throw std::invalid_argument("Compute work kernels must share its host");
+        if (!dispatch.textureDomain.empty()) {
+            const auto &resources = dispatch.kernel->GetGraphReadBindings();
+            const auto texture = std::find_if(resources.begin(), resources.end(), [&](const auto &resource) {
+                return resource.name == dispatch.textureDomain &&
+                       (resource.binding.type == BindingType::SampledTexture ||
+                        resource.binding.type == BindingType::StorageTexture) &&
+                       (resource.binding.viewDimension == TextureViewDimension::Texture2D ||
+                        resource.binding.viewDimension == TextureViewDimension::Texture3D);
+            });
+            if (texture == resources.end() || dispatch.indirectArguments || dispatch.prefix)
+                throw std::invalid_argument("Compute texture domain requires a reflected 2D or 3D graph texture: " +
+                                            dispatch.textureDomain);
+        }
         std::vector<ComputeBufferAccess> accesses;
         for (const auto &binding : dispatch.bindings) {
             validateRange(binding.range);
@@ -2600,9 +2617,18 @@ const ComputeKernel::PreparedDispatch &ComputeWorkInstance::GetDispatch(uint32_t
     if (dispatch.indirectArguments)
         arguments = ComputeIndirectArguments{m_buffers[dispatch.indirectArguments->slot],
                                              dispatch.indirectArguments->offset};
+    std::array groups{dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ};
+    if (!dispatch.textureDomain.empty()) {
+        if (!m_graphReads)
+            throw std::invalid_argument("A graph texture domain requires recording Work in a RenderGraph pass");
+        const auto &extent = m_graphReads->textures.at(dispatch.textureDomain).extent;
+        const auto &workgroup = dispatch.kernel->GetGraphWorkgroupSize();
+        for (size_t axis = 0; axis < groups.size(); ++axis)
+            groups[axis] = extent[axis] / workgroup[axis] + (extent[axis] % workgroup[axis] != 0);
+    }
     return prepared.emplace(dispatch.kernel->PrepareDispatch(
-        std::move(resources), std::move(accesses), dispatch.pushConstants, dispatch.groupCountX,
-        dispatch.groupCountY, dispatch.groupCountZ, {}, std::move(arguments), m_graphReads,
+        std::move(resources), std::move(accesses), dispatch.pushConstants, groups[0], groups[1], groups[2], {},
+        std::move(arguments), m_graphReads,
         WorkBufferSlices(dispatch.bindings)));
 }
 
@@ -2639,6 +2665,8 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
 {
     dispatches.reserve(dispatches.size() + m_recipe->GetDispatches().size());
     for (const auto &operation : m_recipe->GetDispatches()) {
+        if (!operation.textureDomain.empty())
+            throw std::invalid_argument("A graph texture domain requires recording Work in a RenderGraph pass");
         ComputeDispatchDesc dispatch;
         dispatch.kernel = operation.kernel;
         dispatch.pushConstants = operation.pushConstants;

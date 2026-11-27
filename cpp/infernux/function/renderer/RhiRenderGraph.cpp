@@ -237,7 +237,7 @@ struct RhiRenderGraph::Impl
         workReadsPrepared = false;
         workGeometry = {};
         workMaterials.reset();
-        if (std::all_of(graph->buffers.begin(), graph->buffers.end(),
+        if (graph->workBindings.empty() && std::all_of(graph->buffers.begin(), graph->buffers.end(),
                         [](const auto &buffer) { return buffer.HasFrameBuffer(); })) {
             workStorage.reset();
             transientBuffers.clear();
@@ -1113,12 +1113,15 @@ void RhiRenderGraph::PrepareWorkReads(const raytracing::RayWorldGeometryBinding 
             continue;
         const auto &owner = s.textures.at(texture.name);
         rhi::TextureDesc allocation;
-        const bool storage = s.device.GetTextureDesc(owner->GetTexture(), allocation) &&
-                             rhi::HasTextureUsage(allocation.usage, rhi::TextureUsageFlags::Storage);
+        const bool described = s.device.GetTextureDesc(owner->GetTexture(), allocation);
+        const bool storage = described && rhi::HasTextureUsage(allocation.usage, rhi::TextureUsageFlags::Storage);
+        const auto extent = described ? std::array{allocation.width, allocation.height,
+                                                   texture.isVolume ? allocation.depthOrLayers : 1u}
+                                      : std::array<uint32_t, 3>{};
         publications.textures.emplace(texture.name, rhi::ComputeGraphReads::Texture{
                                                         owner->GetView(), owner->GetSampler(), owner, owner->GetFormat(),
                                                         static_cast<rhi::SampleCount>(texture.EffectiveSamples(s.samples)),
-                                                        storage});
+                                                        storage, extent});
     }
     if (!BindRenderGraphWorkReads(*s.graph, *next, publications, s.liveWork))
         throw std::logic_error("Graph compute requires its acquired graph read publications");

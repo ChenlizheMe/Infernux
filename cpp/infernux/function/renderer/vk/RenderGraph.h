@@ -622,6 +622,7 @@ struct SampledTransientTexture
     rhi::PixelFormat format;
     rhi::SampleCount samples;
     bool storage;
+    std::array<uint32_t, 3> extent;
 };
 
 struct ResourceData

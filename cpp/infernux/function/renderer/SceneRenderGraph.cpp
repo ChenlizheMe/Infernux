@@ -733,17 +733,20 @@ bool SceneRenderGraph::BindGraphWorkReads(RenderGraphWorkStorage &storage)
             const auto texture = m_renderGraph->AcquireSampledTransientTexture(transient->second);
             publications.textures.emplace(name, rhi::ComputeGraphReads::Texture{
                                                    texture->view, texture->sampler, texture, texture->format,
-                                                   texture->samples, texture->storage});
+                                                   texture->samples, texture->storage, texture->extent});
         } else if (const auto imported = m_importedTextureBindings.find(name);
                    imported != m_importedTextureBindings.end()) {
             const auto &texture = imported->second;
             rhi::TextureDesc allocation;
             const auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
-            const bool storage = device.GetTextureDesc(texture.texture, allocation) &&
-                                 rhi::HasTextureUsage(allocation.usage, rhi::TextureUsageFlags::Storage);
+            const bool described = device.GetTextureDesc(texture.texture, allocation);
+            const bool storage = described && rhi::HasTextureUsage(allocation.usage, rhi::TextureUsageFlags::Storage);
+            const auto extent = described ? std::array{allocation.width, allocation.height,
+                                                       description.isVolume ? allocation.depthOrLayers : 1u}
+                                          : std::array<uint32_t, 3>{};
             publications.textures.emplace(
                 name, rhi::ComputeGraphReads::Texture{texture.view, texture.sampler, texture.owner, texture.format,
-                                                      static_cast<rhi::SampleCount>(description.samples), storage});
+                                                      static_cast<rhi::SampleCount>(description.samples), storage, extent});
         }
     }
     return BindRenderGraphWorkReads(m_pythonGraphDesc, storage, publications, m_liveGraphWork);

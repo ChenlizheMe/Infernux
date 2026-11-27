@@ -452,7 +452,8 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
                     raise ValueError(f"cached Slang artifact identity disagrees with its source: {warmed}")
                 layout = tuple(("buffer", entry["dtype"]) for entry in artifact.argument_layout["parameters"])
                 if (tuple(key[:2] for key in parameter_key(params)) != layout
-                        or len(params[artifact.domain_parameter].shape) > 3):
+                        or (artifact.domain_parameter is not None
+                            and len(params[artifact.domain_parameter].shape) > 3)):
                     continue  # A failed editor binding may have compiled a cache entry before validation.
 
                 target_specialization = _specialization_identity(params, target=target)

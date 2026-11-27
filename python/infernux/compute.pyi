@@ -113,7 +113,8 @@ class Work:
 
 def prepare_work(
     operations: Iterable[tuple[Kernel, tuple]], *,
-    private_buffers: Iterable[Buffer], inputs: dict[str, Buffer], outputs: dict[str, Buffer],
+    private_buffers: Iterable[Buffer] = ..., inputs: dict[str, Buffer] | None = ...,
+    outputs: dict[str, Buffer] | None = ...,
 ) -> Work:
     """Cold native recipe preparation with ordered argument uploads; does not run inference."""
     ...

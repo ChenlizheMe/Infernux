@@ -1093,6 +1093,7 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
               (1, 7, 2): "vector2", (1, 7, 4): "vector4"}
     bindings, layouts, writes = [], [], []
     graph_bindings = set()
+    texture_domain = None
     for group, binding in sorted(entry["bindings"]):
         resource = resources[group, binding]
         name = resource["name"]
@@ -1102,6 +1103,11 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
             if group != 0 or resource["count"] != 1:
                 raise ValueError(f"Slang graph input '{name}' requires one texture or sampler in group 0")
             graph_bindings.add(name)
+            if name == domain:
+                # TextureViewDimension declares Texture2D = 2 and Texture3D = 4.
+                if resource["type"] == 4 or resource["dimension"] not in (2, 4):
+                    raise ValueError(f"Slang graph dispatch domain '{name}' requires a 2D or 3D texture")
+                texture_domain = name
             continue
         value = resource["value"]
         dtype = dtypes.get((value["kind"], value["scalar"], value["columns"]))
@@ -1130,8 +1136,9 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
     if missing:
         raise ValueError(f"Slang entry '{entry_point}' does not reflect graph inputs: {', '.join(sorted(missing))}")
     domain_index = next((index for index, layout in enumerate(layouts) if layout["name"] == domain), None)
-    if domain_index is None:
-        raise ValueError(f"Slang dispatch domain '{domain}' must name a reflected buffer of entry '{entry_point}'")
+    if domain_index is None and texture_domain is None:
+        raise ValueError(f"Slang dispatch domain '{domain}' must name a reflected buffer or graph texture "
+                         f"of entry '{entry_point}'")
 
     # An authored dispatch can use group barriers and arbitrary storage
     # indexing. Reflect its accesses and require complete incoming contents.
@@ -1142,6 +1149,8 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
                 "buffer_bindings": bindings, "task_type": "native_dispatch"}
     if graph_inputs:
         metadata["graph_metadata"] = base64.b64encode(compiled["graph_metadata"]).decode("ascii")
+    if texture_domain is not None:
+        metadata["graph_domain"] = texture_domain
     locations = ({"role": "entry", "path": path, "function": entry_point, "entry_point": entry_point, "line": 1, "column": 1},
                  *({"role": "library", "path": asset, "line": 1, "column": 1} for _, asset, _ in modules))
     return CompilerArtifact(compiled["target"], (entry["code"],), (metadata,), domain_index,

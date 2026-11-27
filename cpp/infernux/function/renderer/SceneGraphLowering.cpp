@@ -994,7 +994,8 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         for (size_t passIndex = 0; passIndex < sortedPasses.size(); ++passIndex) {
             const auto &passDesc = sortedPasses[passIndex];
             const auto trackAuthorPass = [&](vk::PassHandle pass, std::optional<size_t> dispatch = std::nullopt) {
-                if (trackInputs || trackPersistentTextures || trackMaterialTextures || !passDesc.events.empty())
+                if (dispatch || trackInputs || trackPersistentTextures || trackMaterialTextures ||
+                    !passDesc.events.empty())
                     m_authorPassIndices.emplace(pass.id, AuthorPass{passIndex, dispatch});
             };
             const GraphCommandDesc *command = passDesc.PrimaryCommand();
@@ -1152,15 +1153,15 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                             builder.SetSideEffect(passDesc.sideEffect);
                             return [this, passName = passDesc.name, index](vk::RenderContext &ctx) {
                                 const auto &current = *m_graphWork.passInstances.at(passName);
-                                if (!current.GetDispatch(static_cast<uint32_t>(index))
-                                         .RecordOne(ctx.GetComputeCommandEncoder()))
+                                const auto &dispatch = current.GetDispatch(static_cast<uint32_t>(index));
+                                if (!dispatch.RecordOne(ctx.GetComputeCommandEncoder()))
                                     throw std::runtime_error("Prepared common graph work could not record");
-                                const auto &dispatch = current.GetRecipe().GetDispatches()[index];
-                                if (dispatch.indirectArguments)
+                                if (dispatch.IsIndirect())
                                     ctx.RecordComputeDispatch(0, 0, 0, 0, true);
-                                else
-                                    ctx.RecordComputeDispatch(dispatch.groupCountX, dispatch.groupCountY,
-                                                              dispatch.groupCountZ, 0, false);
+                                else {
+                                    const auto [x, y, z] = dispatch.GetGroupCounts();
+                                    ctx.RecordComputeDispatch(x, y, z, 0, false);
+                                }
                             };
                         });
                     trackAuthorPass(pass, index);
