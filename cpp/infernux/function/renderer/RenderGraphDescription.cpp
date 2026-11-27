@@ -4,6 +4,7 @@
 #include "MsaaPolicy.h"
 #include "RendererSelection.h"
 #include "RenderGraphFullscreen.h"
+#include "RenderGraphWork.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeKernel.h"
@@ -430,6 +431,7 @@ bool CommandListEquals(const std::vector<GraphCommandDesc> &a, const std::vector
 bool PassDescEquals(const GraphPassDesc &a, const GraphPassDesc &b)
 {
     return a.name == b.name && a.type == b.type && a.readTextures == b.readTextures && a.writeColors == b.writeColors &&
+           a.workTextureReads == b.workTextureReads && a.workTextureWrites == b.workTextureWrites &&
            a.writeDepth == b.writeDepth && a.resolveColor == b.resolveColor && a.clearColor == b.clearColor &&
            a.clearDepth == b.clearDepth && a.clearColorR == b.clearColorR && a.clearColorG == b.clearColorG &&
            a.clearColorB == b.clearColorB && a.clearColorA == b.clearColorA && a.clearDepthValue == b.clearDepthValue &&
@@ -531,6 +533,7 @@ RenderGraphDescription CaptureRenderGraphDescription(const RenderGraphDescriptio
     for (auto &pass : result.passes)
         for (auto &command : pass.commands)
             resources.Resolve(command).Publish(command);
+    CaptureGraphWorkTextureAccesses(result);
     return result;
 }
 } // namespace
@@ -631,6 +634,7 @@ const GraphCommandDesc *GraphPassDesc::PrimaryCommand() const noexcept
 bool GraphPassDesc::WritesTexture(const std::string &name) const
 {
     return writeDepth == name || resolveColor == name ||
+           std::find(workTextureWrites.begin(), workTextureWrites.end(), name) != workTextureWrites.end() ||
            std::any_of(writeColors.begin(), writeColors.end(),
                        [&](const auto &output) { return output.second == name; }) ||
            std::any_of(commands.begin(), commands.end(), [&](const auto &command) {
@@ -641,11 +645,13 @@ bool GraphPassDesc::WritesTexture(const std::string &name) const
 bool GraphPassDesc::ReadsTexture(const std::string &name) const
 {
     return std::find(readTextures.begin(), readTextures.end(), name) != readTextures.end() ||
+           std::find(workTextureReads.begin(), workTextureReads.end(), name) != workTextureReads.end() ||
            std::any_of(commands.begin(), commands.end(), [&](const auto &command) {
                const bool textureSource = command.type == GraphCommandType::CopyTexture ||
                                           command.type == GraphCommandType::CopyTextureToBuffer ||
                                           command.type == GraphCommandType::Present;
-               return (textureSource && command.sourceResource == name) || command.BindsResource(name);
+               return (textureSource && command.sourceResource == name) ||
+                      (command.type != GraphCommandType::ComputeWork && command.BindsResource(name));
            });
 }
 

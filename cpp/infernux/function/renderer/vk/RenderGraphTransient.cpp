@@ -407,7 +407,8 @@ std::shared_ptr<const SampledTransientTexture> RenderGraph::AcquireSampledTransi
         device->Release(storage, domain);
     };
     resource.sampledTransient = {new SampledTransientTexture{view, sampler, format,
-                                                            rhi::FromVkSampleCount(description.samples)},
+                                                            rhi::FromVkSampleCount(description.samples),
+                                                            (resource.allocatedUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0},
                                  std::move(own)};
     return resource.sampledTransient;
 }

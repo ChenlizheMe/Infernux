@@ -1,4 +1,4 @@
-"""Native Work samples persistent and transient textures and a device-produced buffer."""
+"""Native Work writes and samples graph textures alongside a device-produced buffer."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -8,6 +8,7 @@ import numpy as np
 from infernux import Engine, RenderTexture, buffer, compute
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager
+from infernux.rendergraph import Format
 from infernux.renderstack import RenderPipeline
 
 
@@ -31,23 +32,14 @@ class CountedColor(shader.fullscreen):
         return shader.vec4(float(value & 31) / 31.0, float(value >> 5) / 31.0, 0.0, 1.0)
 '''
 
-TEXTURE_SOURCE = '''import infernux.shader as shader
-
-class WorkTextureSource(shader.fullscreen):
-    shader_id = "tests/work_texture_source"
-    hidden = True
-
-    def main(self, uv: shader.vec2) -> shader.vec4:
-        return shader.vec4(1.0, 0.0, 0.0, 1.0)
-'''
-
 READ_GRAPH_BUFFER = f'''
 [vk::binding(0, 0)] StructuredBuffer<uint> frame_rows;
 [vk::binding(1, 0)] RWStructuredBuffer<uint> output_rows;
 [vk::binding(2, 0)] Texture2D<float4> frame_color;
 [vk::binding(3, 0)] SamplerState frame_sampler;
-[vk::binding(4, 0)] Texture2D<float4> graph_color;
-[vk::binding(5, 0)] SamplerState graph_sampler;
+[__AttributeUsage(_AttributeTargets.Var)]
+struct InxUnfilterableTextureAttribute {{}};
+[vk::binding(4, 0)] [InxUnfilterableTexture] Texture2D<float> graph_color;
 
 [shader("compute")]
 [numthreads(8, 1, 1)]
@@ -60,10 +52,56 @@ void addBias(uint3 thread : SV_DispatchThreadID)
     uint graph_width, graph_height;
     graph_color.GetDimensions(graph_width, graph_height);
     float red = frame_color.SampleLevel(frame_sampler, float2(0.5, 0.5), 0).r;
-    red *= graph_color.SampleLevel(graph_sampler, float2(0.5, 0.5), 0).r;
+    red *= graph_color.Load(int3(graph_width / 2, graph_height / 2, 0));
     if (thread.x < length)
         output_rows[thread.x] = frame_rows[thread.x] + uint(round(red * {GRAPH_READ_BIAS})) + width + graph_width;
 }}
+'''
+
+WRITE_GRAPH_TEXTURE = '''
+[vk::binding(0, 0)] RWStructuredBuffer<uint> markers;
+[vk::binding(1, 0)] [format("r32f")] WTexture2D<float> seed_image;
+[vk::binding(2, 0)] [format("r32f")] RWTexture2D<float> update_image;
+[vk::binding(3, 0)] [format("rgba8")] WTexture2D<float4> persistent_image;
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void seed(uint3 thread : SV_DispatchThreadID)
+{
+    uint width, height, count, stride;
+    seed_image.GetDimensions(width, height);
+    markers.GetDimensions(count, stride);
+    if (thread.x < count)
+        markers[thread.x] = width;
+    if (thread.x < width * height)
+        seed_image.Store(int2(thread.x % width, thread.x / width), 0.25);
+}
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void update(uint3 thread : SV_DispatchThreadID)
+{
+    uint width, height, count, stride;
+    update_image.GetDimensions(width, height);
+    markers.GetDimensions(count, stride);
+    if (thread.x < count && thread.x < markers[thread.x] * height) {
+        uint2 pixel = uint2(thread.x % width, thread.x / width);
+        update_image[pixel] = update_image[pixel] + 0.75;
+    }
+}
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void publishColor(uint3 thread : SV_DispatchThreadID)
+{
+    uint width, height, count, stride;
+    persistent_image.GetDimensions(width, height);
+    markers.GetDimensions(count, stride);
+    if (thread.x < count)
+        markers[thread.x] = width;
+    if (thread.x < width * height)
+        persistent_image.Store(int2(thread.x % width, thread.x / width), float4(1, 0, 0, 1));
+}
 '''
 
 
@@ -94,25 +132,32 @@ def read_prefix(count, payload, result):
 class CountedWorkPipeline(RenderPipeline):
     name = "Device-counted work"
 
-    def __init__(self, work, reader, request, texture):
+    def __init__(self, work, reader, writer, color_writer, request, texture):
         super().__init__()
         self.work, self.reader, self.request = work, reader, request
+        self.writer = writer
+        self.color_writer = color_writer
         self.texture = texture
 
     def define_topology(self, graph):
         source = graph.import_buffer("request", self.request)
         texture = graph.import_texture("source_color", self.texture, require_current_write=True)
-        graph.add_pass("TextureSource").write_color(texture).fullscreen_quad("tests/work_texture_source")
+        color_writer = graph.bind_work("PersistentStorage", self.color_writer)
+        graph.add_compute_pass("PersistentStorage").set_texture("persistent_image", texture).compute_work(color_writer)
         binding = graph.bind_work("counted", self.work, inputs={"request": source})
         graph.add_compute_pass("CountedRows").compute_work(binding)
 
         def add_reader(label):
-            graph_texture = graph.create_texture(label + "_color", size=(TRANSIENT_WIDTH, 3))
-            graph.add_pass(label + "Source").write_color(graph_texture).fullscreen_quad("tests/work_texture_source")
+            graph_texture = graph.create_texture(label + "_color", format=Format.R32_SFLOAT,
+                                                 size=(TRANSIENT_WIDTH, 3))
+            writer = graph.bind_work(label + "Source", self.writer)
+            graph.add_compute_pass(label + "Source").set_textures({
+                "seed_image": graph_texture, "update_image": graph_texture,
+            }).compute_work(writer)
             reader = graph.bind_work(label, self.reader)
             graph.add_compute_pass(label).set_buffer("frame_rows", binding.output("result")).set_textures({
                 "frame_color": texture, "frame_sampler": texture,
-                "graph_color": graph_texture, "graph_sampler": graph_texture,
+                "graph_color": graph_texture,
             }).compute_work(reader)
             return reader.output("result")
 
@@ -170,13 +215,13 @@ def main():
             (project / name).mkdir()
         shader = project / "Assets/counted_color.frag.py"
         shader.write_text(SHADER, encoding="ascii")
-        texture_source = project / "Assets/work_texture_source.frag.py"
-        texture_source.write_text(TEXTURE_SOURCE, encoding="ascii")
         native_shader = project / "Assets/read_rows.slang"
         native_shader.write_text(READ_GRAPH_BUFFER, encoding="ascii")
+        storage_shader = project / "Assets/write_image.slang"
+        storage_shader.write_text(WRITE_GRAPH_TEXTURE, encoding="ascii")
         frontend = Engine()
         native = frontend.get_native_engine()
-        work = reader = None
+        work = reader = writer = color_writer = None
         try:
             frontend.init_renderer(CAPACITY + 1, HEIGHT, directory)
             frontend.resize_game_render_target(CAPACITY + 1, HEIGHT)
@@ -185,7 +230,7 @@ def main():
             native.set_editor_idle_fps(0)
             native.set_game_camera_enabled(True)
             database = frontend.get_asset_database()
-            for asset in (shader, texture_source, native_shader):
+            for asset in (shader, native_shader, storage_shader):
                 imported = AssetManager.import_asset(str(asset), database=database)
                 assert imported, imported.error
             scene = SceneManager.instance().get_active_scene()
@@ -200,12 +245,22 @@ def main():
             work = prepare(request, count, payload, result)
             output = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
             read_rows = compute.kernel("Assets/read_rows.slang", entry_point="addBias", domain="output_rows",
-                                       graph_inputs=("frame_rows", "frame_color", "frame_sampler",
-                                                     "graph_color", "graph_sampler"))
+                                       graph_inputs=("frame_rows", "frame_color", "frame_sampler", "graph_color"))
             reader = compute.prepare_work(((reset_result, (output,)), (read_rows, (output,))),
                                           private_buffers=(output,), inputs={}, outputs={"result": output})
-            texture = RenderTexture(5, 3)
-            frontend.set_render_pipeline(CountedWorkPipeline(work, reader, request, texture))
+            markers = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
+            seed = compute.kernel("Assets/write_image.slang", entry_point="seed", domain="markers",
+                                  graph_inputs=("seed_image",))
+            update = compute.kernel("Assets/write_image.slang", entry_point="update", domain="markers",
+                                    graph_inputs=("update_image",))
+            writer = compute.prepare_work(((reset_result, (markers,)), (seed, (markers,)), (update, (markers,))),
+                                          private_buffers=(markers,), inputs={}, outputs={"markers": markers})
+            publish_color = compute.kernel("Assets/write_image.slang", entry_point="publishColor", domain="markers",
+                                           graph_inputs=("persistent_image",))
+            color_writer = compute.prepare_work(((reset_result, (markers,)), (publish_color, (markers,))),
+                                                private_buffers=(markers,), inputs={}, outputs={"markers": markers})
+            texture = RenderTexture(5, 3, storage=True)
+            frontend.set_render_pipeline(CountedWorkPipeline(work, reader, writer, color_writer, request, texture))
             console = ConsolePanel()
             phase, frame, request_frame, ticket = 0, 0, 0, None
             failure = None
@@ -225,9 +280,11 @@ def main():
                         width = 5 if phase < 2 else 11
                         np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width), atol=.0005, rtol=0)
                         names = native.renderer_frame_snapshot["game_render_graph_pass_names"]
-                        assert "NativeGraphReadSource" in names and "NativeGraphRead/1" in names, names
+                        producer_steps = [names.index(f"NativeGraphReadSource/{i}") for i in (1, 2)]
+                        assert producer_steps[0] < producer_steps[1] < names.index("NativeGraphRead/1"), names
+                        assert names.index("PersistentStorage/1") < names.index("NativeGraphRead/1"), names
                         assert not any(name.startswith("CulledGraphRead") for name in names), names
-                        print(f"Request {REQUESTS[phase]} matched {CAPACITY + 1} rows, sampled transient and "
+                        print(f"Request {REQUESTS[phase]} matched {CAPACITY + 1} rows, wrote and sampled the storage image, "
                               f"{width}-pixel persistent sources, and culled the unused branch", flush=True)
                         phase += 1
                         if phase == len(REQUESTS):
@@ -254,6 +311,10 @@ def main():
                 work.close()
             if reader is not None:
                 reader.close()
+            if writer is not None:
+                writer.close()
+            if color_writer is not None:
+                color_writer.close()
             compute._release_engine_resources()
             native.cleanup()
 

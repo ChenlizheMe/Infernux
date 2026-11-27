@@ -53,6 +53,43 @@ rhi::ComputeGraphReads::Buffer GraphComputeBufferRead(const GraphPassDesc &pass,
     return {allocation->GetBuffer(), buffer.byteOffset, buffer.byteSize, std::move(allocation)};
 }
 
+std::vector<GraphWorkDispatchUse::Texture> DescribeWorkTextures(const GraphPassDesc &pass,
+                                                              const rhi::ComputeWorkDispatch &dispatch)
+{
+    std::vector<GraphWorkDispatchUse::Texture> textures;
+    const auto use = [&](const std::string &name) -> GraphWorkDispatchUse::Texture & {
+        const auto found = std::find_if(textures.begin(), textures.end(),
+                                        [&](const auto &texture) { return texture.resource == name; });
+        return found == textures.end() ? textures.emplace_back(GraphWorkDispatchUse::Texture{name}) : *found;
+    };
+    for (const auto &name : pass.readTextures)
+        use(name).sampled = true;
+    for (const auto &resource : dispatch.kernel->GetGraphReadBindings()) {
+        if (resource.binding.type == rhi::BindingType::StorageBuffer)
+            continue;
+        auto &texture = use(GraphReadResource(pass, resource));
+        switch (resource.binding.type) {
+        case rhi::BindingType::StorageTexture:
+            texture.storageRead |= resource.binding.storageAccess != rhi::StorageTextureAccess::WriteOnly;
+            texture.storageWrite |= resource.binding.storageAccess != rhi::StorageTextureAccess::ReadOnly;
+            break;
+        case rhi::BindingType::SampledTexture:
+            texture.sampled = true;
+            break;
+        case rhi::BindingType::Sampler:
+            texture.sampler = true;
+            break;
+        default:
+            throw std::logic_error("Unexpected reflected graph Work image binding");
+        }
+    }
+    for (const auto &texture : textures)
+        if (texture.sampled && (texture.storageRead || texture.storageWrite))
+            throw std::invalid_argument("Graph Work cannot sample and bind the same storage image in one dispatch: " +
+                                        pass.name + "." + texture.resource);
+    return textures;
+}
+
 std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass)
 {
     const auto &work = *FindGraphWorkBinding(graph, pass.PrimaryCommand()->workBinding);
@@ -91,15 +128,10 @@ std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescrip
         for (const auto &access : pass.bufferAccesses)
             if (access.type == GraphBufferAccessType::StorageRead)
                 addBuffer(access.resource, GraphWorkBufferAccess::StorageRead);
-        uses.sampledTextures = pass.readTextures;
-        for (const auto &resource : dispatch.kernel->GetGraphReadBindings()) {
-            const auto &name = GraphReadResource(pass, resource);
+        for (const auto &resource : dispatch.kernel->GetGraphReadBindings())
             if (resource.binding.type == rhi::BindingType::StorageBuffer)
-                addBuffer(name, GraphWorkBufferAccess::StorageRead);
-            else if (std::find(uses.sampledTextures.begin(), uses.sampledTextures.end(), name) ==
-                     uses.sampledTextures.end())
-                uses.sampledTextures.push_back(name);
-        }
+                addBuffer(GraphReadResource(pass, resource), GraphWorkBufferAccess::StorageRead);
+        uses.textures = DescribeWorkTextures(pass, dispatch);
     }
     return result;
 }
@@ -120,6 +152,32 @@ std::shared_ptr<rhi::ComputeBuffer> ReuseGraphBuffer(const RenderGraphWorkStorag
     return owner;
 }
 } // namespace
+
+void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph)
+{
+    for (auto &pass : graph.passes) {
+        const auto *command = pass.PrimaryCommand();
+        if (!command || command->type != GraphCommandType::ComputeWork)
+            continue;
+        const auto *work = FindGraphWorkBinding(graph, command->workBinding);
+        if (!work || !work->recipe)
+            throw std::invalid_argument("Graph Work pass references unknown work: " + pass.name);
+        pass.workTextureReads.clear();
+        pass.workTextureWrites.clear();
+        const auto add = [](std::vector<std::string> &names, const std::string &name) {
+            if (std::find(names.begin(), names.end(), name) == names.end())
+                names.push_back(name);
+        };
+        for (const auto &dispatch : work->recipe->GetDispatches())
+            for (const auto &texture : DescribeWorkTextures(pass, dispatch)) {
+                if (texture.Reads() && std::find(pass.workTextureWrites.begin(), pass.workTextureWrites.end(),
+                                                 texture.resource) == pass.workTextureWrites.end())
+                    add(pass.workTextureReads, texture.resource);
+                if (texture.storageWrite)
+                    add(pass.workTextureWrites, texture.resource);
+            }
+    }
+}
 
 std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &host,
                                                              const RenderGraphDescription &graph,
@@ -184,7 +242,8 @@ CollectGraphWorkTextures(const RenderGraphDescription &graph, const RenderGraphW
             continue;
         const auto &uses = *storage.passUses.at(graph.passes[index].name);
         for (const uint32_t dispatch : live[index])
-            textures.insert(uses[dispatch].sampledTextures.begin(), uses[dispatch].sampledTextures.end());
+            for (const auto &texture : uses[dispatch].textures)
+                textures.insert(texture.resource);
     }
     return textures;
 }
@@ -241,6 +300,12 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                         if (resource.binding.multisampled != multisampled)
                             throw std::invalid_argument("Graph compute input '" + resource.name +
                                                         "' does not match the sample count of '" + name + "'");
+                    } else if (resource.binding.type == rhi::BindingType::StorageTexture) {
+                        if (!found->second.storage || found->second.samples != rhi::SampleCount::One ||
+                            resource.binding.storageFormat != found->second.format ||
+                            resource.binding.viewDimension != texture->SampledViewDimension())
+                            throw std::invalid_argument("Graph storage image '" + pass.name + "." + resource.name +
+                                                        "' requires matching format, dimension and storage usage");
                     } else if (!found->second.sampler.IsValid() ||
                                resource.binding.samplerType == rhi::SamplerBindingType::Comparison) {
                         throw std::invalid_argument("Graph compute input '" + resource.name +

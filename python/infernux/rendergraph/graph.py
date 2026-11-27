@@ -576,7 +576,10 @@ class RenderPassBuilder:
         sampler_name: str,
         texture,
     ) -> "RenderPassBuilder":
-        """Bind a graph texture to a shader sampler.
+        """Bind a graph texture or its sampler to a shader resource.
+
+        Compute Work takes sampled and storage texture access from Slang
+        reflection. Give each reflected image or sampler its own binding name.
 
         Declare a ``shader.Color2DMS``, ``shader.Depth2DMS``, or
         ``shader.UInt2DMS`` input to access an individual sample with
@@ -593,7 +596,7 @@ class RenderPassBuilder:
         """
         handle = self._resolve(texture)
         self._input_bindings[sampler_name] = handle.name
-        if handle.name not in self._reads:
+        if self._pass_type != "compute" and handle.name not in self._reads:
             self._reads.append(handle.name)
         return self
 

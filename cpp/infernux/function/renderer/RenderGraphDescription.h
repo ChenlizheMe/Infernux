@@ -369,6 +369,9 @@ struct GraphPassDesc
 
     // === Resource connections ===
     std::vector<std::string> readTextures; ///< Names of textures this pass reads
+    /// Aggregate Work texture accesses captured from active Slang bindings.
+    std::vector<std::string> workTextureReads;
+    std::vector<std::string> workTextureWrites;
     /// MRT color outputs: list of (slot, texture_name) pairs.
     /// Slot 0 is the primary color output; higher slots enable deferred / GBuffer.
     std::vector<std::pair<int, std::string>> writeColors;

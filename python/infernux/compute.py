@@ -3210,8 +3210,9 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     reflected ``[numthreads(x, y, z)]`` rounds each axis up to a whole workgroup.
     The shader handles tails and bounds its buffer indices.
 
-    ``graph_inputs`` names read-only structured buffers, sampled imported or
-    transient textures, and samplers. Use ``set_buffer()`` or ``set_texture()`` for
+    ``graph_inputs`` names graph-owned structured-buffer, image and sampler bindings.
+    Images use the sampled or storage access reflected from Slang. Use
+    ``set_buffer()`` or ``set_texture()`` for
     each reflected name. The domain and other buffer arguments remain
     positional in ``prepare_work()``. Record this Work through ``compute_work()``.
 

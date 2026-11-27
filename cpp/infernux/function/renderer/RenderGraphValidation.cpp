@@ -429,6 +429,10 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 });
                 if (writer != desc.passes.end() &&
                     (!writer->PrimaryCommand() || !writer->PrimaryCommand()->CopiesToTexture()) &&
+                    std::none_of(aliases.begin(), aliases.end(), [&](const auto &name) {
+                        return std::find(writer->workTextureWrites.begin(), writer->workTextureWrites.end(), name) !=
+                               writer->workTextureWrites.end();
+                    }) &&
                     (tex.IsDepth()
                          ? !writer->clearDepth
                          : (!writer->clearColor &&
@@ -1084,9 +1088,18 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 return false;
             }
         }
+        for (const auto &name : pass.workTextureReads) {
+            const auto texture = textures.find(name);
+            if (texture == textures.end() ||
+                (texture->second->role == GraphTextureRole::Transient && !producedTextures.count(name))) {
+                INXLOG_ERROR("Graph Work reads a texture without an earlier producer: ", pass.name, ".", name);
+                return false;
+            }
+        }
 
         for (const auto &[slot, name] : pass.writeColors)
             producedTextures.insert(name);
+        producedTextures.insert(pass.workTextureWrites.begin(), pass.workTextureWrites.end());
         if (!pass.writeDepth.empty())
             producedTextures.insert(pass.writeDepth);
         if (!pass.resolveColor.empty())

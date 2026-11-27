@@ -349,8 +349,12 @@ struct RhiRenderGraph::Impl
                 entry->second |= retain;
             };
             if (dispatch) {
-                for (const auto &name : dispatch->sampledTextures)
-                    read(name);
+                for (const auto &texture : dispatch->textures) {
+                    if (texture.Reads())
+                        read(texture.resource);
+                    if (texture.storageWrite)
+                        write(texture.resource, true);
+                }
                 for (const auto &use : dispatch->buffers) {
                     if (use.Reads())
                         read(use.resource);
@@ -451,6 +455,15 @@ struct RhiRenderGraph::Impl
                              const std::vector<GraphResourceLifetime> &lifetimes, const GraphTextureDesc *shadowAtlas)
     {
         const auto &descriptions = graph->textures;
+        std::unordered_set<std::string_view> storageTextures;
+        for (const auto &step : execution) {
+            if (step.dispatch == UINT32_MAX)
+                continue;
+            const auto &use = workStorage->passUses.at(graph->passes[step.pass].name)->at(step.dispatch);
+            for (const auto &texture : use.textures)
+                if (texture.storageRead || texture.storageWrite)
+                    storageTextures.insert(texture.resource);
+        }
         std::vector<GraphTransientAllocation> candidates;
         for (uint32_t index = 0; index < descriptions.size(); ++index) {
             const auto &texture = descriptions[index];
@@ -476,7 +489,8 @@ struct RhiRenderGraph::Impl
                                       lifetime.last,
                                       {static_cast<uint32_t>(texture.EffectiveFormat(view)), extent.first,
                                        extent.second, texture.EffectiveSamples(samples),
-                                       static_cast<uint32_t>(texture.IsDepth())}});
+                                       static_cast<uint32_t>(texture.IsDepth()) |
+                                           (static_cast<uint32_t>(storageTextures.count(texture.name)) << 1)}});
                 if (GraphCanDiscardAttachmentStore(lifetime.first, lifetime.last, lifetime.first, fullyOverwritten,
                                                    true)) {
                     auto &raster = passes[passIndex].raster;
@@ -494,7 +508,7 @@ struct RhiRenderGraph::Impl
             const bool used =
                 lifetimes[ids.at(texture.name)].first != UINT32_MAX || texture.name == graph->outputTexture;
             if (used && owners[index] == index && !texture.IsWorldRayPage() && !textures.count(texture.name))
-                textures.emplace(texture.name, Allocate(texture, view));
+                textures.emplace(texture.name, Allocate(texture, view, storageTextures.count(texture.name) != 0));
         }
         for (uint32_t index = 0; index < descriptions.size(); ++index)
             if (owners[index] != index)
@@ -1098,10 +1112,13 @@ void RhiRenderGraph::PrepareWorkReads(const raytracing::RayWorldGeometryBinding 
         if (!used.count(texture.name) || texture.IsWorldRayPage())
             continue;
         const auto &owner = s.textures.at(texture.name);
-        publications.textures.emplace(
-            texture.name, rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner,
-                                                          owner->GetFormat(),
-                                                          static_cast<rhi::SampleCount>(texture.EffectiveSamples(s.samples))});
+        rhi::TextureDesc allocation;
+        const bool storage = s.device.GetTextureDesc(owner->GetTexture(), allocation) &&
+                             rhi::HasTextureUsage(allocation.usage, rhi::TextureUsageFlags::Storage);
+        publications.textures.emplace(texture.name, rhi::ComputeGraphReads::Texture{
+                                                        owner->GetView(), owner->GetSampler(), owner, owner->GetFormat(),
+                                                        static_cast<rhi::SampleCount>(texture.EffectiveSamples(s.samples)),
+                                                        storage});
     }
     if (!BindRenderGraphWorkReads(*s.graph, *next, publications, s.liveWork))
         throw std::logic_error("Graph compute requires its acquired graph read publications");

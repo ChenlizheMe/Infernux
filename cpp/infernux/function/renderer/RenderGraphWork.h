@@ -47,11 +47,22 @@ struct GraphWorkBufferUse
 struct GraphWorkDispatchUse
 {
     std::vector<GraphWorkBufferUse> buffers;
-    std::vector<std::string> sampledTextures;
+    struct Texture
+    {
+        std::string resource;
+        bool sampled = false;
+        bool sampler = false;
+        bool storageRead = false;
+        bool storageWrite = false;
+        [[nodiscard]] bool Reads() const noexcept { return sampled || storageRead || (sampler && !storageWrite); }
+    };
+    std::vector<Texture> textures;
 };
 
 /// The compiled graph stores the live operation indices for each authored pass.
 using GraphWorkSchedule = std::vector<std::vector<uint32_t>>;
+
+void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph);
 
 /// Allocations and immutable dispatch bindings prepared for one graph.
 /// The submitter retains them through the last GPU use.

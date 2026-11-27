@@ -249,8 +249,9 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
                 throw std::invalid_argument("Graph compute reads must use reflected descriptors in group 0");
             const auto &binding = resource->binding;
             if ((binding.type != BindingType::StorageBuffer || !binding.readOnlyStorage) &&
-                binding.type != BindingType::SampledTexture && binding.type != BindingType::Sampler)
-                throw std::invalid_argument("Graph compute input must be a read-only buffer, texture or sampler: " +
+                binding.type != BindingType::SampledTexture && binding.type != BindingType::StorageTexture &&
+                binding.type != BindingType::Sampler)
+                throw std::invalid_argument("Graph compute binding must be a read-only buffer, image or sampler: " +
                                             resource->name);
             if (layoutDesc.entryCount == BindingLayoutDesc::MaxEntries)
                 throw std::invalid_argument("Graph compute exceeds the descriptor layout capacity");

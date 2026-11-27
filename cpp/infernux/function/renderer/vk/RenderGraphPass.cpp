@@ -553,6 +553,16 @@ ResourceHandle PassBuilder::WriteStorageBuffer(ResourceHandle handle)
     return next;
 }
 
+ResourceHandle PassBuilder::ReadStorageTexture(ResourceHandle handle)
+{
+    if (!m_graph->Owns(handle))
+        return {};
+    m_graph->m_passes[m_passId].reads.push_back(
+        {handle, ResourceUsage::Read | ResourceUsage::Storage, rhi::PipelineStage::ComputeShader,
+         rhi::Access::ShaderRead, rhi::TextureLayout::General});
+    return handle;
+}
+
 ResourceHandle PassBuilder::WriteStorageTexture(ResourceHandle handle)
 {
     if (!m_graph->Owns(handle) || m_graph->m_resources[handle.id].type == ResourceType::Buffer ||

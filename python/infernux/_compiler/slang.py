@@ -1097,8 +1097,8 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
         resource = resources[group, binding]
         name = resource["name"]
         graph_input = name in graph_inputs
-        # RhiDescriptors.h defines SampledTexture = 2 and Sampler = 4.
-        if graph_input and resource["type"] in (2, 4):
+        # RhiDescriptors.h defines SampledTexture = 2, StorageTexture = 3, and Sampler = 4.
+        if graph_input and resource["type"] in (2, 3, 4):
             if group != 0 or resource["count"] != 1:
                 raise ValueError(f"Slang graph input '{name}' requires one texture or sampler in group 0")
             graph_bindings.add(name)

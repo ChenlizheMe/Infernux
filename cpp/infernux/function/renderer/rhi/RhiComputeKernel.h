@@ -56,6 +56,7 @@ struct ComputeGraphReads
         std::shared_ptr<const void> owner;
         PixelFormat format = PixelFormat::Undefined;
         SampleCount samples = SampleCount::One;
+        bool storage = false;
     };
     std::unordered_map<std::string, Buffer> buffers;
     std::unordered_map<std::string, Texture> textures;

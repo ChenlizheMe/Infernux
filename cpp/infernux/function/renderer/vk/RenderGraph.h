@@ -478,6 +478,8 @@ class PassBuilder
 
     /// Write a storage texture from a compute shader.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle WriteStorageTexture(ResourceHandle handle);
+    /// Read a storage texture in the shader's general layout.
+    INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadStorageTexture(ResourceHandle handle);
 
     /// Consume a buffer as graphics indirect draw arguments.
     INFERNUX_VULKAN_BACKEND_API ResourceHandle ReadIndirectBuffer(ResourceHandle handle);
@@ -619,6 +621,7 @@ struct SampledTransientTexture
     rhi::SamplerHandle sampler;
     rhi::PixelFormat format;
     rhi::SampleCount samples;
+    bool storage;
 };
 
 struct ResourceData

@@ -1138,11 +1138,16 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                                  [&](const auto &output) { return output.id == handle.id; }))
                                     written.push_back(builder.WriteStorageBuffer(handle));
                             }
-                            for (const auto &name : dispatch.sampledTextures) {
-                                const auto handle = resolveTextureHandle(name);
-                                builder.Read(handle, rhi::PipelineStage::ComputeShader);
-                                if (texDescMap.at(name)->role == GraphTextureRole::Transient)
-                                    m_graphWorkTransientTextures.try_emplace(name, handle);
+                            for (const auto &texture : dispatch.textures) {
+                                const auto handle = resolveTextureHandle(texture.resource);
+                                if (texture.storageRead)
+                                    builder.ReadStorageTexture(handle);
+                                else if (texture.Reads())
+                                    builder.Read(handle, rhi::PipelineStage::ComputeShader);
+                                if (texture.storageWrite)
+                                    written.push_back(builder.WriteStorageTexture(handle));
+                                if (texDescMap.at(texture.resource)->role == GraphTextureRole::Transient)
+                                    m_graphWorkTransientTextures.try_emplace(texture.resource, handle);
                             }
                             builder.SetSideEffect(passDesc.sideEffect);
                             return [this, passName = passDesc.name, index](vk::RenderContext &ctx) {
