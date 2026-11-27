@@ -48,6 +48,11 @@ struct ComputeGraphReads
         uint64_t offset = 0;
         uint64_t byteSize = 0;
         std::shared_ptr<const void> owner;
+        bool operator==(const Buffer &other) const noexcept
+        {
+            return handle == other.handle && offset == other.offset && byteSize == other.byteSize &&
+                   owner == other.owner;
+        }
     };
     struct Texture
     {
@@ -58,9 +63,18 @@ struct ComputeGraphReads
         SampleCount samples = SampleCount::One;
         bool storage = false;
         std::array<uint32_t, 3> extent{};
+        bool operator==(const Texture &other) const noexcept
+        {
+            return view == other.view && sampler == other.sampler && owner == other.owner && format == other.format &&
+                   samples == other.samples && storage == other.storage && extent == other.extent;
+        }
     };
     std::unordered_map<std::string, Buffer> buffers;
     std::unordered_map<std::string, Texture> textures;
+    bool operator==(const ComputeGraphReads &other) const
+    {
+        return buffers == other.buffers && textures == other.textures;
+    }
 };
 
 enum class ComputeBufferAccess : uint8_t
@@ -582,6 +596,10 @@ class ComputeWorkInstance final
     /// exact private allocations rather than cloning another set of outputs.
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
     WithGraphReads(std::shared_ptr<const ComputeGraphReads> reads) const;
+    [[nodiscard]] bool HasGraphReads(const ComputeGraphReads &reads) const
+    {
+        return m_graphReads && *m_graphReads == reads;
+    }
     /// Lower the bound recipe through the same batch preparation and writer
     /// versioning used by individual compute dispatches. Updates precede the
     /// recipe; reads observe its completed writes. Does not submit work.

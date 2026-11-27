@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RenderGraphDescription.h"
+#include "RenderGraphWork.h"
 #include "rhi/RhiRenderTexture.h"
 
 #include <array>
@@ -20,6 +21,7 @@ struct GraphTemporalHistory
     uint64_t residentBytes = 0;
     uint32_t readIndex = 0;
     bool valid = false;
+    bool storage = false;
     bool dependsOnRayWorld = false;
     bool respondsToLighting = false;
 
@@ -63,16 +65,21 @@ void PrepareGraphTemporalHistory(HistoryMap &histories, rhi::Device &device, con
     }
     for (auto it = histories.begin(); it != histories.end();)
         it = requested.count(it->first) ? std::next(it) : histories.erase(it);
+    if (requested.empty())
+        return;
+    const auto storageTextures = CollectGraphWorkStorageTextures(graph);
     for (const auto &[key, pair] : requested) {
         const auto &desc = *pair.read;
         const auto [targetWidth, targetHeight] = desc.ResolveExtent(width, height);
+        const bool storage = storageTextures.count(desc.name) || storageTextures.count(pair.write->name);
         auto &history = histories[key];
         if (!history.targets[0] || history.width != targetWidth || history.height != targetHeight ||
-            history.format != desc.format) {
+            history.format != desc.format || history.storage != storage) {
             rhi::RenderTextureDesc allocation;
             allocation.width = targetWidth;
             allocation.height = targetHeight;
             allocation.colorFormat = desc.format;
+            allocation.storage = storage;
             // Float32 histories can be loaded even on devices without float32 texture filtering.
             if (!device.GetCapabilities().CheckFormat(desc.format, rhi::FormatFeature::FilterLinear).IsSupported())
                 allocation.filter = rhi::FilterMode::Nearest;
@@ -86,6 +93,7 @@ void PrepareGraphTemporalHistory(HistoryMap &histories, rhi::Device &device, con
             history.width = targetWidth;
             history.height = targetHeight;
             history.format = desc.format;
+            history.storage = storage;
             history.Invalidate();
         }
         if (history.dependsOnRayWorld != desc.dependsOnRayWorld ||

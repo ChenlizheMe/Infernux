@@ -1512,7 +1512,7 @@ class RenderGraph:
         The native renderer owns and ping-pongs both images. They survive
         ordinary graph execution but are invalidated by view/target changes.
         The first read after invalidation is zero. Write the output every
-        execution; raster and copy writes are supported. Camera jitter is a
+        execution with a raster, copy or storage-image Work pass. Camera jitter is a
         separate explicit request via set_temporal_jitter().
         """
         if format.is_depth:

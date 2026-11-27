@@ -1004,7 +1004,7 @@ void RhiRenderGraph::Record(const rhi::CommandEncoder &encoder, const Fullscreen
             while (next < s.execution.size() && s.execution[next].pass == step.pass)
                 ++next;
             encoder.ComputePass(source.name.c_str(), [&](const rhi::ComputeCommandEncoder &commands) {
-                const auto &work = *s.workStorage->passInstances.at(source.name);
+                const auto &work = *s.workStorage->passInstances.at(source.name).current;
                 const auto record = [&](uint32_t dispatch) {
                     if (!work.GetDispatch(dispatch).RecordOne(commands))
                         throw std::runtime_error("Prepared graph work could not record: " + source.name);
@@ -1103,14 +1103,21 @@ void RhiRenderGraph::PrepareWorkReads(const raytracing::RayWorldGeometryBinding 
     if (!s.workStorage)
         return;
     const std::array geometry{rays.buffer, rays.meshes};
-    if (s.workReadsPrepared && s.workGeometry == geometry && s.workMaterials == materials)
+    if (s.workReadsPrepared && !s.workStorage->usesTemporalTextures && s.workGeometry == geometry &&
+        s.workMaterials == materials)
         return;
     auto next = std::make_shared<RenderGraphWorkStorage>(*s.workStorage);
     auto publications = WorldRayGraphReadPublications(*s.graph, geometry, materials);
     const auto used = CollectGraphWorkTextures(*s.graph, *next, s.liveWork);
+    next->usesTemporalTextures = false;
     for (const auto &texture : s.graph->textures) {
         if (!used.count(texture.name) || texture.IsWorldRayPage())
             continue;
+        if (texture.IsTemporalHistory()) {
+            PublishGraphWorkHistoryTexture(publications, texture, s.histories.at(texture.temporalKey));
+            next->usesTemporalTextures = true;
+            continue;
+        }
         const auto &owner = s.textures.at(texture.name);
         rhi::TextureDesc allocation;
         const bool described = s.device.GetTextureDesc(owner->GetTexture(), allocation);

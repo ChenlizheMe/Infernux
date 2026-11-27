@@ -1152,7 +1152,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                             }
                             builder.SetSideEffect(passDesc.sideEffect);
                             return [this, passName = passDesc.name, index](vk::RenderContext &ctx) {
-                                const auto &current = *m_graphWork.passInstances.at(passName);
+                                const auto &current = *m_graphWork.passInstances.at(passName).current;
                                 const auto &dispatch = current.GetDispatch(static_cast<uint32_t>(index));
                                 if (!dispatch.RecordOne(ctx.GetComputeCommandEncoder()))
                                     throw std::runtime_error("Prepared common graph work could not record");

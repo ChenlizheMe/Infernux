@@ -724,11 +724,15 @@ bool SceneRenderGraph::BindGraphWorkReads(RenderGraphWorkStorage &storage)
         return true;
     auto publications = WorldRayGraphReadPublications(m_pythonGraphDesc, m_worldRayBuffers, m_worldRayMaterial);
     const auto used = CollectGraphWorkTextures(m_pythonGraphDesc, storage, m_liveGraphWork);
+    storage.usesTemporalTextures = false;
     for (const auto &description : m_pythonGraphDesc.textures) {
         const auto &name = description.name;
         if (!used.count(name) || description.IsWorldRayPage())
             continue;
-        if (const auto transient = m_graphWorkTransientTextures.find(name);
+        if (description.IsTemporalHistory()) {
+            PublishGraphWorkHistoryTexture(publications, description, m_temporalHistories.at(description.temporalKey));
+            storage.usesTemporalTextures = true;
+        } else if (const auto transient = m_graphWorkTransientTextures.find(name);
             transient != m_graphWorkTransientTextures.end()) {
             const auto texture = m_renderGraph->AcquireSampledTransientTexture(transient->second);
             publications.textures.emplace(name, rhi::ComputeGraphReads::Texture{
@@ -1807,13 +1811,15 @@ void SceneRenderGraph::EnsureGraphBuilt()
         m_needsCompile = true; // Need to compile after rebuild
     }
 
-    if (m_graphBuilt && m_needsCompile) {
-        if (!m_renderGraph->Compile()) {
-            INXLOG_ERROR("SceneRenderGraph: Failed to compile render graph — disabling graph until next rebuild");
-            m_graphBuilt = false;
-            return;
+    if (m_graphBuilt && (m_needsCompile || m_graphWork.usesTemporalTextures)) {
+        if (m_needsCompile) {
+            if (!m_renderGraph->Compile()) {
+                INXLOG_ERROR("SceneRenderGraph: Failed to compile render graph — disabling graph until next rebuild");
+                m_graphBuilt = false;
+                return;
+            }
+            CacheLiveAuthorPasses();
         }
-        CacheLiveAuthorPasses();
         try {
             m_graphStorageDeferred = !BindGraphWorkReads(m_graphWork);
             if (m_graphStorageDeferred)
@@ -1824,12 +1830,14 @@ void SceneRenderGraph::EnsureGraphBuilt()
             m_graphBuilt = false;
             return;
         }
-        ++m_resourceAccessRevision;
-        const vk::ResourceHandle displayTarget =
-            m_importedResolveTarget.IsValid() ? m_importedResolveTarget : m_importedColorTarget;
-        m_renderView.color = m_renderGraph->ResolveRhiTextureView(displayTarget);
-        m_renderView.depth = m_renderGraph->ResolveRhiTextureView(m_importedDepthTarget);
-        m_needsCompile = false;
+        if (m_needsCompile) {
+            ++m_resourceAccessRevision;
+            const vk::ResourceHandle displayTarget =
+                m_importedResolveTarget.IsValid() ? m_importedResolveTarget : m_importedColorTarget;
+            m_renderView.color = m_renderGraph->ResolveRhiTextureView(displayTarget);
+            m_renderView.depth = m_renderGraph->ResolveRhiTextureView(m_importedDepthTarget);
+            m_needsCompile = false;
+        }
     }
 
     if (m_graphBuilt) {

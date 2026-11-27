@@ -246,6 +246,10 @@ struct GraphTextureDesc
     {
         return role == GraphTextureRole::Asset || IsWorldRayPage();
     }
+    [[nodiscard]] bool IsTemporalHistory() const noexcept
+    {
+        return role == GraphTextureRole::TemporalRead || role == GraphTextureRole::TemporalWrite;
+    }
     [[nodiscard]] bool IsViewColor() const noexcept
     {
         return IsViewAttachment() && !IsDepth();

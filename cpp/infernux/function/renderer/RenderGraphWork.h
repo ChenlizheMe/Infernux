@@ -6,6 +6,7 @@
 namespace infernux
 {
 struct RenderViewAccess;
+struct GraphTemporalHistory;
 namespace rhi
 {
 class ComputeBufferAllocation;
@@ -63,16 +64,25 @@ struct GraphWorkDispatchUse
 using GraphWorkSchedule = std::vector<std::vector<uint32_t>>;
 
 void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph);
+[[nodiscard]] std::unordered_set<std::string_view> CollectGraphWorkStorageTextures(const RenderGraphDescription &graph);
+void PublishGraphWorkHistoryTexture(rhi::ComputeGraphReads &publications, const GraphTextureDesc &texture,
+                                    const GraphTemporalHistory &history);
 
 /// Allocations and immutable dispatch bindings prepared for one graph.
 /// The submitter retains them through the last GPU use.
 struct RenderGraphWorkStorage
 {
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeWorkInstance>> instances;
-    /// Pass-local read publications share the recipe's private allocations.
-    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeWorkInstance>> passInstances;
+    struct PassBindings
+    {
+        std::shared_ptr<rhi::ComputeWorkInstance> current;
+        // Keep the other side of a temporal ping-pong pair prepared.
+        std::shared_ptr<rhi::ComputeWorkInstance> previous;
+    };
+    std::unordered_map<std::string, PassBindings> passInstances;
     std::unordered_map<std::string, std::shared_ptr<const std::vector<GraphWorkDispatchUse>>> passUses;
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> buffers;
+    bool usesTemporalTextures = false;
 
     void Publish() const;
 };

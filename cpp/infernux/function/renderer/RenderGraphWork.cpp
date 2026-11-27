@@ -1,4 +1,5 @@
 #include "RenderGraphWork.h"
+#include "RenderGraphTemporalHistory.h"
 #include "RenderViewSchedule.h"
 #include "raytracing/RayWorldMaterials.h"
 #include "rhi/RhiBuffer.h"
@@ -179,6 +180,35 @@ void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph)
     }
 }
 
+std::unordered_set<std::string_view> CollectGraphWorkStorageTextures(const RenderGraphDescription &graph)
+{
+    std::unordered_set<std::string_view> textures;
+    if (graph.workBindings.empty())
+        return textures;
+    for (const auto &pass : graph.passes) {
+        const auto *command = pass.PrimaryCommand();
+        if (!command || command->type != GraphCommandType::ComputeWork)
+            continue;
+        const auto &work = *FindGraphWorkBinding(graph, command->workBinding);
+        for (const auto &dispatch : work.recipe->GetDispatches())
+            for (const auto &resource : dispatch.kernel->GetGraphReadBindings())
+                if (resource.binding.type == rhi::BindingType::StorageTexture)
+                    textures.insert(GraphReadResource(pass, resource));
+    }
+    return textures;
+}
+
+void PublishGraphWorkHistoryTexture(rhi::ComputeGraphReads &publications, const GraphTextureDesc &texture,
+                                    const GraphTemporalHistory &history)
+{
+    const auto generation = texture.role == GraphTextureRole::TemporalRead ? history.Read() : history.Write();
+    const auto &color = generation->color;
+    publications.textures.emplace(
+        texture.name, rhi::ComputeGraphReads::Texture{color->GetView(), color->GetSampler(), color, color->GetFormat(),
+                                                     rhi::SampleCount::One, generation->description.storage,
+                                                     {generation->width, generation->height, 1u}});
+}
+
 std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &host,
                                                              const RenderGraphDescription &graph,
                                                              const RenderGraphWorkStorage &previous)
@@ -288,9 +318,10 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                                                       [&](const auto &item) { return item.name == name; });
                     if (texture == graph.textures.end() || (!texture->IsSampledImport() &&
                                                             texture->role != GraphTextureRole::Persistent &&
-                                                            texture->role != GraphTextureRole::Transient))
+                                                            texture->role != GraphTextureRole::Transient &&
+                                                            !texture->IsTemporalHistory()))
                         throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
-                                                    "' requires an imported or transient texture: " + name);
+                                                    "' requires a bound graph texture: " + name);
                     const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
                         return false;
@@ -314,10 +345,27 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                     reads->textures.emplace(resource.name, found->second);
                 }
             }
-        auto instance = reads ? base->WithGraphReads(std::move(reads)) : base;
+        RenderGraphWorkStorage::PassBindings bindings;
+        if (reads) {
+            const auto old = storage.passInstances.find(pass.name);
+            if (old != storage.passInstances.end()) {
+                bindings = old->second;
+                if (!bindings.current->HasGraphReads(*reads)) {
+                    if (bindings.previous && bindings.previous->HasGraphReads(*reads))
+                        std::swap(bindings.current, bindings.previous);
+                    else
+                        bindings = {base->WithGraphReads(std::move(reads)),
+                                    storage.usesTemporalTextures ? std::move(bindings.current) : nullptr};
+                }
+            } else {
+                bindings.current = base->WithGraphReads(std::move(reads));
+            }
+        } else {
+            bindings.current = base;
+        }
         for (const uint32_t operation : operations)
-            (void)instance->GetDispatch(operation);
-        next.emplace(pass.name, std::move(instance));
+            (void)bindings.current->GetDispatch(operation);
+        next.emplace(pass.name, std::move(bindings));
     }
     storage.passInstances = std::move(next);
     return true;

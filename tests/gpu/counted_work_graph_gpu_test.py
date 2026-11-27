@@ -98,6 +98,23 @@ void publishColor(uint3 thread : SV_DispatchThreadID)
 }
 '''
 
+TEMPORAL_GRAPH_TEXTURE = '''
+[vk::binding(0, 0)] Texture2D<float4> previous_image;
+[vk::binding(1, 0)] [format("rgba8")] WTexture2D<float4> current_image;
+
+[shader("compute")]
+[numthreads(4, 2, 1)]
+void accumulate(uint3 thread : SV_DispatchThreadID)
+{
+    uint width, height;
+    current_image.GetDimensions(width, height);
+    if (thread.x < width && thread.y < height) {
+        float previous = previous_image.Load(int3(thread.xy, 0)).r;
+        current_image.Store(int2(thread.xy), float4(previous + 1.0 / 255.0, 0, width / 255.0, 1));
+    }
+}
+'''
+
 
 @compute.kernel
 def build_count(request, count):
@@ -182,6 +199,26 @@ class TextureOnlyWorkPipeline(RenderPipeline):
         graph.set_output(output)
 
 
+class TemporalWorkPipeline(RenderPipeline):
+    name = "Temporal compute work"
+
+    def __init__(self, writer):
+        super().__init__()
+        self.writer = writer
+
+    def define_topology(self, graph):
+        previous, current = graph.create_temporal_history("accumulation", format=Format.RGBA8_UNORM)
+        work = graph.bind_work("history", self.writer)
+        graph.add_compute_pass("AccumulateHistory").set_textures({
+            "previous_image": previous, "current_image": current,
+        }).compute_work(work)
+        output = graph.create_texture("color", camera_target=True)
+        graph.add_pass("ShowHistory").set_texture("source_tex", current).write_color(output).fullscreen_quad(
+            "infernux/internal/fullscreen_copy",
+        )
+        graph.set_output(output)
+
+
 def expect_rejected(operations, storage, inputs, outputs, message):
     try:
         work = compute.prepare_work(operations, private_buffers=storage, outputs=outputs, inputs=inputs)
@@ -231,9 +268,11 @@ def main():
         native_shader.write_text(READ_GRAPH_BUFFER, encoding="ascii")
         storage_shader = project / "Assets/write_image.slang"
         storage_shader.write_text(WRITE_GRAPH_TEXTURE, encoding="ascii")
+        history_shader = project / "Assets/write_history.slang"
+        history_shader.write_text(TEMPORAL_GRAPH_TEXTURE, encoding="ascii")
         frontend = Engine()
         native = frontend.get_native_engine()
-        work = reader = writer = color_writer = None
+        work = reader = writer = color_writer = history_writer = None
         try:
             frontend.init_renderer(CAPACITY + 1, HEIGHT, directory)
             frontend.resize_game_render_target(CAPACITY + 1, HEIGHT)
@@ -242,7 +281,7 @@ def main():
             native.set_editor_idle_fps(0)
             native.set_game_camera_enabled(True)
             database = frontend.get_asset_database()
-            for asset in (shader, native_shader, storage_shader):
+            for asset in (shader, native_shader, storage_shader, history_shader):
                 imported = AssetManager.import_asset(str(asset), database=database)
                 assert imported, imported.error
             scene = SceneManager.instance().get_active_scene()
@@ -269,10 +308,15 @@ def main():
                                            domain="persistent_image",
                                            graph_inputs=("persistent_image",))
             color_writer = compute.prepare_work(((publish_color, ()),))
+            update_history = compute.kernel("Assets/write_history.slang", entry_point="accumulate",
+                                            domain="current_image", graph_inputs=("previous_image", "current_image"))
+            history_writer = compute.prepare_work(((update_history, ()),))
             texture = RenderTexture(5, 3, storage=True)
             frontend.set_render_pipeline(CountedWorkPipeline(work, reader, writer, color_writer, request, texture))
             console = ConsolePanel()
             phase, frame, request_frame, ticket = 0, 0, 0, None
+            output_passes = ("CountedColor",) * len(REQUESTS) + ("Display", "ShowHistory")
+            history_values = []
             failure = None
             deadline = monotonic() + 20
 
@@ -284,19 +328,38 @@ def main():
                               if entry["level"] in ("ERROR", "FATAL")]
                     assert not errors, errors
                     if ticket is None and native.game_presentation_ready and frame >= request_frame + 8:
-                        if phase < len(REQUESTS) or "Display" in native.renderer_frame_snapshot[
-                            "game_render_graph_pass_names"
-                        ]:
+                        if output_passes[phase] in native.renderer_frame_snapshot["game_render_graph_pass_names"]:
                             ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy()[..., :3]
+                        if phase > len(REQUESTS):
+                            resized = len(history_values) == 4
+                            width, height = (17, 11) if resized else (13, 9)
+                            assert pixels.shape == (height, width, 3), pixels.shape
+                            count = round(float(pixels[0, 0, 0]) * 255)
+                            expected = np.broadcast_to(np.array([count, 0, width]) / 255, pixels.shape)
+                            np.testing.assert_allclose(pixels, expected, atol=.0005, rtol=0)
+                            if resized:
+                                assert 0 < count < history_values[-1], (history_values, count)
+                                print(f"Temporal Work accumulated {history_values} and reset to {count} after resize",
+                                      flush=True)
+                                phase += 1
+                                native.exit()
+                                return
+                            assert count > (history_values[-1] if history_values else 0), (history_values, count)
+                            history_values.append(count)
+                            if len(history_values) == 4:
+                                frontend.resize_game_render_target(17, 11)
+                            ticket, request_frame = None, frame
+                            return
                         if phase == len(REQUESTS):
                             assert pixels.shape == (9, 13, 3), pixels.shape
                             expected = np.broadcast_to([1, 0, 0], pixels.shape)
                             np.testing.assert_allclose(pixels, expected, atol=.0005, rtol=0)
                             print("Texture-only Work rendered all 117 pixels without a graph buffer", flush=True)
                             phase += 1
-                            native.exit()
+                            frontend.set_render_pipeline(TemporalWorkPipeline(history_writer))
+                            ticket, request_frame = None, frame
                             return
                         width = 5 if phase < 2 else 11
                         np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width), atol=.0005, rtol=0)
@@ -326,7 +389,7 @@ def main():
             native.run()
             if failure is not None:
                 raise failure
-            assert phase == len(REQUESTS) + 1
+            assert phase == len(REQUESTS) + 2
         finally:
             frontend.set_render_pipeline(None)
             if work is not None:
@@ -337,6 +400,8 @@ def main():
                 writer.close()
             if color_writer is not None:
                 color_writer.close()
+            if history_writer is not None:
+                history_writer.close()
             compute._release_engine_resources()
             native.cleanup()
 
