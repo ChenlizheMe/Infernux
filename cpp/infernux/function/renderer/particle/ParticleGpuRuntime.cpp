@@ -524,8 +524,8 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
             }
             usedBindings[parameter.textureBinding] = true;
             volumeBindings.textures[volumeBindings.textureCount++] = {parameter.textureBinding,
-                                                            rhi::BindingType::CombinedTextureSampler, parameter.texture,
-                                                            parameter.sampler};
+                                                                      rhi::BindingType::CombinedTextureSampler,
+                                                                      parameter.texture, parameter.sampler};
         }
 
         rhi::BufferDesc metadataDesc;
@@ -547,10 +547,9 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     if (desc.collisionEnabled) {
         m_contacts = std::make_unique<ParticleGpuContactRuntime>();
         const bool contactsCreated =
-            previousContacts
-                ? m_contacts->CreateCompatible(device, desc.capacity, desc.continuation.capacity, *previousContacts,
-                                               m_programCache)
-                : m_contacts->Create(device, desc.capacity, desc.continuation.capacity, m_programCache);
+            previousContacts ? m_contacts->CreateCompatible(device, desc.capacity, desc.continuation.capacity,
+                                                            *previousContacts, m_programCache)
+                             : m_contacts->Create(device, desc.capacity, desc.continuation.capacity, m_programCache);
         if (!contactsCreated) {
             Destroy();
             return false;
@@ -561,12 +560,17 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     }
 
     const auto &mesh = MeshBufferBindings();
+    std::vector<rhi::BufferBinding> spawnBindings = desc.reflectedSpawnBindings;
+    if (!spawnBindings.empty() &&
+        std::none_of(spawnBindings.begin(), spawnBindings.end(), [](const auto &b) { return b.binding == 5; })) {
+        spawnBindings.push_back({5, rhi::BindingType::StorageBuffer, CounterBuffer(), 0, CounterBufferByteSize()});
+    }
     const ParticleStageInputs inputs{{
         {groupDesc.buffers.data(), groupDesc.bufferCount},
         {mesh.data(), mesh.size()},
         {volumeBindings.buffers.data(), volumeBindings.bufferCount, volumeBindings.textures.data(),
          volumeBindings.textureCount},
-        {desc.reflectedSpawnBindings.data(), desc.reflectedSpawnBindings.size()},
+        {spawnBindings.data(), spawnBindings.size()},
     }};
     if (desc.continuation.capacity > 0) {
         auto continuationDesc = desc.continuation;
@@ -603,7 +607,11 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
 void ParticleGpuRuntime::PrepareReflectedStages(const GpuEmitterDesc &desc, const ParticleStageInputs &inputs)
 {
     const std::vector<rhi::BindingLayoutHandle> publishedLayouts{
-        {}, {}, {}, m_graphSpawnLayout, {},
+        {},
+        {},
+        {},
+        m_graphSpawnLayout,
+        {},
         m_continuation ? m_continuation->Layout() : rhi::BindingLayoutHandle{},
         m_collisionSceneLayout,
         m_contacts ? m_contacts->Layout() : rhi::BindingLayoutHandle{}};
@@ -1224,11 +1232,14 @@ bool ParticleGpuRuntime::Record(const rhi::ComputeCommandEncoder &encoder, GpuKe
     const auto &prepared = m_reflectedStages->stages[StageIndex(stage)];
     if (!prepared)
         return false;
-    const ParticleStageGroups published{{
-        {}, {}, {}, graphSpawnGroup, {},
-        m_continuation ? m_continuation->Group() : rhi::BindGroupHandle{},
-        m_collisionSceneGroup,
-        m_contacts ? m_contacts->Group() : rhi::BindGroupHandle{}}};
+    const ParticleStageGroups published{{{},
+                                         {},
+                                         {},
+                                         graphSpawnGroup,
+                                         {},
+                                         m_continuation ? m_continuation->Group() : rhi::BindGroupHandle{},
+                                         m_collisionSceneGroup,
+                                         m_contacts ? m_contacts->Group() : rhi::BindGroupHandle{}}};
     prepared->Bind(encoder, &constants, published);
     if (indirectArguments.IsValid())
         encoder.DispatchIndirect(indirectArguments, indirectOffset);

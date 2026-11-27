@@ -115,13 +115,12 @@ if(INFERNUX_BUILD_TESTS)
 
     infernux_add_native_test(infernux_web_index_packing_tests
         tests/native/WebIndexPackingTests.cpp
-        external/plugins/infernux_web/native/WebIndexPacking.cpp
+        cpp/infernux/function/renderer/MeshIndexPacking.cpp
     )
     target_include_directories(infernux_web_index_packing_tests PRIVATE
         ${CMAKE_SOURCE_DIR}/cpp/infernux
         ${CMAKE_SOURCE_DIR}/external
         ${CMAKE_SOURCE_DIR}/external/glm
-        ${CMAKE_SOURCE_DIR}/external/plugins/infernux_web/native
     )
     add_test(NAME infernux.web_index_packing COMMAND infernux_web_index_packing_tests)
 

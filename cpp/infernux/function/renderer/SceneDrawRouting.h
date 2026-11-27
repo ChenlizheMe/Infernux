@@ -35,9 +35,10 @@ struct SceneDrawMaterialBinding
     const std::shared_ptr<const RendererParameterBlock> *parameters = nullptr;
 };
 
-[[nodiscard]] inline SceneDrawMaterialBinding ResolveSceneDrawMaterial(
-    const DrawCall &draw, const std::shared_ptr<InxMaterial> &source, const RendererSelection *selection,
-    const std::shared_ptr<InxMaterial> &overrideMaterial) noexcept
+[[nodiscard]] inline SceneDrawMaterialBinding
+ResolveSceneDrawMaterial(const DrawCall &draw, const std::shared_ptr<InxMaterial> &source,
+                         const RendererSelection *selection,
+                         const std::shared_ptr<InxMaterial> &overrideMaterial) noexcept
 {
     if (selection) {
         const auto *parameters = selection->Find(draw.identity);
@@ -85,6 +86,32 @@ void SortSceneDrawsBackToFront(Draws &draws, Depth depth, Source source)
         return !artifact || !artifact->FindVariant(ShaderCompileTarget::GBuffer);
     }
     return false;
+}
+
+[[nodiscard]] inline SceneDrawMaterialBinding SelectScenePassDraw(const GraphCommandDesc &command, const DrawCall &draw,
+                                                                  bool sky, bool gpuVisibility = false) noexcept
+{
+    const bool shadow = command.type == GraphCommandType::DrawShadowCasters;
+    if (!draw.material || sky != (command.type == GraphCommandType::DrawSkybox) ||
+        (shadow ? !draw.castsShadows : !gpuVisibility && !draw.frustumVisible))
+        return {};
+    const auto &source = draw.material;
+    const bool hasOverride = command.rendererSelection || command.overrideMaterialValue;
+    if (!sky && !SceneDrawMatchesSource(source->GetRenderQueue(), source->GetPassTag(), command.queueMin,
+                                        command.queueMax, command.passTag, hasOverride))
+        return {};
+    const auto binding =
+        ResolveSceneDrawMaterial(draw, source, command.rendererSelection.get(), command.overrideMaterialValue);
+    if (!binding.material)
+        return {};
+    const auto &material = *binding.material;
+    if (material->GetRenderState().cullMode == MaterialCullMode::FrontAndBack)
+        return {};
+    const auto &artifact = material->GetSelectedShaderArtifact();
+    if (!artifact || (shadow && !artifact->FindVariant(ShaderCompileTarget::Shadow)) ||
+        !SceneDrawMatchesMaterial(command.materialFilter, artifact.get()))
+        return {};
+    return binding;
 }
 
 } // namespace infernux

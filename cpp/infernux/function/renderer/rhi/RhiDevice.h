@@ -20,7 +20,7 @@ namespace infernux::rhi
 /// rebuilt; the minor component is for additive contracts understood by the
 /// existing device vtable.
 inline constexpr uint32_t kRhiApiVersionMajor = 8;
-inline constexpr uint32_t kRhiApiVersionMinor = 0;
+inline constexpr uint32_t kRhiApiVersionMinor = 1;
 inline constexpr uint32_t kRhiApiVersion = (kRhiApiVersionMajor << 16u) | kRhiApiVersionMinor;
 
 [[nodiscard]] constexpr bool IsRhiApiVersionCompatible(uint32_t version) noexcept
@@ -60,6 +60,8 @@ struct DeviceContractCheck final
 };
 
 class TextureGpuView;
+class TextureResource;
+struct TextureUploadRequest;
 
 struct BindlessTextureTableBinding final
 {
@@ -233,10 +235,30 @@ class Device
     virtual void Release(ComputePipelineHandle handle) noexcept = 0;
 
     // Append new virtual contracts so existing version/capability probe slots
-    // stay in their original order. ABI 6 requires the current native modules
+    // stay in their original order. ABI 8 requires the current native modules
     // to be rebuilt together; it does not support mixed-version execution.
     [[nodiscard]] virtual ManagedDeviceLocalPressure ObserveManagedDeviceLocalPressure() const noexcept
     {
+        return {};
+    }
+
+    [[nodiscard]] virtual bool GetTextureDesc(TextureHandle handle, TextureDesc &desc) const noexcept
+    {
+        (void)handle;
+        (void)desc;
+        return false;
+    }
+
+    [[nodiscard]] virtual BindingLayoutHandle CreateBindingLayout(const BindingLayoutDesc &desc,
+                                                                  std::optional<uint32_t> dynamicUniformBinding)
+    {
+        (void)dynamicUniformBinding;
+        return CreateBindingLayout(desc);
+    }
+
+    [[nodiscard]] virtual std::shared_ptr<TextureResource> UploadTexture(const TextureUploadRequest &request)
+    {
+        (void)request;
         return {};
     }
 };

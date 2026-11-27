@@ -4,8 +4,8 @@
 #include <core/types/ShaderBuildStatistics.h>
 
 #include "DescriptorBindTrace.h"
-#include "RhiVulkanTypes.h"
 #include "RenderStatisticsScope.h"
+#include "RhiVulkanTypes.h"
 
 #include <core/log/InxLog.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
@@ -705,12 +705,12 @@ bool VulkanRhiDevice::IsValidTextureDesc(const rhi::TextureDesc &desc) noexcept
 }
 
 const rhi::GraphicsCommandEncoder::Dispatch VulkanRhiDevice::s_graphicsDispatch = {
-    &VulkanRhiDevice::BindPipeline,       &VulkanRhiDevice::BindGroup,
-    &VulkanRhiDevice::PushConstants,      &VulkanRhiDevice::Draw,
-    &VulkanRhiDevice::DrawIndirect,       &VulkanRhiDevice::BindVertexBuffer,
-    &VulkanRhiDevice::BindIndexBuffer,    &VulkanRhiDevice::DrawIndexed,
-    &VulkanRhiDevice::DrawIndexedIndirect, nullptr,
-    &VulkanRhiDevice::SetScissor};
+    &VulkanRhiDevice::BindPipeline,        &VulkanRhiDevice::BindGroup,
+    &VulkanRhiDevice::PushConstants,       &VulkanRhiDevice::Draw,
+    &VulkanRhiDevice::DrawIndirect,        &VulkanRhiDevice::BindVertexBuffer,
+    &VulkanRhiDevice::BindIndexBuffer,     &VulkanRhiDevice::DrawIndexed,
+    &VulkanRhiDevice::DrawIndexedIndirect, &VulkanRhiDevice::BindGroupDynamic,
+    &VulkanRhiDevice::SetScissor,          &VulkanRhiDevice::SetViewport};
 
 const rhi::ComputeCommandEncoder::DispatchTable VulkanRhiDevice::s_computeDispatch = {
     &VulkanRhiDevice::BindComputePipeline,  &VulkanRhiDevice::BindComputeGroup,
@@ -721,6 +721,12 @@ const rhi::TransferCommandEncoder::DispatchTable VulkanRhiDevice::s_transferDisp
     &VulkanRhiDevice::CopyBuffer,          &VulkanRhiDevice::CopyTexture,  &VulkanRhiDevice::ResolveTexture,
     &VulkanRhiDevice::FillBuffer,          &VulkanRhiDevice::UpdateBuffer, &VulkanRhiDevice::CopyTextureToBuffer,
     &VulkanRhiDevice::CopyBufferToTexture,
+};
+
+const rhi::CommandEncoder::DispatchTable VulkanRhiDevice::s_commandDispatch = {
+    &VulkanRhiDevice::BeginRasterPass,
+    &VulkanRhiDevice::BeginComputePass,
+    &VulkanRhiDevice::RecordTransfer,
 };
 
 VulkanRhiDevice::VulkanRhiDevice() : m_deviceId(rhi::AllocateDeviceId())
@@ -734,6 +740,7 @@ VulkanRhiDevice::VulkanRhiDevice(VkDevice device, VmaAllocator allocator, const 
     : m_deviceId(rhi::AllocateDeviceId()), m_device(device), m_allocator(allocator), m_capabilities(capabilities),
       m_graphicsQueueFamily(graphicsQueueFamily), m_computeQueueFamily(computeQueueFamily),
       m_transferQueueFamily(transferQueueFamily), m_capabilityState(capabilityState),
+      m_dynamicRenderingCommands(rhi::ResolveDynamicRenderingCommands(device)),
       m_descriptorManager(device, m_deviceId)
 {
     m_pipelineCachePath = std::move(pipelineCachePath);
@@ -781,6 +788,7 @@ void VulkanRhiDevice::Reset(VkDevice device, VmaAllocator allocator, const rhi::
     m_allocator = allocator;
     m_capabilities = capabilities;
     m_capabilityState = capabilityState;
+    m_dynamicRenderingCommands = rhi::ResolveDynamicRenderingCommands(device);
     m_graphicsQueueFamily = graphicsQueueFamily;
     m_computeQueueFamily = computeQueueFamily;
     m_transferQueueFamily = transferQueueFamily;
@@ -1781,12 +1789,21 @@ rhi::ShaderModuleHandle VulkanRhiDevice::CreateShaderModule(const rhi::ShaderMod
 
 rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc)
 {
+    return CreateBindingLayout(desc, std::nullopt);
+}
+
+rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc,
+                                                              std::optional<uint32_t> dynamicUniformBinding)
+{
     if (m_device == VK_NULL_HANDLE || desc.entryCount > desc.entries.size())
         return {};
     std::array<VkDescriptorSetLayoutBinding, rhi::BindingLayoutDesc::MaxEntries> bindings{};
     for (uint32_t index = 0; index < desc.entryCount; ++index) {
         const auto &entry = desc.entries[index];
-        const VkDescriptorType type = ToVkDescriptorType(entry.type);
+        const bool isDynamicUniform =
+            dynamicUniformBinding == entry.binding && entry.type == rhi::BindingType::UniformBuffer;
+        const VkDescriptorType type =
+            isDynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : ToVkDescriptorType(entry.type);
         if (type == VK_DESCRIPTOR_TYPE_MAX_ENUM || entry.count == 0 || entry.visibility == rhi::ShaderStage::None)
             return {};
         bindings[index] = {entry.binding, type, entry.count, rhi::ToVkShaderStages(entry.visibility), nullptr};
@@ -1799,7 +1816,7 @@ rhi::BindingLayoutHandle VulkanRhiDevice::CreateBindingLayout(const rhi::Binding
     if (vkCreateDescriptorSetLayout(m_device, &createInfo, nullptr, &layout) != VK_SUCCESS)
         return {};
     return Register<rhi::BindingLayoutHandle>(m_bindingLayouts, m_freeBindingLayout,
-                                              BindingLayoutPayload{layout, true});
+                                              BindingLayoutPayload{layout, true, dynamicUniformBinding});
 }
 
 rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &desc)
@@ -1807,7 +1824,8 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
     if (m_device == VK_NULL_HANDLE || !desc.layout.IsValid() || desc.bufferCount > desc.buffers.size() ||
         desc.textureCount > desc.textures.size())
         return {};
-    const VkDescriptorSetLayout layout = Resolve(desc.layout);
+    const auto *layoutPayload = Resolve(m_bindingLayouts, desc.layout);
+    const VkDescriptorSetLayout layout = layoutPayload ? layoutPayload->layout : VK_NULL_HANDLE;
     if (layout == VK_NULL_HANDLE)
         return {};
     DescriptorArena arena = DescriptorArena::Persistent;
@@ -1852,12 +1870,15 @@ rhi::BindGroupHandle VulkanRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
                 return {};
             }
         }
+        const bool isDynamicUniform =
+            binding.type == rhi::BindingType::UniformBuffer && layoutPayload->dynamicUniformBinding == binding.binding;
         infos[index] = {buffer->buffer, binding.offset, binding.byteSize > 0 ? binding.byteSize : VK_WHOLE_SIZE};
         writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[index].dstSet = set;
         writes[index].dstBinding = binding.binding;
         writes[index].descriptorCount = 1;
-        writes[index].descriptorType = ToVkDescriptorType(binding.type);
+        writes[index].descriptorType =
+            isDynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : ToVkDescriptorType(binding.type);
         writes[index].pBufferInfo = &infos[index];
         uploadSources.Add(buffer->uploadSubmission);
     }
@@ -2248,7 +2269,8 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
         pipelineInfo.renderPass = renderPass;
         pipelineInfo.subpass = 0;
 
-        if (CompileGraphicsPipeline(device, cache, pipelineInfo, pipeline) != VK_SUCCESS && pipeline != VK_NULL_HANDLE) {
+        if (CompileGraphicsPipeline(device, cache, pipelineInfo, pipeline) != VK_SUCCESS &&
+            pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, nullptr);
             pipeline = VK_NULL_HANDLE;
         }
@@ -2258,8 +2280,9 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
     {
         if (pipeline == VK_NULL_HANDLE)
             return {};
-        const auto handle = owner.Register<rhi::GraphicsPipelineHandle>(
-            owner.m_graphicsPipelines, owner.m_freeGraphicsPipeline, GraphicsPipelinePayload{pipeline, layout, true, true});
+        const auto handle =
+            owner.Register<rhi::GraphicsPipelineHandle>(owner.m_graphicsPipelines, owner.m_freeGraphicsPipeline,
+                                                        GraphicsPipelinePayload{pipeline, layout, true, true});
         owner.m_pipelineCacheRevision.fetch_add(1, std::memory_order_relaxed);
         pipeline = VK_NULL_HANDLE;
         layout = VK_NULL_HANDLE;
@@ -2268,8 +2291,8 @@ struct VulkanRhiDevice::NativeGraphicsPipeline
 };
 
 bool VulkanRhiDevice::CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex,
-                                                  VkShaderModule fragment, VkPipelineLayout layout,
-                                                  VkPipeline &pipeline) const
+                                                   VkShaderModule fragment, VkPipelineLayout layout,
+                                                   VkPipeline &pipeline) const
 {
     NativeGraphicsPipeline native;
     native.desc = desc;
@@ -2295,16 +2318,16 @@ VulkanRhiDevice::DescribeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
     if (!desc.vertexInput.IsValid())
         return {};
     if (m_device == VK_NULL_HANDLE || !desc.vertexShader.IsValid() || !desc.fragmentShader.IsValid() ||
-        !desc.vertexEntryPoint || !desc.fragmentEntryPoint ||
-        !desc.HasValidRenderingContract() || desc.bindingLayoutCount > desc.bindingLayouts.size() ||
-        desc.colorTargetCount > desc.colorTargets.size() || (desc.pushConstantBytes % 4u) != 0u ||
+        !desc.vertexEntryPoint || !desc.fragmentEntryPoint || !desc.HasValidRenderingContract() ||
+        desc.bindingLayoutCount > desc.bindingLayouts.size() || desc.colorTargetCount > desc.colorTargets.size() ||
+        (desc.pushConstantBytes % 4u) != 0u ||
         (desc.pushConstantBytes > 0 && desc.pushConstantStages == rhi::ShaderStage::None))
         return {};
     if (!SupportsPipelineLayout(desc.bindingLayoutCount, desc.pushConstantBytes, "Graphics"))
         return {};
 
-    if (desc.useDynamicRendering && (!m_capabilityState.dynamicRendering.IsEnabled() ||
-                                    desc.renderingSignature.viewMask != 0))
+    if (desc.useDynamicRendering &&
+        (!m_capabilityState.dynamicRendering.IsEnabled() || desc.renderingSignature.viewMask != 0))
         return {};
     for (uint32_t index = 0; index < desc.colorTargetCount; ++index) {
         const auto format = desc.colorTargets[index].format;
@@ -2740,6 +2763,13 @@ void VulkanRhiDevice::PrepareRasterPass(const rhi::RasterPassDescription &descri
     }
 }
 
+rhi::CommandEncoder VulkanRhiDevice::MakeCommandEncoder(CommandEncoderContext &context,
+                                                        VkCommandBuffer commandBuffer) noexcept
+{
+    context = {this, commandBuffer};
+    return {&context, &s_commandDispatch};
+}
+
 rhi::GraphicsCommandEncoder VulkanRhiDevice::MakeGraphicsCommandEncoder(VulkanGraphicsCommandContext &context,
                                                                         VkCommandBuffer commandBuffer) noexcept
 {
@@ -2754,8 +2784,7 @@ void VulkanRhiDevice::BindExternalGraphicsGroup(VulkanGraphicsCommandContext &co
                                                 VkDescriptorSet set)
 {
     const auto *pipeline = ResolvePipeline(context.boundPipeline);
-    assert(context.device == this && pipeline && context.commandBuffer && set &&
-           setIndex < context.boundGroups.size());
+    assert(context.device == this && pipeline && context.commandBuffer && set && setIndex < context.boundGroups.size());
     vkdebug::CmdBindDescriptorSetsTracked("RHI.BindExternalGraphicsGroup", context.commandBuffer,
                                           VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, setIndex, 1, &set, 0,
                                           nullptr);
@@ -2780,6 +2809,78 @@ rhi::TransferCommandEncoder VulkanRhiDevice::MakeTransferCommandEncoder(VulkanTr
 {
     context = {this, commandBuffer};
     return {&context, &s_transferDispatch};
+}
+
+void VulkanRhiDevice::BeginRasterPass(void *raw, const rhi::RasterPassDescription &description, const char *,
+                                      void *callbackContext, rhi::CommandEncoder::RasterCallback callback)
+{
+    auto &command = *static_cast<CommandEncoderContext *>(raw);
+    if (!command.device || command.commandBuffer == VK_NULL_HANDLE || !callback ||
+        !command.device->m_dynamicRenderingCommands.IsValid())
+        return;
+    VulkanRasterPass native{};
+    command.device->PrepareRasterPass(description, native);
+    command.device->m_dynamicRenderingCommands.begin(command.commandBuffer, &native.info);
+    if (description.width > 0 && description.height > 0) {
+        const VkViewport viewport{0.0f,
+                                  0.0f,
+                                  static_cast<float>(description.width),
+                                  static_cast<float>(description.height),
+                                  0.0f,
+                                  1.0f};
+        const VkRect2D scissor{{0, 0}, {description.width, description.height}};
+        vkCmdSetViewport(command.commandBuffer, 0, 1, &viewport);
+        vkCmdSetScissor(command.commandBuffer, 0, 1, &scissor);
+    }
+    VulkanGraphicsCommandContext graphicsContext{};
+    const auto encoder = command.device->MakeGraphicsCommandEncoder(graphicsContext, command.commandBuffer);
+    callback(callbackContext, encoder);
+    command.device->m_dynamicRenderingCommands.end(command.commandBuffer);
+}
+
+void VulkanRhiDevice::BeginComputePass(void *raw, const char *, void *callbackContext,
+                                       rhi::CommandEncoder::ComputeCallback callback)
+{
+    auto &command = *static_cast<CommandEncoderContext *>(raw);
+    if (!command.device || command.commandBuffer == VK_NULL_HANDLE || !callback)
+        return;
+    VulkanComputeCommandContext computeContext{};
+    const auto encoder = command.device->MakeComputeCommandEncoder(computeContext, command.commandBuffer);
+    callback(callbackContext, encoder);
+
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                            VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(command.commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void VulkanRhiDevice::RecordTransfer(void *raw, void *callbackContext, rhi::CommandEncoder::TransferCallback callback)
+{
+    auto &command = *static_cast<CommandEncoderContext *>(raw);
+    if (!command.device || command.commandBuffer == VK_NULL_HANDLE || !callback)
+        return;
+    VulkanTransferCommandContext transferContext{};
+    const auto encoder = command.device->MakeTransferCommandEncoder(transferContext, command.commandBuffer);
+    callback(callbackContext, encoder);
+
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                            VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    vkCmdPipelineBarrier(command.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
 void VulkanRhiDevice::BindPipeline(void *context, rhi::GraphicsPipelineHandle pipeline)
@@ -2833,6 +2934,29 @@ void VulkanRhiDevice::BindGroup(void *context, rhi::GraphicsPipelineHandle pipel
     }
 }
 
+void VulkanRhiDevice::BindGroupDynamic(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
+                                       rhi::BindGroupHandle group, uint32_t dynamicOffset)
+{
+    auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
+    const auto *nativePipeline = command.device ? command.device->ResolvePipeline(pipeline) : nullptr;
+    const VkDescriptorSet nativeGroup = command.device ? command.device->Resolve(group) : VK_NULL_HANDLE;
+    if (nativePipeline && nativeGroup != VK_NULL_HANDLE && command.commandBuffer != VK_NULL_HANDLE &&
+        command.boundPipeline == pipeline) {
+        vkdebug::CmdBindDescriptorSetsTracked("RHI.GraphicsCommandEncoder.BindGroupDynamic", command.commandBuffer,
+                                              VK_PIPELINE_BIND_POINT_GRAPHICS, nativePipeline->layout, setIndex, 1,
+                                              &nativeGroup, 1, &dynamicOffset);
+#if INFERNUX_FRAME_PROFILE
+        ++command.groupBinds;
+#endif
+        if (setIndex < command.boundGroups.size())
+            command.boundGroups[setIndex] = {};
+        const auto *payload = command.device->Resolve(command.device->m_bindGroups, group);
+        if (payload)
+            command.device->m_descriptorManager.MarkUsed(payload->lease,
+                                                         vkdebug::GetDescriptorRecordingSubmissionSerial());
+    }
+}
+
 void VulkanRhiDevice::PushConstants(void *context, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage stages,
                                     uint32_t byteSize, const void *data)
 {
@@ -2849,6 +2973,14 @@ void VulkanRhiDevice::SetScissor(void *context, uint32_t x, uint32_t y, uint32_t
     const auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
     const VkRect2D rect{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {width, height}};
     vkCmdSetScissor(command.commandBuffer, 0, 1, &rect);
+}
+
+void VulkanRhiDevice::SetViewport(void *context, float x, float y, float width, float height, float minDepth,
+                                  float maxDepth)
+{
+    const auto &command = *static_cast<VulkanGraphicsCommandContext *>(context);
+    const VkViewport viewport{x, y, width, height, minDepth, maxDepth};
+    vkCmdSetViewport(command.commandBuffer, 0, 1, &viewport);
 }
 
 void VulkanRhiDevice::Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,

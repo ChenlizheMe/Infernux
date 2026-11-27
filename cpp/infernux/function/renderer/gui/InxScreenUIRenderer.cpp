@@ -15,6 +15,7 @@
 #include "ImageFillDraw.h"
 #include "InxTextGeometry.h"
 #include "InxTextLayout.h"
+#include "UIGeometryHelpers.h"
 #include "UIMaterialValues.h"
 #include "WorldUIDrawOrder.h"
 #include <algorithm>
@@ -44,8 +45,6 @@ namespace infernux
 
 namespace
 {
-constexpr float kTransformRotationEpsilon = 0.001f;
-constexpr float kPi = 3.14159265358979f;
 constexpr uint32_t kFontTextureBinding = 0;
 constexpr uint32_t kUIMaterialTextureCapacity = 12;
 constexpr float kWorldUILogicalPixelsPerUnit = 100.0f;
@@ -57,15 +56,7 @@ void WorldElementBoundaryCallback(const ImDrawList *, const ImDrawCmd *)
 {
 }
 
-struct VertexTransform
-{
-    ImVec2 pivot{};
-    float cosAngle = 1.0f;
-    float sinAngle = 0.0f;
-    bool mirrorH = false;
-    bool mirrorV = false;
-    bool enabled = false;
-};
+using VertexTransform = UIVertexTransform;
 
 float ResolveFontSize(float fontSize)
 {
@@ -74,86 +65,28 @@ float ResolveFontSize(float fontSize)
 
 float ExtractHDRScale(float &r, float &g, float &b)
 {
-    const float maxRGB = std::max(r, std::max(g, b));
-    if (maxRGB <= 1.0f) {
-        return 1.0f;
-    }
-
-    r /= maxRGB;
-    g /= maxRGB;
-    b /= maxRGB;
-    return maxRGB;
+    return ExtractUIHdrScale(r, g, b);
 }
 
 ImTextureID ToImTextureID(uint64_t textureId)
 {
-    if constexpr (std::is_pointer_v<ImTextureID>) {
-        return (ImTextureID)(static_cast<uintptr_t>(textureId));
-    }
-    return static_cast<ImTextureID>(textureId);
+    return MakeUIImTextureId(textureId);
 }
 
 void ResetDrawListForFrame(ImDrawList &drawList, uint32_t width, uint32_t height, bool screenBounded = true)
 {
-    drawList._ResetForNewFrame();
-    // Keep the atlas reference: its descriptor may be published after packet
-    // extraction, before the frame's UI passes consume the command.
-    drawList.PushTextureID(ImGui::GetIO().Fonts->TexRef);
-    if (screenBounded) {
-        drawList.PushClipRect(ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(width), static_cast<float>(height)));
-    } else {
-        // World UI elements are ordinary scene geometry and do not inherit a
-        // world Canvas, viewport, or parent range.
-        constexpr float unbounded = 1.0e20f;
-        drawList.PushClipRect(ImVec2(-unbounded, -unbounded), ImVec2(unbounded, unbounded));
-    }
-}
-
-float NormalizeRotationDegrees(float rotation)
-{
-    rotation = std::fmod(rotation, 360.0f);
-    if (rotation < 0.0f)
-        rotation += 360.0f;
-    return rotation;
+    ResetUIDrawListForFrame(drawList, width, height, screenBounded);
 }
 
 VertexTransform MakeVertexTransform(float minX, float minY, float maxX, float maxY, float rotation, bool mirrorH,
                                     bool mirrorV)
 {
-    rotation = NormalizeRotationDegrees(rotation);
-
-    VertexTransform transform{};
-    transform.enabled = mirrorH || mirrorV || std::fabs(rotation) >= kTransformRotationEpsilon;
-    if (!transform.enabled) {
-        return transform;
-    }
-
-    const float radians = rotation * kPi / 180.0f;
-    transform.pivot = ImVec2((minX + maxX) * 0.5f, (minY + maxY) * 0.5f);
-    transform.cosAngle = std::cos(radians);
-    transform.sinAngle = std::sin(radians);
-    transform.mirrorH = mirrorH;
-    transform.mirrorV = mirrorV;
-    return transform;
+    return MakeUIVertexTransform(minX, minY, maxX, maxY, rotation, mirrorH, mirrorV);
 }
 
 void ApplyVertexTransform(ImDrawList &drawList, int vertexStart, const VertexTransform &transform)
 {
-    if (!transform.enabled) {
-        return;
-    }
-
-    for (int i = vertexStart; i < drawList.VtxBuffer.Size; ++i) {
-        ImVec2 local(drawList.VtxBuffer[i].pos.x - transform.pivot.x, drawList.VtxBuffer[i].pos.y - transform.pivot.y);
-        if (transform.mirrorH)
-            local.x = -local.x;
-        if (transform.mirrorV)
-            local.y = -local.y;
-
-        const float rx = local.x * transform.cosAngle - local.y * transform.sinAngle;
-        const float ry = local.x * transform.sinAngle + local.y * transform.cosAngle;
-        drawList.VtxBuffer[i].pos = ImVec2(transform.pivot.x + rx, transform.pivot.y + ry);
-    }
+    ApplyUIVertexTransform(drawList, vertexStart, transform);
 }
 
 bool RefreshFontDescriptorSet(VkDescriptorSet &descriptorSet)
@@ -468,14 +401,13 @@ bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::G
             return GetMaterialPipeline(binding, ShaderProgramDomain::ScreenUI, &target, false, true).IsValid();
         } catch (const UIShaderMaterialError &error) {
             m_rejectedMaterialGenerations[binding.materialGuid][0] = {binding.generation, error.textureGuid,
-                                                                     error.textureGeneration};
+                                                                      error.textureGeneration};
             INXLOG_ERROR(error.what(), ". This Screen UI shader could not be prepared.");
             return true;
         }
     };
-    if (includeAuthoring &&
-        std::find(m_preparedAuthoringScreenTargets.begin(), m_preparedAuthoringScreenTargets.end(), target) ==
-            m_preparedAuthoringScreenTargets.end()) {
+    if (includeAuthoring && std::find(m_preparedAuthoringScreenTargets.begin(), m_preparedAuthoringScreenTargets.end(),
+                                      target) == m_preparedAuthoringScreenTargets.end()) {
         bool ready = true;
         for (const auto &binding : m_authoringScreenMaterials) {
             if (!m_materialIdentityValidator || m_materialIdentityValidator(binding.materialGuid, binding.generation))
@@ -495,8 +427,8 @@ bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::G
 
 void InxScreenUIRenderer::AdoptCompletedSnapshots(InxScreenUIRenderer &previous)
 {
-    if (m_rhiDevice != previous.m_rhiDevice ||
-        m_frameBuffers.size() != previous.m_frameBuffers.size() || m_selectedSnapshot || previous.m_selectedSnapshot)
+    if (m_rhiDevice != previous.m_rhiDevice || m_frameBuffers.size() != previous.m_frameBuffers.size() ||
+        m_selectedSnapshot || previous.m_selectedSnapshot)
         throw std::logic_error("UI snapshot adoption requires the same existing device and frame slots");
     for (const auto &weak : previous.m_completedSnapshots) {
         if (const auto snapshot = weak.lock()) {
@@ -1476,7 +1408,7 @@ void InxScreenUIRenderer::Render(VkCommandBuffer cmdBuf, ScreenUIList list, uint
         const size_t firstByte = static_cast<size_t>(buf.pendingPoseStart) * sizeof(GPUVertex);
         const size_t rangeBytes = static_cast<size_t>(buf.pendingPoseEnd - buf.pendingPoseStart) * sizeof(GPUVertex);
         if (!m_rhiDevice->WriteBuffer(buf.vertexBuffer, firstByte, gpuVertices.data() + buf.pendingPoseStart,
-                                     rangeBytes)) {
+                                      rangeBytes)) {
             INXLOG_ERROR("InxScreenUIRenderer: Failed to upload screen UI pose range");
             return;
         }
@@ -1615,29 +1547,27 @@ bool InxScreenUIRenderer::CreatePipelines(const std::array<VkDescriptorSetLayout
         return false;
 
     rhi::BindingLayoutDesc imageLayout;
-    imageLayout.entries[imageLayout.entryCount++] =
-        {kFontTextureBinding, rhi::BindingType::CombinedTextureSampler, rhi::ShaderStage::Fragment};
+    imageLayout.entries[imageLayout.entryCount++] = {kFontTextureBinding, rhi::BindingType::CombinedTextureSampler,
+                                                     rhi::ShaderStage::Fragment};
     rhi::BindingLayoutDesc materialLayout;
     materialLayout.entries[materialLayout.entryCount++] = {0, rhi::BindingType::UniformBuffer, kUIRootStages};
     for (uint32_t slot = 0; slot < kUIMaterialTextureCapacity; ++slot) {
-        materialLayout.entries[materialLayout.entryCount++] =
-            {1 + 2 * slot, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment};
-        materialLayout.entries[materialLayout.entryCount++] =
-            {2 + 2 * slot, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment};
+        materialLayout.entries[materialLayout.entryCount++] = {1 + 2 * slot, rhi::BindingType::SampledTexture,
+                                                               rhi::ShaderStage::Fragment};
+        materialLayout.entries[materialLayout.entryCount++] = {2 + 2 * slot, rhi::BindingType::Sampler,
+                                                               rhi::ShaderStage::Fragment};
     }
-    m_uiLayouts = {m_rhiDevice->CreateBindingLayout(materialLayout),
-                   m_rhiDevice->RegisterBindingLayout(viewLayouts[0]),
-                   m_rhiDevice->RegisterBindingLayout(viewLayouts[1]),
-                   m_rhiDevice->CreateBindingLayout(imageLayout)};
+    m_uiLayouts = {m_rhiDevice->CreateBindingLayout(materialLayout), m_rhiDevice->RegisterBindingLayout(viewLayouts[0]),
+                   m_rhiDevice->RegisterBindingLayout(viewLayouts[1]), m_rhiDevice->CreateBindingLayout(imageLayout)};
     if (std::any_of(m_uiLayouts.begin(), m_uiLayouts.end(), [](auto layout) { return !layout.IsValid(); }))
         return false;
 
     const auto screen = LoadBuiltinUIProgram(BuiltinUIProgram::Screen);
     const auto world = LoadBuiltinUIProgram(BuiltinUIProgram::World);
-    m_screenProgram = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(screen),
-                                                           m_uiLayouts);
-    m_worldProgram = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(world),
-                                                          m_uiLayouts);
+    m_screenProgram =
+        std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(screen), m_uiLayouts);
+    m_worldProgram =
+        std::make_unique<DeviceShaderProgram>(*m_rhiDevice, SelectGraphicsShaderEntries(world), m_uiLayouts);
 
     m_pipeline = CreateRasterPipeline(*m_screenProgram, DefaultTarget(false), false);
     m_worldPipeline = CreateRasterPipeline(*m_worldProgram, DefaultTarget(true), true);
@@ -1655,8 +1585,9 @@ rhi::GraphicsRenderingSignature InxScreenUIRenderer::DefaultTarget(bool world) c
     return target;
 }
 
-rhi::GraphicsPipelineDesc InxScreenUIRenderer::DescribeRasterPipeline(
-    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop) const
+rhi::GraphicsPipelineDesc InxScreenUIRenderer::DescribeRasterPipeline(const DeviceShaderProgram &program,
+                                                                      const rhi::GraphicsRenderingSignature &target,
+                                                                      bool world, bool alwaysOnTop) const
 {
     auto desc = DescribeUIRasterPipeline(target, world, alwaysOnTop);
     program.Apply(desc);
@@ -1672,8 +1603,9 @@ rhi::GraphicsPipelineDesc InxScreenUIRenderer::DescribeRasterPipeline(
     return desc;
 }
 
-rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(
-    const DeviceShaderProgram &program, const rhi::GraphicsRenderingSignature &target, bool world, bool alwaysOnTop)
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::CreateRasterPipeline(const DeviceShaderProgram &program,
+                                                                      const rhi::GraphicsRenderingSignature &target,
+                                                                      bool world, bool alwaysOnTop)
 {
     return m_rhiDevice->CreateGraphicsPipeline(DescribeRasterPipeline(program, target, world, alwaysOnTop));
 }
@@ -1693,7 +1625,7 @@ rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetScreenPipeline(const rhi::Gr
 }
 
 rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetWorldPipeline(const rhi::GraphicsRenderingSignature &target,
-                                                                 bool alwaysOnTop)
+                                                                  bool alwaysOnTop)
 {
     if (target.colorFormatCount != 1 || target.depthFormat == rhi::PixelFormat::Undefined)
         throw std::invalid_argument("World UI needs one color and one depth attachment");
@@ -1877,9 +1809,10 @@ bool InxScreenUIRenderer::TryResolveMaterial(const UIShaderMaterialBinding &bind
     }
 }
 
-rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBinding &binding, ShaderProgramDomain domain,
-                                                    const rhi::GraphicsRenderingSignature *target, bool alwaysOnTop,
-                                                    bool prepareAsync)
+rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UIShaderMaterialBinding &binding,
+                                                                     ShaderProgramDomain domain,
+                                                                     const rhi::GraphicsRenderingSignature *target,
+                                                                     bool alwaysOnTop, bool prepareAsync)
 {
     if (binding.materialGuid.empty())
         return domain == ShaderProgramDomain::ScreenUI ? GetScreenPipeline(target)
@@ -1988,8 +1921,8 @@ rhi::GraphicsPipelineHandle InxScreenUIRenderer::GetMaterialPipeline(const UISha
     if (!preparation.publish) {
         auto &program = m_devicePrograms[artifact->key];
         if (!program) {
-            const auto stages = SelectMaterialShaderEntries(*artifact, ShaderCompileTarget::Forward,
-                                                            ShaderCodeTarget::SpirV);
+            const auto stages =
+                SelectMaterialShaderEntries(*artifact, ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV);
             program = std::make_unique<DeviceShaderProgram>(*m_rhiDevice, stages, m_uiLayouts);
         }
         const auto descriptor = DescribeRasterPipeline(*program, pipelineKey.target, world, alwaysOnTop);
@@ -2110,7 +2043,8 @@ rhi::BindGroupHandle InxScreenUIRenderer::GetMaterialDescriptor(const UIShaderMa
         const auto linked = LinkShaderStages(
             SelectMaterialShaderEntries(artifact, ShaderCompileTarget::Forward, ShaderCodeTarget::SpirV));
         const auto uniform = std::find_if(linked.resources.begin(), linked.resources.end(), [](const auto &entry) {
-            return entry.set == 0 && entry.binding.binding == 0 && entry.binding.type == rhi::BindingType::UniformBuffer;
+            return entry.set == 0 && entry.binding.binding == 0 &&
+                   entry.binding.type == rhi::BindingType::UniformBuffer;
         });
         if (uniform != linked.resources.end()) {
             const uint64_t byteSize = (uniform->value.byteSize + 15u) & ~uint64_t{15u};
@@ -2201,9 +2135,8 @@ bool InxScreenUIRenderer::HasSelectiveWorldOcclusion(uint32_t cullingMask, const
     });
 }
 
-std::vector<InxScreenUIRenderer::WorldDepthRun> InxScreenUIRenderer::GetWorldDepthRuns(const glm::mat4 &view,
-                                                                                       uint32_t cullingMask,
-                                                                                       const Snapshot &snapshot) const
+std::vector<InxScreenUIRenderer::WorldDepthRun>
+InxScreenUIRenderer::GetWorldDepthRuns(const glm::mat4 &view, uint32_t cullingMask, const Snapshot &snapshot) const
 {
     SnapshotScope selected(*const_cast<InxScreenUIRenderer *>(this), snapshot);
     const auto order = OrderWorldUIElements(m_worldElementSpans, view, cullingMask, kWorldUIPlacement);
@@ -2330,9 +2263,8 @@ void InxScreenUIRenderer::RenderWorld(VkCommandBuffer cmdBuf, uint32_t width, ui
     // The camera matrix is shared by every draw, while authored material
     // values are command-local.  Push the complete block for each draw so
     // World UI consumes the same material contract as Screen UI.
-    const bool hasBillboard = std::any_of(firstElement, endElement, [&](const auto &entry) {
-        return m_worldElementSpans[entry.index].billboard;
-    });
+    const bool hasBillboard = std::any_of(
+        firstElement, endElement, [&](const auto &entry) { return m_worldElementSpans[entry.index].billboard; });
     const bool hasConstantSize = std::any_of(firstElement, endElement, [&](const auto &entry) {
         return m_worldElementSpans[entry.index].constantScreenSize;
     });

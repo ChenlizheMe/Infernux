@@ -1,10 +1,12 @@
 #pragma once
 
 #include "RhiDescriptors.h"
+#include "RhiRasterPass.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <utility>
 
 namespace infernux::rhi
 {
@@ -25,6 +27,7 @@ class GraphicsCommandEncoder
         void (*drawIndexedIndirect)(void *, BufferHandle, uint64_t, uint32_t, uint32_t) = nullptr;
         void (*bindGroupDynamic)(void *, GraphicsPipelineHandle, uint32_t, BindGroupHandle, uint32_t) = nullptr;
         void (*setScissor)(void *, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
+        void (*setViewport)(void *, float, float, float, float, float, float) = nullptr;
 
         [[nodiscard]] constexpr bool IsComplete() const noexcept
         {
@@ -40,7 +43,7 @@ class GraphicsCommandEncoder
     /// Contract: a recording encoder has a context and a complete dispatch
     /// table. This is checked once here, in every build configuration; the
     /// recording methods rely on it and do not re-check. The optional entries
-    /// (bindGroupDynamic, setScissor) are checked by their own methods.
+    /// (bindGroupDynamic, setScissor, setViewport) are checked by their own methods.
     GraphicsCommandEncoder(void *context, const Dispatch *dispatch) noexcept : m_context(context), m_dispatch(dispatch)
     {
         if (context == nullptr || dispatch == nullptr || !dispatch->IsComplete())
@@ -85,6 +88,14 @@ class GraphicsCommandEncoder
         if (m_dispatch->setScissor == nullptr)
             std::terminate();
         m_dispatch->setScissor(m_context, x, y, width, height);
+    }
+
+    /// Optional entry: updates the active rasterizer viewport rectangle and depth range.
+    void SetViewport(float x, float y, float width, float height, float minDepth = 0.0f, float maxDepth = 1.0f) const
+    {
+        if (m_dispatch->setViewport == nullptr)
+            std::terminate();
+        m_dispatch->setViewport(m_context, x, y, width, height, minDepth, maxDepth);
     }
 
     /// An empty push (byteSize == 0 or no data) records nothing.
@@ -416,5 +427,83 @@ class TransferCommandEncoder
 static_assert(sizeof(GraphicsCommandEncoder) == sizeof(void *) * 2);
 static_assert(sizeof(ComputeCommandEncoder) == sizeof(void *) * 2);
 static_assert(sizeof(TransferCommandEncoder) == sizeof(void *) * 2);
+
+/// Backend-neutral pass and transfer scope recorder over an active command
+/// buffer or command encoder. Vulkan dynamic rendering and WebGPU pass encoders
+/// implement this contract so RenderGraph, scene preparation, region copies,
+/// and UI/particle passes share one unified RHI recording path.
+class CommandEncoder
+{
+  public:
+    using RasterCallback = void (*)(void *, const GraphicsCommandEncoder &);
+    using ComputeCallback = void (*)(void *, const ComputeCommandEncoder &);
+    using TransferCallback = void (*)(void *, const TransferCommandEncoder &);
+
+    struct DispatchTable
+    {
+        void (*beginRasterPass)(void *, const RasterPassDescription &, const char *, void *,
+                                RasterCallback) = nullptr;
+        void (*beginComputePass)(void *, const char *, void *, ComputeCallback) = nullptr;
+        void (*recordTransfer)(void *, void *, TransferCallback) = nullptr;
+
+        [[nodiscard]] constexpr bool IsComplete() const noexcept
+        {
+            return beginRasterPass && beginComputePass && recordTransfer;
+        }
+    };
+
+    constexpr CommandEncoder() noexcept = default;
+    CommandEncoder(void *context, const DispatchTable *dispatch) noexcept : m_context(context), m_dispatch(dispatch)
+    {
+        if (context == nullptr || dispatch == nullptr || !dispatch->IsComplete())
+            std::terminate();
+    }
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept
+    {
+        return m_context != nullptr && m_dispatch != nullptr;
+    }
+
+    [[nodiscard]] constexpr bool HasCompleteDispatch() const noexcept
+    {
+        return IsValid() && m_dispatch->IsComplete();
+    }
+
+    template <typename Fn>
+    void RasterPass(const RasterPassDescription &description, const char *label, Fn &&callback) const
+    {
+        using CallablePtr = decltype(&callback);
+        const auto invoke = +[](void *opaque, const GraphicsCommandEncoder &commands) {
+            (*static_cast<CallablePtr>(opaque))(commands);
+        };
+        m_dispatch->beginRasterPass(m_context, description, label,
+                                    const_cast<void *>(static_cast<const void *>(&callback)), invoke);
+    }
+
+    template <typename Fn> void ComputePass(const char *label, Fn &&callback) const
+    {
+        using CallablePtr = decltype(&callback);
+        const auto invoke = +[](void *opaque, const ComputeCommandEncoder &commands) {
+            (*static_cast<CallablePtr>(opaque))(commands);
+        };
+        m_dispatch->beginComputePass(m_context, label, const_cast<void *>(static_cast<const void *>(&callback)),
+                                     invoke);
+    }
+
+    template <typename Fn> void Transfer(Fn &&callback) const
+    {
+        using CallablePtr = decltype(&callback);
+        const auto invoke = +[](void *opaque, const TransferCommandEncoder &commands) {
+            (*static_cast<CallablePtr>(opaque))(commands);
+        };
+        m_dispatch->recordTransfer(m_context, const_cast<void *>(static_cast<const void *>(&callback)), invoke);
+    }
+
+  private:
+    void *m_context = nullptr;
+    const DispatchTable *m_dispatch = nullptr;
+};
+
+static_assert(sizeof(CommandEncoder) == sizeof(void *) * 2);
 
 } // namespace infernux::rhi

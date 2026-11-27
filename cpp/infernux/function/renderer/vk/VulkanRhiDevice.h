@@ -10,6 +10,7 @@
 #include <function/renderer/rhi/RhiDevice.h>
 #include <function/renderer/rhi/RhiRasterPass.h>
 
+#include "RhiVulkanTypes.h"
 #include "VkDescriptorManager.h"
 #include "VkHandle.h"
 #include "VulkanFeatureState.h"
@@ -32,7 +33,7 @@ namespace infernux::rhi
 {
 struct ComputePipelinePreparation;
 struct GraphicsPipelinePreparation;
-}
+} // namespace infernux::rhi
 
 namespace infernux::vk
 {
@@ -294,7 +295,7 @@ class VulkanRhiDevice final : public rhi::Device
                                                                  rhi::BufferDesc &desc) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API uint64_t GetBufferResidentBytes(rhi::BufferHandle handle) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API bool GetTextureDesc(rhi::TextureHandle handle,
-                                                                  rhi::TextureDesc &desc) const noexcept;
+                                                                  rhi::TextureDesc &desc) const noexcept override;
     [[nodiscard]] uint64_t GetTextureResidentBytes(rhi::TextureHandle handle) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TextureViewHandle
     RegisterTextureView(VkImageView view, rhi::TextureHandle texture = {});
@@ -392,6 +393,8 @@ class VulkanRhiDevice final : public rhi::Device
     CreateShaderModule(const rhi::ShaderModuleDesc &desc) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::BindingLayoutHandle
     CreateBindingLayout(const rhi::BindingLayoutDesc &desc) override;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::BindingLayoutHandle
+    CreateBindingLayout(const rhi::BindingLayoutDesc &desc, std::optional<uint32_t> dynamicUniformBinding) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::BindGroupHandle
     CreateBindGroup(const rhi::BindGroupDesc &desc) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsPipelineHandle
@@ -399,9 +402,9 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API VkResult CreateNativeGraphicsPipeline(const VkGraphicsPipelineCreateInfo &info,
                                                                       VkPipeline &pipeline) const noexcept;
     // UI still owns native descriptor sets and their shared pipeline layout.
-    INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(
-        const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
-        VkPipelineLayout layout, VkPipeline &pipeline) const;
+    INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc,
+                                                                  VkShaderModule vertex, VkShaderModule fragment,
+                                                                  VkPipelineLayout layout, VkPipeline &pipeline) const;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc);
@@ -457,7 +460,7 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::BindGroupHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::GraphicsPipelineHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::GraphicsPipelineHandle handle,
-                                            GpuRetirementQueue *completionDomain) noexcept;
+                                             GpuRetirementQueue *completionDomain) noexcept;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::ComputePipelineHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::RenderTargetLayoutHandle handle) noexcept;
 
@@ -480,11 +483,18 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API void PrepareRasterPass(const rhi::RasterPassDescription &description,
                                                        VulkanRasterPass &result) const;
     INFERNUX_VULKAN_BACKEND_API void CheckpointPipelineCache();
+    struct CommandEncoderContext
+    {
+        VulkanRhiDevice *device = nullptr;
+        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    };
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::CommandEncoder
+    MakeCommandEncoder(CommandEncoderContext &context, VkCommandBuffer commandBuffer) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsCommandEncoder
     MakeGraphicsCommandEncoder(VulkanGraphicsCommandContext &context, VkCommandBuffer commandBuffer) noexcept;
     /// Records a native descriptor set owned by an external producer such as ImGui.
-    INFERNUX_VULKAN_BACKEND_API void BindExternalGraphicsGroup(VulkanGraphicsCommandContext &context,
-                                                               uint32_t setIndex, VkDescriptorSet set);
+    INFERNUX_VULKAN_BACKEND_API void BindExternalGraphicsGroup(VulkanGraphicsCommandContext &context, uint32_t setIndex,
+                                                               VkDescriptorSet set);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputeCommandEncoder
     MakeComputeCommandEncoder(VulkanComputeCommandContext &context, VkCommandBuffer commandBuffer) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TransferCommandEncoder
@@ -553,6 +563,7 @@ class VulkanRhiDevice final : public rhi::Device
     {
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         bool owned = false;
+        std::optional<uint32_t> dynamicUniformBinding;
     };
 
     struct BindGroupPayload
@@ -601,6 +612,8 @@ class VulkanRhiDevice final : public rhi::Device
     static void BindPipeline(void *context, rhi::GraphicsPipelineHandle pipeline);
     static void BindGroup(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
                           rhi::BindGroupHandle group);
+    static void BindGroupDynamic(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
+                                 rhi::BindGroupHandle group, uint32_t dynamicOffset);
     static void PushConstants(void *context, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage stages,
                               uint32_t byteSize, const void *data);
     static void Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
@@ -616,6 +629,14 @@ class VulkanRhiDevice final : public rhi::Device
     static void DrawIndexedIndirect(void *context, rhi::BufferHandle arguments, uint64_t offset, uint32_t drawCount,
                                     uint32_t stride);
     static void SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+    static void SetViewport(void *context, float x, float y, float width, float height, float minDepth,
+                            float maxDepth);
+
+    static void BeginRasterPass(void *context, const rhi::RasterPassDescription &description, const char *label,
+                                void *callbackContext, rhi::CommandEncoder::RasterCallback callback);
+    static void BeginComputePass(void *context, const char *label, void *callbackContext,
+                                 rhi::CommandEncoder::ComputeCallback callback);
+    static void RecordTransfer(void *context, void *callbackContext, rhi::CommandEncoder::TransferCallback callback);
 
     static bool CanRecordCompute(void *context, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group);
     static void BindComputePipeline(void *context, rhi::ComputePipelineHandle pipeline);
@@ -646,6 +667,7 @@ class VulkanRhiDevice final : public rhi::Device
     static const rhi::GraphicsCommandEncoder::Dispatch s_graphicsDispatch;
     static const rhi::ComputeCommandEncoder::DispatchTable s_computeDispatch;
     static const rhi::TransferCommandEncoder::DispatchTable s_transferDispatch;
+    static const rhi::CommandEncoder::DispatchTable s_commandDispatch;
 
     rhi::DeviceId m_deviceId = rhi::InvalidDeviceId;
     VkDevice m_device = VK_NULL_HANDLE;
@@ -668,6 +690,7 @@ class VulkanRhiDevice final : public rhi::Device
     rhi::ManagedDeviceLocalPressure m_managedDeviceLocalPressure;
     rhi::DeviceCaps m_capabilities{};
     vk::VulkanFeatureState m_capabilityState{};
+    rhi::DynamicRenderingCommands m_dynamicRenderingCommands{};
     uint32_t m_graphicsQueueFamily = 0;
     uint32_t m_computeQueueFamily = 0;
     uint32_t m_transferQueueFamily = 0;
@@ -699,5 +722,7 @@ class VulkanRhiDevice final : public rhi::Device
     uint32_t m_freeComputePipeline = UINT32_MAX;
     uint32_t m_freeRenderTargetLayout = UINT32_MAX;
 };
+
+using VulkanCommandEncoderContext = VulkanRhiDevice::CommandEncoderContext;
 
 } // namespace infernux::vk
