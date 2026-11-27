@@ -46,6 +46,11 @@ class RayWorldGeometry final
     [[nodiscard]] RayWorldGeometryBinding Acquire(const std::shared_ptr<const RenderWorldFrame> &world,
                                                   std::shared_ptr<const RayWorldGeometryPublication> &publication);
 
+    [[nodiscard]] FrameWorkOwner::SourceId PreparationSource() const noexcept
+    {
+        return m_source;
+    }
+
   private:
     bool TryPublishInlineInstances(const std::shared_ptr<RayWorldGeometryPublication> &publication);
     void Observe();

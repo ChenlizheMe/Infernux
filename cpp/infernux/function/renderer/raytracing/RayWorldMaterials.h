@@ -68,6 +68,11 @@ class RayWorldMaterials final
     /// Report a synchronous recording or submission failure for the batch just prepared by this owner.
     void FailPageBatch() noexcept;
 
+    [[nodiscard]] FrameWorkOwner::SourceId PreparationSource() const noexcept
+    {
+        return m_source;
+    }
+
   private:
     void Observe();
     [[nodiscard]] FrameWorkFacts Describe();
