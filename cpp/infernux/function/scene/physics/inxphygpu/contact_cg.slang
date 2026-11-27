@@ -85,6 +85,20 @@ struct CgRegion
     uint width;     // Lanes cooperating on this region.
 };
 
+groupshared CgRegion sharedCgRegion;
+
+CgRegion uniformCgRegion(CgRegion region, uint lane)
+{
+    __target_switch
+    {
+    case wgsl:
+        if (lane == 0u)
+            sharedCgRegion = region;
+        return workgroupUniformLoad(sharedCgRegion);
+    default: return region;
+    }
+}
+
 uint islandPlanBase(uint blocks)
 {
     const uint worlds = settings[1].z;
@@ -607,25 +621,40 @@ float2 getCgGradient<let Local : bool, let Island : bool>(uint base, uint dof)
     return float2(gradient[base + dof], preconditionedGradient[base + dof]);
 }
 
-uint cgStopStatus(uint world, CgWorld state, float4 sums)
-{
-    const float scale = state.search.w;
-    const float tolerance = asfloat(settings[2 + world].z);
-    // Coulomb friction bounds follow the normal forces between iterations, so a small step only
-    // means the previous objective was minimized. Such solves stop on the gradient alone.
-    const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
-    const bool stalled = !coulomb && (state.search.x == 0.0 || (state.search.y > 0.0 && scale * state.search.y < tolerance));
-    const bool done = (state.progress.x > 0u && stalled) || scale * sqrt(sums.z) < tolerance;
-    return done ? Converged : state.progress.x >= cgOptions[0].x ? IterationLimit : Running;
-}
-
 // Number of leading iterations that refresh each body's 6x6 Hessian block as active contacts and
 // Coulomb friction bounds settle; subsequent iterations keep the preconditioner fixed for CG.
 static const uint HessianRefreshIterations = 3u;
 
+uint cgStopStatus(uint world, CgWorld state, float4 sums)
+{
+    const float scale = state.search.w;
+    const float tolerance = asfloat(settings[2 + world].z);
+    // Coulomb friction bounds follow normal forces across the leading Hessian refresh iterations.
+    // Once those refresh iterations complete, an exact zero step leaves accelerations, normal
+    // forces and friction bounds invariant, and sub-tenth-tolerance steps have already converged.
+    const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
+    const bool stalled = !coulomb ? (state.search.x == 0.0 || (state.search.y > 0.0 && scale * state.search.y < tolerance))
+                                  : (state.progress.x >= HessianRefreshIterations &&
+                                     (state.search.x == 0.0 ||
+                                      (state.search.y > 0.0 && scale * state.search.y < 0.1 * tolerance)));
+    const bool done = (state.progress.x > 0u && stalled) || scale * sqrt(sums.z) < tolerance;
+    return done ? Converged : state.progress.x >= cgOptions[0].x ? IterationLimit : Running;
+}
+
 float cgDirectionBeta(CgWorld state, float4 sums)
 {
     return state.progress.x < HessianRefreshIterations ? 0.0 : max(0.0, sums.x / max(CgMinValue, sums.y));
+}
+
+uint cgCollectiveStatus<let Serial : bool>(uint status, uint lane)
+{
+    __target_switch
+    {
+    case wgsl:
+        // WGSL must see a uniform decision before entering a reduction with workgroup barriers.
+        return Serial ? status : broadcastCg(status, lane);
+    default: return status;
+    }
 }
 
 bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool>(
@@ -645,7 +674,7 @@ bool selectCgDirection<let Local : bool, let Compact : bool, let Island : bool>(
     }
     const float4 sums = reduceCg(partial, lane, region.width);
     const bool initial = state.progress.x == 0;
-    const uint status = cgStopStatus(world, state, sums);
+    const uint status = cgCollectiveStatus<false>(cgStopStatus(world, state, sums), lane);
     if (status != Running)
     {
         state.progress.y = status;
@@ -1025,6 +1054,7 @@ float2 equalityRayTerms<let Island : bool, let Serial : bool>(uint world, uint r
     return Serial ? sum : reduceCg(float4(sum, 0.0, 0.0), lane, region.width).xy;
 }
 
+INX_WGSL_NOINLINE
 float4 evaluateCgRay<let Island : bool, let Serial : bool>(
     CgWorld state, uint world, uint lane, float alpha, CgRegion region, uint ownerCount = NoIndex)
 {
@@ -1043,6 +1073,7 @@ float4 evaluateCgRay<let Island : bool, let Serial : bool>(
     return sum;
 }
 
+#ifndef INX_SHADER_TARGET_WGSL
 void evaluateCgRayTriple<let Island : bool, let Serial : bool>(
     CgWorld state, uint world, uint lane, float3 alphas, CgRegion region, uint ownerCount,
     out float3 val0, out float3 val1, out float3 val2)
@@ -1076,6 +1107,7 @@ void evaluateCgRayTriple<let Island : bool, let Serial : bool>(
     val2 = sum2 + float3(alphas.z * (state.gauss.x + 0.5 * alphas.z * state.gauss.y),
                          state.gauss.x + alphas.z * state.gauss.y, state.gauss.y);
 }
+#endif
 
 struct RayPoint
 {
@@ -1123,13 +1155,26 @@ void syncCgScratch<let Local : bool>()
         syncConstraintRayStorage();
 }
 
-#include "contact_island_plan.slang"
-
-uint lineSearchValue<let Serial : bool>(uint value, uint lane)
+void syncCgRows<let Local : bool>()
 {
-    return Serial ? value : broadcastCg(value, lane);
+    if (Local)
+    {
+        __target_switch
+        {
+        case wgsl:
+            GroupMemoryBarrierWithGroupSync();
+            syncConstraintRayStorage();
+            break;
+        default: AllMemoryBarrierWithGroupSync(); break;
+        }
+    }
+    else
+        syncConstraintRayStorage();
 }
 
+#include "contact_island_plan.slang"
+
+#ifndef INX_SHADER_TARGET_WGSL
 // Register-resident cooperative line search when each lane holds at most one preloaded owner row.
 void searchProjectedRayPreloaded(
     uint world, uint lane, uint width, CgWorld ray, float4 initial, PreloadedRowRay myRay, inout CgWorld state)
@@ -1210,7 +1255,9 @@ void searchProjectedRayPreloaded(
         state.progress.w |= LineSearchLimit;
     state.search.xy = float2(best.alpha, -best.value.x);
 }
+#endif
 
+INX_WGSL_NOINLINE
 void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
     uint world, uint lane, CgRegion region, uint ownerCount, CgWorld ray, float4 initial, inout CgWorld state)
 {
@@ -1220,7 +1267,7 @@ void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
     const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
     RayPoint best = {0.0, float3(0.0)};
     bool finished = abs(initial.y) <= noise;
-    if (!finished)
+    if (cgCollectiveStatus<Serial>(uint(finished), lane) == 0u)
     {
         const RayPoint origin = {0.0, initial.xyz};
         const float alpha = newtonAlpha(origin);
@@ -1231,17 +1278,25 @@ void searchProjectedRayFromOrigin<let Island : bool, let Serial : bool>(
         RayPoint lo = trial.value.y < origin.value.y ? trial : origin;
         RayPoint hi = trial.value.y < origin.value.y ? origin : trial;
         const uint iterationLimit = cgOptions[0].y;
-        for (uint i = 0; i < iterationLimit && !finished; ++i)
+        for (uint i = 0; i < iterationLimit; ++i)
         {
+            if (cgCollectiveStatus<Serial>(uint(finished), lane) != 0u)
+                break;
             const float left = newtonAlpha(lo);
             const float right = newtonAlpha(hi);
             const float mid = 0.5 * (lo.alpha + hi.alpha);
+#ifdef INX_SHADER_TARGET_WGSL
+            const RayPoint leftPoint = {left, evaluateCgRay<Island, Serial>(ray, world, lane, left, region, ownerCount).xyz};
+            const RayPoint rightPoint = {right, evaluateCgRay<Island, Serial>(ray, world, lane, right, region, ownerCount).xyz};
+            const RayPoint midPoint = {mid, evaluateCgRay<Island, Serial>(ray, world, lane, mid, region, ownerCount).xyz};
+#else
             float3 evalLeft, evalRight, evalMid;
             evaluateCgRayTriple<Island, Serial>(ray, world, lane, float3(left, right, mid), region, ownerCount,
                                                 evalLeft, evalRight, evalMid);
             const RayPoint leftPoint = {left, evalLeft};
             const RayPoint rightPoint = {right, evalRight};
             const RayPoint midPoint = {mid, evalMid};
+#endif
             RayPoint accepted = {0.0, float3(0.0)};
             const bool acceptLeft = acceptRay(accepted, leftPoint, tolerance);
             const bool acceptRight = acceptRay(accepted, rightPoint, tolerance);
@@ -1296,6 +1351,7 @@ void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region,
     const float ratio = asfloat(settings[2u + world].y);
     const uint count = activeRowCount(state, ownerCount);
 
+#ifndef INX_SHADER_TARGET_WGSL
     // Fast path: when all owner rows fit in one wave-wide pass per lane, preload each lane's
     // ray struct once in registers so trial and all bisection rounds perform zero VRAM loads.
     if (ownerCount <= region.width)
@@ -1339,6 +1395,7 @@ void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region,
         searchProjectedRayPreloaded(world, lane, region.width, ray, initial, myRay, state);
         return;
     }
+#endif
 
     float2 eq = float2(0.0);
     float4 val0 = float4(0.0);
@@ -1371,11 +1428,10 @@ void searchContactRay<let Island : bool>(uint world, uint lane, CgRegion region,
             }
         }
     }
-    float3 rowOrigXyz, eqXyz, unusedZ;
-    reduceCgTriple(val0.xyz, float3(val0.w, eq), float3(0.0), lane, region.width, rowOrigXyz, eqXyz, unusedZ);
+    const float4 rowTerms = reduceCg(val0, lane, region.width);
     CgWorld ray = state;
-    ray.gauss += eqXyz.yz;
-    const float4 initial = float4(rowOrigXyz.x, rowOrigXyz.y + ray.gauss.x, rowOrigXyz.z + ray.gauss.y, eqXyz.x);
+    ray.gauss += reduceCg(float4(eq, 0.0, 0.0), lane, region.width).xy;
+    const float4 initial = float4(rowTerms.x, rowTerms.y + ray.gauss.x, rowTerms.z + ray.gauss.y, rowTerms.w);
     searchProjectedRayFromOrigin<Island, false>(world, lane, region, ownerCount, ray, initial, state);
 }
 
@@ -1551,6 +1607,7 @@ void evaluateEllipticContact<let Source : uint>(uint world, uint index, Constrai
     }
 }
 
+INX_WGSL_NOINLINE
 void evaluateConstraintBlock<let Source : uint>(uint world, uint index, float alpha)
 {
     const ConstraintRow row = rows[index];
@@ -1719,7 +1776,7 @@ uint2 islandTransposeRange<let Local : bool>(uint world, uint dof, CgRegion regi
     return entryBase + uint2(islandWork[scratch], islandWork[scratch + 1u]);
 }
 
-void factorLocalSceneBlockHessians(uint world, uint lane)
+void factorAndPreconditionLocalSceneGradient(uint world, uint lane, bool persistFactor)
 {
     const uint blockCount = cgOptions[3].x;
     const uint entryBase = world * settings[0].w;
@@ -1740,7 +1797,15 @@ void factorLocalSceneBlockHessians(uint world, uint lane)
             ends[axis] = entryBase + localTransposeOffsets[first + axis + 1u];
         }
         assembleBlockHessianFromTranspose(world, starts, ends, hessian);
-        storeBlockHessianFactor(world, block, hessian);
+        factorBlockHessianInRegisters(world, block, hessian);
+        if (persistFactor)
+            writeBlockHessianUpper(world, block, hessian);
+        float values[SmallMassWidth];
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+            values[i] = localGradient[first + i];
+        solveRegisterBlockHessian(hessian, values);
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+            localPreconditioned[first + i] = values[i];
     }
 }
 
@@ -1761,10 +1826,12 @@ void preconditionLocalSceneGradient(uint world, uint lane)
     }
 }
 
-// Each lane factors the Hessian blocks of the bodies it later preconditions.
-void factorIslandBlockHessians<let Local : bool>(uint world, uint lane, CgRegion region)
+// Each lane factors the Hessian blocks of the bodies it preconditions in registers, persisting U only
+// on the final refresh iteration so subsequent fixed-preconditioner CG steps can reuse it.
+void factorAndPreconditionIslandGradient<let Local : bool>(uint world, uint lane, CgRegion region, bool persistFactor)
 {
     const uint blockCount = region.dofs / SceneBlockDofs;
+    const uint packedDofBase = Local ? 0u : islandPackedDofBase(world, region);
     for (uint block = lane; block < blockCount; block += region.width)
     {
         const uint original = islandWork[region.blocks + block];
@@ -1781,7 +1848,22 @@ void factorIslandBlockHessians<let Local : bool>(uint world, uint lane, CgRegion
             ends[axis] = range.y;
         }
         assembleBlockHessianFromTranspose(world, starts, ends, hessian);
-        storeBlockHessianFactor(world, original, hessian);
+        factorBlockHessianInRegisters(world, original, hessian);
+        if (persistFactor)
+            writeBlockHessianUpper(world, original, hessian);
+        const uint first = SceneBlockDofs * block;
+        float values[SmallMassWidth];
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+            values[i] = Local ? localGradient[first + i] :
+                               asfloat(islandWork[islandDofScratch(packedDofBase + first + i) + 2u]);
+        solveRegisterBlockHessian(hessian, values);
+        for (uint i = 0u; i < SceneBlockDofs; ++i)
+        {
+            if (Local)
+                localPreconditioned[first + i] = values[i];
+            else
+                islandWork[islandDofScratch(packedDofBase + first + i) + 3u] = asuint(values[i]);
+        }
     }
 }
 
@@ -1860,8 +1942,8 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
         const float ma = Island ? multiplySceneMass<false>(world, i) : multiplyMass<false>(world, i);
         massProducts[base + i] = float2(ma, 0.0);
     }
-    syncConstraintRayStorage();
-    const uint ownerCount = Local ? localOwnerCount.load() : NoIndex;
+    syncCgRows<Local>();
+    const uint ownerCount = Local ? cgCollectiveStatus<false>(localOwnerCount.load(), lane) : NoIndex;
     const uint ownerLoopCount = activeRowCount(state, ownerCount);
 
     // MuJoCo primal warmstart guard: keep warmstart only when C(a_warm) <= C(a_smooth).
@@ -1913,13 +1995,14 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
             }
         }
         const float deltaCost = reduceCg(float4(rowCostPart, 0.0, 0.0, 0.0), lane, region.width).x - gaussWarm;
-        if (gaussWarm == 0.0)
+        const uint warmstartDecision = cgCollectiveStatus<false>(gaussWarm == 0.0 ? 1u : deltaCost < 0.0 ? 2u : 0u, lane);
+        if (warmstartDecision == 1u)
         {
             for (uint r = lane; r < ownerLoopCount; r += region.width)
                 evaluateConstraintBlock<ResidualFromColdSmooth>(world, rowBase + activeRowIndex<Island>(region, ownerCount, r), 0.0);
             syncConstraintRayStorage();
         }
-        else if (deltaCost < 0.0)
+        else if (warmstartDecision == 2u)
         {
             for (CgDofCursor dof = first; dof.index < region.dofs; advanceCgDof<Compact>(lane, region.width, dof))
             {
@@ -1953,23 +2036,25 @@ void solveCooperativeWork<let Compact : bool, let Island : bool, let Local : boo
         syncCgScratch<Local>();
         if (Island)
         {
-            // Each lane factors the exact same body blocks it preconditions below, so no
-            // cross-thread global memory barrier is needed around hessianFactors.
             if (shouldRefactorHessian(iteration))
-                factorIslandBlockHessians<Local>(world, lane, region);
-            preconditionIslandGradient<Local>(world, lane, region);
+                factorAndPreconditionIslandGradient<Local>(world, lane, region,
+                                                           iteration + 1u == HessianRefreshIterations);
+            else
+                preconditionIslandGradient<Local>(world, lane, region);
         }
         else if (Compact)
         {
             if (shouldRefactorHessian(iteration))
-                factorLocalSceneBlockHessians(world, lane);
-            preconditionLocalSceneGradient(world, lane);
+                factorAndPreconditionLocalSceneGradient(world, lane, iteration + 1u == HessianRefreshIterations);
+            else
+                preconditionLocalSceneGradient(world, lane);
         }
         else
             preconditionLocalGradient<false>(world, nv, lane);
         syncCgScratch<Local>();
 
-        if (!selectCgDirection<Local, Compact, Island>(world, lane, first, region, state))
+        const bool keepSolving = selectCgDirection<Local, Compact, Island>(world, lane, first, region, state);
+        if (cgCollectiveStatus<false>(uint(keepSolving), lane) == 0u)
             break;
         syncConstraintRayStorage();
         state.gauss = computeMassRay<Compact, Island>(world, lane, first, region);
@@ -2016,7 +2101,8 @@ void solveSceneIsland<let LargeScene : bool>(uint3 group, uint lane)
         return;
     uint world, rowCount;
     const uint width = LargeCgWidth;
-    const CgRegion region = sceneIslandRegion(scheduled, blocks, width, world, rowCount);
+    const CgRegion region = uniformCgRegion(sceneIslandRegion(scheduled, blocks, width, world, rowCount), lane);
+    rowCount = cgCollectiveStatus<false>(rowCount, lane);
     const uint massBase = world * cgOptions[0].z;
     const uint nv = settings[1].y;
     if (broadcastCg(cgOptions[3].w, lane) != 0u)

@@ -314,8 +314,19 @@ bool SceneManager::CanAdmitRuntimeFrame(const RuntimeWorld &world) const noexcep
     if (m_runtimeFramePeriod > 0 && !world.simulation.isPaused && !world.frame.pending.empty() &&
         world.frame.pending.front().automaticHost && m_runtimeFrameNow < world.frame.nextAutomaticStart)
         return false;
-    return !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
-           world.frame.automaticCompletionOpportunity != m_runtimeFrameWork->Opportunity();
+    if (!m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
+        world.frame.automaticCompletionOpportunity != m_runtimeFrameWork->Opportunity())
+        return true;
+    // When an in-flight GPU physics step harvested in early service has already
+    // been consumed by this opportunity's DrawFrame, allow late service to
+    // pipeline the next automatic frame's GPU fixed step on the device while
+    // holding its logical publication until the following host opportunity.
+    if (!world.physics || !world.physics->UsesGpu() || !m_runtimeFrameWork->IsLate() ||
+        world.frame.automaticCompletionWasLate || world.frame.awaitingRenderDecision || world.frame.pending.empty() ||
+        !world.frame.pending.front().automaticHost)
+        return false;
+    return world.simulation.fixedTimeAccumulator + world.frame.pending.front().deltaTime >=
+           world.simulation.fixedTimeStep;
 }
 
 void SceneManager::FinishRuntimeRenderOpportunity(const std::function<bool(const RuntimeWorld &)> &acceptsNextFrame)
@@ -453,6 +464,7 @@ void SceneManager::CloseRuntimeFrame(bool completed)
         if (world.inputTimeline && world.inputTimeline->automaticFrame && m_runtimeFrameWork &&
             m_runtimeFrameWork->IsActive()) {
             frame.automaticCompletionOpportunity = m_runtimeFrameWork->Opportunity();
+            frame.automaticCompletionWasLate = m_runtimeFrameWork->IsLate();
             frame.awaitingRenderDecision = m_runtimeHasRenderOpportunity;
         }
     } else {
@@ -971,8 +983,13 @@ void SceneManager::CompleteRuntimeFrame()
         BeginRuntimeLifecycleFrame();
     if (GetSimulationState() != admittedState)
         return;
-    if (world.frame.phase == RuntimeWorld::FramePhase::Ready && CanContinueRuntimeFrame() &&
-        RuntimeResultsReady(RuntimeFrameBarrier::RenderExtraction) && GetSimulationState() == admittedState)
+    const bool completedThisOpportunity =
+        world.inputTimeline && world.inputTimeline->automaticFrame && m_runtimeFrameWork &&
+        m_runtimeFrameWork->IsActive() &&
+        world.frame.automaticCompletionOpportunity == m_runtimeFrameWork->Opportunity();
+    if (world.frame.phase == RuntimeWorld::FramePhase::Ready && !completedThisOpportunity &&
+        CanContinueRuntimeFrame() && RuntimeResultsReady(RuntimeFrameBarrier::RenderExtraction) &&
+        GetSimulationState() == admittedState)
         world.frame.phase = RuntimeWorld::FramePhase::Complete;
 }
 

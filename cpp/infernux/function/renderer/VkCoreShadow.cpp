@@ -273,8 +273,12 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
         m_shadowScratchStatic =
             !m_shadowDrawScratch.empty() &&
             std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
-                return draw.dc && !draw.dc->skinBoneMatrices &&
-                       (draw.dc->isStatic || draw.dc->devicePose.value != nullptr);
+                return draw.dc && !draw.dc->skinBoneMatrices;
+            });
+        m_shadowScratchImmutableOrDevicePose =
+            m_shadowScratchStatic &&
+            std::all_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
+                return draw.dc->isStatic || draw.dc->devicePose.value != nullptr;
             });
         m_shadowScratchHasSkins =
             std::any_of(m_shadowDrawScratch.begin(), m_shadowDrawScratch.end(), [](const ShadowDraw &draw) {
@@ -389,7 +393,8 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
 
     bool staticShadowStateUnchanged = reusedShadowScratch && staticShadowSubmission && staticShadowCache.valid;
     if (!reusedShadowScratch)
-        staticShadowStateUnchanged = staticShadowSubmission && staticShadowCache.valid &&
+        staticShadowStateUnchanged = staticShadowSubmission && m_shadowScratchImmutableOrDevicePose &&
+                                     staticShadowCache.valid &&
                                      staticShadowCache.draws.size() == m_shadowDrawScratch.size();
     if (staticShadowStateUnchanged && !reusedShadowScratch) {
         for (size_t index = 0; index < m_shadowDrawScratch.size(); ++index) {

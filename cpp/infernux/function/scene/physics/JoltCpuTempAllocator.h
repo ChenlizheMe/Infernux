@@ -135,13 +135,16 @@ class JoltCpuTempAllocator final : public JPH::TempAllocator
 
         const size_t nextActiveBytes = m_activeBytes + capacity;
         m_peakActiveBytes = std::max(m_peakActiveBytes, nextActiveBytes);
-        const size_t idleBudget = m_peakActiveBytes - nextActiveBytes;
+        // Retain reusable chunks within 2x peak active working set (bounded by m_limit)
+        // so alternating small and multi-megabyte step allocations never churn OS pages.
+        const size_t maxRetainedBytes =
+            std::min(m_limit, m_peakActiveBytes <= m_limit / 2 ? m_peakActiveBytes * 2 : m_limit);
         size_t slot = NoChunk;
         for (size_t i = 0; i < m_chunks.size(); ++i) {
             auto &chunk = m_chunks[i];
             if (chunk.used != 0)
                 continue;
-            if (chunk.data && m_reservedBytes - m_activeBytes > idleBudget) {
+            if (chunk.data && m_reservedBytes > maxRetainedBytes - std::min(capacity, maxRetainedBytes)) {
                 m_reservedBytes -= chunk.capacity;
                 chunk.data.reset();
                 chunk.capacity = 0;

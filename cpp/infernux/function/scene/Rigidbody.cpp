@@ -1087,22 +1087,29 @@ bool Rigidbody::PublishPhysicsPose(const glm::vec3 &presentedPos, const glm::qua
     const bool applyRotation = channels & static_cast<uint8_t>(PhysicsTargetChannels::Rotation);
     auto &d = DataMut();
     auto *tf = GetGameObject()->GetTransform();
+    const bool hasParent = GetGameObject()->GetParent() != nullptr;
     TransformECSStore::PhysicsPoseReadScope applying(TransformECSStore::Instance());
-    const auto worldPosition = tf->GetWorldPosition();
-    const auto worldRotation = tf->GetWorldRotation();
+    // Unparented rigidbodies whose pose channels were not authored since the
+    // last sync already carry their exact world pose in lastSyncedPosition /
+    // lastSyncedRotation, avoiding a 3x3 matrix polar/quaternion extraction.
+    const bool useCachedPose = d.hasSyncedOnce && !hasParent;
+    const auto worldPosition = (useCachedPose && applyPosition) ? d.lastSyncedPosition : tf->GetWorldPosition();
+    const auto worldRotation = (useCachedPose && applyRotation) ? d.lastSyncedRotation : tf->GetWorldRotation();
     const bool moved = (applyPosition && presentedPos != worldPosition) ||
                        (applyRotation && RotationChanged(presentedRot, worldRotation));
     if (moved)
         tf->ApplyWorldPoseFromPhysics(applyPosition ? presentedPos : worldPosition,
                                       applyRotation ? presentedRot : worldRotation, applyRotation);
     const auto revision = TransformECSStore::Instance().GetAuthoredPoseRevision(tf->GetECSHandle());
-    const bool hasParent = GetGameObject()->GetParent() != nullptr;
     if (applyPosition) {
-        d.lastSyncedPosition = (!moved || hasParent) ? tf->GetWorldPosition() : presentedPos;
+        d.lastSyncedPosition = (!moved || hasParent) ? (useCachedPose && !moved ? worldPosition : tf->GetWorldPosition())
+                                                     : presentedPos;
         d.lastAuthoredPoseRevision[0] = revision[0];
     }
     if (applyRotation) {
-        d.lastSyncedRotation = (!moved || hasParent) ? tf->GetWorldRotation() : glm::normalize(presentedRot);
+        d.lastSyncedRotation = (!moved || hasParent)
+                                   ? (useCachedPose && !moved ? worldRotation : tf->GetWorldRotation())
+                                   : glm::normalize(presentedRot);
         d.lastAuthoredPoseRevision[1] = revision[1];
     }
     d.hasSyncedOnce = true;

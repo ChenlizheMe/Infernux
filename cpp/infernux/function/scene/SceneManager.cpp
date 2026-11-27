@@ -601,8 +601,10 @@ void SceneManager::BindRuntimeFrameWork(FrameWorkOwner &work)
         return;
     UnbindRuntimeFrameWork();
     m_runtimeFrameWork = &work;
-    for (const auto &world : m_runtimeWorlds)
+    for (const auto &world : m_runtimeWorlds) {
         world->frame.automaticCompletionOpportunity = 0;
+        world->frame.automaticCompletionWasLate = false;
+    }
     FrameWorkSource source;
     source.describe = [this] { return DescribeRuntimeFrames(); };
     source.advance = [this](bool gpu, uint64_t worldId) { return AdvanceRuntimeFrame(gpu, worldId); };

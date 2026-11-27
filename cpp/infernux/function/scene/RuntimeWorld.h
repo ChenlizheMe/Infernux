@@ -144,9 +144,11 @@ class RuntimeWorld final
         FramePhase phase = FramePhase::Idle;
         uint64_t generation = 0;
         uint64_t automaticCompletionOpportunity = 0;
+        bool automaticCompletionWasLate = false;
         double nextAutomaticStart = 0;
         double lastAutomaticStart = 0;
         double automaticRenderReadyTime = 0;
+        double vsyncWaitTotalSeconds = 0;
         std::optional<GameFrameInterval> interval;
         double logicMilliseconds = 0;
         bool awaitingRenderDecision = false;

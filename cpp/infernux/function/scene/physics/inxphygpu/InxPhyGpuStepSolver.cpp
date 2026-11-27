@@ -190,7 +190,8 @@ void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const Contact
 ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
                                    InxPhyGpuCollisionCapacity capacity, const InxPhyGpuContactSolver &solver,
                                    float timestep, const ContactDynamics &dyn, const std::vector<MassSolve> &massSolves,
-                                   uint32_t factors, bool contactReports, uint32_t substeps, uint32_t maxStorageBuffers,
+                                   uint32_t factors, bool contactReports, uint32_t substeps,
+                                   const rhi::DeviceLimits &deviceLimits,
                                    const SceneWakeWork &wake, uint32_t sceneJoints,
                                    const std::vector<InxPhyGpuStateHandoff::PoseTarget> &poseTargets,
                                    SweptContactReports swept, bool independentScene)
@@ -198,6 +199,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     const auto nv = model.dimensions.state[1];
     const auto nb = model.dimensions.state[2];
     const auto ng = model.dimensions.layout[0];
+    const auto maxStorageBuffers = deviceLimits.maxStorageBuffersPerStage;
     if (solver.rowsPerWorld == 0 || solver.columnsPerWorld == 0 || solver.iterations == 0 || solver.lineIterations == 0)
         throw std::invalid_argument("inxphygpu contact response requires nonzero solver limits");
 
@@ -277,17 +279,20 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     constexpr uint32_t CompactWorldCgDofLimit =
         192; // <= 32 free bodies fit in one direct local workgroup without island indirects
     constexpr uint32_t LocalCgStorageBindings = 18;
+    constexpr uint32_t CooperativeCgWorkgroupStorage = 26 * 1024; // Largest contact CG entry's shared scratch.
+    const bool supportsCooperativeCg = deviceLimits.maxComputeWorkgroupStorageSize >= CooperativeCgWorkgroupStorage;
     const bool packedLocalCg = wake.control && b.worlds > 1 && model.sceneBodyMotion.empty();
     const auto &massFactors = model.massFactors;
+    const auto islandBlocks = static_cast<uint32_t>(massFactors.smallBlocks.size());
+    constexpr uint32_t CooperativeIslandStorageBindings = 16;
     const bool smallMassBlocks = massFactors.tiledBlocks.empty() && massFactors.sparseBlockCount == 0;
     const bool preferDirectLocalCg =
         dyn.allowFusedLocalAdvance && nv <= CompactWorldCgDofLimit && maxStorageBuffers >= 32u;
-    const bool islandCg = wake.control && !model.sceneBodyMotion.empty() && smallMassBlocks && !preferDirectLocalCg &&
-                          maxStorageBuffers >= LocalCgStorageBindings;
-    const bool localCg = islandCg || (nv <= LocalCgDofLimit && smallMassBlocks &&
-                                      maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg);
+    const bool islandCg = supportsCooperativeCg && wake.control && !model.sceneBodyMotion.empty() && smallMassBlocks &&
+                          !preferDirectLocalCg && maxStorageBuffers >= CooperativeIslandStorageBindings;
+    const bool localCg = islandCg || (supportsCooperativeCg && nv <= LocalCgDofLimit && smallMassBlocks &&
+                                     maxStorageBuffers >= LocalCgStorageBindings + packedLocalCg);
     const bool compactSceneCg = localCg && wake.control;
-    const auto islandBlocks = static_cast<uint32_t>(massFactors.smallBlocks.size());
     constexpr uint32_t LocalIslandPlanBlocks = 85;
     const bool tiledIslandPlan = islandCg && (islandBlocks > LocalIslandPlanBlocks || nv > LocalCgDofLimit);
     const uint32_t largeIslandDofs = (tiledIslandPlan || nv > LocalCgDofLimit) ? nv : 0;
@@ -597,7 +602,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     // Controlled scene solves factor each body's 6x6 Hessian block into separate storage so the
     // mass factors keep their meaning for the rest of the step.
     const auto hessianFactors =
-        (islandCg || compactSceneCg) ? b.Zero("contactHessianFactors", across(massFactors.layout[0])) : NoModelIndex;
+        (islandCg || compactSceneCg) ? b.Zero("contactHessianFactors", across(36ull * islandBlocks)) : NoModelIndex;
     const auto opt = b.Seed("contactSolverOptions", options.size() * 4, options.data());
     if (islandCg) {
         const bool hasSuperIslands = tiledIslandPlan && islandBlocks > SuperIslandMaxLocalBlocks;
@@ -674,12 +679,14 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                {3, rowStore, R},           {4, columnStore, R},
                                {5, stream.records, R},     {6, constraintState, RW},
                                {8, acceleration, RW},      {9, dyn.smoothForce, R},
-                               {10, dyn.mass, R},          {11, massTopology, R},
+                               {10, dyn.mass, R},
                                {34, remainingIslands, RW}, {39, dyn.smoothAcceleration, R},
                                {33, islandWork, R}};
+        solve.push_back({11, massTopology, R});
         auto packed = b.Bind("contact_cg", "cg_solve_packed_scene_islands", 1, solve);
         packed.indirectArguments = ComputeWorkRange{islandDispatch, 0, ComputeIndirectArguments::ByteSize};
         b.dispatches.push_back(std::move(packed));
+        solve.pop_back();
         // Cooperative islands solve across 256 lanes in workgroup shared SRAM when <= LocalCgDofLimit DOFs
         // (up to 170 bodies) and fall back to islandWork global scratch inside the same dispatch above that.
         solve.back().access = RW;
@@ -783,26 +790,25 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
             for (uint32_t iteration = 0; iteration <= superIterations; ++iteration) {
                 const bool first = iteration == 0;
                 const bool refactor = iteration < hessianRefreshIterations;
-                std::vector<Use> gradient{{0, settings, R},
-                                          {1, opt, R},
-                                          {6, constraintState, R},
-                                          {9, dyn.smoothForce, R},
-                                          {11, massTopology, R},
-                                          {15, history, R},
-                                          {17, products, R},
-                                          {19, hessianFactors, refactor ? RW : R},
-                                          {24, transposeEntries, first ? RW : R},
-                                          {33, islandWork, RW},
-                                          {46, superHeader, R},
-                                          {47, superState, R},
-                                          {48, superPartials, RW}};
+                std::vector<Use> superGradUses{{0, settings, R},
+                                               {1, opt, R},
+                                               {6, constraintState, R},
+                                               {9, dyn.smoothForce, R},
+                                               {15, history, R},
+                                               {17, products, R},
+                                               {19, hessianFactors, refactor ? RW : R},
+                                               {24, transposeEntries, first ? RW : R},
+                                               {33, islandWork, RW},
+                                               {46, superHeader, R},
+                                               {47, superState, R},
+                                               {48, superPartials, RW}};
                 // Leading iterations assemble each body's 6x6 Hessian block from L1-cached transpose lists.
                 if (refactor)
-                    gradient.push_back({10, dyn.mass, R});
+                    superGradUses.push_back({10, dyn.mass, R});
                 const char *gradEntry = first      ? "super_fused_first_grad_precond_dot"
                                         : refactor ? "super_refactor_grad_precond_dot"
                                                    : "super_fused_grad_precond_dot";
-                addSuper(gradEntry, 3, std::move(gradient));
+                addSuper(gradEntry, 3, std::move(superGradUses));
                 addSuperCtrl("super_finalize_dot", superDotDispatch,
                              {{0, settings, R},
                               {1, opt, R},

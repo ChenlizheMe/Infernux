@@ -1782,6 +1782,7 @@ class InxVkCoreModular
     int m_shadowScratchQueueMax = 0;
     bool m_shadowScratchValid = false;
     bool m_shadowScratchStatic = false;
+    bool m_shadowScratchImmutableOrDevicePose = false;
     bool m_shadowScratchUniformBatch = false;
     bool m_shadowScratchHasSkins = false;
 

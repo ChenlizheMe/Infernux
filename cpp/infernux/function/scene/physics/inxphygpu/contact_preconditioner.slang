@@ -29,6 +29,7 @@ void addRowToBlockHessian(float weight, float jacobian[SceneBlockDofs], inout fl
 
 // Merges the six sorted transpose lists of a free body in registers so each active row touching
 // the body is accumulated once without re-reading rows[] or columns[] from global memory.
+INX_WGSL_NOINLINE
 void assembleBlockHessianFromTranspose(uint world, uint starts[SceneBlockDofs], uint ends[SceneBlockDofs],
                                        inout float hessian[BlockHessianWords])
 {
@@ -93,12 +94,12 @@ void assembleBlockHessianFromTranspose(uint world, uint starts[SceneBlockDofs], 
 
 uint blockHessianFactorOffset(uint world, uint block)
 {
-    const uint4 layout = cgOptions[3];
-    return world * layout.z + massTopology[layout.y + 4u * block + 2u];
+    // The scene Hessian is a separate dense block array, indexed by the free-body block ID.
+    return (world * cgOptions[3].x + block) * BlockHessianWords;
 }
 
-// Adds the body's mass block, factors H = U^T U and stores U for solveSmallDenseMass.
-void storeBlockHessianFactor(uint world, uint block, inout float hessian[BlockHessianWords])
+// Adds the body's mass block and factors H = U^T U in registers (upper triangle).
+void factorBlockHessianInRegisters(uint world, uint block, inout float hessian[BlockHessianWords])
 {
     const uint massBase = world * cgOptions[0].z + block * sceneMassRow(SceneBlockDofs);
     for (uint i = 0u; i < SceneBlockDofs; ++i)
@@ -119,14 +120,40 @@ void storeBlockHessianFactor(uint world, uint block, inout float hessian[BlockHe
             hessian[i * SceneBlockDofs + j] = value / diagonal;
         }
     }
-    const uint factor = blockHessianFactorOffset(world, block);
+}
+
+void solveRegisterBlockHessian(float hessian[BlockHessianWords], inout float values[SmallMassWidth])
+{
     for (uint i = 0u; i < SceneBlockDofs; ++i)
     {
-        for (uint j = 0u; j < i; ++j)
-            hessianFactors[factor + i * SceneBlockDofs + j] = 0.0;
+        float value = values[i];
+        for (uint k = 0u; k < i; ++k)
+            value -= hessian[k * SceneBlockDofs + i] * values[k];
+        values[i] = value / hessian[i * SceneBlockDofs + i];
+    }
+    for (uint i = SceneBlockDofs; i != 0u; --i)
+    {
+        const uint column = i - 1u;
+        float value = values[column];
+        for (uint k = i; k < SceneBlockDofs; ++k)
+            value -= hessian[column * SceneBlockDofs + k] * values[k];
+        values[column] = value / hessian[column * SceneBlockDofs + column];
+    }
+}
+
+void writeBlockHessianUpper(uint world, uint block, float hessian[BlockHessianWords])
+{
+    const uint factor = blockHessianFactorOffset(world, block);
+    for (uint i = 0u; i < SceneBlockDofs; ++i)
         for (uint j = i; j < SceneBlockDofs; ++j)
             hessianFactors[factor + i * SceneBlockDofs + j] = hessian[i * SceneBlockDofs + j];
-    }
+}
+
+// Adds the body's mass block, factors H = U^T U and stores U for solveSmallDenseMass.
+void storeBlockHessianFactor(uint world, uint block, inout float hessian[BlockHessianWords])
+{
+    factorBlockHessianInRegisters(world, block, hessian);
+    writeBlockHessianUpper(world, block, hessian);
 }
 
 // Register-resident 6x6 Cholesky factor and solve for tiny 1- and 2-body packed islands.
