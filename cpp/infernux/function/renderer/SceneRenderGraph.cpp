@@ -2535,6 +2535,11 @@ void SceneRenderGraph::ImportTemporalHistoryResources(std::unordered_map<std::st
         const auto write = history.Write();
         history.readHandle = m_renderGraph->ImportRenderTexture(history.readName, read).color;
         history.writeHandle = m_renderGraph->ImportRenderTexture(history.writeName, write).color;
+        if (history.sampleStages != rhi::RenderTextureSampleStages) {
+            for (const auto handle : {history.readHandle, history.writeHandle})
+                m_renderGraph->SetResourceInitialState(handle, rhi::TextureLayout::ShaderReadOnly,
+                                                       rhi::Access::ShaderRead, history.sampleStages);
+        }
         handles[history.writeName] = history.writeHandle;
         entries.push_back({key, history.readName, history.readHandle});
     }

@@ -4,6 +4,7 @@
 #include "RenderGraphWork.h"
 #include "rhi/RhiRenderTexture.h"
 
+#include <algorithm>
 #include <array>
 #include <iterator>
 
@@ -22,6 +23,7 @@ struct GraphTemporalHistory
     uint32_t readIndex = 0;
     bool valid = false;
     bool storage = false;
+    rhi::PipelineStage sampleStages = rhi::RenderTextureSampleStages;
     bool dependsOnRayWorld = false;
     bool respondsToLighting = false;
 
@@ -96,6 +98,14 @@ void PrepareGraphTemporalHistory(HistoryMap &histories, rhi::Device &device, con
             history.storage = storage;
             history.Invalidate();
         }
+        const bool compute = !graph.workBindings.empty() &&
+            std::any_of(graph.passes.begin(), graph.passes.end(), [&](const auto &pass) {
+                return pass.type == GraphPassType::Compute &&
+                       (pass.ReadsTexture(pair.read->name) || pass.ReadsTexture(pair.write->name) ||
+                        pass.WritesTexture(pair.write->name));
+            });
+        history.sampleStages = compute ? rhi::RenderTextureSampleStages | rhi::PipelineStage::ComputeShader
+                                       : rhi::RenderTextureSampleStages;
         if (history.dependsOnRayWorld != desc.dependsOnRayWorld ||
             history.respondsToLighting != desc.respondsToLighting) {
             history.dependsOnRayWorld = desc.dependsOnRayWorld;

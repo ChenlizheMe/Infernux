@@ -2194,6 +2194,7 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
         {
             vk::ResourceHandle output;
             bool isDepth = false;
+            rhi::PipelineStage stages = rhi::RenderTextureSampleStages;
         };
         std::vector<SampledExportTexture> sampledExportTextures;
         std::vector<vk::ResourceHandle> exportBuffers;
@@ -2219,7 +2220,9 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                        });
                 continue;
             }
-            sampledExportTextures.push_back({output, texture.IsDepth()});
+            const auto stages = texture.IsTemporalHistory() ? m_temporalHistories.at(texture.temporalKey).sampleStages
+                                                            : rhi::RenderTextureSampleStages;
+            sampledExportTextures.push_back({output, texture.IsDepth(), stages});
         }
 
         for (const auto &buffer : m_pythonGraphDesc.buffers) {
@@ -2233,9 +2236,9 @@ void SceneRenderGraph::BuildRenderGraph(bool buffersPrepared, const std::vector<
                                     exportBuffers = std::move(exportBuffers)](vk::PassBuilder &builder) {
                                        for (const auto &tex : sampledExportTextures) {
                                            if (tex.isDepth)
-                                               builder.ReadSampledDepth(tex.output, rhi::RenderTextureSampleStages);
+                                               builder.ReadSampledDepth(tex.output, tex.stages);
                                            else
-                                               builder.Read(tex.output, rhi::RenderTextureSampleStages);
+                                               builder.Read(tex.output, tex.stages);
                                        }
                                        for (const auto &value : exportBuffers)
                                            builder.ReadStorageBuffer(value, rhi::PipelineStage::AllCommands);
