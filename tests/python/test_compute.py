@@ -832,7 +832,7 @@ def test_engine_phase_records_launches_into_one_host_submission():
     host = Host()
 
     class Executable:
-        artifact = SimpleNamespace(count_parameter=None)
+        artifact = SimpleNamespace(count_parameter=None, graph_dispatch=False)
 
         def __init__(self):
             self.host = host
@@ -874,7 +874,7 @@ def test_public_recording_scope_batches_ordered_launches():
     host = Host()
 
     class Executable:
-        artifact = SimpleNamespace(count_parameter=None)
+        artifact = SimpleNamespace(count_parameter=None, graph_dispatch=False)
 
         def __init__(self):
             self.host = host
@@ -921,7 +921,7 @@ def test_explicit_readback_joins_pending_compute_submission():
     host = Host()
 
     class Executable:
-        artifact = SimpleNamespace(count_parameter=None)
+        artifact = SimpleNamespace(count_parameter=None, graph_dispatch=False)
 
         def __init__(self):
             self.host = host

@@ -424,32 +424,45 @@ void paint(uint3 point : SV_DispatchThreadID)
 @pytest.mark.parametrize(('player', 'target'), [('Player/Windows', 'spirv'), ('Web/Player', 'wgsl')])
 def test_stage_slang_work_matches_the_frozen_closure_and_player_target(project, player, target):
     data = project / 'build/Data'
-    work = _freeze_work_sources(project, data)
+    graph_source = (f'\ngraph_reader = compute.kernel({SOURCE_PATH!r}, entry_point="reduceRows", domain="sums", '
+                    f'libraries={LIBRARIES!r}, graph_inputs=("values",))\n')
+    frozen_source = WORK_SOURCE + graph_source
+    work = _freeze_work_sources(project, data, work_source=frozen_source)
     params = (_gpu_buffer_descriptor((67,), np.float32), _gpu_buffer_descriptor((17,), np.float32))
     with using_project_root(project):
         prepared = _declaration()._compile_artifact(params, None, 'none', (), 'spirv')
         _declaration(entry_point='scaleRows')._compile_artifact(params, None, 'none', (), 'spirv')
+        graph_entry = compute.kernel(SOURCE_PATH, entry_point='reduceRows', domain='sums',
+                                     libraries=LIBRARIES, graph_inputs=('values',))
+        graph_entry._compile_artifact(params[1:], None, 'none', (), 'spirv')
     work.write_text(WORK_SOURCE.replace('reduceRows', 'scaleRows'), encoding='utf-8')
     leaf_path = LIBRARIES['scale_value']
     new_leaf = 'public float scaleValue(float value) { return 3.0 * value; }\n'
     (project / leaf_path).write_text(new_leaf, encoding='utf-8')
 
-    snapshots = {str(work): WORK_SOURCE}
+    snapshots = {str(work): frozen_source}
     result = stage_compute_artifacts(project, (work,), data, target=player, source_snapshots=snapshots)
     path, = _work_artifacts(data)
     header, selected = _read_artifact(path)
-    assert result.kernel_count == 1 and result.artifact_count == 4
+    assert result.kernel_count == 2 and result.artifact_count == 5
     assert selected.target == target and selected.native_dispatch
     assert selected.task_metadata[0]['entry_point'] == 'reduceRows'
     assert path.stem == selected.identity
     assert json.loads(header['specialization'])['parameters'] == [['buffer', 'float32', 1]] * 2
     assert (selected.identity == prepared.identity) == (target == 'spirv')
+    manifest = json.loads(path.with_name('AotManifest.json').read_text(encoding='utf-8'))
+    row, = (row for row in manifest['artifacts'] if row['function'] == 'Scripts.Work.graph_reader')
+    graph_path = path.with_name(row['artifact'])
+    _, graph_artifact = _read_artifact(graph_path)
+    assert graph_artifact.target == target and graph_artifact.native_dispatch and graph_artifact.graph_dispatch
+    assert [parameter['name'] for parameter in graph_artifact.argument_layout['parameters']] == ['sums']
+    assert graph_artifact.tasks == selected.tasks and graph_artifact.identity != selected.identity
 
     # A later build with changed imported bytes has no matching editor prepare.
     (data / leaf_path).write_text(new_leaf, encoding='utf-8')
     result = stage_compute_artifacts(project, (work,), data, target=player, source_snapshots=snapshots)
-    assert result.kernel_count == 1 and result.artifact_count == 3
-    assert not _work_artifacts(data) and not path.exists()
+    assert result.kernel_count == 2 and result.artifact_count == 3
+    assert not _work_artifacts(data) and not path.exists() and not graph_path.exists()
 
 
 def test_player_launches_the_prepared_slang_work_and_compiles_a_new_entry(project, engine, monkeypatch):

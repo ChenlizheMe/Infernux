@@ -123,6 +123,7 @@ struct ShaderCompileRequest
     bool precise = false;
     bool rootConstants = false;
     bool archiveTargets = false;
+    bool graphMetadata = false;
     std::string authorSchema;
 };
 
@@ -132,11 +133,12 @@ ShaderCompileRequest MakeCompileRequest(const std::string &source, const std::st
                                         const std::vector<SourceRangeTuple> &sourceRanges,
                                         const ShaderInputKinds &inputKinds, bool rootConstants,
                                         const std::optional<std::string> &entryPoint, const std::string &authorSchema,
-                                        bool archiveTargets)
+                                        bool archiveTargets, bool graphMetadata)
 {
     ShaderCompileRequest request;
     request.authorSchema = authorSchema;
     request.archiveTargets = archiveTargets;
+    request.graphMetadata = graphMetadata;
     request.module = {moduleName, sourcePath, source};
     request.libraries.reserve(libraries.size());
     for (const auto &[name, path, text] : libraries)
@@ -165,6 +167,7 @@ struct ShaderCompileResult
     ShaderCompilation compilation;
     std::optional<bool> frontendReused;
     bool archiveTargets = false;
+    bool graphMetadata = false;
 };
 
 ShaderCompileResult CompileProgram(const ShaderCompileRequest &request)
@@ -172,6 +175,7 @@ ShaderCompileResult CompileProgram(const ShaderCompileRequest &request)
     auto &compiler = SlangCompiler::Get();
     ShaderCompileResult result;
     result.archiveTargets = request.archiveTargets;
+    result.graphMetadata = request.graphMetadata;
     if (request.entryPoint) {
         bool frontendReused = false;
         result.compilation =
@@ -272,12 +276,14 @@ py::dict CompileResultToPython(const ShaderCompileResult &resultData)
         const bool graphCompute =
             std::any_of(target.entries.begin(), target.entries.end(),
                         [](const auto &entry) { return entry.stage == rhi::ShaderStage::Compute; }) &&
-            std::any_of(target.resources.begin(), target.resources.end(), [](const auto &resource) {
-                return resource.name == "world_ray_geometry" || resource.name == "world_ray_meshes" ||
-                       resource.name == "ray_lit_materials";
-            });
+            (resultData.graphMetadata ||
+             std::any_of(target.resources.begin(), target.resources.end(), [](const auto &resource) {
+                 return resource.name == "world_ray_geometry" || resource.name == "world_ray_meshes" ||
+                        resource.name == "ray_lit_materials";
+             }));
         if (graphCompute) {
             auto metadata = target;
+            metadata.reflection.clear();
             for (auto &entry : metadata.entries)
                 entry.code.clear();
             program["graph_metadata"] = py::bytes(EncodeShaderTarget(metadata));
@@ -542,17 +548,18 @@ void RegisterShaderCompilerBindings(py::module_ &m)
                       bool precise, const std::vector<SourceRangeTuple> &sourceRanges,
                       const ShaderInputKinds &inputKinds, bool rootConstants,
                       const std::optional<std::string> &entryPoint, const std::string &authorSchema,
-                      bool archiveTargets) {
+                      bool archiveTargets, bool graphMetadata) {
                 return compile(MakeCompileRequest(source, sourcePath, moduleName, libraries, targetNames, precise,
                                                   sourceRanges, inputKinds, rootConstants, entryPoint, authorSchema,
-                                                  archiveTargets));
+                                                  archiveTargets, graphMetadata));
             },
             py::arg("source"), py::arg("source_path"), py::arg("module_name"),
             py::arg("libraries") = std::vector<LibraryTuple>{},
             py::arg("targets") = std::vector<std::string>{"spirv", "wgsl"}, py::arg("precise") = false,
             py::arg("source_ranges") = std::vector<SourceRangeTuple>{}, py::arg("input_kinds") = ShaderInputKinds{},
             py::arg("root_constants") = false, py::arg("entry_point") = py::none(),
-            py::arg("author_schema") = std::string{}, py::arg("archive_targets") = false);
+            py::arg("author_schema") = std::string{}, py::arg("archive_targets") = false,
+            py::arg("graph_metadata") = false);
     };
     bindCompile("_compile_shader_program", [](const ShaderCompileRequest &request) {
         ShaderCompileResult result;

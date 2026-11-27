@@ -42,6 +42,9 @@ def _compile_shader_program(
     input_kinds: Sequence[tuple[str, str]] = (),
     root_constants: bool = False,
     entry_point: str | None = None,
+    author_schema: str = "",
+    archive_targets: bool = False,
+    graph_metadata: bool = False,
 ) -> dict[str, Any]: ...
 
 

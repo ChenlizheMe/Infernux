@@ -299,6 +299,8 @@ def _append_kernel_commands(commands: dict, executable, params, *, gradients=Non
     """Merge only the kernel's immutable private argument initializations."""
     if executable.artifact.count_parameter is not None:
         raise TypeError("Device-counted kernels require compute.prepare_work")
+    if executable.artifact.graph_dispatch:
+        raise TypeError("Kernels that read graph resources require compute.prepare_work and a RenderGraph pass")
     updates = dispatches = update = None
     recorded = False
     try:
@@ -2898,10 +2900,10 @@ class Kernel:
         return declaration
 
     @classmethod
-    def _from_slang(cls, path, entry_point, domain, libraries, constants):
+    def _from_slang(cls, path, entry_point, domain, libraries, constants, graph_inputs):
         declaration = object.__new__(cls)
         declaration._init_runtime()
-        declaration._slang_source = (path, entry_point, domain, libraries, constants)
+        declaration._slang_source = (path, entry_point, domain, libraries, constants, graph_inputs)
         declaration.__name__ = entry_point
         declaration.__qualname__ = f"{path}::{entry_point}"
         return declaration
@@ -3195,7 +3197,7 @@ def _release_engine_resources() -> None:
         engine._infernux_compute_host = None
 
 
-def kernel(function, *, entry_point=None, domain=None, libraries=None, constants=None) -> Kernel:
+def kernel(function, *, entry_point=None, domain=None, libraries=None, constants=None, graph_inputs=()) -> Kernel:
     """Declare a Python work item or a compute entry in a project Slang asset.
 
     For Slang, pass an ``Assets/.../file.slang`` path, an ``entry_point`` and the
@@ -3207,6 +3209,11 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     Slang's X, Y and Z axes, with missing axes treated as length one. The
     reflected ``[numthreads(x, y, z)]`` rounds each axis up to a whole workgroup.
     The shader handles tails and bounds its buffer indices.
+
+    ``graph_inputs`` names read-only structured buffers supplied by a
+    RenderGraph pass using ``set_buffer()``. Omit these buffers from the
+    positional arguments to ``prepare_work()``. The domain remains a
+    positional buffer. Record this Work through ``compute_work()``.
 
     ``libraries`` maps Slang import names to project asset paths for the import
     closure. Preparation reads their source through the project asset catalog.
@@ -3222,6 +3229,11 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
 
         if not isinstance(entry_point, str) or not entry_point or not isinstance(domain, str) or not domain:
             raise TypeError("Slang compute kernels require an entry_point and a domain buffer name")
+        if isinstance(graph_inputs, str):
+            raise TypeError("graph_inputs must be a collection of reflected buffer names")
+        inputs = tuple(graph_inputs)
+        if any(not isinstance(name, str) or not name for name in inputs):
+            raise TypeError("graph_inputs must contain reflected buffer names")
         sources = dict(libraries) if libraries is not None else {}
         if any(not isinstance(name, str) or not name.isidentifier() for name in sources):
             raise ValueError("Slang compute library names must be module identifiers")
@@ -3234,9 +3246,10 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
             if not -(1 << 31) <= value < (1 << 31):
                 raise ValueError(f"Slang link constant '{name}' must fit a signed 32-bit int")
         modules = tuple((name, slang_asset_path(value)) for name, value in sorted(sources.items()))
-        return Kernel._from_slang(slang_asset_path(function), entry_point, domain, modules, tuple(sorted(values.items())))
-    if entry_point is not None or domain is not None or libraries is not None or constants is not None:
-        raise TypeError("entry_point, domain, libraries and constants describe a project Slang kernel")
+        return Kernel._from_slang(slang_asset_path(function), entry_point, domain, modules,
+                                  tuple(sorted(values.items())), tuple(sorted(set(inputs))))
+    if entry_point is not None or domain is not None or libraries is not None or constants is not None or graph_inputs:
+        raise TypeError("entry_point, domain, libraries, constants and graph_inputs describe a project Slang kernel")
     if isinstance(function, staticmethod):
         raise TypeError(
             "@inx.compute.kernel received a staticmethod descriptor; put "

@@ -910,9 +910,12 @@ class _ArtifactRequest:
     source_ranges: tuple = ()
     entry_point: str | None = None
     author_schema: str = ""
+    graph_metadata: bool = False
 
     def _invoke(self, compiler):
         author = {"author_schema": self.author_schema} if self.author_schema else {}
+        if self.graph_metadata:
+            author["graph_metadata"] = True
         return compiler(self.source, self.path, "inx_kernel", libraries=self.libraries, targets=[self.target],
                         precise=True, source_ranges=self.source_ranges, entry_point=self.entry_point, **author)
 
@@ -1018,6 +1021,7 @@ class _SlangKernelSource:
     source: str
     modules: tuple[tuple[str, str, str], ...]
     constants: tuple[tuple[str, int], ...]
+    graph_inputs: tuple[str, ...]
 
     @property
     def _linked_modules(self):
@@ -1032,24 +1036,27 @@ class _SlangKernelSource:
 
         identity = (_CACHE_ABI, _SLANG_DISPATCH_ABI, _Infernux._slang_version(), self.path, self.entry_point, self.domain,
                     self.source, self._linked_modules, specialization, True)
+        if self.graph_inputs:
+            identity += (self.graph_inputs,)
         return hashlib.blake2b(json.dumps(identity).encode(), digest_size=16).hexdigest()
 
     def _request(self, target, key):
         def finalize(result):
-            return _slang_dispatch_artifact(result, self.path, self.entry_point, self.domain, self.modules, key)
+            return _slang_dispatch_artifact(result, self.path, self.entry_point, self.domain, self.modules, key,
+                                            self.graph_inputs)
 
         return _ArtifactRequest(self.source, self.path, target, self._linked_modules, finalize,
-                                entry_point=self.entry_point)
+                                entry_point=self.entry_point, graph_metadata=bool(self.graph_inputs))
 
     def compile(self, target, key):
         return self._request(target, key).compile()
 
 
-def _read_slang_kernel_source(path, entry_point, domain, libraries, constants, *, read_source):
+def _read_slang_kernel_source(path, entry_point, domain, libraries, constants, graph_inputs, *, read_source):
     if constants and any(name == _SLANG_CONSTANTS_MODULE for name, _ in libraries):
         raise ValueError(f"Slang library name '{_SLANG_CONSTANTS_MODULE}' is used for link constants")
     modules = read_slang_libraries(libraries, read_source=read_source)
-    return _SlangKernelSource(path, entry_point, domain, read_source(path), modules, constants)
+    return _SlangKernelSource(path, entry_point, domain, read_source(path), modules, constants, graph_inputs)
 
 
 def _read_slang_asset(asset):
@@ -1062,18 +1069,20 @@ def read_slang_libraries(libraries, *, read_source=_read_slang_asset):
     return tuple((name, asset, read_source(asset)) for name, asset in libraries)
 
 
-def _prepare_slang_artifact(path, entry_point, domain, libraries, constants, params, *, target):
-    source = _read_slang_kernel_source(path, entry_point, domain, libraries, constants, read_source=_read_slang_asset)
+def _prepare_slang_artifact(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target):
+    source = _read_slang_kernel_source(path, entry_point, domain, libraries, constants, graph_inputs,
+                                       read_source=_read_slang_asset)
     specialization = _specialization_identity(params, target=target)
     key = source.artifact_key(specialization)
     return _cache_artifact_request(source._request(target, key), specialization, key)
 
 
-def compile_slang_kernel(path, entry_point, domain, libraries, constants, params, *, target):
-    return _prepare_slang_artifact(path, entry_point, domain, libraries, constants, params, target=target).compile()
+def compile_slang_kernel(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target):
+    return _prepare_slang_artifact(path, entry_point, domain, libraries, constants, graph_inputs, params,
+                                   target=target).compile()
 
 
-def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
+def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, graph_inputs):
     entry, = compiled["entries"]
     if entry["root_constants"] is not None:
         raise ValueError("Slang compute entry resources must use structured storage buffers")
@@ -1083,6 +1092,7 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
     dtypes = {(0, 2, 1): "int32", (0, 3, 1): "uint32", (0, 7, 1): "float32",
               (1, 7, 2): "vector2", (1, 7, 4): "vector4"}
     bindings, layouts, writes = [], [], []
+    graph_bindings = set()
     for group, binding in sorted(entry["bindings"]):
         resource = resources[group, binding]
         value = resource["value"]
@@ -1098,12 +1108,20 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
                              f"inx.buffer {dtype} requires {packed_stride}-byte elements")
         index = len(layouts)
         read_only = resource["read_only"]
+        if name in graph_inputs:
+            if not read_only:
+                raise ValueError(f"Slang graph input '{name}' must be a read-only structured buffer")
+            graph_bindings.add(name)
+            continue
         layouts.append({"kind": "external_buffer", "name": name, "dtype": dtype})
         bindings.append({"binding": binding, "binding_type": "read_only_storage" if read_only else "storage",
                          "resource_kind": "external_buffer", "argument_indices": [index],
                          "access": 1 if read_only else 3})
         if not read_only:
             writes.append(index)
+    missing = set(graph_inputs) - graph_bindings
+    if missing:
+        raise ValueError(f"Slang entry '{entry_point}' does not reflect graph inputs: {', '.join(sorted(missing))}")
     domain_index = next((index for index, layout in enumerate(layouts) if layout["name"] == domain), None)
     if domain_index is None:
         raise ValueError(f"Slang dispatch domain '{domain}' must name a reflected buffer of entry '{entry_point}'")
@@ -1115,6 +1133,8 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key):
     workgroup_size = entry["workgroup_size"]
     metadata = {"entry_point": entry["name"], "threads_per_group": workgroup_size[0], "workgroup_size": workgroup_size,
                 "buffer_bindings": bindings, "task_type": "native_dispatch"}
+    if graph_inputs:
+        metadata["graph_metadata"] = base64.b64encode(compiled["graph_metadata"]).decode("ascii")
     locations = ({"role": "entry", "path": path, "function": entry_point, "entry_point": entry_point, "line": 1, "column": 1},
                  *({"role": "library", "path": asset, "line": 1, "column": 1} for _, asset, _ in modules))
     return CompilerArtifact(compiled["target"], (entry["code"],), (metadata,), domain_index,

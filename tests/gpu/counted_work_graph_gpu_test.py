@@ -13,6 +13,7 @@ from infernux.renderstack import RenderPipeline
 
 CAPACITY = 67
 SENTINEL = 191
+GRAPH_READ_BIAS = 9
 REQUESTS = (67, 1, 0, 70)
 HEIGHT = 32
 
@@ -27,6 +28,21 @@ class CountedColor(shader.fullscreen):
         i = int(uv.x * float(len(self.values)))
         value = self.values[i]
         return shader.vec4(float(value & 31) / 31.0, float(value >> 5) / 31.0, 0.0, 1.0)
+'''
+
+READ_GRAPH_BUFFER = f'''
+[vk::binding(0, 0)] StructuredBuffer<uint> frame_rows;
+[vk::binding(1, 0)] RWStructuredBuffer<uint> output_rows;
+
+[shader("compute")]
+[numthreads(8, 1, 1)]
+void addBias(uint3 thread : SV_DispatchThreadID)
+{{
+    uint length, stride;
+    frame_rows.GetDimensions(length, stride);
+    if (thread.x < length)
+        output_rows[thread.x] = frame_rows[thread.x] + {GRAPH_READ_BIAS};
+}}
 '''
 
 
@@ -57,16 +73,18 @@ def read_prefix(count, payload, result):
 class CountedWorkPipeline(RenderPipeline):
     name = "Device-counted work"
 
-    def __init__(self, work, request):
+    def __init__(self, work, reader, request):
         super().__init__()
-        self.work, self.request = work, request
+        self.work, self.reader, self.request = work, reader, request
 
     def define_topology(self, graph):
         source = graph.import_buffer("request", self.request)
         binding = graph.bind_work("counted", self.work, inputs={"request": source})
         graph.add_compute_pass("CountedRows").compute_work(binding)
+        reader = graph.bind_work("biased", self.reader)
+        graph.add_compute_pass("NativeGraphRead").set_buffer("frame_rows", binding.output("result")).compute_work(reader)
         color = graph.create_texture("color", camera_target=True)
-        graph.add_pass("CountedColor").set_buffer("values", binding.output("result")).write_color(color).fullscreen_quad(
+        graph.add_pass("CountedColor").set_buffer("values", reader.output("result")).write_color(color).fullscreen_quad(
             "tests/counted_work",
         )
         graph.set_output(color)
@@ -105,6 +123,7 @@ def expected_image(request):
     expected = np.full(CAPACITY + 1, SENTINEL, dtype=np.uint32)
     active = min(CAPACITY, request)
     expected[:active] = 6 * np.arange(active, dtype=np.uint32) + 14
+    expected += GRAPH_READ_BIAS
     linear = np.stack((expected % 32, expected // 32, np.zeros_like(expected)), axis=-1) / 31.0
     return np.broadcast_to(linear, (HEIGHT, CAPACITY + 1, 3))
 
@@ -116,9 +135,11 @@ def main():
             (project / name).mkdir()
         shader = project / "Assets/counted_color.frag.py"
         shader.write_text(SHADER, encoding="ascii")
+        native_shader = project / "Assets/read_rows.slang"
+        native_shader.write_text(READ_GRAPH_BUFFER, encoding="ascii")
         frontend = Engine()
         native = frontend.get_native_engine()
-        work = None
+        work = reader = None
         try:
             frontend.init_renderer(CAPACITY + 1, HEIGHT, directory)
             frontend.resize_game_render_target(CAPACITY + 1, HEIGHT)
@@ -127,6 +148,8 @@ def main():
             native.set_editor_idle_fps(0)
             native.set_game_camera_enabled(True)
             imported = AssetManager.import_asset(str(shader), database=frontend.get_asset_database())
+            assert imported, imported.error
+            imported = AssetManager.import_asset(str(native_shader), database=frontend.get_asset_database())
             assert imported, imported.error
             scene = SceneManager.instance().get_active_scene()
             for node in scene.get_root_objects():
@@ -138,7 +161,12 @@ def main():
             payload = buffer(shape=CAPACITY + 7, dtype=np.uint32, device="gpu").view(offset=4, count=CAPACITY)
             result = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
             work = prepare(request, count, payload, result)
-            frontend.set_render_pipeline(CountedWorkPipeline(work, request))
+            output = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
+            read_rows = compute.kernel("Assets/read_rows.slang", entry_point="addBias", domain="output_rows",
+                                       graph_inputs=("frame_rows",))
+            reader = compute.prepare_work(((reset_result, (output,)), (read_rows, (output,))),
+                                          private_buffers=(output,), inputs={}, outputs={"result": output})
+            frontend.set_render_pipeline(CountedWorkPipeline(work, reader, request))
             console = ConsolePanel()
             phase, frame, request_frame, ticket = 0, 0, 0, None
             failure = None
@@ -178,6 +206,8 @@ def main():
             frontend.set_render_pipeline(None)
             if work is not None:
                 work.close()
+            if reader is not None:
+                reader.close()
             compute._release_engine_resources()
             native.cleanup()
 

@@ -15,10 +15,12 @@ namespace
 const std::string &GraphReadResource(const GraphPassDesc &pass, const ShaderResourceLayout &resource)
 {
     auto port = resource.name;
-    if (port == "ray_color_sampler")
-        port = "ray_color_pages";
-    else if (port == "ray_data_sampler")
-        port = "ray_data_pages";
+    if (resource.binding.type == rhi::BindingType::Sampler) {
+        if (port == "ray_color_sampler")
+            port = "ray_color_pages";
+        else if (port == "ray_data_sampler")
+            port = "ray_data_pages";
+    }
     const auto &inputs = pass.PrimaryCommand()->inputBindings;
     const auto binding = std::find_if(inputs.begin(), inputs.end(), [&](const auto &item) { return item.first == port; });
     if (binding == inputs.end())
@@ -27,6 +29,31 @@ const std::string &GraphReadResource(const GraphPassDesc &pass, const ShaderReso
 }
 
 std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass)
+rhi::ComputeGraphReads::Buffer GraphComputeBufferRead(const GraphPassDesc &pass, const GraphBufferDesc &buffer,
+                                                     const ShaderResourceLayout &resource,
+                                                     const rhi::ComputeBuffer &owner)
+{
+    const auto &layout = owner.GetDesc();
+    const auto &value = resource.value;
+    const bool scalarMatches =
+        (value.scalar == ShaderScalarKind::Float32 && layout.scalarType == rhi::ComputeScalarType::Float32) ||
+        (value.scalar == ShaderScalarKind::Int32 && layout.scalarType == rhi::ComputeScalarType::Int32) ||
+        (value.scalar == ShaderScalarKind::UInt32 && layout.scalarType == rhi::ComputeScalarType::UInt32);
+    const auto label = pass.name + "." + resource.name;
+    const auto stride = layout.GetElementStride();
+    if ((value.kind != ShaderValueKind::Scalar && value.kind != ShaderValueKind::Vector) ||
+        !scalarMatches || value.columns != layout.lanes || resource.elementStride != stride)
+        throw std::invalid_argument("Graph compute input '" + label + "' does not match buffer '" + buffer.name +
+                                    "' element layout");
+    const auto &capabilities = owner.GetHost().device.GetCapabilities();
+    if (buffer.byteOffset % stride != 0 || buffer.byteSize % stride != 0 ||
+        !capabilities.IsStorageBufferRangeValid(buffer.byteOffset, buffer.byteSize) ||
+        buffer.byteOffset > owner.GetByteSize() || buffer.byteSize > owner.GetByteSize() - buffer.byteOffset)
+        throw std::invalid_argument("Graph compute input '" + label + "' has an unsupported storage binding range");
+    auto allocation = owner.GetAllocation();
+    return {allocation->GetBuffer(), buffer.byteOffset, buffer.byteSize, std::move(allocation)};
+}
+
 {
     const auto &work = *FindGraphWorkBinding(graph, pass.PrimaryCommand()->workBinding);
     const auto &slots = work.recipe->GetSlots();
@@ -164,9 +191,22 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                 const auto &name = GraphReadResource(pass, resource);
                 if (resource.binding.type == rhi::BindingType::StorageBuffer) {
                     const auto found = publications.buffers.find(name);
-                    if (found == publications.buffers.end())
+                    if (found != publications.buffers.end()) {
+                        reads->buffers.emplace(resource.name, found->second);
+                        continue;
+                    }
+                    const auto buffer = std::find_if(graph.buffers.begin(), graph.buffers.end(),
+                                                     [&](const auto &item) { return item.name == name; });
+                    if (buffer == graph.buffers.end())
+                        throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
+                                                    "' requires a buffer: " + name);
+                    if (buffer->HasFrameBuffer())
                         return false;
-                    reads->buffers.emplace(resource.name, found->second);
+                    const auto owner = storage.buffers.find(name);
+                    if (owner == storage.buffers.end())
+                        throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
+                                                    "' requires a typed buffer: " + name);
+                    reads->buffers.emplace(resource.name, GraphComputeBufferRead(pass, *buffer, resource, *owner->second));
                 } else {
                     const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
