@@ -4387,12 +4387,17 @@ _ComputeDispatch = tuple[
 ] | tuple[
     _ComputeKernel, Sequence[_ComputeBuffer], Iterable[Literal["read", "write", "read_write"]],
     bytes, int, int, int, _ComputeDispatchProof | None, tuple[_ComputeBuffer, int] | None,
+] | tuple[
+    _ComputeKernel, Sequence[_ComputeBuffer], Iterable[Literal["read", "write", "read_write"]],
+    bytes, int, int, int, _ComputeDispatchProof | None, tuple[_ComputeBuffer, int] | None, Sequence[tuple[int, int]],
 ]
 _ComputeUpdate = tuple[_ComputeBuffer, Buffer, int]
 _ComputeRead = tuple[_ComputeBuffer, int, int]
 _ComputeCopy = tuple[_ComputeBuffer, _ComputeBuffer, int, int, int]
 
-_ComputeWorkBinding = tuple[int, int, int, Literal["read", "write", "read_write"]]
+_ComputeWorkBinding = tuple[int, int, int, Literal["read", "write", "read_write"]] | tuple[
+    int, int, int, Literal["read", "write", "read_write"], bool,
+]
 _ComputeWorkDispatch = tuple[_ComputeKernel, Sequence[_ComputeWorkBinding], Sequence[_ComputeBindingRange], bytes, int, int, int] | tuple[
     _ComputeKernel, Sequence[_ComputeWorkBinding], Sequence[_ComputeBindingRange], bytes, int, int, int, tuple[int, int] | None,
 ] | tuple[

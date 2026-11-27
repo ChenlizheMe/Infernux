@@ -2812,11 +2812,17 @@ class _KernelExecutable:
                     extent = (*reversed(domain.shape), 1, 1)[:3]
                     workgroup = self.artifact.task_metadata[0]["workgroup_size"]
                     groups = tuple((size + lanes - 1) // lanes for size, lanes in zip(extent, workgroup, strict=True))
+                    slices = tuple((value._byte_offset, value.nbytes)
+                                   if value._byte_offset or value.nbytes != value._native.byte_size else (0, 0)
+                                   for value in params)
                 else:
                     count = domain.element_count if bounds is None else bounds[1] - bounds[0]
                     groups = ((count + threads_per_group - 1) // threads_per_group, 1, 1)
                 proof = (reads, writes) if contract.eligible or native_dispatch or graph_dispatch else None
-                prepared.dispatches.append((native, resources, accesses, b"", *groups, proof))
+                dispatch = (native, resources, accesses, b"", *groups, proof)
+                if native_dispatch and any(size for _, size in slices):
+                    dispatch += (None, slices)
+                prepared.dispatches.append(dispatch)
             return prepared
         except Exception:
             prepared.clear()
@@ -3193,8 +3199,10 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
     """Declare a Python work item or a compute entry in a project Slang asset.
 
     For Slang, pass an ``Assets/.../file.slang`` path, an ``entry_point`` and the
-    name of the ``domain`` buffer. Pass one complete typed GPU buffer per
-    reflected group-0 binding, in binding order. A domain with shape
+    name of the ``domain`` buffer. Pass one typed GPU buffer or contiguous
+    view per reflected group-0 binding, in binding order. A view binds exactly
+    its element range and its byte offset must meet the device's storage
+    binding alignment. A domain with shape
     ``(width,)``, ``(height, width)`` or ``(depth, height, width)`` maps to
     Slang's X, Y and Z axes, with missing axes treated as length one. The
     reflected ``[numthreads(x, y, z)]`` rounds each axis up to a whole workgroup.
@@ -3537,7 +3545,8 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
                     argument_updates.append(update)
                     updated.add(key)
             for task, dispatch in zip(executable.tasks, dispatches, strict=True):
-                native_kernel, resources, accesses, constants, gx, gy, gz, proof = dispatch
+                native_kernel, resources, accesses, constants, gx, gy, gz, proof = dispatch[:8]
+                slices = dispatch[9] if len(dispatch) == 10 else ()
                 bindings = []
                 count_binding = payload_binding = None
                 for position, (metadata, resource, access) in enumerate(zip(task[1], resources, accesses, strict=True)):
@@ -3562,7 +3571,10 @@ def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_port
                                 payload_binding = position
                     else:
                         raise TypeError(f"compute work does not support compiler resource kind {kind!r}")
-                    bindings.append((slot, offset, length, access))
+                    binding = (slot, offset, length, access)
+                    if slices and slices[position][1]:
+                        binding += (True,)
+                    bindings.append(binding)
                 operation = (native_kernel, bindings, proof[1], constants, gx, gy, gz)
                 if count_parameter is not None:
                     if count_binding is None or payload_binding is None:

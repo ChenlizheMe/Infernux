@@ -136,8 +136,6 @@ class CompilerArtifact:
                 if not isinstance(value, Buffer) or value.device != "gpu" or value._dtype.name != dtype:
                     raise TypeError(f"Slang binding '{name}' requires a {dtype} GPU buffer")
                 value._require_open()
-                if value._byte_offset != 0 or value.nbytes != value._native.byte_size:
-                    raise ValueError(f"Slang binding '{name}' requires the full GPU buffer allocation")
             if len(params[self.domain_parameter].shape) > 3:
                 name = layouts[self.domain_parameter]["name"]
                 raise ValueError(f"Slang dispatch domain '{name}' must have at most three axes")

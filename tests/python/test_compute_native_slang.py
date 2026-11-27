@@ -300,12 +300,51 @@ def test_native_slang_kernel_launch_and_work_share_gpu_resources(project, engine
 
         with pytest.raises(ValueError, match='prior complete writer or input port'):
             compute.prepare_work(((kernel, params),), private_buffers=(output,), inputs={}, outputs={'sums': output})
-        with inputs.view(offset=1) as subrange, pytest.raises(ValueError, match='full GPU buffer allocation'):
-            compute.launch(kernel, (subrange, output))
         with output.view(readonly=True) as readonly, pytest.raises(ValueError, match='read-only'):
             compute.launch(kernel, (inputs, readonly))
         with pytest.raises(TypeError, match='whole dispatch'):
             compute.prepare_continuation(kernel, params)
+
+
+def test_native_slang_buffer_views_bind_exact_ranges_through_launch_and_work(project, engine, monkeypatch):
+    host = engine._acquire_compute_host()
+    monkeypatch.setattr(compute, '_native_compute_host', lambda: host)
+    kernel = _typed_transfer(project, 'float')
+    values = np.arange(256, dtype=np.float32)
+    canary = np.full(values.shape, -100, dtype=np.float32)
+    expected = canary.copy()
+    expected[128:133] = 2 * values[64:69] + 4
+    expected[64:73] = 2 * values[128:137] + 4
+
+    with using_project_root(project), ExitStack() as scope:
+        scope.callback(host._release_lease)
+        scope.callback(kernel._release_engine_resources)
+        source = scope.enter_context(compute.buffer(shape=256, dtype=np.float32, device='gpu', data=values))
+        target = scope.enter_context(compute.buffer(shape=256, dtype=np.float32, device='gpu', data=canary))
+        left = scope.enter_context(source.view(offset=64, count=5, readonly=True))
+        right = scope.enter_context(source.view(offset=128, count=9, readonly=True))
+        left_result = scope.enter_context(target.view(offset=128, count=8))
+        right_result = scope.enter_context(target.view(offset=64, count=12))
+        operations = ((kernel, (left, left_result)), (kernel, (right, right_result)))
+
+        with compute._freeze_gpu_buffer(target) as before:
+            for declaration, params in operations:
+                compute.launch(declaration, params)
+            with target.get_data() as readback:
+                np.testing.assert_array_equal(readback.numpy(), expected)
+            with before.get_data() as readback:
+                np.testing.assert_array_equal(readback.numpy(), canary)
+
+        target.set_data(canary)
+        work = compute.prepare_work(operations, private_buffers=(target,), inputs={'seed': target},
+                                    outputs={'result': target})
+        scope.callback(work.close)
+        instance = work._native.instantiate({'seed': target._native})
+        compute._execute_work_instance(instance, host)
+        output_slot = next(slot for name, slot, _, _, _ in work._native.ports if name == 'result')
+        with compute.Buffer._from_native(instance.buffer(output_slot), shape=target.shape) as output:
+            with output.get_data() as readback:
+                np.testing.assert_array_equal(readback.numpy(), expected)
 
 
 def _freeze_work_sources(project, data, *, work_source=WORK_SOURCE, slang_source=RUNTIME_ENTRY):

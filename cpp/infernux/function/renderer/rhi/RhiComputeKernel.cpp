@@ -16,11 +16,12 @@ struct ComputeReplayCache
 {
     std::vector<std::shared_ptr<ComputeBufferAllocation>> allocations;
     std::vector<std::shared_ptr<ComputeKernel>> kernels;
+    std::vector<std::shared_ptr<const void>> bindingGroups;
     std::shared_ptr<RecordedComputeCommands> commands;
     bool indirectBarrier = false;
 };
 
-struct ComputeKernel::GraphBindingGroup
+struct ComputeKernel::RetainedBindingGroup
 {
     ComputeHost host;
     BindGroupDesc description;
@@ -28,17 +29,17 @@ struct ComputeKernel::GraphBindingGroup
     std::vector<std::shared_ptr<ComputeBufferAllocation>> allocations;
     std::shared_ptr<const ComputeGraphReads> reads;
 
-    GraphBindingGroup(ComputeHost &owner, BindGroupDesc bindings,
-                      std::vector<std::shared_ptr<ComputeBufferAllocation>> storage,
-                      std::shared_ptr<const ComputeGraphReads> publications)
+    RetainedBindingGroup(ComputeHost &owner, BindGroupDesc bindings,
+                         std::vector<std::shared_ptr<ComputeBufferAllocation>> storage,
+                         std::shared_ptr<const ComputeGraphReads> publications)
         : host(owner), description(std::move(bindings)), allocations(std::move(storage)), reads(std::move(publications))
     {
         group = host.device.CreateBindGroup(description);
         if (!group.IsValid())
-            throw std::runtime_error("Failed to create graph compute read bindings");
+            throw std::runtime_error("Failed to create compute shader resource bindings");
     }
 
-    ~GraphBindingGroup()
+    ~RetainedBindingGroup()
     {
         if (host.IsAlive())
             host.device.Release(group);
@@ -66,6 +67,20 @@ struct ComputeKernel::GraphBindingGroup
 
 namespace
 {
+
+std::vector<ComputeBufferSlice> WorkBufferSlices(const std::vector<ComputeWorkBinding> &bindings)
+{
+    std::vector<ComputeBufferSlice> slices;
+    for (size_t index = 0; index < bindings.size(); ++index) {
+        const auto &binding = bindings[index];
+        if (binding.bindSlice) {
+            if (slices.empty())
+                slices.resize(bindings.size());
+            slices[index] = {binding.range.offset, binding.range.byteSize};
+        }
+    }
+    return slices;
+}
 bool Writes(ComputeBufferAccess access) noexcept
 {
     return (static_cast<uint8_t>(access) & static_cast<uint8_t>(ComputeBufferAccess::Write)) != 0;
@@ -360,19 +375,15 @@ ComputeKernel::PreparedDispatch ComputeKernel::PrepareDispatch(
     std::vector<std::shared_ptr<ComputeBuffer>> buffers, std::vector<ComputeBufferAccess> bufferAccesses,
     std::vector<uint8_t> pushConstants, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
     std::optional<ComputeDispatchProof> proof, std::optional<ComputeIndirectArguments> indirectArguments,
-    std::shared_ptr<const ComputeGraphReads> graphReads)
+    std::shared_ptr<const ComputeGraphReads> graphReads, std::vector<ComputeBufferSlice> bufferSlices)
 {
     auto result = CaptureDispatch(std::move(buffers), std::move(bufferAccesses), std::move(pushConstants), groupCountX,
-                                  groupCountY, groupCountZ, std::move(proof), std::move(indirectArguments), graphReads);
+                                  groupCountY, groupCountZ, std::move(proof), std::move(indirectArguments), graphReads,
+                                  std::move(bufferSlices));
     if (!result.pipeline.IsValid()) {
         (void)PreparePipeline(true);
         result.pipeline = m_pipeline;
-        if (m_graphReadBindings.empty())
-            result.group = ResolveBindGroup(result.allocations);
-        else {
-            result.graphGroup = ResolveGraphBindGroup(result.allocations, std::move(graphReads));
-            result.group = result.graphGroup->group;
-        }
+        BindDispatchStorage(result, std::move(graphReads));
     }
     return result;
 }
@@ -381,7 +392,7 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     std::vector<std::shared_ptr<ComputeBuffer>> buffers, std::vector<ComputeBufferAccess> bufferAccesses,
     std::vector<uint8_t> pushConstants, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
     std::optional<ComputeDispatchProof> proof, std::optional<ComputeIndirectArguments> indirectArguments,
-    std::shared_ptr<const ComputeGraphReads> graphReads)
+    std::shared_ptr<const ComputeGraphReads> graphReads, std::vector<ComputeBufferSlice> bufferSlices)
 {
     if (!m_graphReadBindings.empty() && !graphReads)
         throw std::invalid_argument("This compute kernel reads graph resources; record its Work in a RenderGraph");
@@ -393,6 +404,24 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
         if (!buffer || !buffer->GetHost().SharesServicesWith(m_host))
             throw std::invalid_argument("Compute kernel buffers must belong to its host");
     if (proof) {
+    if (!bufferSlices.empty()) {
+        if (bufferSlices.size() != buffers.size())
+            throw std::invalid_argument("Compute buffer slices must match the shader buffer bindings");
+        const auto &capabilities = m_host.device.GetCapabilities();
+        for (size_t index = 0; index < bufferSlices.size(); ++index) {
+            const auto &slice = bufferSlices[index];
+            if (!slice.byteSize)
+                continue;
+            if (m_bufferBindingTypes[index] != BindingType::StorageBuffer ||
+                !capabilities.IsStorageBufferRangeValid(slice.offset, slice.byteSize))
+                throw std::invalid_argument("Compute storage view at byte offset " + std::to_string(slice.offset) +
+                                            " with size " + std::to_string(slice.byteSize) + " requires alignment " +
+                                            std::to_string(capabilities.limits.minStorageBufferOffsetAlignment) +
+                                            " and a size at most " +
+                                            std::to_string(capabilities.portable.maxStorageBufferBinding));
+            buffers[index]->ValidateRange(slice.offset, slice.byteSize);
+        }
+    }
         const auto validate = [&](const auto &ranges, ComputeBufferAccess required) {
             for (const auto &range : ranges) {
                 if (range.binding >= buffers.size() ||
@@ -416,6 +445,7 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     PreparedDispatch result;
     result.kernel = shared_from_this();
     result.allocations.reserve(buffers.size());
+    result.bufferSlices = std::move(bufferSlices);
     for (size_t index = 0; index < buffers.size(); ++index) {
         const auto &buffer = buffers[index];
         if (buffer->IsFrozen() &&
@@ -439,12 +469,7 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     }
     if (m_pipeline.IsValid()) {
         result.pipeline = m_pipeline;
-        if (m_graphReadBindings.empty())
-            result.group = ResolveBindGroup(result.allocations);
-        else {
-            result.graphGroup = ResolveGraphBindGroup(result.allocations, std::move(graphReads));
-            result.group = result.graphGroup->group;
-        }
+        BindDispatchStorage(result, std::move(graphReads));
     }
     result.bufferAccesses = std::move(bufferAccesses);
     result.pushConstants = std::move(pushConstants);
@@ -824,7 +849,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
         auto prepared = dispatch.kernel->CaptureDispatch(
             std::move(dispatch.buffers), std::move(dispatch.bufferAccesses), std::move(dispatch.pushConstants),
             dispatch.groupCountX, dispatch.groupCountY, dispatch.groupCountZ, std::move(dispatch.proof),
-            std::move(dispatch.indirectArguments));
+            std::move(dispatch.indirectArguments), {}, std::move(dispatch.bufferSlices));
         result.hasIndirect |= prepared.IsIndirect();
         std::unordered_map<ComputeBufferAllocation *, uint8_t> currentAccesses;
         for (size_t index = 0; index < prepared.allocations.size(); ++index) {
@@ -1114,10 +1139,13 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     std::vector<std::shared_ptr<ComputeKernel>> retainedKernels;
                     for (size_t i = range.first; i < end; ++i) {
                         const auto &work = *prepared[i].work;
+                    std::vector<std::shared_ptr<const void>> retainedBindings;
                         if (kernels.insert(work.kernel.get()).second)
                             retainedKernels.push_back(work.kernel);
                         for (const auto &allocation : work.allocations)
                             if (allocations.insert(allocation.get()).second)
+                        if (work.retainedGroup)
+                            retainedBindings.push_back(work.retainedGroup);
                                 retainedAllocations.push_back(allocation);
                     }
                     cache.commands = commands;
@@ -1126,6 +1154,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     cache.kernels = std::move(retainedKernels);
                 }
                 for (uint32_t repetition = 1; repetition < range.repetitions; ++repetition) {
+                    cache.bindingGroups = std::move(retainedBindings);
                     repeatBarrier();
                     if (!context.ExecuteComputeCommands(commands, recordRange))
                         return false;
@@ -1216,13 +1245,18 @@ void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::v
     // Use the layout identity while a deferred pipeline is still compiling.
     signature.insert(signature.end(),
                      {work.kernel->m_layout.index, work.kernel->m_layout.generation, work.groupCountX, work.groupCountY,
-                      work.groupCountZ, work.allocations.size(), work.IsIndirect(), work.indirectOffset.value_or(0)});
+                      work.groupCountZ, work.allocations.size(), work.IsIndirect(), work.indirectOffset.value_or(0),
+                      work.bufferSlices.size()});
     for (size_t index = 0; index < work.allocations.size(); ++index) {
         signature.push_back(work.allocations[index]->GetByteSize());
         signature.push_back(static_cast<uint64_t>(work.bufferAccesses[index]));
     }
 }
 
+    for (const auto &slice : work.bufferSlices) {
+        signature.push_back(slice.offset);
+        signature.push_back(slice.byteSize);
+    }
 PreparedComputeBatch::PreparedComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                                            std::vector<ComputeDispatchDesc> dispatches,
                                            std::vector<ComputeBufferRead> reads, std::vector<ComputeBufferCopy> copies,
@@ -1591,7 +1625,7 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         if (!rebound)
             rebound = std::make_shared<ComputeKernel::PreparedDispatch>(ComputeKernel::PreparedDispatch(work));
         rebound->pipeline = work.kernel->m_pipeline;
-        rebound->group = work.kernel->ResolveBindGroup(rebound->allocations);
+        work.kernel->BindDispatchStorage(*rebound);
         entry = std::move(rebound);
         return true;
     };
@@ -2053,6 +2087,29 @@ BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_pt
 {
     CollectBindingGroups();
     for (const auto &entry : m_groups) {
+void ComputeKernel::BindDispatchStorage(PreparedDispatch &dispatch, std::shared_ptr<const ComputeGraphReads> reads)
+{
+    if (m_graphReadBindings.empty() && dispatch.bufferSlices.empty()) {
+        dispatch.group = ResolveBindGroup(dispatch.allocations);
+        return;
+    }
+    dispatch.retainedGroup = ResolveRetainedBindGroup(dispatch.allocations, std::move(reads), dispatch.bufferSlices);
+    dispatch.group = dispatch.retainedGroup->group;
+}
+
+void ComputeKernel::SetBufferBindings(BindGroupDesc &description,
+                                      const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
+                                      const std::vector<ComputeBufferSlice> &slices) const
+{
+    for (size_t index = 0; index < m_bufferBindings.size(); ++index) {
+        const ComputeBufferSlice slice = slices.empty() ? ComputeBufferSlice{} : slices[index];
+        description.buffers[description.bufferCount++] = {
+            m_bufferBindings[index], m_bufferBindingTypes[index], allocations[index]->GetBuffer(),
+            slice.byteSize ? slice.offset : 0,
+            slice.byteSize ? slice.byteSize : allocations[index]->GetByteSize()};
+    }
+}
+
         bool matches = m_bufferBindings.size() == entry.allocations.size();
         for (size_t index = 0; matches && index < m_bufferBindings.size(); ++index) {
             const auto cached = entry.allocations[index].lock();
@@ -2064,11 +2121,7 @@ BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_pt
 
     BindGroupDesc groupDesc;
     groupDesc.layout = m_layout;
-    for (size_t index = 0; index < m_bufferBindings.size(); ++index) {
-        groupDesc.buffers[index] = {m_bufferBindings[index], m_bufferBindingTypes[index], buffers[index]->GetBuffer(),
-                                    0, buffers[index]->GetByteSize()};
-    }
-    groupDesc.bufferCount = static_cast<uint32_t>(m_bufferBindings.size());
+    SetBufferBindings(groupDesc, buffers, {});
     const auto group = m_host.device.CreateBindGroup(groupDesc);
     if (!group.IsValid())
         throw std::runtime_error("Failed to create compute kernel bind group");
@@ -2080,15 +2133,14 @@ BindGroupHandle ComputeKernel::ResolveBindGroup(const std::vector<std::shared_pt
     return group;
 }
 
-std::shared_ptr<const ComputeKernel::GraphBindingGroup>
-ComputeKernel::ResolveGraphBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &buffers,
-                                     std::shared_ptr<const ComputeGraphReads> reads)
+std::shared_ptr<const ComputeKernel::RetainedBindingGroup>
+ComputeKernel::ResolveRetainedBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &buffers,
+                                        std::shared_ptr<const ComputeGraphReads> reads,
+                                        const std::vector<ComputeBufferSlice> &slices)
 {
     BindGroupDesc description;
     description.layout = m_layout;
-    for (size_t i = 0; i < m_bufferBindings.size(); ++i)
-        description.buffers[description.bufferCount++] = {m_bufferBindings[i], m_bufferBindingTypes[i],
-                                                          buffers[i]->GetBuffer(), 0, buffers[i]->GetByteSize()};
+    SetBufferBindings(description, buffers, slices);
     for (const auto &resource : m_graphReadBindings) {
         const auto &binding = resource.binding;
         if (binding.type == BindingType::StorageBuffer) {
@@ -2105,19 +2157,19 @@ ComputeKernel::ResolveGraphBindGroup(const std::vector<std::shared_ptr<ComputeBu
                                                                 value.sampler, binding.depthRead};
         }
     }
-    auto cached = m_graphGroups.begin();
-    while (cached != m_graphGroups.end()) {
+    auto cached = m_retainedGroups.begin();
+    while (cached != m_retainedGroups.end()) {
         const auto group = cached->lock();
         if (!group)
-            cached = m_graphGroups.erase(cached);
+            cached = m_retainedGroups.erase(cached);
         else {
             if (group->Matches(description))
                 return group;
             ++cached;
         }
     }
-    auto group = std::make_shared<GraphBindingGroup>(m_host, std::move(description), buffers, std::move(reads));
-    m_graphGroups.push_back(group);
+    auto group = std::make_shared<RetainedBindingGroup>(m_host, std::move(description), buffers, std::move(reads));
+    m_retainedGroups.push_back(group);
     return group;
 }
 
@@ -2548,7 +2600,8 @@ const std::vector<ComputeKernel::PreparedDispatch> &ComputeWorkInstance::GetDisp
                                                  dispatch.indirectArguments->offset};
         prepared.push_back(dispatch.kernel->PrepareDispatch(
             std::move(resources), std::move(accesses), dispatch.pushConstants, dispatch.groupCountX,
-            dispatch.groupCountY, dispatch.groupCountZ, {}, std::move(arguments), m_graphReads));
+            dispatch.groupCountY, dispatch.groupCountZ, {}, std::move(arguments), m_graphReads,
+            WorkBufferSlices(dispatch.bindings)));
     }
     m_dispatches = std::move(prepared);
     return m_dispatches;
@@ -2597,6 +2650,7 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
         dispatch.proof->writes = operation.completeWrites;
         dispatch.proof->prefix = operation.prefix;
         if (operation.indirectArguments)
+        dispatch.bufferSlices = WorkBufferSlices(operation.bindings);
             dispatch.indirectArguments = ComputeIndirectArguments{m_buffers[operation.indirectArguments->slot],
                                                                   operation.indirectArguments->offset};
         dispatch.buffers.reserve(operation.bindings.size());

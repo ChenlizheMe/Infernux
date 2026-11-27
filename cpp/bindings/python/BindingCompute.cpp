@@ -138,9 +138,9 @@ std::vector<rhi::ComputeDispatchDesc> DecodeComputeDispatches(py::iterable value
     std::vector<rhi::ComputeDispatchDesc> dispatches;
     for (const auto value : values) {
         const auto dispatch = py::cast<py::tuple>(value);
-        if (dispatch.size() != 8 && dispatch.size() != 9)
+        if (dispatch.size() < 8 || dispatch.size() > 10)
             throw py::value_error("Compute dispatch requires kernel, buffers, accesses, constants, three group "
-                                  "counts, a proof and optional indirect arguments");
+                                  "counts, a proof and optional indirect arguments and buffer slices");
         std::vector<rhi::ComputeBufferAccess> accesses;
         for (const auto access : dispatch[2].cast<py::iterable>())
             accesses.push_back(DecodeComputeAccess(py::cast<std::string>(access)));
@@ -156,7 +156,12 @@ std::vector<rhi::ComputeDispatchDesc> DecodeComputeDispatches(py::iterable value
                               dispatch[1].cast<std::vector<std::shared_ptr<rhi::ComputeBuffer>>>(), std::move(accesses),
                               DecodeComputeBytes(dispatch[3]), dispatch[4].cast<uint32_t>(),
                               dispatch[5].cast<uint32_t>(), dispatch[6].cast<uint32_t>(), std::move(proof),
-                              dispatch.size() == 9 ? DecodeIndirectArguments(dispatch[8]) : std::nullopt});
+                              dispatch.size() >= 9 ? DecodeIndirectArguments(dispatch[8]) : std::nullopt});
+        if (dispatch.size() == 10)
+            for (const auto value : dispatch[9].cast<py::iterable>()) {
+                const auto slice = py::cast<std::array<uint64_t, 2>>(value);
+                dispatches.back().bufferSlices.push_back({slice[0], slice[1]});
+            }
     }
     return dispatches;
 }
@@ -202,11 +207,11 @@ std::vector<rhi::ComputeWorkDispatch> DecodeComputeWorkDispatches(py::iterable v
         item.kernel = dispatch[0].cast<std::shared_ptr<rhi::ComputeKernel>>();
         for (const auto bindingValue : dispatch[1].cast<py::iterable>()) {
             const auto binding = py::cast<py::tuple>(bindingValue);
-            if (binding.size() != 4)
-                throw py::value_error("Compute work binding must contain slot, offset, bytes and access");
+            if (binding.size() != 4 && binding.size() != 5)
+                throw py::value_error("Compute work binding must contain slot, offset, bytes, access and optional slice flag");
             item.bindings.push_back(
                 {{binding[0].cast<uint32_t>(), binding[1].cast<uint64_t>(), binding[2].cast<uint64_t>()},
-                 DecodeComputeAccess(binding[3].cast<std::string>())});
+                 DecodeComputeAccess(binding[3].cast<std::string>()), binding.size() == 5 && binding[4].cast<bool>()});
         }
         item.completeWrites = DecodeComputeRanges(dispatch[2].cast<py::iterable>());
         item.pushConstants = DecodeComputeBytes(dispatch[3]);

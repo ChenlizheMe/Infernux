@@ -73,6 +73,14 @@ struct ComputeBindingRange
     uint64_t byteSize = 0;
 };
 
+/// Physical shader range, independent of the compiler's logical access proof.
+/// A zero byte size binds the whole allocation.
+struct ComputeBufferSlice
+{
+    uint64_t offset = 0;
+    uint64_t byteSize = 0;
+};
+
 /// A compiled direct row entry guards this payload with min(count, capacity).
 /// Count is one uint32. The payload range holds the entire logical capacity,
 /// with one element per row. The compiler supplies the reflected workgroup
@@ -112,6 +120,7 @@ struct ComputeDispatchDesc
     std::optional<ComputeDispatchProof> proof;
     /// groupCountXYZ are finite algorithmic upper bounds for indirect work.
     std::optional<ComputeIndirectArguments> indirectArguments;
+    std::vector<ComputeBufferSlice> bufferSlices;
 };
 
 struct ComputeDispatchBlockUse
@@ -175,7 +184,7 @@ SubmitComputeBatchAndRead(ComputeHost &host, std::vector<ComputeBufferUpdate> up
 /// Kernels are shared-owned so submissions can retain them through completion.
 class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 {
-    struct GraphBindingGroup;
+    struct RetainedBindingGroup;
 
   public:
     enum class PipelineCreation
@@ -275,7 +284,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::shared_ptr<ComputeKernel> kernel;
         ComputePipelineHandle pipeline;
         BindGroupHandle group;
-        std::shared_ptr<const GraphBindingGroup> graphGroup;
+        std::shared_ptr<const RetainedBindingGroup> retainedGroup;
         std::vector<std::shared_ptr<ComputeBufferAllocation>> allocations;
         std::vector<std::shared_ptr<ComputeBufferState>> states;
         std::vector<ComputeBufferAccess> bufferAccesses;
@@ -288,13 +297,14 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
         std::optional<uint64_t> indirectOffset;
     };
 
+        std::vector<ComputeBufferSlice> bufferSlices;
     /// Prepare once for either a background compute batch or a frame graph.
     /// The caller supplies resource barriers, recording and completion ownership.
     [[nodiscard]] INFERNUX_RENDER_CORE_API PreparedDispatch PrepareDispatch(
         std::vector<std::shared_ptr<ComputeBuffer>> buffers, std::vector<ComputeBufferAccess> bufferAccesses,
         std::vector<uint8_t> pushConstants, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
         std::optional<ComputeDispatchProof> proof = {}, std::optional<ComputeIndirectArguments> indirectArguments = {},
-        std::shared_ptr<const ComputeGraphReads> graphReads = {});
+        std::shared_ptr<const ComputeGraphReads> graphReads = {}, std::vector<ComputeBufferSlice> bufferSlices = {});
 
   private:
     struct BatchDispatch
@@ -365,16 +375,21 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
 
     [[nodiscard]] BindGroupHandle
     ResolveBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations);
-    [[nodiscard]] std::shared_ptr<const GraphBindingGroup>
-    ResolveGraphBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
-                          std::shared_ptr<const ComputeGraphReads> reads);
+    [[nodiscard]] std::shared_ptr<const RetainedBindingGroup>
+    ResolveRetainedBindGroup(const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
+                             std::shared_ptr<const ComputeGraphReads> reads, const std::vector<ComputeBufferSlice> &slices);
     [[nodiscard]] PreparedDispatch CaptureDispatch(std::vector<std::shared_ptr<ComputeBuffer>> buffers,
                                                    std::vector<ComputeBufferAccess> bufferAccesses,
                                                    std::vector<uint8_t> pushConstants, uint32_t groupCountX,
                                                    uint32_t groupCountY, uint32_t groupCountZ,
+    void BindDispatchStorage(PreparedDispatch &dispatch, std::shared_ptr<const ComputeGraphReads> reads = {});
+    void SetBufferBindings(BindGroupDesc &description,
+                           const std::vector<std::shared_ptr<ComputeBufferAllocation>> &allocations,
+                           const std::vector<ComputeBufferSlice> &slices) const;
                                                    std::optional<ComputeDispatchProof> proof,
                                                    std::optional<ComputeIndirectArguments> indirectArguments,
-                                                   std::shared_ptr<const ComputeGraphReads> graphReads = {});
+                                                   std::shared_ptr<const ComputeGraphReads> graphReads = {},
+                                                   std::vector<ComputeBufferSlice> bufferSlices = {});
     void ValidateDispatch(const std::vector<ComputeBufferAccess> &accesses, size_t pushConstantBytes,
                           uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
                           bool indirect = false) const;
@@ -416,7 +431,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     std::optional<DeferredPipeline> m_deferredPipeline;
     std::optional<PendingPipeline> m_pendingPipeline;
     std::vector<BindingGroupEntry> m_groups;
-    std::vector<std::weak_ptr<const GraphBindingGroup>> m_graphGroups;
+    std::vector<std::weak_ptr<const RetainedBindingGroup>> m_retainedGroups;
     std::shared_ptr<const ShaderTargetCode> m_graphProgram;
     std::vector<ShaderResourceLayout> m_graphReadBindings;
     std::vector<uint32_t> m_bufferBindings;
@@ -469,6 +484,7 @@ struct ComputeWorkDispatch
     /// with actual binding roles and bounded by their exact logical ranges.
     std::vector<ComputeBindingRange> completeWrites;
     std::vector<uint8_t> pushConstants;
+    bool bindSlice = false;
     uint32_t groupCountX = 1;
     uint32_t groupCountY = 1;
     uint32_t groupCountZ = 1;
