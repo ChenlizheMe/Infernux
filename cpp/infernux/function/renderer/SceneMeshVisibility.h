@@ -31,7 +31,7 @@ namespace rhi
 class ComputeBuffer;
 class Device;
 struct DeviceCaps;
-}
+} // namespace rhi
 
 struct alignas(16) SceneVisibilityCandidate
 {
@@ -61,7 +61,8 @@ struct alignas(16) SceneMeshInstanceSeed
 };
 static_assert(sizeof(SceneMeshInstanceSeed) == 128);
 
-[[nodiscard]] SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw, const RenderInstanceHistory *history);
+[[nodiscard]] SceneMeshInstanceSeed MakeSceneMeshInstanceSeed(const DrawCall &draw,
+                                                              const RenderInstanceHistory *history);
 [[nodiscard]] SceneMeshInstanceSeed MakeSceneMeshInstanceSeedFromPrevious(const DrawCall &draw,
                                                                           const void *resolvedPreviousPose);
 
@@ -131,6 +132,49 @@ enum Buffer : uint32_t
     InstanceAux,
     BufferCount,
 };
+
+struct GraphStage
+{
+    SceneVisibilityStage stage;
+    const char *name;
+    uint32_t reads;
+    uint32_t writes;
+
+    template <typename Visit> void VisitBuffers(const Visit &visit) const
+    {
+        for (uint32_t index = 0; index < BufferCount; ++index) {
+            const auto bit = 1u << index;
+            if ((reads | writes) & bit)
+                visit(static_cast<Buffer>(index), bool(reads & bit), bool(writes & bit));
+        }
+    }
+};
+
+[[nodiscard]] constexpr uint32_t BufferBit(Buffer buffer) noexcept
+{
+    return 1u << buffer;
+}
+
+inline constexpr uint32_t InstanceStreams = BufferBit(InstanceModels) | BufferBit(InstanceSkins) | BufferBit(InstanceAux);
+inline constexpr uint32_t DrawInputs = InstanceStreams | BufferBit(Visible) | BufferBit(IndirectArguments);
+inline constexpr std::array GraphStages{
+    GraphStage{SceneVisibilityStage::InitializeInstances, "MeshVisibility/InitializeInstances",
+               BufferBit(View) | BufferBit(InstanceSeeds), InstanceStreams},
+    GraphStage{SceneVisibilityStage::Classify, "MeshVisibility/Classify",
+               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(PoseRanges) | BufferBit(PoseBounds),
+               BufferBit(Ranks) | BufferBit(TileVisibility)},
+    GraphStage{SceneVisibilityStage::PrepareDraws, "MeshVisibility/PrepareDraws",
+               BufferBit(View) | BufferBit(Batches) | BufferBit(TileVisibility),
+               BufferBit(TileVisibility) | BufferBit(IndirectArguments)},
+    GraphStage{SceneVisibilityStage::Scatter, "MeshVisibility/Scatter",
+               BufferBit(View) | BufferBit(Candidates) | BufferBit(Tiles) | BufferBit(Ranks) | BufferBit(TileVisibility),
+               BufferBit(Visible)},
+};
+
+[[nodiscard]] constexpr bool IsHostInput(Buffer buffer) noexcept
+{
+    return buffer < Ranks || buffer == PoseRanges || buffer == InstanceSeeds;
+}
 } // namespace visibility
 
 /// Owns the visibility pipelines once per device. View callers supply a separate
@@ -143,11 +187,21 @@ class SceneMeshVisibilityProgram final
 
     SceneMeshVisibilityProgram(const SceneMeshVisibilityProgram &) = delete;
     SceneMeshVisibilityProgram &operator=(const SceneMeshVisibilityProgram &) = delete;
+    [[nodiscard]] bool TryPublish();
 
   private:
     friend class SceneMeshVisibilityFrame;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
+};
+
+struct SceneVisibilityPoseOffsets
+{
+    bool enabled = false;
+    bool validHistory = false;
+    uint32_t firstModel = 0;
+    uint32_t previousFirstModel = 0;
+    uint32_t firstBounds = 0;
 };
 
 /// Per-view storage. The live subset of each batch's range is written on GPU;
@@ -167,8 +221,9 @@ class SceneMeshVisibilityFrame final
     /// Reusing it only updates the view; zero always rebuilds and uploads.
     void Prepare(const std::vector<SceneVisibilityCandidate> &candidates,
                  const std::vector<SceneVisibilityBatch> &batches, const Frustum &frustum, uint32_t layerMask,
-                 uint32_t planeMask, const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds,
-                 const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision = 0);
+                 uint32_t planeMask, const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds = {},
+                 const std::vector<SceneMeshInstanceSeed> &seeds = {}, uint64_t inputRevision = 0,
+                 SceneVisibilityPoseOffsets poseOffsets = {});
     [[nodiscard]] rhi::BufferHandle GetBuffer(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t GetBufferSize(visibility::Buffer slot) const noexcept;
     [[nodiscard]] uint64_t UploadBytes() const noexcept;

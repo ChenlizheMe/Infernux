@@ -12,8 +12,10 @@
 #include "PhysicsTargetReference.h"
 #include "core/types/InxContiguousPool.h"
 #include <array>
+#include <atomic>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,6 +25,7 @@ namespace infernux
 
 class Collider;
 class GameObject;
+class JoltCpuBodyReservation;
 class Joint;
 class Rigidbody;
 class RuntimeWorld;
@@ -40,6 +43,7 @@ struct PhysicsActorData
     // Last authored Joint endpoint readiness; no numerical body state is cached.
     uint32_t jointEndpointBodyId = 0xFFFFFFFF;
     std::vector<Collider *> colliders;
+    std::shared_ptr<JoltCpuBodyReservation> reservedCpuCreation;
     bool bodyInBroadphase = false;
     bool sceneSuspended = false;
     bool shapeTransformDirty = false;
@@ -98,7 +102,7 @@ struct RigidbodyECSData
     int constraints = 0;
     int collisionDetectionMode = 0;
     int interpolation = 0;
-    float maxAngularVelocity = 7.0f;
+    float maxAngularVelocity = 50.0f;
     float maxLinearVelocity = 500.0f;
 
     // ---- Runtime velocity state (also survives deferred body creation) ----
@@ -138,6 +142,11 @@ class PhysicsECSStore
     using ActorHandle = PhysicsActorHandle;
 
     static PhysicsECSStore &Instance();
+
+    PhysicsECSStore() = default;
+    ~PhysicsECSStore() = default;
+    PhysicsECSStore(const PhysicsECSStore &) = delete;
+    PhysicsECSStore &operator=(const PhysicsECSStore &) = delete;
 
     // Register before publishing Scenes; retire only after their actors die.
     void RegisterRuntimeWorld(RuntimeWorld &world);
@@ -234,6 +243,7 @@ class PhysicsECSStore
 
     void QueueBodyCreation(ActorHandle handle);
     std::vector<ActorHandle> ConsumePendingBodyCreations(const RuntimeWorld &world);
+    void CollectPendingNewBodyOwners(const RuntimeWorld &world, std::unordered_set<GameObject *> &owners) const;
     [[nodiscard]] bool HasPendingBodyCreations(const RuntimeWorld &world) const noexcept;
 
     // Explicit owner survives Scene=null retirement. No ambient-world fallback.
@@ -241,6 +251,7 @@ class PhysicsECSStore
     bool CancelBroadphaseAdd(const RuntimeWorld &world, uint32_t bodyId);
     std::vector<uint32_t> ConsumePendingBroadphaseAdds(const RuntimeWorld &world);
     [[nodiscard]] bool HasPendingBroadphaseAdds(const RuntimeWorld &world) const noexcept;
+    [[nodiscard]] bool HasPendingBroadphaseAdd(const RuntimeWorld &world, uint32_t bodyId) const noexcept;
     void QueueBroadphaseRemove(RuntimeWorld &world, uint32_t bodyId);
     bool CancelBroadphaseRemove(const RuntimeWorld &world, uint32_t bodyId);
     std::vector<uint32_t> ConsumePendingBroadphaseRemoves(const RuntimeWorld &world);
@@ -281,7 +292,6 @@ class PhysicsECSStore
     }
 
   private:
-    PhysicsECSStore() = default;
     void RetireActor(ActorHandle handle);
     void BindActorWorld(ActorHandle handle);
     void UpdateJointEndpointReadiness(PhysicsActorData &actor) noexcept;
@@ -316,9 +326,7 @@ class PhysicsECSStore
     DomainAuthorQueues *FindQueues(const RuntimeWorld &world) noexcept;
     const DomainAuthorQueues *FindQueues(const RuntimeWorld &world) const noexcept;
     std::unordered_map<uint64_t, DomainAuthorQueues> m_worldQueues;
-    uint32_t m_nextBodyIdentity = 0;
-    uint64_t m_nextJointIdentity = 1;
-    uint64_t m_collisionSceneRevision = 1;
+    std::atomic<uint64_t> m_collisionSceneRevision{1};
 };
 
 } // namespace infernux

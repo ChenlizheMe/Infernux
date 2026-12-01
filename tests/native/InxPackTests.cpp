@@ -127,7 +127,7 @@ void WriteInlineFixture(const std::filesystem::path &package, const std::vector<
     auto &jobs = JobSystem::Get();
     WriteTask writer(
         package,
-        {{"Library/audio.mp3", expected.size(), true, expected.data()}, {"Library/large.bin", expected.size(), false}},
+        {{"Library/audio.mp3", expected.size(), false, expected.data()}, {"Library/large.bin", expected.size(), false}},
         options, grant);
     size_t offset = 0;
     for (auto state = writer.GetStateName(); state != "ready"; state = writer.GetStateName()) {
@@ -163,6 +163,8 @@ void WriteInlineFixture(const std::filesystem::path &package, const std::vector<
             "inline writer did not atomically publish the complete archive");
     Require(writer.GetManifest().textHeader && *writer.GetManifest().textHeader == *options.textHeader,
             "inline writer lost the INM text header");
+    Require(writer.GetManifest().entries.front().codec == Codec::Store,
+            "WriteTask ignored runtime range-addressed storage policy");
 
     WriteTask replacement(package, {{"replacement.txt", 1, true, expected.data()}}, options);
     while (replacement.GetStateName() == "working") {
@@ -342,6 +344,102 @@ int main()
         std::cerr << "[InxPackTests] " << phase << '\n' << std::flush;
         Require(ReadEntry(packagePath, read.entries.front().path) == expected, "ReadEntry returned unexpected bytes");
 
+        phase = "native asset input from mounted content";
+        {
+            auto &registry = infernux::vfs::VfsRegistry::Instance();
+            const auto logicalRoot = root / ToFsPath("虚拟Content");
+            const auto logicalAsset = logicalRoot / ToFsPath("Assets/中文/源文件.bin");
+            const auto mountPoint = FromFsPath(logicalRoot);
+            registry.MountInxPack(mountPoint, packagePath, 100, true, "asset-input-test");
+            Require(!std::filesystem::exists(logicalRoot), "mount materialized its logical project root");
+            Require(infernux::InputFileExists(logicalAsset), "native asset availability ignored the content mount");
+            infernux::FileInput asset(logicalAsset);
+            Require(asset.IsVirtual() && asset.Size() == expected.size(), "FileInput did not open the archive entry");
+            const auto revision = asset.InspectRevision();
+            std::vector<uint8_t> bytes(expected.size());
+            asset.ReadAt(0, bytes.data(), bytes.size());
+            Require(bytes == expected, "native asset input read incorrect archive bytes");
+            registry.Unmount("asset-input-test");
+            registry.MountInxPack(mountPoint, releasePackage, 100, true, "asset-input-test");
+            asset.ReadAt(0, bytes.data(), bytes.size());
+            Require(bytes == expected && asset.InspectRevision() == revision,
+                    "opened asset lost its mount snapshot after replacement");
+            registry.Unmount("asset-input-test");
+
+            registry.MountInxPack(mountPoint, releasePackage, 100, false, "asset-compressed-test");
+            infernux::FileInput compressed(logicalRoot / "Runtime/Resources.bin");
+            std::vector<uint8_t> range(317);
+            compressed.ReadAt(123, range.data(), range.size());
+            Require(std::equal(range.begin(), range.end(), compressibleBytes.begin() + 123),
+                    "FileInput did not read the requested compressed archive range");
+            const auto materialized = root / ToFsPath("实体资源.bin");
+            const auto virtualCompressed = FromFsPath(logicalRoot / "Runtime/Resources.bin");
+            Require(registry.ReadAll(virtualCompressed) == compressibleBytes,
+                    "read-all did not load the mounted compressed entry");
+            registry.Materialize(virtualCompressed, materialized);
+            Require(ReadFile(materialized) == compressibleBytes,
+                    "VFS materialization did not stream the mounted compressed entry");
+            registry.Unmount("asset-compressed-test");
+
+            const auto replaceable = root / "replaceable.inxpkg";
+            std::filesystem::copy_file(releasePackage, replaceable);
+            registry.MountInxPack(mountPoint, replaceable, 100, false, "asset-replace-test");
+            Write(replaceable, {{"Assets/中文/源文件.bin", sourcePath}});
+            Require(registry.ReadAll(virtualCompressed) == compressibleBytes,
+                    "mounted archive no longer read its original payload after replacement");
+            registry.MountInxPack(mountPoint, replaceable, 100, false, "asset-replace-test");
+            Require(registry.ReadAll(FromFsPath(logicalAsset)) == expected,
+                    "remount did not open the replacement archive");
+            registry.Unmount("asset-replace-test");
+
+            const auto outer = root / "nested-content.inxpkg";
+            Write(outer, {{"Assets/weights.inm", releasePackage}});
+            registry.MountInxPack(mountPoint, outer, 100, true, "asset-nested-test");
+            auto nested = std::make_shared<infernux::vfs::InxPackVfsMount>(
+                "nested-weights", "weights", logicalRoot / "Assets/weights.inm", 0, true);
+            std::vector<uint8_t> nestedRange(317);
+            nested->ReadRange("Runtime/Resources.bin", 123, nestedRange.data(), nestedRange.size());
+            Require(nestedRange == range, "nested archive could not read directly through the parent content mount");
+            registry.Unmount("asset-nested-test");
+            Require(!std::filesystem::exists(logicalRoot), "native asset reads extracted a content directory");
+        }
+
+        phase = "compressed VFS complete-read validation";
+        {
+            const auto malformed = root / "unfinished-vfs-frame.inxpkg";
+            std::filesystem::copy_file(releasePackage, malformed);
+            const auto layout = InspectArchiveLayout(malformed);
+            const auto &entry = layout.manifest.entries.front();
+            Require(entry.offset + entry.storedBytes < layout.manifest.payloadBytes,
+                    "compressed VFS fixture needs one padding byte");
+            // Include one padding byte as an unfinished trailing frame. A
+            // prefix is still readable; complete reads must not publish it as
+            // a complete, valid entry after merely reaching rawBytes.
+            {
+                std::fstream file(malformed, std::ios::binary | std::ios::in | std::ios::out);
+                const uint64_t stored = entry.storedBytes + 1;
+                file.seekp(128 + 24 + 24);
+                file.write(reinterpret_cast<const char *>(&stored), sizeof(stored));
+                Require(static_cast<bool>(file), "cannot extend compressed VFS fixture entry");
+            }
+            infernux::vfs::InxPackVfsMount mount("unfinished-vfs-frame", "", malformed, 0, false);
+            std::vector<uint8_t> prefix(17);
+            Require(mount.ReadRange(entry.path, 0, prefix.data(), prefix.size()) == prefix.size() &&
+                        std::equal(prefix.begin(), prefix.end(), compressibleBytes.begin()),
+                    "compressed prefix read incorrectly requires the entire frame");
+            std::vector<uint8_t> all(compressibleBytes.size());
+            bool rejected = false;
+            try { mount.ReadRange(entry.path, 0, all.data(), all.size()); }
+            catch (const std::exception &) { rejected = true; }
+            Require(rejected, "complete VFS read accepted an unfinished compressed frame");
+            const auto output = root / "unfinished-vfs-materialized.bin";
+            rejected = false;
+            try { mount.Materialize(entry.path, output); }
+            catch (const std::exception &) { rejected = true; }
+            Require(rejected && !std::filesystem::exists(output),
+                    "VFS materialized an unfinished compressed frame");
+        }
+
         phase = "Extract";
         std::cerr << "[InxPackTests] " << phase << '\n' << std::flush;
         Extract(packagePath, extractRoot);
@@ -436,6 +534,23 @@ int main()
         const auto largePack = root / "stream.inxpkg";
         WriteSource(largeSource, large);
         WriteSource(audioSource, large);
+        {
+            std::vector<Source> sources;
+            for (const auto *extension : {".WAV", ".MP3", ".ogg", ".flac", ".inm", ".inxtex", ".inxmesh", ".inxskin"}) {
+                const std::string name = std::string("Library/ranged") + extension;
+                sources.push_back({name, compressibleSource}); // Physical source is .bin.
+            }
+            const auto ranged = root / "range-addressable.inxpkg";
+            const auto manifest = Write(ranged, std::move(sources));
+            for (const auto &entry : manifest.entries)
+                Require(entry.codec == Codec::Store, "runtime range-addressed entry was compressed");
+            infernux::vfs::InxPackVfsMount mount("ranged-runtime", "", ranged, 0, true);
+            std::vector<uint8_t> tail(17);
+            Require(mount.ReadRange("Library/ranged.WAV", compressibleBytes.size() - tail.size(), tail.data(),
+                                    tail.size()) == tail.size() &&
+                        std::equal(tail.begin(), tail.end(), compressibleBytes.end() - tail.size()),
+                    "range-addressable WAV tail changed");
+        }
         auto largeManifest = Write(largePack, {{"Library/large.bin", largeSource}, {"Library/audio.mp3", audioSource}});
         Require(largeManifest.entries[0].codec == Codec::Store, "encoded audio must not be compressed twice");
         Require(largeManifest.entries[1].codec == Codec::Zstandard, "large source must use streamed compression");

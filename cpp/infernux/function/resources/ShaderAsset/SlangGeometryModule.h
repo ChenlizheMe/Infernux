@@ -210,7 +210,7 @@ public InxSurfaceData inx_surface_data(float3 albedo, float3 normal_ws, float me
 }
 public struct InxCameraData
 {
-    public column_major float4x4 model;
+    public column_major float4x4 view_projection;
     public column_major float4x4 view;
     public column_major float4x4 projection;
     public column_major float4x4 previous_view_projection;

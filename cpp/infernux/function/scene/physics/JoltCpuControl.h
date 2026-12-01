@@ -73,6 +73,7 @@ class JoltCpuControl final
         JoltCpuConstraints::Binding binding;
         JoltCpuConstraints::Settings settings;
         bool enableCollision;
+        PhysicsJointReactionSettings reactionSettings{};
     };
     struct JointUpdate
     {
@@ -89,8 +90,10 @@ class JoltCpuControl final
 
     void CreateJoint(uint64_t id, PhysicsConstraintOwner &, AuthoredJoint);
     [[nodiscard]] const AuthoredJoint *FindJoint(uint64_t id) const noexcept;
+    [[nodiscard]] PhysicsConstraintOwner *FindJointOwner(uint64_t id) const noexcept;
     void UpdateJoints(std::vector<JointUpdate> updates);
     void QueueJointPoseDrives(std::vector<JointPoseDrive> drives);
+    void SetJointReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings);
     void DestroyJoint(uint64_t id);
     [[nodiscard]] bool HasJointForBody(uint32_t bodyId) const noexcept;
     [[nodiscard]] std::vector<uint64_t> DestroyJointsForBody(uint32_t bodyId);

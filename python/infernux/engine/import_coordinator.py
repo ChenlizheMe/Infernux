@@ -22,6 +22,12 @@ class AssetFsEventKind(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectSourceWrite:
+    origin: str
+    fingerprint: tuple[bool, int, int]
+
+
+@dataclass(frozen=True, slots=True)
 class AssetFsEvent:
     kind: AssetFsEventKind
     path: str
@@ -31,6 +37,7 @@ class AssetFsEvent:
     attempt: int = 0
     unresolved_identity: bool = False
     unresolved_from: str = ""
+    project_write: ProjectSourceWrite | None = None
 
 
 @dataclass(slots=True)
@@ -98,6 +105,7 @@ class ImportCoordinator:
         debounce_seconds: float | None = None,
         source_registered: bool = True,
         unresolved_identity: bool = False,
+        project_write: ProjectSourceWrite | None = None,
     ) -> None:
         if not isinstance(kind, AssetFsEventKind):
             raise TypeError("kind must be AssetFsEventKind")
@@ -154,6 +162,7 @@ class ImportCoordinator:
                 observed_at=first_observed,
                 unresolved_identity=unresolved_identity and kind is AssetFsEventKind.CREATED,
                 unresolved_from=unresolved_from,
+                project_write=project_write,
             )
             if kind is AssetFsEventKind.MOVED and not event.destination:
                 raise ValueError("moved event requires a destination")
@@ -228,11 +237,15 @@ class ImportCoordinator:
             for key, pending in list(self._pending.items()):
                 previous = pending.event
                 if previous.kind is AssetFsEventKind.MOVED and _path_key(previous.destination) == _path_key(event.path):
-                    event = replace(event, path=previous.path, guid_hint=event.guid_hint or previous.guid_hint)
+                    event = replace(event, path=previous.path, guid_hint=event.guid_hint or previous.guid_hint,
+                                    project_write=event.project_write or previous.project_write)
                     del self._pending[key]
                     source_key = "asset:" + _path_key(event.path)
                     break
-            self._pending.pop(source_key, None)
+            displaced = self._pending.pop(source_key, None)
+            if displaced is not None and displaced.event.project_write is not None:
+                event = replace(event, project_write=displaced.event.project_write,
+                                guid_hint=event.guid_hint or displaced.event.guid_hint)
             self._pending.pop(destination_key, None)
             self._pending[self._event_key(event)] = _PendingEvent(
                 event,
@@ -253,6 +266,12 @@ class ImportCoordinator:
             return key
 
         previous = previous_pending.event
+        if (previous.kind is AssetFsEventKind.MODIFIED and event.kind is AssetFsEventKind.MODIFIED
+                and previous.project_write is not None and event.project_write is None):
+            # Keep the explicit write's identity until the owner can compare
+            # the on-disk revision. The watcher may be reporting the same save.
+            previous_pending.ready_at = min(previous_pending.ready_at, now + debounce)
+            return key
         if event.kind in (AssetFsEventKind.META_DELETED, AssetFsEventKind.META_MODIFIED):
             self._pending[key] = _PendingEvent(
                 event,
@@ -450,14 +469,70 @@ class ImportCoordinator:
             self._inflight.pop(id(event), None)
             self._dispatching.discard(id(event))
 
+    def relocate_project_write(self, old_path: str, path: str, guid: str) -> bool:
+        """Move a waiting Project edit to the new path of its asset."""
+        old_key = _path_key(old_path)
+        key = "asset:" + old_key
+        destination = _absolute_path(path)
+        now = self._clock()
+        with self._lock:
+            pending = self._pending.get(key)
+            events = list(self._inflight.values())
+            if pending is not None:
+                events.append(pending.event)
+            source = max((event for event in events if event.project_write is not None
+                          and event.guid_hint == guid and _path_key(event.path) == old_key),
+                         key=lambda event: event.observed_at, default=None)
+            if source is None:
+                return False
+            if pending is not None and pending.event is source:
+                del self._pending[key]
+            self._submit_locked(
+                AssetFsEvent(AssetFsEventKind.MODIFIED, destination, guid_hint=guid, observed_at=now,
+                             project_write=source.project_write),
+                now, debounce_seconds=0,
+            )
+            return True
+
+    def claim_relocated_project_write(self, move: AssetFsEvent) -> AssetFsEvent | None:
+        """Include the move's generated source update in a forced catalog drain."""
+        key = self._event_key(move)
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is None:
+                return None
+            event = pending.event
+            if (event.kind is not AssetFsEventKind.MODIFIED or event.project_write != move.project_write
+                    or event.guid_hint != move.guid_hint):
+                return None
+            del self._pending[key]
+            self._inflight[id(event)] = event
+            return event
+
+    def acknowledge_project_write_echo(self, event: AssetFsEvent, matches_written_file: Callable[[], bool]) -> None:
+        """Remove the exact pending watcher notification verified as a self-write."""
+        key = self._event_key(event)
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is None or pending.event.kind is not AssetFsEventKind.MODIFIED or pending.event.project_write:
+                return
+            echo = pending.event
+        if matches_written_file():
+            with self._lock:
+                current = self._pending.get(key)
+                if current is not None and current.event is echo:
+                    del self._pending[key]
+
     def has_source_successor(self, event: AssetFsEvent) -> bool:
         """Whether a later source event replaces content at this claimed path."""
         with self._lock:
             return self._has_source_successor_locked(event)
 
     def _has_source_successor_locked(self, event: AssetFsEvent) -> bool:
-        target = _path_key(event.destination or event.path)
-        return any(key.startswith("asset:") and target in self._identity_keys(key, item.event)
+        identities = {_path_key(event.destination or event.path)}
+        if event.project_write is not None and event.guid_hint:
+            identities.add("guid:" + event.guid_hint)
+        return any(key.startswith("asset:") and not identities.isdisjoint(self._identity_keys(key, item.event))
                    for key, item in self._pending.items())
 
     def _requeue_locked(
@@ -501,11 +576,14 @@ class ImportCoordinator:
             if result_key is not None:
                 self._pending[result_key].ready_at = pending.ready_at
             return True
-        if retry and event.attempt + 1 >= self._max_attempts:
+        if retry and not self.can_retry(event):
             return False
         queued = replace(event, attempt=event.attempt + int(retry))
         self._pending[key] = _PendingEvent(queued, current + self._retry_delay_seconds)
         return True
+
+    def can_retry(self, event: AssetFsEvent) -> bool:
+        return event.attempt + 1 < self._max_attempts
 
     def retry(
         self, event: AssetFsEvent, *, now: float | None = None, asset_published: bool = False, authored_guid: str = "",

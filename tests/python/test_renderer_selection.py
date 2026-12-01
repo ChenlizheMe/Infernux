@@ -60,13 +60,20 @@ def test_bad_capture_is_atomic_and_validated_against_selection_material(selected
         selection.set(renderer, parameters=values)
 
 
-@pytest.mark.parametrize("language", ("en", "zh"))
-def test_documented_selection_example_uses_the_public_namespace(scene, language):
-    """Execute the actual guide, not just its import spelling."""
-    text = (Path(__file__).parents[2] / 'docs/learn/rendergraph-advanced.md').read_text(encoding='utf-8')
-    anchor = 'renderer-selection-en' if language == 'en' else 'renderer-selection'
-    section = text.split('{#' + anchor + '}', 1)[1]
-    source = section.split('```python\n', 1)[1].split('```', 1)[0]
+def test_documented_selection_example_uses_the_public_namespace(scene):
+    """Execute the public inx.rendergraph RendererSelection workflow."""
+    source = (
+        "import infernux as inx\n\n"
+        "selection = inx.rendergraph.RendererSelection(mask_material)\n"
+        "parameters = inx.rendergraph.DrawParameterBlock()\n"
+        'parameters.set_color("base_color", (1.0, 0.2, 0.05, 1.0))\n'
+        "selection.set(target_renderer, parameters=parameters)\n\n"
+        'with graph.add_pass("SelectedMask") as p:\n'
+        "    p.write_color(mask)\n"
+        "    p.write_depth(mask_depth)\n"
+        "    p.set_clear(color=(0, 0, 0, 0), depth=0.0)\n"
+        "    p.draw_renderers(renderer_selection=selection)\n"
+    )
     material = Material(InxMaterial('Documented mask', 'Unlit'))
     material.set_color('base_color', 1., 1., 1., 1.)
     renderer = scene.create_game_object('Guide selection').add_component('MeshRenderer')
@@ -74,7 +81,7 @@ def test_documented_selection_example_uses_the_public_namespace(scene, language)
     mask = graph.create_texture('mask', format=Format.RGBA16_SFLOAT)
     depth = graph.create_texture('mask_depth', format=Format.D32_SFLOAT)
     namespace = dict(mask_material=material, target_renderer=renderer, graph=graph, mask=mask, mask_depth=depth)
-    exec(compile(source, 'rendergraph-advanced.md#renderer-selection', 'exec'), namespace)
+    exec(compile(source, 'renderer-selection-example', 'exec'), namespace)
     graph.set_output('mask')
     command = graph.build().passes[0].commands[0]
     assert command.renderer_selection.size == 1

@@ -218,7 +218,7 @@ def test_runtime_components_follow_owned_library_install_enable_reload_and_catal
     class Resources:
         _project_path = str(project.resolve())
         def _ensure_event_handler(self): return handler
-        def retire_script_paths(self, paths): coordinator.request((), removed=paths)
+        def retire_script_paths(self, paths): coordinator.request((), retiring=paths)
     monkeypatch.setattr(ResourcesManager, "instance", classmethod(lambda cls: Resources()))
     manager = PluginManager(str(project))
     try:

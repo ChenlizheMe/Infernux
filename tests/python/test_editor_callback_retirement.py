@@ -309,7 +309,7 @@ def test_theme_snapshot_skips_listener_retired_by_previous_listener(reload_proje
     remove_a = theme.on_theme_changed(a.changed)
     remove_b = theme.on_theme_changed(b.changed)
     previous = theme.active_editor_theme()
-    install_runtime_service("editor-theme-retire", lambda: coordinator.request((), removed=(second,)))
+    install_runtime_service("editor-theme-retire", lambda: coordinator.request((), retiring=(second,)))
     try:
         theme.register_editor_theme("tests/theme-listener", {"ROLE_ACCENT": (0.3, 0.56, 0.86, 1.0)})
         assert theme.set_editor_theme("tests/theme-listener")

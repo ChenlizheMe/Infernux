@@ -4,7 +4,7 @@
 
 #include "SlangShaderFixture.h"
 #include <function/renderer/lighting/CanonicalLightGpuBuffer.h>
-#include <function/renderer/lighting/ForwardPlusLightGrid.h>
+#include <function/renderer/lighting/ForwardPlusGraph.h>
 #include <function/renderer/lighting/ShadowFrame.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <function/scene/LightingData.h>
@@ -104,6 +104,13 @@ struct FakeDevice final : infernux::rhi::Device
         pipelines.push_back(desc);
         return {next++, 1};
     }
+    infernux::rhi::ComputePipelinePreparation
+    PrepareComputePipeline(const infernux::rhi::ComputePipelineDesc &desc) override
+    {
+        auto pipeline = CreateComputePipeline(desc);
+        return {{}, [pipeline] { return pipeline; }, [this] { return pipelineReady; }, {}};
+    }
+    bool pipelineReady = true;
     bool WriteBuffer(infernux::rhi::BufferHandle, uint64_t, const void *data, uint64_t bytes) override
     {
         ++bufferWrites;
@@ -148,6 +155,7 @@ struct DispatchTrace
     uint32_t x = 0;
     uint32_t y = 0;
     uint32_t z = 0;
+    uint32_t count = 0;
 
     static void BindPipeline(void *, infernux::rhi::ComputePipelineHandle)
     {
@@ -165,6 +173,7 @@ struct DispatchTrace
         self.x = x;
         self.y = y;
         self.z = z;
+        ++self.count;
     }
     static void DispatchIndirect(void *, infernux::rhi::BufferHandle, uint64_t)
     {
@@ -476,7 +485,13 @@ int main()
                                                {infernux::ShaderCodeTarget::SpirV, infernux::ShaderCodeTarget::Wgsl});
     const auto &gridCode = compiledGrid.targets[0];
     infernux::lighting::ForwardPlusLightGrid grid;
-    assert(grid.Initialize(device, 2, gridCode));
+    using infernux::lighting::ForwardPlusLightGrid;
+    device.pipelineReady = false;
+    auto pendingGrid = ForwardPlusLightGrid::CreateProgram(device, gridCode);
+    assert(!ForwardPlusLightGrid::TryPublishProgram(*pendingGrid));
+    device.pipelineReady = true;
+    assert(ForwardPlusLightGrid::TryPublishProgram(*pendingGrid));
+    assert(grid.Initialize(std::move(pendingGrid), 2));
     const infernux::rhi::BufferHandle canonicalBuffer{900, 1};
     assert(grid.PrepareFrame(0, 1920, 1080, 1000, CanonicalLightAffectsGeometry, canonicalBuffer));
     assert(grid.PrepareFrame(1, 1280, 720, 4, CanonicalLightAffectsParticles, canonicalBuffer));
@@ -494,7 +509,55 @@ int main()
     infernux::lighting::ForwardPlusGridConstants constants{};
     constants.viewportAndProjectionScale[2] = 1.0f;
     constants.viewportAndProjectionScale[3] = 1.0f;
-    grid.Record(1, encoder, constants);
+    {
+        using namespace infernux;
+        RhiRenderGraphProgram graph;
+        const auto build = graph.AddPass({"ForwardPlus/Geometry/Build", GraphPassType::Compute});
+        const auto raster = graph.AddPass({"Shading", GraphPassType::Raster});
+        std::array<lighting::ForwardPlusGraphResources, 2> frames;
+        for (auto &frame : frames)
+            for (auto &buffer : frame)
+                buffer = graph.AddPreparedResource();
+        const auto inputs = frames;
+        lighting::DeclareForwardPlusBuild(graph, build.id, frames, [](const void *adapter) {
+            return *static_cast<const lighting::ForwardPlusGraphWork *>(adapter);
+        });
+        lighting::DeclareForwardPlusRead(graph.Declarations()[raster.id], frames);
+        const auto &buildNode = graph.Declarations()[build.id];
+        const auto &rasterNode = graph.Declarations()[raster.id];
+        assert(graph.Declarations().size() == 2 && buildNode.writes.size() == 4 && rasterNode.reads.size() == 6);
+        for (size_t slot = 0; slot < frames.size(); ++slot) {
+            assert(frames[slot][0] == inputs[slot][0] && frames[slot][3] == inputs[slot][3]);
+            for (size_t index : {1u, 2u}) {
+                const auto output = graph.ResourceVersions().Latest(inputs[slot][index]);
+                assert(output != inputs[slot][index] && output == frames[slot][index]);
+                assert(rasterNode.reads[slot * 3 + index].resource == output);
+            }
+        }
+        const rhi::CommandEncoder::DispatchTable recording{
+            [](void *, const rhi::RasterPassDescription &, const char *, void *, rhi::CommandEncoder::RasterCallback) {
+                assert(false && "Forward+ builds its light grid on a compute encoder");
+            },
+            [](void *commands, const char *, void *opaque, rhi::CommandEncoder::ComputeCallback invoke) {
+                invoke(opaque, *static_cast<const rhi::ComputeCommandEncoder *>(commands));
+            },
+            [](void *, void *, rhi::CommandEncoder::TransferCallback) {
+                assert(false && "Forward+ builds its light grid on a compute encoder");
+            },
+        };
+        auto compute = encoder;
+        const rhi::CommandEncoder commands(&compute, &recording);
+        lighting::ForwardPlusGraphWork work{&grid, 0, constants};
+        const auto recordSlot = [&] {
+            const auto previous = trace.count;
+            graph.PassWork(build.id).Record(commands, "ForwardPlus/Geometry/Build", &work);
+            assert(trace.count == previous + 1);
+        };
+        recordSlot();
+        assert(trace.x == 120 && trace.y == 68 && trace.z == 1);
+        work.frameIndex = 1;
+        recordSlot();
+    }
     assert(trace.x == 80 && trace.y == 45 && trace.z == 1);
     infernux::lighting::ForwardPlusGridConstants uploaded{};
     assert(device.lastWrite.size() == sizeof(uploaded));
@@ -509,7 +572,7 @@ int main()
         using infernux::lighting::ForwardPlusLightGrid;
         FakeDevice sharedDevice;
         auto program = ForwardPlusLightGrid::CreateProgram(sharedDevice, gridCode);
-        assert(program);
+        assert(ForwardPlusLightGrid::TryPublishProgram(*program));
         ForwardPlusLightGrid first;
         assert(first.Initialize(program, 2));
         assert(first.PrepareFrame(0, 64, 64, 4, CanonicalLightAffectsGeometry, canonicalBuffer));

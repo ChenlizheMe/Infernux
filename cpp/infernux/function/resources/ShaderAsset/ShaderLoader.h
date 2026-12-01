@@ -9,7 +9,6 @@ struct ShaderAsset;
 struct ShaderMaterialPreparation;
 struct ShaderStagePair;
 struct ShaderSourceModule;
-struct ShaderAuthorSource;
 struct ShaderAuthorProgramRecord;
 struct ShaderCompilation;
 enum class ShaderCodeTarget : uint8_t;
@@ -30,13 +29,12 @@ class ShaderLoader final : public IAssetLoader
     /// Resolve the selected author pair and publish its immutable program and
     /// defaults before scene extraction. Device creation is a separate step.
     static void PrepareMaterial(InxMaterial &material);
-    /// Worker-safe construction from an already frozen frontend snapshot.
-    [[nodiscard]] static std::shared_ptr<ShaderAsset> CompileAuthorAsset(const ShaderSourceModule &source,
-                                                                         const ShaderAuthorSource &prepared,
-                                                                         const std::string &guid,
-                                                                         std::vector<std::string> dependencies);
+    /// Worker-safe construction from already compiled author snapshots.
     [[nodiscard]] static std::shared_ptr<ShaderAsset>
     RestoreAuthorAsset(const ShaderSourceModule &source, const std::string &guid, ShaderAuthorProgramRecord record);
+    [[nodiscard]] static std::shared_ptr<const ShaderMaterialPreparation>
+    LinkAuthorMaterial(const ShaderAsset &fragment, const ShaderAsset *vertex, const ShaderStagePair &stages,
+                       const ShaderAuthorProgramRecord *linked = nullptr);
     static void ValidateFullscreenProgram(const ShaderCompilation &program, const std::string &path);
     static void CookAuthorProgram(const AssetDatabase &database, const std::string &authorGuid,
                                   const std::string &vertexGuid, ShaderCodeTarget target, const std::string &buildCache,

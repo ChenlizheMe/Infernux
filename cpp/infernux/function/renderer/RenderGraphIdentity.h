@@ -10,6 +10,13 @@
 namespace infernux
 {
 
+enum class GraphTextureAttachment : uint8_t
+{
+    Color,
+    Depth,
+    Resolve
+};
+
 struct RenderGraphScopeId
 {
     uint64_t value = 0;

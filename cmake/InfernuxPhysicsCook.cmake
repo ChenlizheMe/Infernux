@@ -56,7 +56,8 @@ function(infernux_cook_program_archive target format group filename)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_directory}"
         COMMAND "${CMAKE_COMMAND}" -E chdir "${_directory}"
             "${_cooker}" "${group}" "${_root}" "${format}" "${filename}.tmp"
-        COMMAND "${CMAKE_COMMAND}" -E rename "${_archive}.tmp" "${_archive}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_archive}.tmp" "${_archive}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${_archive}.tmp"
         DEPENDS ${_cooker_target} "${_cooker}" ${ARGN}
         COMMENT "Cook built-in ${group} programs to ${format}"
         VERBATIM)

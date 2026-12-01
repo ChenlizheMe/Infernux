@@ -4,7 +4,7 @@
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDescriptors.h>
 #include <function/renderer/rhi/RhiDevice.h>
-#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/shader/ShaderParameterValue.h>
 #include <function/renderer/shader/ShaderProgramCode.h>
 #include <function/renderer/shader/ShaderValueCopy.h>
@@ -18,9 +18,12 @@
 namespace infernux
 {
 
-class InxVkCoreModular;
 class FullscreenPipelineCache;
 class DeviceShaderProgram;
+namespace rhi
+{
+class RendererBackendHost;
+}
 
 struct FullscreenProgram
 {
@@ -28,6 +31,7 @@ struct FullscreenProgram
     std::string shaderId;
     std::shared_ptr<const ShaderTargetCode> code;
     std::string schema;
+    bool coversEverySample = false;
 
     [[nodiscard]] bool UsesViewBinding(uint32_t binding) const noexcept
     {
@@ -91,10 +95,6 @@ class FullscreenRendererHost
     [[nodiscard]] virtual uint32_t GetCurrentFrame() const noexcept = 0;
 
     [[nodiscard]] virtual std::shared_ptr<const FullscreenProgram> AcquireProgram(const std::string &name) = 0;
-    [[nodiscard]] virtual rhi::GraphicsPipelinePreparation PreparePipeline(const rhi::GraphicsPipelineDesc &desc)
-    {
-        return {{}, [this, desc] { return GetRhiDevice().CreateGraphicsPipeline(desc); }};
-    }
     virtual void ReportInfo(const std::string &message)
     {
         (void)message;
@@ -118,6 +118,10 @@ struct FullscreenPipelineKey
     INFERNUX_RENDER_CORE_API bool operator==(const FullscreenPipelineKey &other) const noexcept;
 };
 
+/// Resolve the authored state and attachments before creating the device pipeline.
+[[nodiscard]] INFERNUX_RENDER_CORE_API rhi::GraphicsPipelineDesc
+DescribeFullscreenPipeline(const FullscreenPipelineKey &key);
+
 /// Validate the compiled output locations against the declared attachments before creating a PSO.
 INFERNUX_RENDER_CORE_API void ValidateFullscreenColorOutputs(const FullscreenProgram &program,
                                                              const rhi::PixelFormat *formats, uint32_t count);
@@ -135,11 +139,12 @@ struct FullscreenPipelineEntry
     static constexpr int32_t Globals = -2;
 
     rhi::GraphicsPipelineHandle pipeline;
-    bool hasPerView = false;
     std::shared_ptr<DeviceShaderProgram> program;
     std::vector<std::string> inputNames;
     std::vector<uint32_t> resourceIndices;
     std::vector<int32_t> resourceInputs;
+    std::vector<uint32_t> viewBufferBindings;
+    std::vector<uint32_t> viewTextureBindings;
 };
 
 class FullscreenPipeline
@@ -148,6 +153,7 @@ class FullscreenPipeline
     explicit FullscreenPipeline(rhi::Device &device, std::string shaderName);
     INFERNUX_RENDER_CORE_API ~FullscreenPipeline();
 
+    INFERNUX_RENDER_CORE_API void WaitUntilReady() const;
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool TryPublish();
     [[nodiscard]] const FullscreenPipelineEntry &Entry() const noexcept
     {
@@ -218,8 +224,10 @@ class FullscreenRenderer
 
     INFERNUX_RENDER_CORE_API void Initialize(std::shared_ptr<FullscreenRendererHost> host,
                                              std::shared_ptr<FullscreenPipelineCache> pipelines = {});
-    void Initialize(InxVkCoreModular *vkCore);
+    void Initialize(rhi::RendererBackendHost *backend);
     INFERNUX_RENDER_CORE_API void Destroy();
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<FullscreenPipeline>
+    PreparePipeline(const FullscreenPipelineKey &key);
 
     INFERNUX_RENDER_CORE_API const FullscreenPipelineEntry &EnsurePipeline(const FullscreenPipelineKey &key);
     /// Retire every cached pipeline compiled from @p shaderName. The next

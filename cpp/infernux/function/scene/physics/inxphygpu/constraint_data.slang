@@ -34,6 +34,7 @@ static const uint QuadraticConstraint = 1;
 static const uint NegativeFrictionLimit = 2;
 static const uint PositiveFrictionLimit = 3;
 static const uint EllipticMiddleState = 4;
+static const float ContactSolverMinValue = 1.0e-15;
 
 struct ConstraintRow
 {
@@ -50,7 +51,13 @@ struct ConstraintColumn
     float value;
 };
 
-struct ConstraintEvaluation
+struct TransposedConstraint
+{
+    uint row;
+    float value;
+};
+
+struct ConstraintEvaluation : IDifferentiable
 {
     float force;
     float cost;
@@ -67,11 +74,15 @@ struct ConstraintSolveState
     float weight; // Effective SPD curvature weight for block-Hessian preconditioning.
 };
 
+static const ConstraintEvaluation SatisfiedRow = {0.0, 0.0, SatisfiedConstraint};
+
+[Differentiable]
 ConstraintEvaluation evaluateQuadratic(float residual, float diagonal)
 {
     return {-diagonal * residual, 0.5 * diagonal * residual * residual, QuadraticConstraint};
 }
 
+[Differentiable]
 ConstraintEvaluation evaluateFriction(float residual, float diagonal, float friction)
 {
     if (friction <= 0.0)
@@ -82,4 +93,71 @@ ConstraintEvaluation evaluateFriction(float residual, float diagonal, float fric
     if (residual >= radius)
         return {-friction, friction * (residual - 0.5 * radius), PositiveFrictionLimit};
     return evaluateQuadratic(residual, diagonal);
+}
+
+[Differentiable]
+ConstraintEvaluation evaluateUnilateral(float residual, float diagonal)
+{
+    return residual >= 0.0 ? SatisfiedRow : evaluateQuadratic(residual, diagonal);
+}
+
+ConstraintEvaluation evaluateScalarRow(ConstraintRow row, float residual)
+{
+    if (row.kind == EqualityRow)
+        return evaluateQuadratic(residual, row.diagonal);
+    if (isFrictionConstraint(row.kind))
+        return evaluateFriction(residual, row.diagonal, row.frictionLoss);
+    return evaluateUnilateral(residual, row.diagonal);
+}
+
+struct CoulombPairEvaluation : IDifferentiable
+{
+    float2 force;
+    float weight;
+    uint state;
+};
+
+[Differentiable]
+CoulombPairEvaluation evaluateCoulombPair(float2 slip, float diagonal, float bound)
+{
+    if (bound <= 0.0)
+        return {float2(0.0), 0.0, SatisfiedConstraint};
+    // At exactly zero slip the active sticking branch has slope -diagonal.
+    if (dot(slip, slip) == 0.0)
+        return {-diagonal * slip, diagonal, QuadraticConstraint};
+    const float magnitude = length(slip);
+    if (diagonal * magnitude <= bound)
+        return {-diagonal * slip, diagonal, QuadraticConstraint};
+    return {-bound * slip / magnitude, min(diagonal, bound / max(magnitude, ContactSolverMinValue)),
+            PositiveFrictionLimit};
+}
+
+struct EllipticConeEvaluation : IDifferentiable
+{
+    float force;
+    float cost;
+    float tangent;
+    uint state;
+};
+
+[Differentiable]
+EllipticConeEvaluation evaluateEllipticCone(float residual, float tangentSquared, float diagonal, float mu)
+{
+    const float normal = residual * mu;
+    if (tangentSquared == 0.0)
+        return {0.0, 0.0, 0.0, normal >= 0.0 ? SatisfiedConstraint : QuadraticConstraint};
+    const float tangent = sqrt(tangentSquared);
+    if (normal >= mu * tangent)
+        return {0.0, 0.0, tangent, SatisfiedConstraint};
+    if (mu * normal + tangent <= 0.0)
+        return {0.0, 0.0, tangent, QuadraticConstraint};
+    const float dm = diagonal / max(ContactSolverMinValue, mu * mu * (1.0 + mu * mu));
+    const float gap = normal - mu * tangent;
+    return {-dm * gap * mu, 0.5 * dm * gap * gap, tangent, EllipticMiddleState};
+}
+
+[Differentiable]
+float ellipticTangentForce(EllipticConeEvaluation cone, float residual, float friction)
+{
+    return -cone.force * residual * friction * friction / max(ContactSolverMinValue, cone.tangent);
 }

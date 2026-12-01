@@ -23,6 +23,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 from infernux.engine.path_utils import resolved_path
+from infernux.engine.platform_player_bootstrap import mounted_project_vfs, project_file_exists
 from infernux.engine.texture_task_bridge import texture_stamp, query_or_schedule_texture
 
 
@@ -46,6 +47,7 @@ class SplashPlayer:
 
         # Video state
         self._vfile = None
+        self._vfile_scope = None
         self._vindex: list = []  # [(offset, size), ...]
         self._vfps: float = 30.0
         self._vdata_offset: int = 0
@@ -218,7 +220,7 @@ class SplashPlayer:
             self._load_image(native_engine, path)
 
     def _load_image(self, native_engine, path: str):
-        if not os.path.isfile(path):
+        if not project_file_exists(path):
             raise FileNotFoundError(f"Player splash image is missing: {path}")
         stamp = texture_stamp(path, "splash_image")
         if stamp == 0:
@@ -245,9 +247,15 @@ class SplashPlayer:
 
     def _load_video(self, native_engine, path: str):
         with ExitStack() as handles:
-            f = handles.enter_context(open(path, "rb"))
-            size = os.fstat(f.fileno()).st_size
-            header = f.read(24)
+            if mounted_project_vfs(path) is not None:
+                from infernux.lib import _Infernux
+
+                f = handles.enter_context(_Infernux._FileInput(path))
+                size = f.size
+            else:
+                f = handles.enter_context(open(path, "rb"))
+                size = os.fstat(f.fileno()).st_size
+            header = f.read(min(size, 24))
             if len(header) != 24 or header[:8] != b"INFSPLSH":
                 raise RuntimeError(f"Player video splash header is invalid: {path}")
             count, fps, width, height = struct.unpack("<IfII", header[8:])
@@ -258,7 +266,7 @@ class SplashPlayer:
             if len(index_bytes) != count * 8:
                 raise RuntimeError(f"Player video splash index is truncated: {path}")
             index = list(struct.iter_unpack("<II", index_bytes))
-            data_offset = f.tell()
+            data_offset = 24 + count * 8
             if any(length == 0 or offset + length > size - data_offset
                    for offset, length in index):
                 raise RuntimeError(f"Player video splash frame is truncated: {path}")
@@ -268,7 +276,7 @@ class SplashPlayer:
             self._vindex = index
             self._vdata_offset = data_offset
             self._vfile = f
-            handles.pop_all()
+            self._vfile_scope = handles.pop_all()
         self._vlast_frame = -1
 
         # Upload first frame immediately
@@ -319,8 +327,9 @@ class SplashPlayer:
         self._tex_resource_key = ""
         self._image_path = ""
         self._image_stamp = 0
-        if self._vfile:
-            self._vfile.close()
+        if self._vfile_scope is not None:
+            self._vfile_scope.close()
+            self._vfile_scope = None
             self._vfile = None
         self._vindex = []
         self._vlast_frame = -1

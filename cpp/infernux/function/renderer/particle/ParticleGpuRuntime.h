@@ -47,8 +47,9 @@ inline constexpr std::array<const char *, static_cast<size_t>(GpuKernelStage::Co
     "contact_dispatch", "render_reset", "rendering",
 };
 
-[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API ShaderTargetCode
-DecodeParticleComputeStage(std::string_view archive, ShaderCodeTarget expectedTarget, const char *stage);
+[[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API ShaderTargetCode DecodeParticleComputeStage(std::string_view archive,
+                                                                                        ShaderCodeTarget expectedTarget,
+                                                                                        const char *stage);
 
 inline bool HasParticleSimulationTargets(const ParticleSimulationTargets *targets, bool fused) noexcept
 {
@@ -154,6 +155,16 @@ struct GpuVectorFieldLayoutDesc
     std::vector<GpuTexture2DParameterDesc> textureParameters;
 };
 
+struct GpuExternalTensorDesc
+{
+    std::string stableId;
+    uint32_t bindingSlot = 0;
+    rhi::BufferHandle buffer;
+    uint64_t byteOffset = 0;
+    uint64_t byteSize = 0;
+    std::shared_ptr<const void> keepAlive;
+};
+
 struct GpuEmitterDesc
 {
     uint32_t capacity = 0;
@@ -165,6 +176,7 @@ struct GpuEmitterDesc
     std::shared_ptr<ParticleComputeProgramCache> programCache;
     std::vector<GpuMeshInterfaceDesc> meshInterfaces;
     GpuVectorFieldLayoutDesc vectorFields;
+    std::vector<GpuExternalTensorDesc> externalTensors;
     rhi::BufferHandle collisionSceneHeader;
     rhi::BufferHandle collisionSceneColliders;
     rhi::BufferHandle collisionSceneGridOffsets;
@@ -346,6 +358,8 @@ class ParticleGpuRuntime
     /// byte ranges are shared by descriptor creation and RenderGraph imports.
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const std::vector<rhi::BufferBinding> &
     MeshBufferBindings() const noexcept;
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API const std::vector<rhi::BufferBinding> &
+    ExternalTensorBindings() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle StateBuffer() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle FreeListBuffer() const noexcept;
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BufferHandle CounterBuffer() const noexcept;
@@ -374,6 +388,7 @@ class ParticleGpuRuntime
     struct ResidentState;
     struct DataInterfaceState;
     struct VectorFieldState;
+    struct ExternalTensorState;
     struct ReflectedStages;
 
     [[nodiscard]] bool CreateInternal(rhi::Device &device, const GpuEmitterDesc &desc,
@@ -402,6 +417,7 @@ class ParticleGpuRuntime
     std::shared_ptr<ResidentState> m_residentState;
     std::unique_ptr<DataInterfaceState> m_dataInterfaces;
     std::unique_ptr<VectorFieldState> m_vectorFields;
+    std::unique_ptr<ExternalTensorState> m_externalTensors;
     std::unique_ptr<ParticleGpuContinuationRuntime> m_continuation;
     std::unique_ptr<ParticleGpuContactRuntime> m_contacts;
     std::shared_ptr<ParticleComputeProgramCache> m_programCache;

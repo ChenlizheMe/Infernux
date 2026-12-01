@@ -8,9 +8,20 @@ to a second resource identity.
 
 from __future__ import annotations
 
+import os
+
+from infernux import resources
+from infernux.application import Application
+from infernux.components.fields import get_raw_field_value
+from infernux.core.asset_ref import AssetRefBase, get_asset_type_for_ref
+from infernux.core.assets import AssetManager
+from infernux.engine.project_context import resolve_runtime_asset_guid
 
 _font_asset_revision = 1
 _reported_font_errors = set()
+_editor_font_catalog = None
+_editor_font_paths: dict[str, str] = {}
+_materialized_player_fonts: set[str] = set()
 
 
 class FontAssetUnavailable(FileNotFoundError):
@@ -39,6 +50,8 @@ def invalidate_ui_font_asset(path: str, native) -> None:
     """Publish a committed Font change without probing files during rendering."""
     global _font_asset_revision
     _reported_font_errors.clear()
+    _editor_font_paths.clear()
+    _materialized_player_fonts.clear()
     if native is not None and native.has_renderer:
         native.invalidate_ui_font_asset(path)
     _font_asset_revision += 1
@@ -50,8 +63,6 @@ def invalidate_ui_font_asset(path: str, native) -> None:
 def _font_reference_guid(reference) -> str:
     if reference is None:
         return ""
-    from infernux.core.asset_ref import AssetRefBase, get_asset_type_for_ref
-
     if not isinstance(reference, AssetRefBase):
         raise TypeError("UI font fields require a Font asset reference")
     if get_asset_type_for_ref(reference) != "Font":
@@ -65,38 +76,53 @@ def ui_font_reference_path(reference) -> str:
     if not guid:
         return ""
 
-    from infernux.application import Application
-
     if Application.is_player():
         # Player managed resources are already identified by GUID. Resolve the
         # cooked payload directly; do not round-trip through a source alias or
         # let ``path_hint`` become a second runtime identity.
-        from infernux.engine.project_context import resolve_runtime_asset_guid
-
         cooked_path = str(resolve_runtime_asset_guid(guid) or "")
         if not cooked_path:
             raise FontAssetUnavailable(
                 "", guid, f"Font asset GUID is absent from the Player catalog: {guid}"
             )
+        if cooked_path not in _materialized_player_fonts:
+            from infernux.engine.platform_player_bootstrap import (
+                _materialize_project_files, mounted_project_vfs,
+            )
+            if mounted_project_vfs(cooked_path) is not None:
+                # ImGui's native font loader requires an OS file. Keep GUID
+                # identity and materialize only this immutable cooked payload.
+                try:
+                    _materialize_project_files((cooked_path,))
+                except (OSError, RuntimeError) as error:
+                    raise FontAssetUnavailable(
+                        cooked_path, guid, f"Player font payload is unavailable for GUID {guid}: {error}"
+                    ) from error
+                _materialized_player_fonts.add(cooked_path)
         return cooked_path
 
-    from infernux.core.assets import AssetManager
-
+    global _editor_font_catalog
     database = AssetManager.require_asset_database()
+    catalog = database, database.query_generation
+    if _editor_font_catalog != catalog:
+        _editor_font_catalog = catalog
+        _editor_font_paths.clear()
+    cached = _editor_font_paths.get(guid)
+    if cached is not None:
+        return cached
+
     authored_path = str(database.get_path_from_guid(guid) or "").strip()
     if not authored_path:
         raise FontAssetUnavailable("", guid, f"Font asset GUID is unavailable: {guid}")
-    import os
     if not os.path.isfile(authored_path):
         raise FontAssetUnavailable(authored_path, guid, f"Font asset GUID is unavailable: {guid}")
+    _editor_font_paths[guid] = authored_path
     return authored_path
 
 
 def ui_font_references(component, primary_field: str = "font",
                        fallback_field: str = "fallback_fonts"):
     """Return raw GUID references without triggering eager asset loading."""
-    from infernux.components.fields import get_raw_field_value
-
     primary = get_raw_field_value(component, primary_field)
     fallbacks = list(get_raw_field_value(component, fallback_field) or ())
     return primary, fallbacks
@@ -108,9 +134,7 @@ def ui_font_paths(component, primary_field: str = "font",
     primary, fallbacks = ui_font_references(
         component, primary_field, fallback_field,
     )
-    from infernux.resources import engine_font_path
-
-    default_path = str(engine_font_path)
+    default_path = str(resources.engine_font_path)
     primary_path = ui_font_reference_path(primary)
     if not primary_path:
         primary_path = default_path

@@ -65,14 +65,22 @@ def _stable_target_id(target: Any) -> int:
 
 
 def _resolve_target(stored_ref: Any, game_object_id: int,
-                    comp_type_name: str, component_id: int) -> Any:
+                    comp_type_name: str, component_id: int, *, scene_world_id: int = 0) -> Any:
     """Resolve the identity captured by a command, never a same-type peer."""
     if not game_object_id or not comp_type_name:
         return stored_ref
-    obj = _find_runtime_object(game_object_id)
+    if scene_world_id:
+        scene = _get_scene_by_world_id(scene_world_id)
+        obj = scene.find_by_id(game_object_id) if scene is not None else None
+    else:
+        obj = _find_runtime_object(game_object_id)
     if obj is not None:
         if comp_type_name == "GameObject":
             return obj
+        if comp_type_name == "Transform":
+            tr = getattr(obj, "transform", None)
+            if tr is not None and (not component_id or int(getattr(tr, "component_id", 0) or 0) == component_id):
+                return tr
         if component_id:
             for component in (obj.get_py_components() or ()):
                 if int(component.component_id) == component_id:

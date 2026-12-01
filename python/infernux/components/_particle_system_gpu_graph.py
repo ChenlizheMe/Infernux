@@ -352,7 +352,7 @@ class _ParticleGpuGraphMixin:
                 for stable_id, seconds in self._pending_seek_seconds.items()
                 if stable_id in live_stable_ids
             }
-            for index, (emitter, controller, preserved) in enumerate(zip(metadata.emitters, controllers, preserve_states)):
+            for index, (_emitter, controller, preserved) in enumerate(zip(metadata.emitters, controllers, preserve_states)):
                 if not preserved:
                     self._set_emitter_prewarm_pending(index, controller.is_playing, metadata=metadata)
 

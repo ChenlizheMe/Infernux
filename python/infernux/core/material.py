@@ -50,6 +50,38 @@ _RENDER_QUEUE_TRANSPARENT: int = 3000
 # ── Default alpha clip threshold ──
 _DEFAULT_ALPHA_CLIP_THRESHOLD: float = 0.5
 
+_RENDER_STATE_OVERRIDE_BY_FIELD = {
+    "cullMode": "CULL_MODE",
+    "depthWriteEnable": "DEPTH_WRITE",
+    "depthTestEnable": "DEPTH_TEST",
+    "depthCompareOp": "DEPTH_COMPARE_OP",
+    "blendEnable": "BLEND_ENABLE",
+    "srcColorBlendFactor": "BLEND_MODE",
+    "dstColorBlendFactor": "BLEND_MODE",
+    "colorBlendOp": "BLEND_MODE",
+    "srcAlphaBlendFactor": "BLEND_MODE",
+    "dstAlphaBlendFactor": "BLEND_MODE",
+    "alphaBlendOp": "BLEND_MODE",
+    "renderQueue": "RENDER_QUEUE",
+    "alphaClipEnabled": "ALPHA_CLIP",
+    "alphaClipThreshold": "ALPHA_CLIP",
+}
+
+
+def with_authored_render_state(document: dict, fields, *, whole_state: bool = False) -> dict:
+    """Translate authored render-state fields to the material's inheritance mask."""
+    from infernux.lib import RenderStateOverride
+
+    names = {_RENDER_STATE_OVERRIDE_BY_FIELD[field] for field in fields if field in _RENDER_STATE_OVERRIDE_BY_FIELD}
+    if whole_state:
+        names = set(_RENDER_STATE_OVERRIDE_BY_FIELD.values()) | {"SURFACE_TYPE"}
+    if not names:
+        return document
+    overrides = int(document.get("renderStateOverrides", 0))
+    for name in names:
+        overrides |= int(getattr(RenderStateOverride, name))
+    return {**document, "renderStateOverrides": overrides}
+
 
 class Material(ResourceProxy):
     """Pythonic wrapper around C++ InxMaterial.
@@ -150,12 +182,23 @@ class Material(ResourceProxy):
         return self.to_dict()
 
     def apply_dict(self, document: dict) -> bool:
-        """Transactionally apply a material document."""
-        return bool(self._native.deserialize_document(document))
+        """Apply a live edit and claim the render-state fields it changes."""
+        state = document.get("renderState")
+        if isinstance(state, dict):
+            previous = self.serialize_document()
+            old_overrides = previous.get("renderStateOverrides", 0)
+            if (document.get("renderStateOverrides", old_overrides) == old_overrides
+                    and document.get("shaders") == previous.get("shaders")):
+                old_state = previous.get("renderState", {})
+                changed = (field for field, value in state.items() if old_state.get(field) != value)
+                if old_overrides and "renderStateOverrides" not in document:
+                    document = {**document, "renderStateOverrides": old_overrides}
+                document = with_authored_render_state(document, changed)
+        return self.deserialize_document(document)
 
     def deserialize_document(self, document: dict) -> bool:
         """Apply the canonical editor document transactionally."""
-        return self.apply_dict(document)
+        return bool(self._native.deserialize_document(document))
 
     @staticmethod
     def _parse_embedded_model_material_path(file_path: str) -> Optional[Tuple[str, int]]:
@@ -483,18 +526,73 @@ class Material(ResourceProxy):
         self._flush_save()
 
     def _flush_save(self):
-        """Execute the actual disk write."""
-        if self._preview_active:
+        """Submit an asynchronous DocumentStore write via AssetManager when available."""
+        if self._preview_active or (
+            callable(getattr(self._native, "has_preview_overlay", None))
+            and self._native.has_preview_overlay()
+        ):
             return
         if Material._suppress_auto_save or self._cannot_persist():
             self._save_pending = False
             Material._pending_saves.pop(id(self), None)
             return
         file_path = getattr(self._native, "file_path", None)
-        if not file_path:
+        if not file_path or "::submat:" in file_path:
             return
+        try:
+            from infernux.engine.play_mode import PlayModeManager, PlayModeState
+
+            pm = PlayModeManager.instance()
+            if pm is not None and pm.state is not PlayModeState.EDIT:
+                self._save_pending = False
+                Material._pending_saves.pop(id(self), None)
+                return
+        except ImportError:
+            pass
+
         self._last_save_time = time.monotonic()
         try:
+            # If DocumentRegistry owns a formal MATERIAL document for this asset,
+            # mark it dirty and schedule its debounced DocumentStore save rather than
+            # scheduling a second write outside DocumentStore.
+            guid = str(getattr(self._native, "guid", "") or "").strip()
+            if guid:
+                try:
+                    from infernux.engine.interaction import DocumentKey, DocumentKind, DocumentRegistry
+
+                    doc_reg = DocumentRegistry._instance
+                    if doc_reg is not None:
+                        doc = doc_reg.get_by_key(DocumentKey.asset(DocumentKind.MATERIAL, guid))
+                        if doc is not None and doc.controller is not None:
+                            doc_reg.mark_changed(doc.document_id, view_id="runtime_material_api")
+                            if hasattr(doc.controller, "schedule_autosave"):
+                                doc.controller.schedule_autosave()
+                            self._save_error_reported = False
+                            self._save_pending = False
+                            Material._pending_saves.pop(id(self), None)
+                            return
+                except Exception as exc:
+                    from infernux.debug import Debug
+
+                    Debug.log_suppressed("Material._flush_pending_save.doc_registry", exc)
+
+            from infernux.core.assets import AssetManager
+            from infernux.engine.interaction.material_authoring import dump_material_document
+
+            if AssetManager._asset_database is not None:
+                ser_doc = getattr(
+                    self._native, "serialize_authoring_document", None
+                ) or getattr(self._native, "serialize_document", None)
+                doc = ser_doc() if callable(ser_doc) else None
+                snapshot = dump_material_document(doc) if isinstance(doc, dict) else (self._native.serialize() + "\n")
+                AssetManager.set_material_save_snapshot(file_path, snapshot)
+                ticket = AssetManager._save_material_resource(self._native, file_path)
+                if ticket is not False:
+                    self._save_error_reported = False
+                    self._save_pending = False
+                    Material._pending_saves.pop(id(self), None)
+                    return
+
             ok = self._native.save()
             if ok:
                 self._save_error_reported = False
@@ -662,14 +760,37 @@ class Material(ResourceProxy):
         self._auto_save()
 
     def set_buffer(self, name: str, buffer: Buffer | None) -> None:
-        """Bind a whole GPU Buffer to a shader material field for this run."""
+        """Bind a GPU Buffer, Tensor, or TensorBuffer to a shader material field."""
         if buffer is None:
             self._native.set_buffer(name, None)
             return
         from infernux.compute import Buffer
+        from infernux.lib import _Infernux
+        from infernux.nn._tensor import Tensor
 
+        if isinstance(buffer, Tensor):
+            if buffer.device != "gpu" or not buffer.is_contiguous():
+                raise TypeError("Material buffers require a contiguous GPU Tensor or Buffer")
+            raw_buf = buffer._data
+            if raw_buf._native is None:
+                raise TypeError("Material buffers require an open GPU Buffer or Tensor")
+            aligned_bytes = max(4, ((int(buffer.nbytes) + 3) // 4) * 4) if buffer.numel() > 0 else int(raw_buf.nbytes)
+            if buffer._storage_offset != 0 or raw_buf._byte_offset != 0 or aligned_bytes != int(raw_buf._native.byte_size):
+                raise ValueError("Material buffers require the whole typed allocation")
+            self._native.set_buffer(name, raw_buf._native)
+            return
+        tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+        if tb_cls is not None and isinstance(buffer, tb_cls):
+            backing = buffer.gpu_buffer
+            if backing is None or not buffer.is_contiguous:
+                raise TypeError("Material buffers require a contiguous GPU TensorBuffer")
+            aligned_bytes = max(4, ((int(buffer.nbytes) + 3) // 4) * 4) if int(buffer.numel) > 0 else int(backing.byte_size)
+            if int(buffer.effective_byte_offset) != 0 or aligned_bytes != int(backing.byte_size):
+                raise ValueError("Material buffers require the whole typed allocation")
+            self._native.set_buffer(name, backing)
+            return
         if not isinstance(buffer, Buffer) or buffer.device != "gpu" or buffer._native is None:
-            raise TypeError("Material buffers require an open GPU Buffer")
+            raise TypeError("Material buffers require an open GPU Buffer or Tensor")
         if buffer._byte_offset or buffer.nbytes != buffer._native.byte_size:
             raise ValueError("Material buffers require the whole typed allocation")
         self._native.set_buffer(name, buffer._native)

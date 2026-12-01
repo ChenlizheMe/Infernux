@@ -59,9 +59,13 @@ groupshared uint reservedTileStart;
 // The remaining records hold each world's timestep and inverse square root of impratio as float bits.
 // topology stores one geom-to-body record per geom, then body records with last DOF of the welded body,
 // root body, translational inverse weight as float bits and subtree body count.
-uint4 contactBody(uint geometry)
+uint4 contactBody(uint world, uint geometry)
 {
-    return topology[settings[0].x + topology[geometry].x];
+    uint rows, elementBytes;
+    topology.GetDimensions(rows, elementBytes);
+    const uint count = settings[0].x + settings[1].x;
+    const uint base = rows == count ? 0u : world * count;
+    return topology[base + settings[0].x + topology[geometry].x];
 }
 
 uint nextContactDof(uint first, uint second)
@@ -160,8 +164,10 @@ void resetIslandWork(uint worlds)
 {
     contactIslandCounts[worlds].store(0u);
     contactIslandCounts[worlds + 1u].store(0u);
+    contactIslandCounts[worlds + 2u].store(0u);
     contactIslandDispatch[0] = uint4(0u, 1u, 1u, 0u);
     contactIslandDispatch[1] = uint4(0u, 1u, 1u, 0u);
+    contactIslandDispatch[2] = uint4(0u, 1u, 1u, 0u);
 }
 
 [shader("compute")]
@@ -343,11 +349,12 @@ uint contactColumnCount(uint a, uint b)
 
 uint2 measureContactRows<let Controlled : bool>(uint world, Contact contact, bool elliptic)
 {
-    const bool separated = contact.positionDistance.w - contact.normalMargin.w >= 0.0;
+    const float skin = Controlled ? 1.0e-4f : 0.0;
+    const bool separated = contact.positionDistance.w - contact.normalMargin.w > skin;
     if ((contact.geometry.w & ContactConstraint) == 0 || (separated && contact.tangentAdhesion.w == 0.0))
         return uint2(0u);
-    const uint a = contactBody(contact.geometry.x).x;
-    const uint b = contactBody(contact.geometry.y).x;
+    const uint a = contactBody(world, contact.geometry.x).x;
+    const uint b = contactBody(world, contact.geometry.y).x;
     if (Controlled)
     {
         const uint bodyBase = world * settings[1].x;
@@ -669,9 +676,9 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
     const float2 world = asfloat(settings[2 + worldIndex].xy);
     const bool elliptic = (config.w & EllipticCone) != 0;
     const bool implicitContact = (config.w & (DiscreteConstraints | ImplicitContactStabilization)) != 0;
-    const bool unclamped = (config.w & (UnclampedReference | DiscreteConstraints)) != 0;
-    const uint4 bodyA = contactBody(contact.geometry.x);
-    const uint4 bodyB = contactBody(contact.geometry.y);
+    const bool unclamped = implicitContact || (config.w & UnclampedReference) != 0;
+    const uint4 bodyA = contactBody(worldIndex, contact.geometry.x);
+    const uint4 bodyB = contactBody(worldIndex, contact.geometry.y);
     float weight = asfloat(bodyA.z) + asfloat(bodyB.z);
     const float ratio = world.y * world.y;
     const float friction = contact.friction.x;
@@ -732,6 +739,11 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
     }
 
     const bool coulomb = (config.w & CoulombFriction) != 0u;
+    const float tangentSlip = (elliptic && span.y > 1)
+                                  ? length(float2(velocities[1], span.y > 2 ? velocities[2] : 0.0))
+                                  : 0.0;
+    const float motionSpeed = max(abs(velocities[0]), tangentSlip);
+    const float depenRate = lerp(4.8, 0.35, saturate((motionSpeed - 0.04) * 6.25));
     for (uint row = 0; row < span.y; ++row)
     {
         const float velocity = velocities[row];
@@ -739,7 +751,16 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
         // Deep overlap (spawned bodies, tunnelling impacts) recovers at a bounded rate. The
         // impedance above still sees the true depth; only the spring target is limited.
         const float maxRecovery = asfloat(settings[2u + config.z].w);
-        float acceleration = constraintAcceleration(response, max(position, -maxRecovery), velocity, 0.0);
+        const float maxDepenVel = asfloat(settings[3u + config.z].x);
+        const float clampedPos = clamp(position, -maxRecovery, 0.0);
+        const bool subStepRigidRef = implicitContact && contact.reference.x > 0.0 && contact.reference.x < world.x;
+        const float depenVel = subStepRigidRef
+                                   ? min(-depenRate * clampedPos, maxDepenVel)
+                                   : min(-response.y * clampedPos * world.x / response.w, maxDepenVel);
+        const float posAccel = depenVel / world.x;
+        float acceleration = posAccel - (response.z * velocity) / response.w;
+        if ((velocity < -0.05 || (tangentSlip > 0.08 && velocity < 0.0)) && contact.extra.z == 0.0)
+            acceleration = min(acceleration, -velocity / world.x);
         float frictionCoefficient = 0.0;
         if (elliptic && row > 0)
         {
@@ -748,8 +769,7 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
             d /= scale;
             if (coulomb)
             {
-                // Coulomb rows aim to arrest slip within this step. Their force stays bounded by
-                // mu times the normal force, so a large target cannot lift a sliding body.
+                // Coulomb rows aim to arrest slip within this step while staying bounded by mu * normalForce.
                 frictionCoefficient = mu;
                 acceleration = -velocity / world.x;
             }

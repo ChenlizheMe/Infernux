@@ -10,7 +10,7 @@ import sys
 import uuid
 
 # ── Player mode detection ───────────────────────────────────────────
-# Set by the Nuitka boot script BEFORE any Infernux imports.
+# The Nuitka bootstrap sets this before importing Infernux.
 # Guards editor-only imports to keep standalone builds fast and lean.
 _PLAYER_MODE = os.environ.get("_INFERNUX_PLAYER_MODE")
 
@@ -151,8 +151,13 @@ def _load_player_build_manifest(project_path: str) -> dict[str, object]:
 
     manifest_path = os.path.join(project_path, "BuildManifest.json")
     try:
-        with open(manifest_path, "r", encoding="utf-8") as stream:
-            manifest = json.load(stream)
+        if os.environ.get("_INFERNUX_PLAYER_VFS_PROJECT_ROOT"):
+            from infernux.engine.platform_player_bootstrap import read_player_build_manifest
+
+            manifest = read_player_build_manifest(os.environ["_INFERNUX_PLAYER_DATA_ROOT"])
+        else:
+            with open(manifest_path, "r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Player package has no BuildManifest.json: {manifest_path}"
@@ -214,7 +219,7 @@ def _load_player_build_manifest(project_path: str) -> dict[str, object]:
     return manifest
 
 
-def run_player(project_path: str, engine_log_level=LogLevel.Info):
+def run_player(project_path: str, engine_log_level=LogLevel.Info, *, _prepare_runtime_modules=None):
     """Launch Infernux in standalone player mode (no editor chrome).
 
     Opens the first scene declared by BuildManifest.json, applies its display
@@ -283,7 +288,7 @@ def run_player(project_path: str, engine_log_level=LogLevel.Info):
             window_resizable=window_resizable,
             render_output=manifest["render_output"],
         )
-        bootstrap.run()
+        bootstrap.run(prepare_runtime_modules=_prepare_runtime_modules)
         bootstrap.engine._set_process_owned_exit()
 
         if not bootstrap.engine.get_native_engine().exit_requested:

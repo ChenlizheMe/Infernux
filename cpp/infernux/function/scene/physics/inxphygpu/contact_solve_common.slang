@@ -9,7 +9,7 @@
 
 static const uint CgWidth = 64;
 static const uint LargeCgWidth = 256;
-static const float CgMinValue = 1.0e-15;
+static const float CgMinValue = ContactSolverMinValue;
 static const float AlphaNoise = 9.5367431640625e-7;
 static const uint Running = 0;
 static const uint Converged = 1;
@@ -57,6 +57,23 @@ groupshared uint uniformStatus;
 
 float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
 {
+#ifndef INX_SHADER_TARGET_WGSL
+    if (WaveGetLaneCount() == 32u && (width & 31u) == 0u)
+    {
+        const float4 waveSum = WaveActiveSum(partial);
+        const uint numWaves = width >> 5u;
+        if (numWaves == 1u)
+            return waveSum;
+        if (WaveIsFirstLane())
+            cgReduction[lane >> 5u] = waveSum;
+        GroupMemoryBarrierWithGroupSync();
+        float4 total = cgReduction[0];
+        for (uint w = 1u; w < numWaves; ++w)
+            total += cgReduction[w];
+        GroupMemoryBarrierWithGroupSync();
+        return total;
+    }
+#endif
     // Local invocation indices define the shared-memory layout. Vulkan's
     // subgroup membership and lane order need not follow these indices.
     cgReduction[lane] = partial;
@@ -84,6 +101,42 @@ float4 reduceCg(float4 partial, uint lane, uint width = CgWidth)
 void reduceCgTriple(float3 a, float3 b, float3 c, uint lane, uint width,
                     out float3 outA, out float3 outB, out float3 outC)
 {
+    if (WaveGetLaneCount() == 32u && (width & 31u) == 0u)
+    {
+        const float3 wa = WaveActiveSum(a);
+        const float3 wb = WaveActiveSum(b);
+        const float3 wc = WaveActiveSum(c);
+        const uint numWaves = width >> 5u;
+        if (numWaves == 1u)
+        {
+            outA = wa;
+            outB = wb;
+            outC = wc;
+            return;
+        }
+        const uint waveIdx = lane >> 5u;
+        if (WaveIsFirstLane())
+        {
+            cgReduction[3u * waveIdx] = float4(wa, wb.x);
+            cgReduction[3u * waveIdx + 1u] = float4(wb.yz, wc.xy);
+            cgReduction[3u * waveIdx + 2u] = float4(wc.z, 0.0, 0.0, 0.0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float4 r0 = cgReduction[0];
+        float4 r1 = cgReduction[1];
+        float4 r2 = cgReduction[2];
+        for (uint w = 1u; w < numWaves; ++w)
+        {
+            r0 += cgReduction[3u * w];
+            r1 += cgReduction[3u * w + 1u];
+            r2 += cgReduction[3u * w + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        outA = r0.xyz;
+        outB = float3(r0.w, r1.xy);
+        outC = float3(r1.zw, r2.x);
+        return;
+    }
     // Reuse cgReduction so cooperative island kernels fit within 32 KB shared memory on mobile GPUs.
     const float4 r0 = reduceCg(float4(a, b.x), lane, width);
     const float4 r1 = reduceCg(float4(b.yz, c.xy), lane, width);

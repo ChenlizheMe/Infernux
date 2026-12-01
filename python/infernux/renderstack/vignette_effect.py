@@ -8,7 +8,7 @@ Parameters:
     intensity   — vignette strength (0 = off, 1 = full black edges)
     smoothness  — falloff softness
     roundness   — shape control (1 = circular, lower = squared)
-    rounded     — force perfectly circular regardless of aspect ratio
+    rounded     — use a circular falloff at any aspect ratio
 """
 
 from __future__ import annotations

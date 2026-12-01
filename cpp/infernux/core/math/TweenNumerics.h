@@ -47,8 +47,7 @@ inline int ImpulseIterations(float duration, int vibrato)
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline std::vector<float>
-ImpulseDurations(float duration, int count, bool fadeOut)
+inline std::vector<float> ImpulseDurations(float duration, int count, bool fadeOut)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)

@@ -35,10 +35,12 @@ class AuthorPipeline(RenderPipeline):
         source = graph.create_texture("source", format=Format.RGBA16_SFLOAT, samples=1)
         graded = graph.create_texture("graded", format=Format.RGBA16_SFLOAT, samples=1)
         color = graph.create_texture("color", camera_target=True)
+        dependency = graph.create_texture("dependency", format=Format.RGBA16_SFLOAT, samples=1)
         graph.add_pass("Fill").write_color(source).bind_parameter_block(
             "fill", fill_parameters(0),
         ).fullscreen_quad(str(self.fill))
-        graph.add_pass("Grayscale").write_color(graded).set_texture("image", source).bind_parameter_block(
+        graph.add_pass("DeclaredDependency").write_color(dependency).fullscreen_quad(str(self.fill))
+        graph.add_pass("Grayscale").read(dependency).write_color(graded).set_texture("image", source).bind_parameter_block(
             "grayscale", {"strength": 0},
         ).fullscreen_quad(str(self.gray))
         graph.add_pass("Copy").write_color(color).set_texture("source_tex", graded).fullscreen_quad("infernux/internal/fullscreen_copy")
@@ -139,18 +141,23 @@ class Grayscale(shader.fullscreen):
             scene.destroy_game_object(obj)
         camera = scene.create_game_object("着色器测试相机")
         camera.transform.position = Vector3(0, 0, -5)
-        camera.add_component("Camera")
+        scene.main_camera = camera.add_component("Camera")
         frontend.set_render_pipeline(pipeline)
         native.set_game_camera_enabled(True)
+        world = SceneManager.instance()._authoring_runtime_world_id
+        sequence = native._game_screen_status(world)["accepted_sequence"]
         frame, changed, ticket = 0, 0, None
         broken_source = None
         oversized_source = None
 
         def after_draw():
-            nonlocal frame, changed, ticket, completed, broken_source, oversized_source
+            nonlocal frame, changed, ticket, completed, broken_source, oversized_source, sequence
             try:
                 frame += 1
-                if ticket is None and frame >= changed + 6:
+                native.request_full_speed_frame()
+                screen = native._game_screen_status(world)
+                if (ticket is None and frame >= changed + 6 and native.game_presentation_ready
+                        and screen["completed_sequence"] > sequence):
                     ticket = frontend.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
                     pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -170,6 +177,8 @@ class Grayscale(shader.fullscreen):
                                                np.ones_like(linear[..., :1])), axis=-1)
                     print("AUTHOR_FULLSCREEN", pipeline.phase, pixels[24, 32].tolist(), "builds", pipeline.builds, flush=True)
                     np.testing.assert_allclose(pixels, np.broadcast_to(expected, pixels.shape), atol=0.005)
+                    assert any(name.endswith("DeclaredDependency") for name in
+                               native.renderer_frame_snapshot["game_render_graph_pass_names"])
                     assert pipeline.builds == 1
                     assert inx.Shader.is_loaded(str(fill), "fragment")
                     assert inx.Shader.is_loaded("infernux/internal/fullscreen_copy", "fragment")
@@ -253,6 +262,7 @@ class Grayscale(shader.fullscreen):
                     elif pipeline.phase == 9:
                         gray.write_text(oversized_source, encoding="utf-8")
                         assert inx.Shader.reload(str(gray))
+                    sequence = screen["accepted_sequence"]
                     changed, ticket = frame, None
                 if frame > 160:
                     raise AssertionError("Author fullscreen readback timed out")

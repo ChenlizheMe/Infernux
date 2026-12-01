@@ -34,7 +34,7 @@ class UIFrame(InxUIScreenComponent):
     clip_content: bool = serialized_field(default=False, group="Appearance")
     _GEOMETRY_FIELDS = InxUIScreenComponent._GEOMETRY_FIELDS | frozenset({
         "layout_direction", "gap", "padding_left", "padding_right",
-        "padding_top", "padding_bottom", "align_items", "justify_content", "clip_content",
+        "padding_top", "padding_bottom", "align_items", "justify_content",
     })
 
     def rebuild_layout(self, canvas_width=None, canvas_height=None):
@@ -47,8 +47,8 @@ class UIFrame(InxUIScreenComponent):
     def on_disable(self):
         from ._layout_driver import release_frame
         release_frame(self)
-        from .inx_ui_screen_component import _invalidate_rect_cache
-        _invalidate_rect_cache()
+        from .inx_ui_screen_component import _invalidate_rect_cache, _layout_canvas
+        _invalidate_rect_cache(canvas=_layout_canvas(self))
 
     def on_destroy(self):
         from ._layout_driver import release_frame

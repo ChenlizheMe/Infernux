@@ -7,7 +7,9 @@
 #include "WorldUIDrawOrder.h"
 #include <function/renderer/MaterialSamplerState.h>
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/RhiSceneRenderer.h>
+#include <function/renderer/ScriptableRenderContext.h>
 #include <function/renderer/TextureCompatibility.h>
 #include <function/renderer/TextureUploadBuilder.h>
 #include <function/renderer/rhi/RhiBuffer.h>
@@ -762,6 +764,51 @@ CompletedUIFrame RhiScreenUIRenderer::CaptureCommands(std::shared_ptr<const Rend
         }
     }
     return snapshot;
+}
+
+bool RhiScreenUIRenderer::PrepareViewPipelines(const RenderViewPlan &plan, const RhiRenderGraph &graph)
+{
+    bool ready = true;
+    for (const auto index : graph.ExecutionOrder()) {
+        for (const auto &command : graph.Description().passes[index].commands) {
+            if (command.type == GraphCommandType::DrawScreenUI)
+                ready &= PrepareScreenPipelines(plan.ui, command.screenUIList, graph.GetMaterialPass(index));
+            else if (command.type == GraphCommandType::DrawWorldUI)
+                ready &= PrepareWorldPipelines(plan.worldUI, plan.view->cullingMask & command.worldUILayerMask,
+                                               graph.GetMaterialPass(index));
+        }
+    }
+    return ready;
+}
+
+bool RhiScreenUIRenderer::PrepareScreenPipelines(const CompletedUIFrame &ui, int list,
+                                                 const MaterialPassPipelineDescriptor &target)
+{
+    if (!ui)
+        return true;
+    const auto &snapshot = static_cast<const Snapshot &>(*ui);
+    bool ready = true;
+    for (const auto &draw : snapshot.draws[list])
+        if (draw.material)
+            ready &= m_materials->PreparePipeline(*draw.material, false, target);
+    return ready;
+}
+
+bool RhiScreenUIRenderer::PrepareWorldPipelines(const CompletedUIFrame &ui, uint32_t cullingMask,
+                                                const MaterialPassPipelineDescriptor &target)
+{
+    if (!ui)
+        return true;
+    const auto &snapshot = static_cast<const Snapshot &>(*ui);
+    bool ready = true;
+    for (const auto &element : snapshot.commands->worldElements) {
+        if ((element.placement.layerMask & cullingMask) == 0)
+            continue;
+        for (int i = element.commandStart; i < element.commandEnd; ++i)
+            if (const auto &draw = snapshot.draws[2][i]; draw.material)
+                ready &= m_materials->PreparePipeline(*draw.material, element.placement.alwaysOnTop, target);
+    }
+    return ready;
 }
 
 bool RhiScreenUIRenderer::Render(const CompletedUIFrame &ui, const rhi::GraphicsCommandEncoder &commands, int list,

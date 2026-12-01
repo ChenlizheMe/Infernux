@@ -338,7 +338,8 @@ constexpr float MinShadowCascadeNear = 1.0f;
     if (cascade == 0)
         return projectionNear;
     const float previousSpan = splits[cascade] - splits[cascade - 1];
-    return std::max(projectionNear, splits[cascade] - std::max(0.0001f, previousSpan * DirectionalCascadeBlendFraction));
+    return std::max(projectionNear,
+                    splits[cascade] - std::max(0.0001f, previousSpan * DirectionalCascadeBlendFraction));
 }
 
 [[nodiscard]] inline ShadowView BuildStableDirectionalCascade(uint64_t lightId, uint32_t cascade,

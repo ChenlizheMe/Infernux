@@ -25,7 +25,7 @@ RuntimeAssetPayload AudioClipLoader::Load(const std::string &filePath, const std
         throw std::invalid_argument("AudioClipLoader requires a file path and GUID");
 
     auto fsPath = ToFsPath(filePath);
-    if (!std::filesystem::is_regular_file(fsPath))
+    if (!InputFileExists(fsPath))
         throw std::runtime_error("Audio source file is unavailable: " + filePath);
 
     auto clip = std::make_shared<AudioClip>();

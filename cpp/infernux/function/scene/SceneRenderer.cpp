@@ -163,7 +163,13 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
     // Borrowed visible lists can survive into later World/Host frames. Keep
     // their storage immutable; a changed result writes a new cache generation.
     if ((!cacheHit || !contentMatches) && cacheOwner.use_count() > 1) {
-        cacheOwner = std::make_shared<CameraCullCache>(*cacheOwner);
+        // A cache hit patches the retained membership in place. A miss builds
+        // fresh membership and needs only the identity of a reused full list.
+        auto next = cacheHit ? std::make_shared<CameraCullCache>(*cacheOwner)
+                             : std::make_shared<CameraCullCache>();
+        next->usesWorldDrawCalls = cameraCache->usesWorldDrawCalls;
+        next->visibleListRevision = cameraCache->visibleListRevision;
+        cacheOwner = std::move(next);
         cameraCache = cacheOwner.get();
     }
     if (cacheHit) {

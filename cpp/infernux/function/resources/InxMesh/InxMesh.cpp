@@ -1,5 +1,7 @@
 #include "InxMesh.h"
+#include "ModelMeshIdentity.h"
 
+#include <function/resources/InxResource/InxResourceMeta.h>
 #include <function/resources/InxSkinnedMesh/InxSkinnedMesh.h>
 
 #include <core/log/InxLog.h>
@@ -17,6 +19,27 @@ namespace infernux
 namespace
 {
 std::atomic<uint64_t> g_nextMeshStorageIdentity{1};
+}
+
+void InxMesh::SetImportMetadata(std::shared_ptr<const InxResourceMeta> metadata)
+{
+    std::shared_ptr<const ModelMeshIdentityIndex> identities;
+    if (metadata && metadata->HasKey("model_meshes")) {
+        identities = std::make_shared<const ModelMeshIdentityIndex>(
+            nlohmann::json::parse(metadata->GetDataAs<std::string>("model_meshes")));
+    }
+    m_importMetadata = std::move(metadata);
+    m_modelMeshIdentities = std::move(identities);
+}
+
+const std::vector<std::string> *InxMesh::FindModelMeshPath(const std::string &identity) const
+{
+    return m_modelMeshIdentities ? m_modelMeshIdentities->FindPath(identity) : nullptr;
+}
+
+std::string InxMesh::FindModelMeshIdentity(const std::vector<std::string> &path) const
+{
+    return m_modelMeshIdentities ? m_modelMeshIdentities->FindIdentity(path) : std::string{};
 }
 
 void InxMesh::RequireCpuReadable(std::string_view operation) const

@@ -7,6 +7,7 @@
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/rhi/RhiTexture.h>
 
 #include <array>
@@ -65,6 +66,8 @@ class RhiUIMaterialCache final
 
     [[nodiscard]] Group CreateSampledGroup(const rhi::TextureGpuView &texture) const;
     [[nodiscard]] Material Capture(const UIShaderMaterialBinding &binding, bool world);
+    [[nodiscard]] bool PreparePipeline(Prepared &prepared, bool alwaysOnTop,
+                                       const MaterialPassPipelineDescriptor &target);
 
     void Bind(const rhi::GraphicsCommandEncoder &commands, Prepared &prepared, bool alwaysOnTop,
               rhi::BufferHandle constants, uint32_t rootOwner, uint32_t dynamicOffset,
@@ -74,8 +77,6 @@ class RhiUIMaterialCache final
     struct Program;
     Material Resolve(const UIShaderMaterialBinding &binding, bool world);
     [[nodiscard]] std::shared_ptr<Program> PrepareProgram(const std::vector<ShaderStageSelection> &stages, bool world);
-    [[nodiscard]] rhi::GraphicsPipelineHandle CreatePipeline(const Program &program, bool alwaysOnTop,
-                                                             const MaterialPassPipelineDescriptor &target);
     [[nodiscard]] rhi::BindGroupHandle RootGroup(Prepared &prepared, rhi::BufferHandle constants, uint32_t rootOwner);
 
     rhi::Device *m_device = nullptr;

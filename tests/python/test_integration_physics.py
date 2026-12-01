@@ -1142,6 +1142,48 @@ class TestRigidbodyPose:
             rigidbody.move_position(Vector3(1, 2, 3))
 
 
+@pytest.mark.parametrize("change", ["destroy", "deactivate", "kinematic"])
+def test_gpu_impulse_batch_keeps_eligible_rows_across_topology_change(scene, _physics_play, change):
+    import numpy as np
+    import infernux as inx
+
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    for name, x in (("RetiredImpulseBody", 0), ("SurvivingImpulseBody", 4)):
+        owner = scene.create_game_object(name)
+        owner.transform.position = Vector3(x, 5, 0)
+        owner.add_component("SphereCollider")
+        body = owner.add_component("Rigidbody")
+        body.mass = 1.0
+        body.use_gravity = False
+        body.drag = 0.0
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        _physics_play.frames(1, 0.02)
+        retired = runtime.find("RetiredImpulseBody")
+        survivor = runtime.find("SurvivingImpulseBody").get_component("Rigidbody")
+        linear = inx.buffer(shape=2, dtype=inx.vector3, device="gpu",
+                            data=np.array([[5, 0, 0], [0, 2, 0]], dtype=np.float32))
+        angular = inx.buffer(shape=2, dtype=inx.vector3, device="gpu",
+                             data=np.zeros((2, 3), dtype=np.float32))
+        target = retired.get_component("Rigidbody")
+        PublicPhysics.apply_rigidbody_impulses([target, survivor], linear, angular)
+        target.add_force(Vector3(6, 0, 0), ForceMode.Impulse)
+        if change == "destroy":
+            runtime.destroy_game_object(retired)
+            runtime.process_pending_destroys()
+            assert runtime.find("RetiredImpulseBody") is None
+        elif change == "deactivate":
+            retired.active = False
+        else:
+            target.is_kinematic = True
+
+        _physics_play.frames(1, 0.02)
+        assert tuple(survivor.velocity) == pytest.approx((0.0, 2.0, 0.0), abs=1e-5)
+        _physics_play.frames(1, 0.02)
+        assert tuple(survivor.velocity) == pytest.approx((0.0, 2.0, 0.0), abs=1e-5)
+
+
 @pytest.fixture
 def _physics_play(_collider_authoring_project):
     """Prepare an authored scene through the normal editor Play owner."""
@@ -1195,7 +1237,7 @@ def _physics_play(_collider_authoring_project):
         assert probe is not None
         owner.add_py_component(probe)
 
-    def start(*, publish_asset=True):
+    def start(*, publish_asset=True, world_count=1):
         nonlocal world
         for index in range(int(state.native.scene_count)):
             resident = state.native.get_scene_at(index)
@@ -1204,7 +1246,7 @@ def _physics_play(_collider_authoring_project):
             # Publish the final GUID Scene, including this test's actual setup.
             state.path.write_text(state.scene.serialize_asset(), encoding="utf-8")
             assert state.manager._asset_database.import_asset(str(state.path)).succeeded
-        state.manager.initial_world_count = 1
+        state.manager.initial_world_count = world_count
         assert state.manager.enter_play_mode()
 
         def ready():
@@ -1212,10 +1254,10 @@ def _physics_play(_collider_authoring_project):
                 return False
             worlds = WorldManager.get_worlds()
             assert all(value.state not in ("failed", "cancelled", "destroyed") for value in worlds)
-            return len(worlds) == 1 and worlds[0].is_ready
+            return len(worlds) == world_count and all(value.is_ready for value in worlds)
 
         until(ready, "Normal Play world preparation timed out")
-        world, = WorldManager.get_worlds()
+        world = WorldManager.get_worlds()[0]
         assert state.manager.pause()
         with _Infernux._RuntimeWorldScope(world.id):
             runtime = world.get_active_scene()
@@ -2213,6 +2255,11 @@ class TestRaycastBatch(_PreparedPhysicsPlay):
         directions = np.array([[0, -1, 0], [0, -1, 0]], dtype=np.float32)
         output = self._output(4, fill=77)
         identities = {name: id(value) for name, value in output.items()}
+
+        aliased = {**output, "normal": output["point"]}
+        with pytest.raises(ValueError, match="output fields must not overlap"):
+            PublicPhysics.raycast_batch(origins, directions, aliased, max_distance=10)
+        assert all(np.all(array == 77) for array in output.values())
 
         result = PublicPhysics.raycast_batch(origins, directions, output, max_distance=10)
 

@@ -182,6 +182,45 @@ def _declaration(*, entry_point='reduceRows', domain='values', constants=None):
                           constants=constants)
 
 
+def test_player_slang_sources_and_aot_cache_load_from_mounted_content(project, tmp_path, monkeypatch):
+    from infernux._compiler.slang import _prepare_slang_artifact, _read_library_source
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+
+    params = (_gpu_buffer_descriptor((67,), np.float32), _gpu_buffer_descriptor((17,), np.float32))
+    args = _declaration()._slang_source
+    with using_project_root(project):
+        warm = _prepare_slang_artifact(*args, params, target='spirv')
+        artifact = warm.compile()
+
+    library = "Assets/Kernels/linked.shaderlib.py"
+    sources = {asset: (project / asset).read_bytes() for asset in (SOURCE_PATH, *LIBRARIES.values())}
+    sources[library] = b"\xef\xbb\xbffrom infernux import shader\n"
+    cooked_paths = {asset: "Library/Artifacts/Blob/" + asset for asset in sources}
+    entries = [(cooked_paths[asset], payload) for asset, payload in sources.items()]
+    entries.append((warm.path.relative_to(project).as_posix(), warm.path.read_bytes()))
+    pack = tmp_path / "Content.inxpkg"
+    write_streaming_inxpack(entries, pack, page_align=True, force_store=True)
+
+    root = tmp_path / "Player virtual content"
+    registry = VfsRegistry.instance()
+    mount = registry.mount_inxpack(str(root), pack)
+    monkeypatch.setenv("_INFERNUX_PLAYER_VFS_PROJECT_ROOT", str(root))
+    monkeypatch.setattr(Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(Application, "data_path", staticmethod(lambda: str(root)))
+    try:
+        with using_project_root(root):
+            set_runtime_asset_query(lambda asset, **_: (asset,) if asset in cooked_paths else ())
+            set_runtime_asset_resolver(lambda asset: str(root / cooked_paths[asset]))
+            request = _prepare_slang_artifact(*args, params, target='spirv')
+            assert request.path.name == warm.path.name
+            loaded = request.load()
+            assert loaded is not None and loaded.identity == artifact.identity
+            assert _read_library_source(root / library) == "from infernux import shader\n"
+            assert not root.exists()
+    finally:
+        registry.unmount(mount)
+
+
 @pytest.mark.parametrize('target', ['spirv', 'wgsl'])
 def test_native_slang_compiles_reflected_group_with_transitive_sources(project, target):
     params = (_gpu_buffer_descriptor((67,), np.float32), _gpu_buffer_descriptor((17,), np.float32))
@@ -534,8 +573,34 @@ def test_player_launches_the_prepared_slang_work_and_compiles_a_new_entry(projec
                     np.testing.assert_array_equal(result.numpy(), 2 * values)
                 assert calls == [SOURCE_PATH]
                 cold_file = cold._executable((source, scaled)).artifact.identity + '.inxgpu'
-                assert (storage / 'Cache/Compute/GPU' / cold_file).is_file()
+                cache_path = storage / 'Cache/Compute/GPU' / cold_file
+                cache_path.write_bytes(cache_path.read_bytes()[:-1])
                 assert not (packed.parent / cold_file).exists()
+
+                # Fresh declarations leave the existing in-memory executable
+                # alone and exercise the Player's writable artifact cache.
+                repaired = _declaration(entry_point='scaleRows')
+                resources.callback(repaired._release_engine_resources)
+                compute.prepare(repaired, (source, scaled))
+                assert calls == [SOURCE_PATH, SOURCE_PATH]
+
+                reloaded = _declaration(entry_point='scaleRows')
+                resources.callback(reloaded._release_engine_resources)
+                compute.prepare(reloaded, (source, scaled))
+                compute.launch(reloaded, (source, scaled))
+                with scaled.get_data() as result:
+                    np.testing.assert_array_equal(result.numpy(), 2 * values)
+                assert calls == [SOURCE_PATH, SOURCE_PATH]
+
+                packaged = packed.parent / cold_file
+                incomplete = cache_path.read_bytes()[:-1]
+                packaged.write_bytes(incomplete)
+                strict = _declaration(entry_point='scaleRows')
+                resources.callback(strict._release_engine_resources)
+                with pytest.raises(compute.KernelCompilationError, match='artifact size'):
+                    compute.prepare(strict, (source, scaled))
+                assert packaged.read_bytes() == incomplete
+                assert calls == [SOURCE_PATH, SOURCE_PATH]
             finally:
                 set_runtime_asset_resolver(None)
                 set_runtime_asset_query(None)
@@ -629,10 +694,13 @@ def _write_calibration_project(project):
     return project / work
 
 
-def test_selected_slang_entry_reuses_only_the_same_frontend_snapshot():
+def test_selected_slang_entry_reuses_only_the_same_frontend_snapshot(engine):
+    def compile_attempts():
+        return engine.renderer_frame_snapshot['shader_compile_attempt_count']
+
     def compile_entry(entry_point, *, path='Assets/Cache/first.slang', libraries=CALIBRATION_MODULES,
-                      targets=('spirv',), precise=True):
-        result = _Infernux._compile_shader_program(CALIBRATION, path, 'inx_kernel', libraries=libraries,
+                      targets=('spirv',), precise=True, source=CALIBRATION):
+        result = _Infernux._compile_shader_program(source, path, 'inx_kernel', libraries=libraries,
                                                   targets=targets, precise=precise, entry_point=entry_point)
         assert [target['target'] for target in result['targets']] == list(targets)
         assert all([entry['name'] for entry in target['entries']] == [entry_point] for target in result['targets'])
@@ -640,23 +708,139 @@ def test_selected_slang_entry_reuses_only_the_same_frontend_snapshot():
 
     reused, code = compile_entry('calibrateFloat')
     assert not reused
+    attempts = compile_attempts()
     assert compile_entry('calibrateInt')[0]
+    assert compile_attempts() == attempts + 1
+    attempts = compile_attempts()
+    assert compile_entry('calibrateFloat') == (True, code)
+    assert compile_attempts() == attempts
     ordinary = _Infernux._compile_shader_program(CALIBRATION, 'Assets/Cache/first.slang', 'inx_kernel',
                                                 libraries=CALIBRATION_MODULES, targets=['spirv'], precise=True)
     assert 'frontend_reused' not in ordinary
     assert [entry['name'] for entry in ordinary['targets'][0]['entries']] == ['calibrateFloat', 'calibrateInt']
     assert compile_entry('calibrateFloat') == (True, code)
 
-    assert not compile_entry('calibrateFloat', path='Assets/Cache/second.slang')[0]
-    assert not compile_entry('calibrateFloat')[0]  # The resident slot retains one snapshot.
+    second_reused, second_code = compile_entry('calibrateFloat', path='Assets/Cache/second.slang')
+    assert not second_reused
+    assert compile_entry('calibrateFloat') == (True, code)
+    with pytest.raises(RuntimeError):
+        compile_entry('calibrateFloat', source='float invalid = ;')
+    assert compile_entry('calibrateFloat') == (True, code)
     leaf_name, leaf_path, leaf_source = CALIBRATION_MODULES[-1]
     revised = (*CALIBRATION_MODULES[:-1], (leaf_name, leaf_path, leaf_source.replace('value * scale', 'value + scale')))
+    attempts = compile_attempts()
     reused, revised_code = compile_entry('calibrateFloat', libraries=revised)
     assert not reused and revised_code != code
+    assert compile_attempts() == attempts + 1
+    assert compile_entry('calibrateFloat') == (True, code)
+    assert compile_entry('calibrateFloat', path='Assets/Cache/second.slang') == (True, second_code)
     assert compile_entry('calibrateInt', libraries=revised)[0]
     assert not compile_entry('calibrateFloat', libraries=revised, precise=False)[0]
     assert not compile_entry('calibrateInt', libraries=revised, precise=False, targets=('spirv', 'wgsl'))[0]
     assert compile_entry('calibrateFloat', libraries=revised, precise=False, targets=('spirv', 'wgsl'))[0]
+
+    paths = [f'Assets/Cache/eviction_{index}.slang' for index in range(5)]
+    for path in paths[:4]:
+        assert not compile_entry('calibrateFloat', path=path)[0]
+    assert compile_entry('calibrateFloat', path=paths[0])[0]
+    assert not compile_entry('calibrateFloat', path=paths[4])[0]
+    assert compile_entry('calibrateFloat', path=paths[0])[0]
+    assert not compile_entry('calibrateFloat', path=paths[1])[0]
+
+    warning_path = 'Assets/Cache/warning.slang'
+    warning_source = '#warning source range probe\n' + CALIBRATION
+    attempts = compile_attempts()
+    for column in (12, 24):
+        result = _Infernux._compile_shader_program(
+            warning_source, warning_path, 'inx_kernel', libraries=CALIBRATION_MODULES,
+            targets=('spirv',), entry_point='calibrateFloat',
+            source_ranges=((warning_path, 1, column, 1, column + 3),),
+        )
+        diagnostic, = (item for item in result['diagnostics']
+                       if item['path'] == warning_path and item['line'] == 1 and item['severity'] == 'warning')
+        assert (diagnostic['column'], diagnostic['end_column']) == (column, column + 3)
+        assert compile_attempts() == attempts + 1
+
+
+def test_linked_slang_program_reuses_target_code_and_remaps_author_ranges(engine):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = 'Assets/Cache/linked.slang'
+    source = """#warning linked shader probe
+import palette;
+[shader("vertex")]
+float4 triangle(uint id : SV_VulkanVertexID) : SV_Position {
+    return float4(float(id & 1) * 4 - 1, float(id >> 1) * 4 - 1, 0, 1);
+}
+[shader("fragment")]
+float4 shade() : SV_Target { return float4(palette_color(), 1); }
+"""
+
+    def compile_program(column, color='float3(1, 0, 0)'):
+        library = f'public float3 palette_color() {{ return {color}; }}'
+        program = _Infernux._compile_shader_program(
+            source, path, 'linked', libraries=(('palette', 'Assets/Cache/palette.slang', library),),
+            targets=('spirv', 'wgsl'), source_ranges=((path, 1, column, 1, column + 3),),
+        )
+        diagnostic, = (record for record in program['diagnostics']
+                       if record['path'] == path and record['line'] == 1 and record['severity'] == 'warning')
+        assert (diagnostic['column'], diagnostic['end_column']) == (column, column + 3)
+        return program['targets']
+
+    def compile_attempts():
+        return engine.renderer_frame_snapshot['shader_compile_attempt_count']
+
+    before = compile_attempts()
+    first = compile_program(8)
+    assert compile_attempts() == before + 1
+    assert [[entry['stage'] for entry in target['entries']] for target in first] == [
+        ['vertex', 'fragment'], ['vertex', 'fragment'],
+    ]
+    compiler_wait = engine.renderer_frame_snapshot['shader_build_time_ms']['slang_wait']
+    for _ in range(32):
+        assert compile_program(16) == first
+    assert compile_attempts() == before + 1
+    assert engine.renderer_frame_snapshot['shader_build_time_ms']['slang_wait'] == compiler_wait
+
+    edited = compile_program(24, 'float3(0, 1, 0)')
+    assert compile_attempts() == before + 2
+    for old, new in zip(first, edited):
+        assert old['entries'][1]['code'] != new['entries'][1]['code']
+    assert compile_program(32) == first
+    assert compile_attempts() == before + 2
+
+    callers = Barrier(2)
+
+    def request_cold_program(column):
+        callers.wait()
+        return compile_program(column, 'float3(0, 0, 1)')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.map(request_cold_program, (40, 48))
+    assert left == right
+    assert compile_attempts() == before + 3
+
+
+def test_native_tensor_views_validate_packed_offsets_and_spans(engine):
+    host = engine._acquire_compute_host()
+    tensor_type = _Infernux._TensorBuffer
+    packed = tensor_type.create_gpu(host, (8,), "uint4")
+    with pytest.raises(ValueError, match="byte-aligned"):
+        tensor_type.from_compute_buffer(packed.gpu_buffer, (2,), storage_offset=1, dtype="uint4")
+    with pytest.raises(ValueError, match="byte-aligned"):
+        packed.as_strided((2,), (1,), 1)
+    imported = tensor_type.from_compute_buffer(packed.gpu_buffer, (2,), storage_offset=2, dtype="uint4")
+    assert imported.effective_byte_offset == packed.as_strided((2,), (1,), 2).effective_byte_offset == 1
+    with pytest.raises(IndexError, match="underlying allocation"):
+        tensor_type.from_compute_buffer(packed.gpu_buffer, (1,), base_byte_offset=2**64 - 1, dtype="uint4")
+
+    tensor = tensor_type.create_gpu(host, (8,), "float32")
+    stride = 2**63 - 1
+    with pytest.raises(OverflowError, match="view span overflow"):
+        tensor.as_strided((4,), (stride,), 0)
+    with pytest.raises(OverflowError, match="view span overflow"):
+        tensor_type.from_compute_buffer(tensor.gpu_buffer, (4,), (stride,))
 
 
 def test_selected_slang_compute_entry_rejects_fragment_at_the_source():

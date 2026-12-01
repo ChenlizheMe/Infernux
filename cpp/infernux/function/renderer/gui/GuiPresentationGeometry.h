@@ -8,8 +8,7 @@ namespace infernux
 
 inline bool GuiDrawDataMatchesFramebuffer(const ImDrawData &draw, int width, int height)
 {
-    // Allow floating-point roundoff at fractional framebuffer densities, not
-    // a one-pixel resize. Content/UI scale is deliberately NOT part of this.
+    // Allow fractional framebuffer rounding within half a pixel.
     return std::abs(draw.DisplaySize.x * draw.FramebufferScale.x - width) < 0.5f &&
            std::abs(draw.DisplaySize.y * draw.FramebufferScale.y - height) < 0.5f;
 }

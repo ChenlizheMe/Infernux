@@ -13,35 +13,31 @@ float3 sky_gradient(float y, float3 sky, float3 equator, float3 ground) {
     }
     return lerp(base, equator, horizon_mask * EQUATOR_STRENGTH);
 }
-float f_schlick(float f0, float f90, float u) {
+float schlick_weight(float u) {
     float x  = 1.0 - u;
     float x2 = x * x;
-    float x5 = x * x2 * x2;
-    return (f90 - f0) * x5 + f0;
+    return x * x2 * x2;
+}
+float f_schlick(float f0, float f90, float u) {
+    return (f90 - f0) * schlick_weight(u) + f0;
 }
 float3 f_schlick(float3 f0, float f90, float u) {
-    float x  = 1.0 - u;
-    float x2 = x * x;
-    float x5 = x * x2 * x2;
+    float x5 = schlick_weight(u);
     return f0 * (1.0 - x5) + (f90 * x5);
 }
 float3 f_schlick_roughness(float3 f0, float f90, float u, float perceptual_roughness) {
-    float x  = 1.0 - u;
-    float x2 = x * x;
-    float x5 = x * x2 * x2;
-    return f0 + (max(float3(1.0 - perceptual_roughness), f0) - f0) * x5;
+    return f0 + (max(float3(1.0 - perceptual_roughness), f0) - f0) * schlick_weight(u);
 }
-float dv_smith_joint_ggx(float ndot_h, float ndot_l, float ndot_v, float roughness) {
-    float a2 = roughness * roughness;
+float dv_smith_joint_ggx(float ndot_h, float ndot_l, float ndot_v, float a2, float projected_view_roughness) {
     float s = inx_ggx_ndf_denominator(ndot_h, a2);
-    float lambda_v = ndot_l * inx_ggx_projected_roughness(ndot_v, a2);
+    float lambda_v = ndot_l * projected_view_roughness;
     float lambda_l = ndot_v * inx_ggx_projected_roughness(ndot_l, a2);
     return INV_PI * 0.5 * a2 / max(s * s * (lambda_v + lambda_l), FLT_MIN);
 }
-float disney_diffuse(float ndot_v, float ndot_l, float ldot_v, float perceptual_roughness) {
+float disney_diffuse(float ndot_l, float ldot_v, float perceptual_roughness, float view_scatter_weight) {
     float fd90 = 0.5 + (perceptual_roughness + perceptual_roughness * ldot_v);
     float light_scatter = f_schlick(1.0, fd90, ndot_l);
-    float view_scatter  = f_schlick(1.0, fd90, ndot_v);
+    float view_scatter = (fd90 - 1.0) * view_scatter_weight + 1.0;
     return INV_PI * (1.0 / 1.03571) * light_scatter * view_scatter;
 }
 float2 env_brdf_approx(float perceptual_roughness, float ndot_v) {
@@ -72,28 +68,6 @@ float calculate_spot_falloff(float3 light_dir, float3 spot_dir, float inner_angl
     float epsilon = max(inner_angle_cos - outer_angle_cos, 1e-4);
     return clamp((theta - outer_angle_cos) / epsilon, 0.0, 1.0);
 }
-float3 evaluate_pbr_light(float3 N, float3 V, float3 L, float3 light_radiance,
-                      float3 albedo, float metallic,
-                      float roughness, float perceptual_roughness,
-                      float3 F0, float f90, float3 energy_compensation,
-                      float specular_highlights) {
-    float3  half_vec = V + L;
-    float half_len2 = dot(half_vec, half_vec);
-    float3  H     = (half_len2 > 1e-8) ? half_vec * rsqrt(half_len2) : N;
-    float ndot_l = saturate(dot(N, L));
-    float ndot_v = saturate(dot(N, V));
-    float ndot_h = saturate(dot(N, H));
-    float ldot_h = max(dot(L, H), 0.0);
-    float ldot_v = max(dot(L, V), 0.0);
-    if (ndot_l <= 0.0) return float3(0.0);
-    float3  F  = f_schlick(F0, f90, ldot_h);
-    float DV = dv_smith_joint_ggx(ndot_h, ndot_l, ndot_v, roughness);
-    float3  specular = F * DV;
-    specular *= energy_compensation * clamp(specular_highlights, 0.0, 1.0);
-    float diffuse_term = disney_diffuse(ndot_v, ndot_l, ldot_v, perceptual_roughness);
-    float3  diffuse = albedo * (1.0 - metallic) * diffuse_term;
-    return (diffuse + specular) * light_radiance * (ndot_l * PI);
-}
 public interface IInxLightResponse
 {
     float3 evaluate(InxLight light);
@@ -111,20 +85,34 @@ public struct InxPbrLightResponse : IInxLightResponse
 {
     float3 normal;
     float3 view;
-    float3 albedo;
-    float metallic;
-    float roughness;
+    float ndot_view;
+    float roughness_squared;
+    float projected_view_roughness;
     float perceptual_roughness;
+    float view_scatter_weight;
+    float3 diffuse_albedo;
     float3 f0;
     float f90;
-    float3 energy_compensation;
-    float specular_highlights;
+    float3 specular_scale;
     public float3 evaluate(InxLight light)
     {
-        return evaluate_pbr_light(normal, view, light.direction,
-                                  light.color * light.attenuation * light.shadow,
-                                  albedo, metallic, roughness, perceptual_roughness,
-                                  f0, f90, energy_compensation, specular_highlights);
+        float3 L = light.direction;
+        float3 half_vec = view + L;
+        float half_len2 = dot(half_vec, half_vec);
+        float3 H = half_len2 > 1e-8 ? half_vec * rsqrt(half_len2) : normal;
+        float ndot_l = saturate(dot(normal, L));
+        float ndot_h = saturate(dot(normal, H));
+        float ldot_h = max(dot(L, H), 0.0);
+        float ldot_v = max(dot(L, view), 0.0);
+        if (ndot_l <= 0.0) return float3(0.0);
+        float3 F = f_schlick(f0, f90, ldot_h);
+        float DV = dv_smith_joint_ggx(ndot_h, ndot_l, ndot_view, roughness_squared, projected_view_roughness);
+        float3 specular = F * DV;
+        specular *= specular_scale;
+        float diffuse_term = disney_diffuse(ndot_l, ldot_v, perceptual_roughness, view_scatter_weight);
+        float3 diffuse = diffuse_albedo * diffuse_term;
+        float3 light_radiance = light.color * light.attenuation * light.shadow;
+        return (diffuse + specular) * light_radiance * (ndot_l * PI);
     }
 };
 float3 inx_pbr_energy_compensation(float3 f0, float2 environment_brdf)
@@ -137,14 +125,15 @@ InxPbrLightResponse inx_pbr_light_response(InxLitScattering scattering, float3 N
     InxPbrLightResponse response;
     response.normal = N;
     response.view = V;
-    response.albedo = scattering.albedo;
-    response.metallic = scattering.metallic;
-    response.roughness = scattering.ggx_alpha;
+    response.ndot_view = saturate(dot(N, V));
+    response.roughness_squared = scattering.ggx_alpha * scattering.ggx_alpha;
+    response.projected_view_roughness = inx_ggx_projected_roughness(response.ndot_view, response.roughness_squared);
     response.perceptual_roughness = scattering.perceptual_roughness;
+    response.view_scatter_weight = schlick_weight(response.ndot_view);
+    response.diffuse_albedo = scattering.albedo * (1.0 - scattering.metallic);
     response.f0 = scattering.f0;
     response.f90 = scattering.f90;
-    response.energy_compensation = energy_compensation;
-    response.specular_highlights = specular_highlights;
+    response.specular_scale = energy_compensation * clamp(specular_highlights, 0.0, 1.0);
     return response;
 }
 public InxPbrLightResponse inx_secondary_light_response(InxSurfaceData surface, float3 N, float3 outgoing)

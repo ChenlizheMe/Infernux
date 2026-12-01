@@ -29,8 +29,10 @@ include("${CMAKE_SOURCE_DIR}/cmake/InfernuxNativeTargets.cmake")
 if(INFERNUX_BUILD_TESTS AND Python3_EXECUTABLE)
     add_custom_target(infernux_rhi_boundary_check
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/check_rhi_boundary.py"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/check_source_manifest.py"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         VERBATIM)
+    add_dependencies(InfernuxRuntime infernux_rhi_boundary_check)
 endif()
 include("${CMAKE_SOURCE_DIR}/cmake/InfernuxPlayerHost.cmake")
 add_subdirectory(external/plugins)

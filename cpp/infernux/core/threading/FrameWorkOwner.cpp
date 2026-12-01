@@ -283,10 +283,11 @@ bool FrameWorkOwner::CanAdmitResource(FrameWorkResource resource, uint64_t predi
     // A required indivisible operation can use the remaining allowance even
     // after a small independent grant. Account for the overrun so that it
     // cannot leave room for another grant on this resource.
-    return m_active && IsAccepting() && remaining &&
+    return m_active && IsAccepting() &&
            (m_serviceKind == ServiceKind::Interactive ||
-            (prediction ? prediction <= remaining || (indivisible && (state.admitted == 0 || IsRequiredService()))
-                        : state.frameCalibrations == 0));
+            (prediction ? (remaining && prediction <= remaining) ||
+                              (indivisible && (state.admitted == 0 || IsRequiredService()))
+                        : remaining && state.frameCalibrations == 0));
 }
 
 uint64_t FrameWorkOwner::AdmitResource(FrameWorkResource resource, uint64_t prediction, bool indivisible)

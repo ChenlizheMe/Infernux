@@ -3,6 +3,7 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
 #include "JointSettings.h"
+#include "PhysicsJointReaction.h"
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -80,6 +81,17 @@ class JoltCpuConstraints final
     [[nodiscard]] glm::quat ReadOrientation(uint64_t id) const; // SwingTwist or SixDOF.
     [[nodiscard]] glm::vec3 ReadSixDOFPosition(uint64_t id) const;
 
+    void SetReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings);
+    [[nodiscard]] bool HasReactionCapture() const noexcept { return !m_reactionSettings.empty(); }
+    void BeginReactionStep();
+    void DiscardReactionStep();
+    /// Runs at Jolt's completed-substep barrier, before the next substep starts.
+    void CaptureReactionSubstep(float substepDt, uint32_t substep);
+    [[nodiscard]] std::vector<PhysicsJointReaction> TakeReactionResults();
+    [[nodiscard]] std::vector<uint64_t> BrokenJoints() const;
+    /// Call after native RestoreState, under the scene query write lock.
+    void RestoreBrokenJoints(const std::vector<uint64_t> &ids);
+
     /// SimShapeFilter reads this during Update. The owner mutates it only between updates.
     [[nodiscard]] bool HasSuppressedPairs() const noexcept
     {
@@ -92,6 +104,7 @@ class JoltCpuConstraints final
     static void ValidateAuthor(const Binding &, const Settings &);
     static void ValidateAuthorUpdate(const Settings &from, const Settings &to);
     static bool SupportsPoseDrive(const Settings &) noexcept;
+    static void ValidateReactionSettings(const PhysicsJointReactionSettings &);
     [[nodiscard]] bool HasJoint(uint64_t id) const noexcept
     {
         return m_joints.count(id) != 0;
@@ -118,6 +131,8 @@ class JoltCpuConstraints final
         JointSwingType swingType;
         Settings acceptedSettings;
         std::optional<JPH::Quat> poseDriveRelative;
+        bool broken = false;
+        bool collisionSuppressed = false;
     };
 
     static void ApplyPoseDrive(Record &joint);
@@ -129,5 +144,7 @@ class JoltCpuConstraints final
     std::unordered_map<uint64_t, Record> m_joints;
     std::unordered_multimap<uint32_t, uint64_t> m_byBody;
     std::unordered_map<uint64_t, size_t> m_suppressedPairs;
+    std::unordered_map<uint64_t, PhysicsJointReactionSettings> m_reactionSettings;
+    std::vector<PhysicsJointReaction> m_reactionResults;
 };
 } // namespace infernux

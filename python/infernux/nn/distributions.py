@@ -41,9 +41,37 @@ class Categorical:
             raise TypeError("Categorical parameters must be float32")
         self.batch_shape, self.event_shape = self._raw.shape[:-1], ()
 
+    def _eager_call(self, operation, *arguments, sample_shape=()):
+        raw = self._raw
+        probs = raw / F.sum(raw, dim=-1, keepdim=True) if self._is_probs else F.softmax(raw, dim=-1)
+        logits = F.log(F.clamp(probs, min_val=1e-37)) if self._is_probs else F.log_softmax(raw, dim=-1)
+        if operation == "probs":
+            return probs
+        if operation == "logits":
+            return logits
+        if operation == "mode":
+            return F.argmax(probs, dim=-1)
+        if operation == "log_prob":
+            action, = arguments
+            if not isinstance(action, Tensor):
+                action = Tensor(action, dtype=np.int64, device=raw.device)
+            idx = F.unsqueeze(action, -1)
+            return F.squeeze(F.gather(logits, -1, idx), -1)
+        if operation == "entropy":
+            p_clamped = F.clamp(probs, min_val=1e-37)
+            log_p = F.log(p_clamped) if self._is_probs else logits
+            return -F.sum(probs * log_p, dim=-1)
+        if operation == "sample":
+            return _CategoricalOperation(self._is_probs, operation, sample_shape)(raw.detach(), *arguments)
+        raise ValueError("unknown categorical operation")
+
     def _call(self, operation, *arguments, sample_shape=()):
         from ._plan import _Symbol
         if isinstance(self._raw, Tensor):
+            if self._raw._grad_fn is not None or self._raw.requires_grad or any(
+                isinstance(a, Tensor) and (a._grad_fn is not None or a.requires_grad) for a in arguments
+            ):
+                return self._eager_call(operation, *arguments, sample_shape=sample_shape)
             return _CategoricalOperation(self._is_probs, operation, sample_shape)(self._raw, *arguments)
         capture = self._raw.capture
         if operation == "probs":
@@ -140,10 +168,43 @@ class Normal:
         self.batch_shape = tuple(np.broadcast_shapes(self._loc.shape, self._scale.shape))
         self.event_shape = ()
 
+    def _eager_call(self, operation, *arguments, sample_shape=()):
+        from ._random import rand
+        loc = self._loc.expand(self.batch_shape) if self._loc.shape != self.batch_shape else self._loc
+        scale = self._scale.expand(self.batch_shape) if self._scale.shape != self.batch_shape else self._scale
+        if operation == "loc":
+            return loc
+        if operation == "scale":
+            return scale
+        if operation == "variance":
+            return F.square(scale)
+        if operation == "entropy":
+            return F.log(scale) + 0.5 * (1.0 + math.log(2.0 * math.pi))
+        if operation == "log_prob":
+            value, = arguments
+            if not isinstance(value, Tensor):
+                value = Tensor(float(value), dtype=np.float32, device=loc.device)
+            return -0.5 * F.square((value - loc) / scale) - F.log(scale) - 0.5 * math.log(2.0 * math.pi)
+        if operation == "rsample":
+            shape = sample_shape + self.batch_shape
+            u1 = rand(shape, device=loc.device)
+            u2 = rand(shape, device=loc.device)
+            noise = (F.sqrt(-2.0 * F.log(1.0 - u1)) * F.cos(2.0 * math.pi * u2)).detach()
+            return loc + scale * noise
+        raise ValueError("unknown normal operation")
+
     def _call(self, operation, *arguments, sample_shape=()):
         if isinstance(self._loc, Tensor):
             values = tuple(value if isinstance(value, Tensor) else Tensor(value, device=self._loc.device)
                            for value in arguments)
+            if (
+                self._loc._grad_fn is not None
+                or self._loc.requires_grad
+                or self._scale._grad_fn is not None
+                or self._scale.requires_grad
+                or any(v._grad_fn is not None or v.requires_grad for v in values)
+            ):
+                return self._eager_call(operation, *values, sample_shape=sample_shape)
             return _NormalOperation(operation, sample_shape)(self._loc, self._scale, *values)
         from ._plan import _Symbol
         from ._random import rand

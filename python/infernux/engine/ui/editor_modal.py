@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Callable, Iterable
 
 from .dpi import editor_dpi_scale
-from .theme import Theme
+from .theme import ImGuiCol, Theme
 
 
 @dataclass(frozen=True)
@@ -24,10 +25,46 @@ class EditorModalAction:
 
 DEFAULT_MODAL_WIDTH = 560.0
 DEFAULT_MODAL_HEIGHT = 220.0
+PROGRESS_MODAL_WIDTH = 560.0
+PROGRESS_MODAL_HEIGHT = 205.0
 ACTION_MIN_WIDTH = 80.0
 ACTION_HEIGHT = 28.0
 ACTION_PAD_X = 16.0
 ACTION_GAP = 8.0
+
+
+def render_editor_activity_progress(
+    ctx,
+    fraction: float | None,
+    *,
+    height: float = 22.0,
+    overlay: str = "",
+) -> None:
+    """Render the Editor candy-stripe progress bar matching InfernuxEditorProgress."""
+    if fraction is None:
+        animation = -1.0 - perf_counter() % 60.0
+        ctx.push_style_color(ImGuiCol.PlotHistogram, *Theme.ROLE_ACCENT)
+        try:
+            ctx.progress_bar(animation, -1.0, float(height) * editor_dpi_scale(ctx), str(overlay))
+        finally:
+            ctx.pop_style_color(1)
+        return
+    clamped = max(0.0, min(1.0, float(fraction)))
+    native_bar = getattr(ctx, "editor_activity_progress_bar", None)
+    if callable(native_bar):
+        native_bar(clamped, float(height), str(overlay))
+    else:
+        ctx.progress_bar(clamped, -1.0, float(height), str(overlay))
+
+
+def render_editor_activity_status(ctx, status: str) -> None:
+    """Render the Editor pulsing accent-dot activity status row."""
+    text = str(status or "")
+    native_row = getattr(ctx, "editor_activity_status_row", None)
+    if callable(native_row):
+        native_row(text)
+    elif text:
+        ctx.text_wrapped(text)
 
 
 def begin_editor_modal(

@@ -27,6 +27,7 @@ BUILD_SETTINGS_DEFAULTS: dict[str, Any] = {
     "platform_options": {},
     "render_output": {"width": 0, "height": 0, "filter": "linear"},
     "frame_pacing": {"vsync": True, "max_fps": 0},
+    "editor_vsync": False,
     "player_initial_world_count": 1,
     "debug_mode": False,
     "lto": True,
@@ -138,7 +139,7 @@ def normalize_build_settings(value: Any, *, project_path: Optional[str] = None) 
                     f"build settings platform_options.{target_id}.{key} "
                     "must be a JSON scalar"
                 )
-    for field in ("debug_mode", "lto"):
+    for field in ("debug_mode", "lto", "editor_vsync"):
         if not isinstance(result[field], bool):
             raise TypeError(f"build settings {field} must be a boolean")
     return _json_copy(result)
@@ -153,14 +154,15 @@ def build_settings_path(project_path: Optional[str] = None) -> Optional[str]:
 
 def load_build_settings(project_path: Optional[str] = None) -> dict:
     """Load the current BuildSettings document without editor UI imports."""
+    from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
     path = build_settings_path(project_path)
     if not path:
         raise ValueError("Build settings require an explicit project root")
-    if not os.path.isfile(path):
+    if not project_file_exists(path):
         raise FileNotFoundError(f"Build settings are missing: {path}")
     try:
-        with open(path, "r", encoding="utf-8") as stream:
-            data = json.load(stream)
+        data = read_project_json(path)
     except (json.JSONDecodeError, UnicodeError, OSError) as error:
         raise ValueError(f"Build settings are unreadable: {path}: {error}") from error
     if not isinstance(data, dict):

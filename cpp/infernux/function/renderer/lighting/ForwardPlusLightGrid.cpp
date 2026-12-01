@@ -1,14 +1,27 @@
 #include "ForwardPlusLightGrid.h"
+#include <function/renderer/rhi/RhiComputePipelinePublication.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 #include <function/renderer/shader/ShaderValueCopy.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace infernux::lighting
 {
+
+ForwardPlusGridConstants MakeForwardPlusGridConstants(const glm::mat4 &projection, const glm::mat4 &viewProjection)
+{
+    ForwardPlusGridConstants constants{};
+    std::memcpy(constants.viewProjection, &viewProjection[0][0], sizeof(constants.viewProjection));
+    constants.viewportAndProjectionScale[2] = std::abs(projection[0][0]);
+    constants.viewportAndProjectionScale[3] = std::abs(projection[1][1]);
+    return constants;
+}
 
 // Geometry and particle views share code and layout, never mutable buffers.
 struct ForwardPlusGridPipeline
@@ -29,9 +42,7 @@ struct ForwardPlusGridPipeline
         }
         rhi::ComputePipelineDesc description;
         shader.Apply(description);
-        pipeline = device.CreateComputePipeline(description);
-        if (!pipeline.IsValid())
-            throw std::runtime_error("Forward+ grid pipeline creation failed");
+        publication.emplace(device, description);
         // Until the mesh author path is migrated, its published fragment
         // program consumes the canonical three-buffer light-table interface.
         rhi::BindingLayoutDesc consumer;
@@ -44,13 +55,12 @@ struct ForwardPlusGridPipeline
     }
     ~ForwardPlusGridPipeline()
     {
-        device.Release(pipeline);
         device.Release(consumerLayout);
     }
     rhi::Device &device;
     DeviceShaderProgram shader;
     rhi::BindingLayoutHandle consumerLayout;
-    rhi::ComputePipelineHandle pipeline;
+    std::optional<rhi::ComputePipelinePublication> publication;
     uint32_t constantsBinding = 0;
     uint32_t lightsBinding = 0;
     uint32_t headersBinding = 0;
@@ -129,19 +139,15 @@ ForwardPlusLightGrid::~ForwardPlusLightGrid()
     Shutdown();
 }
 
-std::shared_ptr<const ForwardPlusGridPipeline> ForwardPlusLightGrid::CreateProgram(rhi::Device &device,
+std::shared_ptr<ForwardPlusGridPipeline> ForwardPlusLightGrid::CreateProgram(rhi::Device &device,
                                                                                    const ShaderTargetCode &program)
 {
     return std::make_shared<ForwardPlusGridPipeline>(device, program);
 }
 
-bool ForwardPlusLightGrid::Initialize(rhi::Device &device, uint32_t framesInFlight, const ShaderTargetCode &program)
+bool ForwardPlusLightGrid::TryPublishProgram(ForwardPlusGridPipeline &program)
 {
-    if (framesInFlight == 0) {
-        Shutdown();
-        return false;
-    }
-    return Initialize(CreateProgram(device, program), framesInFlight);
+    return program.publication->TryPublish();
 }
 
 bool ForwardPlusLightGrid::Initialize(std::shared_ptr<const ForwardPlusGridPipeline> program, uint32_t framesInFlight)
@@ -255,8 +261,8 @@ void ForwardPlusLightGrid::Record(uint32_t frameIndex, const rhi::ComputeCommand
 
     m_program->constantCopy->Write(frame.constantBytes.data(), &resolved);
     m_device->WriteBuffer(frame.constants, 0, frame.constantBytes.data(), frame.constantBytes.size());
-    encoder.BindPipeline(m_program->pipeline);
-    encoder.BindGroup(m_program->pipeline, 0, frame.bindGroup);
+    encoder.BindPipeline(m_program->publication->Handle());
+    encoder.BindGroup(m_program->publication->Handle(), 0, frame.bindGroup);
     encoder.Dispatch(frame.config.tileCountX, frame.config.tileCountY, 1);
 }
 
@@ -275,6 +281,17 @@ const ForwardPlusGridFrame &ForwardPlusLightGrid::Frame(uint32_t frameIndex) con
     if (frameIndex >= m_frames.size())
         throw std::out_of_range("Forward+ light-grid frame index is out of range");
     return m_frames[frameIndex];
+}
+
+std::array<rhi::BufferBinding, ForwardPlusGraphBuffers.size()>
+ForwardPlusLightGrid::GraphBindings(uint32_t frameIndex, uint64_t canonicalLightBytes) const
+{
+    const auto &frame = Frame(frameIndex);
+    using rhi::BindingType;
+    return {{{0, BindingType::StorageBuffer, frame.canonicalLights, 0, canonicalLightBytes},
+             {1, BindingType::StorageBuffer, frame.headers, 0, frame.headerCapacityBytes},
+             {2, BindingType::StorageBuffer, frame.lightMasks, 0, frame.maskCapacityBytes},
+             {3, BindingType::UniformBuffer, frame.constants, 0, frame.constantBytes.size()}}};
 }
 
 std::vector<ForwardPlusRetiredResources> ForwardPlusLightGrid::TakeRetiredResources()

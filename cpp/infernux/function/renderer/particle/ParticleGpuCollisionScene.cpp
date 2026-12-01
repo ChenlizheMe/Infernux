@@ -269,8 +269,7 @@ bool ParticleGpuCollisionScene::Create(rhi::Device &device, uint32_t capacity, u
         static_cast<uint64_t>(meshVertexCapacity) >
             std::numeric_limits<uint64_t>::max() / sizeof(std::array<float, 4>) ||
         static_cast<uint64_t>(meshIndexCapacity) > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t) ||
-        static_cast<uint64_t>(meshBvhNodeCapacity) >
-            std::numeric_limits<uint64_t>::max() / sizeof(spatial::BvhNode))
+        static_cast<uint64_t>(meshBvhNodeCapacity) > std::numeric_limits<uint64_t>::max() / sizeof(spatial::BvhNode))
         return false;
 
     m_device = &device;

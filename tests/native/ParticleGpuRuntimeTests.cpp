@@ -1,9 +1,10 @@
+#include "PreparedVulkanGraphFixture.h"
 #include "ParticleGraphicsFixtures.h"
 #include "SlangShaderFixture.h"
 #include <core/config/EngineConfig.h>
 #include <core/types/ColorSpace.h>
 #include <function/renderer/SceneDepthResolver.h>
-#include <function/renderer/VkTextureCache.h>
+#include <function/renderer/vk/runtime/VkTextureCache.h>
 #include <function/renderer/particle/ParticleComputePipeline.h>
 #include <function/renderer/particle/ParticleGpuBounds.h>
 #include <function/renderer/particle/ParticleGpuCollisionScene.h>
@@ -15,10 +16,11 @@
 #include <function/renderer/particle/ParticleGpuRibbonTopology.h>
 #include <function/renderer/particle/ParticleGpuRuntime.h>
 #include <function/renderer/particle/ParticleGpuSorter.h>
-#include <function/renderer/particle/ParticleRenderGraph.h>
+#include <function/renderer/vk/runtime/particle/ParticleRenderGraph.h>
 #include <function/renderer/rhi/GpuRetirementQueue.h>
 #include <function/renderer/rhi/RhiBuffer.h>
-#include <function/renderer/vk/RenderGraph.h>
+#include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <function/resources/ShaderAsset/SlangNativeModule.h>
@@ -273,6 +275,13 @@ struct FakeDevice final : rhi::Device
         ++pipelineCreates;
         return {nextIndex++, 1};
     }
+
+    rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc) override
+    {
+        const auto pipeline = CreateComputePipeline(desc);
+        return {{}, [pipeline] { return pipeline; }, [this] { return computePipelineReady; }, {}};
+    }
+    bool computePipelineReady = true;
 
     rhi::GraphicsPipelineHandle CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override
     {
@@ -1255,7 +1264,12 @@ int main()
                                                            {}, {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl});
         const auto &code = compiled.targets[0];
         SceneDepthResolver resolver;
-        resolver.Initialize(SceneDepthResolver::CreateProgram(resolveDevice, code));
+        resolveDevice.computePipelineReady = false;
+        auto program = SceneDepthResolver::CreateProgram(resolveDevice, code);
+        assert(!SceneDepthResolver::TryPublishProgram(*program));
+        resolveDevice.computePipelineReady = true;
+        assert(SceneDepthResolver::TryPublishProgram(*program));
+        resolver.Initialize(std::move(program));
         assert(resolveDevice.layouts.size() == 1 && resolveDevice.layouts[0].entryCount == 3);
         assert(resolveDevice.layouts[0].entries[0].type == rhi::BindingType::UniformBuffer);
         assert(resolveDevice.layouts[0].entries[1].type == rhi::BindingType::SampledTexture);
@@ -1296,7 +1310,7 @@ int main()
         const auto compiled = SlangCompiler::Get().Compile(test::ReadSceneShaderFixture("scene_depth_resolve.slang"),
                                                            {}, {ShaderCodeTarget::SpirV});
         auto program = SceneDepthResolver::CreateProgram(sharedDevice, compiled.targets[0]);
-        assert(program);
+        assert(SceneDepthResolver::TryPublishProgram(*program));
         DepthResolveTrace trace;
         const rhi::ComputeCommandEncoder::DispatchTable dispatch = {
             &DepthResolveTrace::BindPipeline, &DepthResolveTrace::BindGroup,        &DepthResolveTrace::PushConstants,
@@ -2586,7 +2600,7 @@ int main()
         using infernux::rhi::PipelineStage;
         using infernux::vk::PassBuilder;
         using infernux::vk::PassHandle;
-        using infernux::vk::RenderGraph;
+        using infernux::vk::VulkanGraphBindings;
         using infernux::vk::ResourceHandle;
 
         struct EmitterPasses
@@ -2597,7 +2611,7 @@ int main()
             ResourceHandle counters{};
         };
 
-        const auto buildTwoMultiEmitterGraphs = [](RenderGraph &graph, bool linkCrossGraphExportToSim) {
+        const auto buildTwoMultiEmitterGraphs = [](VulkanGraphBindings &graph, bool linkCrossGraphExportToSim) {
             std::array<EmitterPasses, 4> emitters{};
             ResourceHandle spawn[2]{};
             for (uint32_t graphIndex = 0; graphIndex < 2; ++graphIndex) {
@@ -2646,13 +2660,15 @@ int main()
             }
         };
 
-        RenderGraph acyclic;
+        infernux::RhiRenderGraph acyclicExecution;
+        infernux::test::PreparedVulkanGraph acyclic{acyclicExecution};
         buildTwoMultiEmitterGraphs(acyclic, false);
-        assert(acyclic.CompileExecutionOrder());
+        assert(acyclicExecution.PreparedProgram().CompileDeclaredStructure({}).schedule.unresolved.empty());
 
-        RenderGraph cyclic;
+        infernux::RhiRenderGraph cyclicExecution;
+        infernux::test::PreparedVulkanGraph cyclic{cyclicExecution};
         buildTwoMultiEmitterGraphs(cyclic, true);
-        assert(!cyclic.CompileExecutionOrder());
+        assert(!cyclicExecution.PreparedProgram().CompileDeclaredStructure({}).schedule.unresolved.empty());
     }
 
     fusedRuntime.Destroy();

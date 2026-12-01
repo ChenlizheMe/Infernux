@@ -8,12 +8,14 @@
 #include "PhysicsBodyCommand.h"
 #include "PhysicsContactPublication.h"
 #include "PhysicsFixedInputs.h"
+#include "PhysicsGpuJointMotion.h"
 #include "PhysicsGpuRenderBindings.h"
 #include "PhysicsGpuRenderPoses.h"
 #include "PhysicsParticipant.h"
 #include "PhysicsWorld.h"
 #include "inxphygpu/InxPhyGpuSceneModel.h"
 #include <map>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -36,6 +38,7 @@ struct PhysicsSceneJointAuthor
     PhysicsConstraintOwner *owner = nullptr;
     std::optional<glm::quat> poseTarget{};
     uint8_t pendingEdits = 0;
+    PhysicsJointReactionSettings reactionSettings;
 };
 
 enum class PhysicsSceneJointEdit : uint8_t
@@ -53,6 +56,7 @@ struct PhysicsGpuRenderJob
     uint64_t numericalGeneration = 0;
     std::optional<PhysicsGpuRenderBindings::Export> output;
     std::shared_ptr<const void> receipt;
+    bool pendingAsyncSeal = false;
 };
 
 /// RuntimeWorld owns its logical cursor and isolated CPU numerical state.
@@ -68,12 +72,22 @@ struct PhysicsDomain final
     void SetGpuJointPose(uint64_t id, std::optional<glm::quat> relative);
     void SetGpuJointCollision(PhysicsSceneJointAuthor &joint, bool enabled) noexcept;
     [[nodiscard]] std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> CaptureGpuJointEdits() const;
+    [[nodiscard]] bool HasGpuJointEdits() const noexcept
+    {
+        return !gpuJointEdits.empty() || !gpuArticulationDriveEdits.empty();
+    }
     void AcceptGpuJointEdits() noexcept;
     void BeginInxPhyGpuFixed(ContactStreamIdentity, PhysicsFixedInputs input);
     [[nodiscard]] bool PublishInxPhyGpuFixed();
     void RetireInxPhyGpuFixed() noexcept;
     void RequestInxPhyGpuAuthorPresentation() const;
     void MarkInxPhyGpuTopology() noexcept;
+    [[nodiscard]] PhysicsConstraintOwner *FindJointOwner(uint64_t id) const noexcept;
+    void AcceptJointReaction(const PhysicsJointReaction &reaction);
+    void AcceptJointReactions(const std::vector<PhysicsJointReaction> &reactions);
+    void RestoreJointReactions(const std::vector<PhysicsJointReaction> &reactions);
+    void ConsumeRestoredJointReactions();
+    void DispatchJointBreaks();
     RuntimeWorld &owner;
     PhysicsBackend backend = PhysicsBackend::CPU;
     [[nodiscard]] bool UsesGpu() const noexcept;
@@ -103,17 +117,20 @@ struct PhysicsDomain final
     std::optional<float> publishedCpuInterpolationAlpha;
     bool cpuFixedAdmitted = false;
     std::vector<PhysicsSceneBodyCommand> gpuBodyCommands;
+    std::vector<physics::inxphygpu::InxPhyGpuSceneImpulseBatch> gpuImpulseBatches;
     std::map<uint64_t, PhysicsSceneJointAuthor> gpuJointAuthors;
     std::vector<uint64_t> gpuJointEdits;
+    std::unordered_map<uint32_t, physics::inxphygpu::InxPhyGpuArticulationDrive> gpuArticulationDriveEdits;
     bool gpuJointLayoutDirty = false;
     // Shared by the queued authored moves and their retained component guards.
     std::shared_ptr<PhysicsTargetBatch> gpuTargetAuthors;
     std::vector<std::weak_ptr<PhysicsParticipant>> participants;
+    std::vector<std::pair<std::shared_ptr<PhysicsParticipant>, PhysicsParticipant::Prefix>> cpuParticipants;
     std::shared_ptr<PhysicsGpuPublicationRequest> participantInitialization;
-    std::shared_ptr<PhysicsGpuPublicationRequest> participantOutput;
     bool retiring = false;
     Ragdoll *pendingRagdollHead = nullptr, *pendingRagdollTail = nullptr;
     bool reconcilingRagdolls = false;
+    std::unordered_map<uint32_t, PhysicsWorld::BodyRegistration> bodyActors;
     std::unordered_set<uint32_t> bodyIds;
     std::unordered_set<uint32_t> pendingStatic;
     struct StaticMove
@@ -139,6 +156,7 @@ struct PhysicsDomain final
     float admittedDeltaTime = 0;
     uint32_t admittedSubsteps = 1;
     uint32_t requestedFixedTicks = 1, completedFixedTicks = 0;
+    std::exception_ptr deferredFixedFailure;
     JPH::PhysicsSettings admittedCpuSettings;
     JPH::Vec3 admittedGravity = JPH::Vec3::sZero();
     [[nodiscard]] PhysicsFixedInputs AdmittedFixedInputs() const
@@ -147,6 +165,7 @@ struct PhysicsDomain final
     }
     PhysicsContactPublication::Policy admittedContactPolicy;
     uint64_t stepEpoch = 0, stepIndex = 0;
+    uint64_t lastStepSubmitNs = 0, lastStepCompleteNs = 0, lastStepDeviceNs = 0;
     bool flushingAuthoring = false, synchronousRead = false;
     std::atomic<uint64_t> queryGeneration{1};
     struct CachedMotionState
@@ -156,9 +175,26 @@ struct PhysicsDomain final
         PhysicsStateFields fields = PhysicsStateFields::None;
     };
     std::unordered_map<uint32_t, CachedMotionState> requestedMotion;
+    mutable std::vector<uint32_t> hotTrackedBodies;
+    mutable uint64_t hotTrackedEpoch = 0;
+    mutable uint64_t hotTrackedRevision = 0;
+    mutable std::vector<uint64_t> hotTrackedJoints;
+    mutable uint64_t hotTrackedJointsEpoch = 0;
+    mutable uint32_t stickyFixedJointsSteps = 0;
+    struct CachedJointMotionEntry
+    {
+        uint64_t generation = 0;
+        PhysicsGpuJointMotion motion{};
+    };
+    mutable std::unordered_map<uint64_t, CachedJointMotionEntry> cachedJointMotion;
+    uint32_t gpuCapacityScale = 1;
     uint64_t bodyIdentityRevision = 0;
     std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> nextFixedMotion;
     uint64_t nextFixedMotionEpoch = 0;
+    std::shared_ptr<const PhysicsFixedMotionRows> stickyFixedMotion;
+    uint64_t stickyFixedMotionEpoch = 0;
+    uint64_t stickyFixedMotionRevision = 0;
+    uint32_t stickyFixedMotionSteps = 0;
     struct ColliderPairPolicy
     {
         bool user = false;
@@ -169,6 +205,13 @@ struct PhysicsDomain final
     PhysicsColliderPairs initialColliderPairs;
     bool contactEventStreamEnabled = false, contactImpulseStreamEnabled = false, contactIncludeTriggers = true;
     PhysicsContactPublication contacts;
+    std::map<uint64_t, PhysicsJointReaction> jointReactions;
+    struct JointBreakDelivery
+    {
+        PhysicsTargetReference joint, receiver;
+    };
+    std::deque<JointBreakDelivery> jointBreakDeliveries;
+    size_t gpuObservedJointCount = 0;
     struct InxPhyGpuFixedAdmission
     {
         ContactStreamIdentity identity;
@@ -177,27 +220,47 @@ struct PhysicsDomain final
         std::shared_ptr<PhysicsGpuRenderJob> renderJob;
         std::vector<PhysicsSceneBodyCommand> commands;
         std::vector<physics::inxphygpu::InxPhyGpuSceneJointUpdate> jointEdits;
+        std::vector<physics::inxphygpu::InxPhyGpuSceneImpulseBatch> deviceImpulses;
         std::vector<std::weak_ptr<PhysicsParticipant>> participants;
         std::shared_ptr<PhysicsGpuSceneBatch> batch;
         uint32_t fixedTicks = 1;
         std::vector<std::shared_ptr<const PhysicsFixedMotionRows>> motion;
+        std::vector<uint64_t> joints;
         uint32_t batchRow = 0;
         bool numericalChange = true;
+        bool mayResize = false;
+        uint32_t remainingTicks = 0;
+        bool capacityRetry = false;
+        std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> retryPublication;
+        std::vector<rhi::ComputeBufferRead> retryState;
+        bool recordConstraints = false;
     };
     std::optional<InxPhyGpuFixedAdmission> nativeFixedAdmission;
+    void RetireInxPhyGpuFixedAdmission() noexcept;
     std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> nativeFixedPublication;
+    bool recordConstraints = false;
+    std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> restoredJointPublication;
     std::shared_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> nativeRuntime;
+    std::weak_ptr<physics::inxphygpu::InxPhyGpuSceneRuntime> retiringFixedCandidate;
     struct InxPhyGpuTopology
     {
         std::shared_ptr<PhysicsGpuSceneBatch> batch;
         bool enrolled = true;
+        void Withdraw(PhysicsDomain &domain) noexcept;
     };
     std::optional<InxPhyGpuTopology> nativeTopology;
     bool nativeTopologyQueued = false;
+    // The retained Scene transaction alone may accept its candidate layout.
+    bool retainingSceneTopology = false;
+    bool publishTopologyAfterFixed = false;
     std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup> nativeSetup;
+    std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup> proposedSetup;
+    [[nodiscard]] const physics::inxphygpu::InxPhyGpuSceneSetup *SetupForGpuAdmission() const noexcept
+    {
+        return proposedSetup ? proposedSetup.get() : nativeSetup.get();
+    }
     bool nativeNeedsLayout = false;
     uint64_t nativeLayoutEpoch = 0;
-    std::vector<std::pair<uint32_t, uint64_t>> nativeTopologyActors;
     bool nativeBodyLayoutDirty = false;
     struct InxPhyGpuEdit
     {
@@ -216,6 +279,7 @@ struct PhysicsDomain final
         using Keys = std::array<uint64_t, 3>;
         PhysicsGpuRenderBindings bindings;
         std::shared_ptr<PhysicsGpuRenderJob> ready;
+        std::shared_ptr<PhysicsGpuRenderJob> pendingAsync;
         std::optional<Keys> acceptedKeys;
     };
     RenderState rendering;

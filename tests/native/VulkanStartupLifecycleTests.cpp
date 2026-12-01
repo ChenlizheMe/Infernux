@@ -1,5 +1,5 @@
 // Each CTest case runs in its own process: a teardown crash must fail the case.
-#include <function/renderer/InxVkCoreModular.h>
+#include <function/renderer/vk/runtime/InxVkCoreModular.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -59,6 +59,32 @@ int main(int argc, char **argv)
                 core->SuspendPresentationSurface();
                 assert(core->m_surface == VK_NULL_HANDLE && device.GetSurface() == VK_NULL_HANDLE);
                 core->SuspendPresentationSurface();
+            } else if (scenario == "presentation_graph") {
+                core->SetWindowSize(64, 64);
+                assert(core->PrepareSurface());
+                uint32_t guiPasses = 0;
+                core->SetGuiCommandRecorder([&](infernux::rhi::CommandRecordingHandle command) {
+                    assert(command.native);
+                    ++guiPasses;
+                });
+                const auto present = [&] {
+                    assert(core->TryPrepareCurrentFrame(5'000'000'000ULL));
+                    const auto receipt = core->DrawFrame();
+                    assert(receipt.acceptedNs > 0);
+                };
+                present();
+                present();
+                const auto revision = core->GetPresentationViewContext().revision;
+                assert(SDL_SetWindowSize(window, 96, 80));
+                assert(SDL_SyncWindow(window));
+                SDL_PumpEvents();
+                int width = 0, height = 0;
+                assert(SDL_GetWindowSizeInPixels(window, &width, &height));
+                core->SetWindowSize(uint32_t(width), uint32_t(height));
+                assert(core->RefreshPresentationSize());
+                assert(core->GetPresentationViewContext().revision == revision + 1);
+                present();
+                assert(guiPasses == 3);
             } else if (scenario == "presentation_resize") {
                 core->SetWindowSize(64, 64);
                 assert(core->PrepareSurface());

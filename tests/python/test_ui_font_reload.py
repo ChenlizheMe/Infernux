@@ -16,6 +16,46 @@ FONTS = Path(__file__).resolve().parents[2] / "external/imgui_for_infernux/misc/
 SAMPLE = "WWWWWWiiiiii"
 
 
+@pytest.mark.parametrize("force_store", [True, False], ids=["stored", "compressed"])
+def test_player_font_reference_materializes_only_guid_payload_once(tmp_path, monkeypatch, force_store):
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+    from infernux.engine import platform_player_bootstrap
+    from infernux.ui import ui_font_asset
+
+    root = tmp_path / "PlayerCache"
+    guid = "38f859fb07304f9fbb119d23705e124a"
+    relative = f"Library/Artifacts/Blob/{guid}.ttf"
+    path = root / relative
+    unrelated = root / "Assets/Unrequested.ttf"
+    data = (FONTS / "ProggyClean.ttf").read_bytes()
+    archive = tmp_path / "Content.inxpkg"
+    write_streaming_inxpack([(relative, data), ("Assets/Unrequested.ttf", data)], archive,
+                           force_store=force_store)
+    registry = VfsRegistry.instance()
+    mount = registry.mount_inxpack(str(root), archive)
+    monkeypatch.setenv("_INFERNUX_PLAYER_VFS_PROJECT_ROOT", str(root))
+    monkeypatch.setattr(ui_font_asset.Application, "is_player", staticmethod(lambda: True))
+    monkeypatch.setattr(ui_font_asset, "resolve_runtime_asset_guid", lambda value: str(path) if value == guid else None)
+    monkeypatch.setattr(ui_font_asset, "_materialized_player_fonts", set())
+    reference = create_asset_ref("Font", guid=guid)
+    try:
+        assert registry.exists(str(path)) and not path.is_file()
+        assert ui_font_asset.ui_font_reference_path(reference) == str(path)
+        assert path.read_bytes() == data
+        assert not unrelated.exists()
+        # Repeated layout/render queries keep the already-materialized path
+        # without probing the filesystem or reopening the archive.
+        with monkeypatch.context() as cached:
+            cached.setattr(platform_player_bootstrap, "_materialize_project_files",
+                           lambda *_: pytest.fail("cached Player font was materialized again"))
+            assert ui_font_asset.ui_font_reference_path(reference) == str(path)
+        missing = create_asset_ref("Font", guid="fc8cb7a69a9147468d4ca6ebdaf70694")
+        with pytest.raises(ui_font_asset.FontAssetUnavailable, match="absent from the Player catalog"):
+            ui_font_asset.ui_font_reference_path(missing)
+    finally:
+        registry.unmount(mount)
+
+
 @pytest.fixture
 def font_assets(engine, tmp_path, monkeypatch):
     database = engine.get_asset_database()
@@ -32,6 +72,44 @@ def _import(database, path, filename):
     result = AssetManager.import_asset(str(path), database=database)
     assert result, result.error
     return create_asset_ref("Font", guid=result.guid)
+
+
+def test_consecutive_glyph_uploads_and_atlas_replacement_keep_retained_packets(font_assets, engine):
+    from infernux.lib import ScreenUIList
+    from infernux.resources import engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path
+
+    _database, root, renderer = font_assets
+    path = root / "ConsecutiveGlyphs.ttf"
+    shutil.copyfile(FONTS / "Roboto-Medium.ttf", path)
+    packets = []
+
+    def capture(text):
+        renderer.begin_command_packet()
+        renderer.add_text(ScreenUIList.Overlay, 0, 0, 240, 80, text,
+                          1, 1, 1, 1, 0, 0, 24, 0, 0, False, False,
+                          str(path), 1.2, 0, False)
+        packet = renderer.end_command_packet()
+        assert packet is not None
+        packets.append(packet)
+
+    # Establish the graphical host's first-frame ImGui draw/font publication
+    # state before direct packet capture.
+    engine.tick(1 / 60)
+    renderer.begin_frame(320, 180)
+    # No tick, rendering or receipt drain between the batches: later updates
+    # must synchronize previous copy writes even before the first reader.
+    for text in ("Aα", "Bβ", "Cγ"):
+        capture(text)
+    previous_epoch = renderer.command_packet_epoch()
+    try:
+        engine.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 19)
+        assert renderer.command_packet_epoch() != previous_epoch
+        capture("Dδ")
+        renderer.begin_frame(320, 180)
+        renderer.append_command_packets(packets, [1.0] * len(packets))
+        assert renderer.has_commands(ScreenUIList.Overlay)
+    finally:
+        engine.set_gui_fonts(engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path, 16)
 
 
 def test_same_guid_font_update_refreshes_native_and_intrinsic_layout(font_assets):
@@ -105,7 +183,7 @@ def test_fallback_face_update_invalidates_text_measurement(font_assets):
     assert text.get_resolved_size()[0] == pytest.approx(expected, abs=.01)
 
 
-def test_default_face_completes_the_authored_mixed_language_chain(font_assets):
+def test_default_face_completes_the_authored_mixed_language_chain(font_assets, monkeypatch):
     from infernux.resources import engine_font_path
     from infernux.ui.ui_font_asset import ui_font_paths
 
@@ -122,6 +200,11 @@ def test_default_face_completes_the_authored_mixed_language_chain(font_assets):
         ("S", font), ("中", str(engine_font_path)), ("Ω", fallbacks[0])))
     text.resolve_text_layout(renderer.measure_text)
     assert text.get_resolved_size()[0] == pytest.approx(expected, abs=.01)
+    from infernux.ui import ui_font_asset
+
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(ui_font_asset.os.path, "isfile", lambda *_: pytest.fail("cached font was stat'ed"))
+        assert ui_font_paths(text) == (font, fallbacks)
     text.font, text.fallback_fonts = None, []
     assert ui_font_paths(text) == (str(engine_font_path), [])
 

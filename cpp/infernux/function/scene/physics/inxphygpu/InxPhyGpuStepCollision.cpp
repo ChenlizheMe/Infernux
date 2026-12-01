@@ -19,14 +19,24 @@ GeometrySlots BindGeometry(StepBuilder &b, const InxPhyGpuModel &model, const In
 }
 
 void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32_t bodyPose,
-                        const GeometrySlots &geometry, const CandidateSlots &output)
+                        const GeometrySlots &geometry, const CandidateSlots &output, uint32_t jointState)
 {
     constexpr uint32_t sweepTile = InxPhyGpuSweepTileWidth;
+    const auto candidates = [&](std::string_view entry, std::string_view trackedEntry, uint32_t jobs,
+                                 std::initializer_list<Use> uses) {
+        if (jobs == 0)
+            return;
+        std::vector<Use> bindings(uses);
+        if (jointState != NoModelIndex)
+            bindings.push_back({16, jointState, R});
+        b.dispatches.push_back(b.BindAdmitted("broadphase", jointState == NoModelIndex ? entry : trackedEntry,
+                                             jobs, bindings));
+    };
     if (b.worlds > 1)
         b.ClearOnInitialize("sweepFrames", geometry.frames);
     if (ng <= sweepTile) {
         // Project and test the small domain in one workgroup per admitted World.
-        b.AddAdmitted("broadphase", "collide_candidate_tile", ng,
+        candidates("collide_candidate_tile", "collide_candidate_tile_with_joint_state", ng,
                       {{0, dimensions, R},
                        {1, output.settings, R},
                        {2, geometry.bounds, R},
@@ -92,7 +102,7 @@ void AddSweepCandidates(StepBuilder &b, uint32_t ng, uint32_t dimensions, uint32
             currentScan = 1 - currentScan;
         }
     }
-    sweep("sap_emit_pairs", output.emitWorkers ? output.emitWorkers : ng,
+    candidates("sap_emit_pairs", "sap_emit_pairs_with_joint_state", output.emitWorkers ? output.emitWorkers : ng,
           {{0, dimensions, R},
            {1, output.settings, R},
            {4, projected, R},
@@ -125,7 +135,11 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
                                      : ng);
     const ModelWords options{0, capacity.candidatesPerWorld, filters, emitWorkers};
     const auto emitSettings = b.Seed("sweepEmission", 4, &options);
-    AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings, emitWorkers});
+    if (collision.hasJointSuppression &&
+        (b.sceneJointState == NoModelIndex || b.sceneJointCount != collision.pairRules[ng][1]))
+        throw std::logic_error("inxphygpu collision suppression requires its matching per-world joint state");
+    AddSweepCandidates(b, ng, dimensions, bodyPose, geometry, {pairCounts, pairs, rules, emitSettings, emitWorkers},
+                        collision.hasJointSuppression ? b.sceneJointState : NoModelIndex);
 
     constexpr uint64_t workerLimit = 8192;
     const auto pairUpperBound = std::min(workerLimit, uint64_t{ng} * (ng - 1) / 2) * b.worlds;
@@ -134,11 +148,11 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         advanced ? static_cast<uint32_t>(std::min({batchCapacity, workerLimit, pairUpperBound})) : 0u;
     // Box pairs use the dedicated SAT manifold in the primitive pass.
     constexpr uint32_t convexManifolds = 2;
+    const auto materials = b.BindCollisionMaterials(collision);
     const std::array<ModelWords, 2> narrowOptions{
         {{ng, capacity.candidatesPerWorld, capacity.contactsPerWorld, convexWorkers},
-         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, 0}}};
+         {collision.convexPairs ? convexManifolds : 0u, FloatWord(minimumRestitutionSpeed), b.worlds, b.sceneMaterialStride}}};
     const auto settings = b.Seed("contactSettings", 8, &narrowOptions);
-    const auto materials = b.Shared("collisionMaterials", collision.materials);
     const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
     const auto contacts =
         b.Zero("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld, BufferUsageFlags::TransferSource);

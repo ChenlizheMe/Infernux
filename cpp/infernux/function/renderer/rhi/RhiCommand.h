@@ -259,6 +259,8 @@ struct TextureBufferCopyRegion
     uint64_t bufferOffset = 0;
     /// Zero is tightly packed. WebGPU multi-row command copies require 256-byte rows.
     uint32_t bytesPerRow = 0;
+    uint32_t textureX = 0;
+    uint32_t textureY = 0;
 
     [[nodiscard]] static constexpr uint32_t TexelBytes(PixelFormat format) noexcept
     {
@@ -428,6 +430,60 @@ static_assert(sizeof(GraphicsCommandEncoder) == sizeof(void *) * 2);
 static_assert(sizeof(ComputeCommandEncoder) == sizeof(void *) * 2);
 static_assert(sizeof(TransferCommandEncoder) == sizeof(void *) * 2);
 
+struct TextureBarrier
+{
+    TextureHandle texture;
+    TextureAspect aspect = TextureAspect::Color;
+    TextureLayout oldLayout = TextureLayout::Undefined;
+    TextureLayout newLayout = TextureLayout::Undefined;
+    // Acquired images can discard their old layout while still waiting at the acquire stage.
+    PipelineStage srcStage = PipelineStage::None;
+};
+
+struct QueueFamilyOwnership
+{
+    uint32_t source = UINT32_MAX;
+    uint32_t destination = UINT32_MAX;
+};
+
+struct BufferBarrier
+{
+    BufferHandle buffer;
+    uint64_t offset = 0;
+    uint64_t byteSize = ~uint64_t{0};
+    Access srcAccess = Access::None;
+    Access dstAccess = Access::None;
+    PipelineStage srcStage = PipelineStage::None;
+    PipelineStage dstStage = PipelineStage::None;
+    QueueFamilyOwnership ownership;
+};
+
+struct TextureAccessBarrier
+{
+    TextureHandle texture;
+    TextureAspect aspect = TextureAspect::Color;
+    uint32_t mipLevels = 1;
+    uint32_t arrayLayers = 1;
+    TextureLayout oldLayout = TextureLayout::Undefined;
+    TextureLayout newLayout = TextureLayout::Undefined;
+    Access srcAccess = Access::None;
+    Access dstAccess = Access::None;
+    PipelineStage srcStage = PipelineStage::None;
+    PipelineStage dstStage = PipelineStage::None;
+    QueueFamilyOwnership ownership;
+};
+
+/// One dependency point with explicit scopes for each resource. Backends with
+/// implicit resource tracking need no native command for this dependency.
+struct ResourceBarrierBatch
+{
+    const TextureAccessBarrier *textures = nullptr;
+    uint32_t textureCount = 0;
+    const BufferBarrier *buffers = nullptr;
+    uint32_t bufferCount = 0;
+    PipelineStage waitForLocalWork = PipelineStage::None;
+};
+
 /// Backend-neutral pass and transfer scope recorder over an active command
 /// buffer or command encoder. Vulkan dynamic rendering and WebGPU pass encoders
 /// implement this contract so RenderGraph, scene preparation, region copies,
@@ -445,6 +501,11 @@ class CommandEncoder
                                 RasterCallback) = nullptr;
         void (*beginComputePass)(void *, const char *, void *, ComputeCallback) = nullptr;
         void (*recordTransfer)(void *, void *, TransferCallback) = nullptr;
+        void (*transitionTextures)(void *, const TextureBarrier *, uint32_t) = nullptr;
+        void (*transitionBuffers)(void *, const BufferBarrier *, uint32_t) = nullptr;
+        void (*requireBufferUpload)(void *, BufferHandle, PipelineStage) = nullptr;
+        void (*transitionResources)(void *, const ResourceBarrierBatch &) = nullptr;
+        void (*requireTextureUpload)(void *, TextureHandle) = nullptr;
 
         [[nodiscard]] constexpr bool IsComplete() const noexcept
         {
@@ -467,6 +528,49 @@ class CommandEncoder
     [[nodiscard]] constexpr bool HasCompleteDispatch() const noexcept
     {
         return IsValid() && m_dispatch->IsComplete();
+    }
+
+    void TransitionTextures(const TextureBarrier *barriers, uint32_t count) const
+    {
+        if (count > 0 && barriers != nullptr && m_dispatch && m_dispatch->transitionTextures)
+            m_dispatch->transitionTextures(m_context, barriers, count);
+    }
+
+    void TransitionBuffers(const BufferBarrier *barriers, uint32_t count) const
+    {
+        if (count > 0 && barriers != nullptr && m_dispatch && m_dispatch->transitionBuffers)
+            m_dispatch->transitionBuffers(m_context, barriers, count);
+    }
+
+    void TransitionResources(const ResourceBarrierBatch &barriers) const
+    {
+        if ((barriers.textureCount || barriers.bufferCount || barriers.waitForLocalWork != PipelineStage::None) &&
+            m_dispatch && m_dispatch->transitionResources)
+            m_dispatch->transitionResources(m_context, barriers);
+    }
+
+    [[nodiscard]] bool UsesExplicitResourceBarriers() const noexcept
+    {
+        return m_dispatch && m_dispatch->transitionResources;
+    }
+
+    [[nodiscard]] bool UsesExplicitUploadWaits() const noexcept
+    {
+        return m_dispatch && (m_dispatch->requireBufferUpload || m_dispatch->requireTextureUpload);
+    }
+
+    /// Explicit queue backends add the accepted upload to this recording's submission waits.
+    void RequireBufferUpload(BufferHandle buffer, PipelineStage stages) const
+    {
+        if (m_dispatch && m_dispatch->requireBufferUpload)
+            m_dispatch->requireBufferUpload(m_context, buffer, stages);
+    }
+
+    /// A layout transition can run before the texture's first shader or copy access.
+    void RequireTextureUpload(TextureHandle texture) const
+    {
+        if (m_dispatch && m_dispatch->requireTextureUpload)
+            m_dispatch->requireTextureUpload(m_context, texture);
     }
 
     template <typename Fn>

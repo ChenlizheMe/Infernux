@@ -43,7 +43,7 @@ add_custom_command(TARGET _Infernux POST_BUILD
     COMMAND ${CMAKE_COMMAND}
         "-DDEPENDENCY_FILES=${_infernux_runtime_files}"
         "-DWINDOWS_DLL_RESOLVER=${_infernux_dll_resolver}"
-        "-DWINDOWS_DLL_ROOTS=$<TARGET_FILE:_Infernux>"
+        "-DWINDOWS_DLL_ROOTS=$<TARGET_FILE:_Infernux>;$<TARGET_FILE:InfernuxModelImport>"
         "-DTARGET_DIR=$<TARGET_FILE_DIR:_Infernux>"
         -P "${CMAKE_SOURCE_DIR}/cmake/copy_dependencies.cmake"
     COMMENT "Stage the native binding and its build target dependencies"
@@ -70,7 +70,7 @@ add_custom_target(stage_python_sdk ALL
         "-DWINDOWS_DLL_ROOTS=${_infernux_wheel_pe_roots}"
         "-DTARGET_DIR=${PYTHON_TARGET_DIR}"
         -P "${CMAKE_SOURCE_DIR}/cmake/copy_dependencies.cmake"
-    DEPENDS _Infernux _InfernuxBootstrap
+    DEPENDS _Infernux _InfernuxBootstrap InfernuxModelImport
     COMMENT "Publishing the complete Python native SDK"
     VERBATIM
 )

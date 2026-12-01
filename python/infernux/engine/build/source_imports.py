@@ -115,7 +115,7 @@ class BuildSourceImports:
         origin = getattr(loaded, '__file__', None) if loaded is not None else spec.origin
         if origin and origin not in {'built-in', 'frozen'}:
             locations += (origin,)
-        external = any((is_preload_python_library(location) for location in locations)) or not any((is_path_within(resolved_path(location), project_root) for location in locations for project_root in self._roots))
+        external = any(is_preload_python_library(location) for location in locations) or not any(is_path_within(resolved_path(location), project_root) for location in locations for project_root in self._roots)
         self._external_roots[root] = external
         return external
 

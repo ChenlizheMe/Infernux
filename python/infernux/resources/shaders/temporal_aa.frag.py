@@ -1,5 +1,5 @@
 import infernux.shader as shader
-from infernux.shader.lib.camera import linear_eye_depth, world_position
+from infernux.shader.lib.camera import raster_dependent_depth, raster_eye_depth, world_position
 from infernux.shader.lib.temporal_aa import (
     taa_color_to_ycbcr, taa_history_depth_matches, taa_history_depth_sample, taa_history_sample, taa_ycbcr_to_color,
 )
@@ -75,6 +75,16 @@ class TemporalAA(shader.fullscreen):
                          - shader._view_jitter_pixels())
         near_scale = -10.0 * source_to_output.x * shader.min(4.0 * source_to_output.x, 1.0)
         wide_scale = -source_to_output.x * source_to_output.x
+        offsets = shader.vec3(-1.0, 0.0, 1.0)
+        x_distance = offsets / source_to_output.x + sample_offset.x
+        y_distance = offsets / source_to_output.y + sample_offset.y
+        x_squared = x_distance * x_distance
+        y_squared = y_distance * y_distance
+        # Each Gaussian separates across the two axes of the existing 3x3 footprint.
+        near_x = shader.exp2(near_scale * x_squared)
+        near_y = shader.exp2(near_scale * y_squared)
+        wide_x = shader.exp2(wide_scale * x_squared)
+        wide_y = shader.exp2(wide_scale * y_squared)
         current = shader.vec4(0.0)
         current_weight = 0.0
         moment = shader.vec4(0.0)
@@ -84,19 +94,17 @@ class TemporalAA(shader.fullscreen):
         color_max = shader.vec4(-1.0e30)
         horizontal = shader.vec3(0.0)
         vertical = shader.vec3(0.0)
+        color_stencil = shader._taa_color_stencil(self.source_tex, pixel, extent)
         for y in range(-1, 2):
             for x in range(-1, 2):
                 offset = shader.ivec2(x, y)
-                tap = shader.clamp(pixel + offset, shader.ivec2(0), extent - 1)
-                value = taa_color_to_ycbcr(shader.load(self.source_tex, tap, 0))
+                value = shader._taa_color_tap(self.source_tex, color_stencil, offset)
                 if y == 0:
                     horizontal[x + 1] = value.x
                 if x == 0:
                     vertical[y + 1] = value.x
-                position = shader.vec2(offset) / source_to_output + sample_offset
-                radius_sq = shader.dot(position, position)
-                near = shader.exp2(near_scale * radius_sq)
-                wide = shader.exp2(wide_scale * radius_sq)
+                near = near_x[x + 1] * near_y[y + 1]
+                wide = wide_x[x + 1] * wide_y[y + 1]
                 current += value * near
                 current_weight += near
                 moment += value * wide
@@ -110,22 +118,37 @@ class TemporalAA(shader.fullscreen):
             return (taa_ycbcr_to_color(current), shader.vec4(detail_hold, -32.0, 0.0, 0.0))
 
         depth_extent = shader.ivec2(shader.dimensions(self.depth_tex, 0))
-        depth_pixel = shader.ivec2(ctx.uv * shader.vec2(depth_extent))
-        center_depth = shader.load(self.depth_tex, depth_pixel, 0)
+        depth_size = shader.vec2(depth_extent)
+        depth_pixel = shader.ivec2(ctx.uv * depth_size)
+        camera = shader.camera()
+        oblique = raster_dependent_depth(camera)
+        depth_stencil = shader._taa_depth_stencil(self.depth_tex, depth_pixel, depth_extent)
+        center_depth = shader._taa_depth_tap(self.depth_tex, depth_stencil, depth_pixel, shader.ivec2(0))
+        center_uv = (shader.vec2(depth_pixel) + 0.5) / depth_size
+        center_eye = raster_eye_depth(center_uv, center_depth, camera) if center_depth > 0.0 else camera.projection_params.y
         anchor_depth = center_depth
         anchor_pixel = depth_pixel
         nearest_depth = center_depth
         farthest_depth = center_depth
+        nearest_eye = center_eye
+        farthest_eye = center_eye
         depth_bend = 0.0
         depth_recess = 0.0
         for axis in range(2):
             offset = shader.ivec2(1 - axis, axis)
             low_pixel = shader.ivec2(shader.max(depth_pixel - offset, shader.ivec2(0)))
             high_pixel = shader.ivec2(shader.min(depth_pixel + offset, depth_extent - 1))
-            left = shader.load(self.depth_tex, low_pixel, 0)
-            right = shader.load(self.depth_tex, high_pixel, 0)
+            left = shader._taa_depth_tap(self.depth_tex, depth_stencil, low_pixel, -offset)
+            right = shader._taa_depth_tap(self.depth_tex, depth_stencil, high_pixel, offset)
             nearest_depth = shader.max(nearest_depth, shader.max(left, right))
             farthest_depth = shader.min(farthest_depth, shader.min(left, right))
+            if oblique:
+                left_eye = (raster_eye_depth((shader.vec2(low_pixel) + 0.5) / depth_size, left, camera)
+                            if left > 0.0 else camera.projection_params.y)
+                right_eye = (raster_eye_depth((shader.vec2(high_pixel) + 0.5) / depth_size, right, camera)
+                             if right > 0.0 else camera.projection_params.y)
+                nearest_eye = shader.min(nearest_eye, shader.min(left_eye, right_eye))
+                farthest_eye = shader.max(farthest_eye, shader.max(left_eye, right_eye))
             if shader.min(left, right) > 0.0 and center_depth > 0.0:
                 depth_bend = shader.max(depth_bend, shader.abs(left + right - 2.0 * center_depth))
                 depth_recess = shader.max(depth_recess, shader.min(left, right) - center_depth)
@@ -133,13 +156,14 @@ class TemporalAA(shader.fullscreen):
             if center_depth == 0.0 and shader.min(left, right) > 0.0 and shader.max(left, right) > anchor_depth:
                 anchor_pixel = low_pixel if left >= right else high_pixel
                 anchor_depth = shader.max(left, right)
-        camera = shader.camera()
         depth_key = -32.0
         depth_span = 0.0
         if center_depth > 0.0:
-            depth_key = shader.log2(linear_eye_depth(center_depth, camera))
-        if nearest_depth > 0.0:
-            depth_span = 1.0 - linear_eye_depth(nearest_depth, camera) / linear_eye_depth(farthest_depth, camera)
+            depth_key = shader.log2(center_eye)
+        if oblique:
+            depth_span = 1.0 - nearest_eye / farthest_eye
+        elif nearest_depth > 0.0:
+            depth_span = 1.0 - raster_eye_depth(center_uv, nearest_depth, camera) / raster_eye_depth(center_uv, farthest_depth, camera)
 
         mean = moment / moment_weight
         deviation = shader.sqrt(shader.max(moment_sq / moment_weight - mean * mean, 0.0))
@@ -160,7 +184,7 @@ class TemporalAA(shader.fullscreen):
             return (taa_ycbcr_to_color(current), guide)
 
         motion_size = shader.vec2(shader.dimensions(self.motion_tex, 0))
-        anchor_uv = (shader.vec2(anchor_pixel) + 0.5) / shader.vec2(depth_extent)
+        anchor_uv = (shader.vec2(anchor_pixel) + 0.5) / depth_size
         motion_extent = shader.ivec2(motion_size)
         motion_pixel = shader.ivec2(anchor_uv * motion_size)
         motion = shader.load(self.motion_tex, motion_pixel, 0).xy
@@ -205,18 +229,20 @@ class TemporalAA(shader.fullscreen):
         residual_motion = shader.length(motion * history_size)
         previous_depth_key = depth_key
         if anchor_depth > 0.0:
-            previous_depth_key = shader.log2(linear_eye_depth(anchor_depth, camera))
+            previous_depth_key = shader.log2(raster_eye_depth(anchor_uv, anchor_depth, camera))
             position_ws = world_position(anchor_uv, anchor_depth, camera)
             previous_clip = camera.previous_view_projection_matrix @ shader.vec4(position_ws, 1.0)
             if previous_clip.w > 0.0:
                 previous_ndc = previous_clip.xyz / previous_clip.w
                 previous_raster_uv = shader.vec2(previous_ndc.x, -previous_ndc.y) * 0.5 + 0.5
-                camera_motion = anchor_uv - previous_raster_uv - shader._view_jitter_delta_uv()
+                jitter_delta = shader._view_jitter_delta_uv()
+                camera_motion = anchor_uv - previous_raster_uv - jitter_delta
                 residual_motion = shader.length((motion - camera_motion) * history_size)
                 if residual_motion < 1.0:
                     if previous_ndc.z <= 0.0 or previous_ndc.z > 1.0:
                         return (taa_ycbcr_to_color(current), guide)
-                    previous_depth_key = shader.log2(linear_eye_depth(previous_ndc.z, camera))
+                    previous_depth_key = shader.log2(raster_eye_depth(previous_raster_uv + jitter_delta,
+                                                                      previous_ndc.z, camera))
 
         guide_extent = shader.ivec2(shader.dimensions(self.guide_tex, 0))
         guide_pixel = shader.ivec2(previous_uv * shader.vec2(guide_extent))

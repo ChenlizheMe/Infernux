@@ -9,19 +9,20 @@ import inspect
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, TYPE_CHECKING
 from weakref import WeakValueDictionary
 
-from infernux._source_kinds import source_extension
 
 from infernux.core.asset_ref import RenderEffectRef
 from infernux.engine.path_utils import path_key, resolved_path
+from infernux.engine.platform_player_bootstrap import read_project_json
 from infernux.renderstack.render_effect import RenderEffect
 from infernux.renderstack.render_effect_asset import (
     RenderEffectAsset,
     RenderEffectGroupAsset,
+    dump_render_effect_document,
     parse_render_effect_document,
     read_render_effect_document,
 )
@@ -40,7 +41,17 @@ _EFFECT_GROUP_EXPANSIONS: dict[str, tuple[RenderEffect, ...]] = {}
 _EFFECT_GROUP_EXPANSION_GENERATION = 0
 _LIVE_EFFECT_GROUP_DOCUMENTS: dict[str, RenderEffectGroupAsset] = {}
 _LIVE_EFFECT_GROUP_VIEWS: WeakValueDictionary[int, RenderEffect] = WeakValueDictionary()
-_RUNTIME_DEPENDENCY_STAMPS: dict[str, tuple[int, int]] = {}
+_COOKED_EFFECT_PATHS: ContextVar[Mapping[str, Path] | None] = ContextVar("cooked_effect_paths", default=None)
+
+
+@contextmanager
+def _using_cooked_effect_sources(paths):
+    """Read only the frozen publication while constructing a startup graph."""
+    token = _COOKED_EFFECT_PATHS.set(paths)
+    try:
+        yield
+    finally:
+        _COOKED_EFFECT_PATHS.reset(token)
 
 
 def _clear_effect_group_expansions() -> None:
@@ -102,19 +113,14 @@ def publish_live_effect_group_document(path: str, document) -> None:
     try:
         from infernux.renderstack.render_stack import RenderStack
 
-        stack = RenderStack.instance()
-        if stack is not None:
+        for stack in tuple(RenderStack._scene_instances.values()):
             stack.invalidate_graph()
     except (ImportError, RuntimeError):
         pass
 
 
 def _validate_declared_effect_dependencies(source_asset: RenderEffectAsset) -> None:
-    """Require declared identities before publishing or reusing an artifact.
-
-    Catalog validity is independent of GPU availability. Shader preparation
-    remains at graph compilation, where the renderer owns its live modules.
-    """
+    """Require declared identities before publishing or reusing an artifact."""
     from infernux.core.assets import AssetManager
 
     for reference in source_asset.dependencies:
@@ -124,73 +130,67 @@ def _validate_declared_effect_dependencies(source_asset: RenderEffectAsset) -> N
             )
 
 
-def _prepare_runtime_dependencies(source: RenderEffect) -> None:
-    """Publish declared shader dependencies before graph passes consume them.
+def _is_editor_effect_document(path: str) -> bool:
+    from infernux.application import Application
+    from infernux.engine.path_utils import is_path_within
+    from infernux.engine.project_context import get_assets_root
 
-    Effect artifacts intentionally store source-level dependencies instead of
-    embedding shader modules.  Material shaders are normally pulled in by a
-    material pipeline, but a project fullscreen shader has no material owner;
-    its ``.effect`` declaration is therefore the authoritative preload edge.
-    """
-    source_asset = source.to_asset()
-    if not source_asset.dependencies:
-        return
+    if not Application.is_editor() or not path.casefold().endswith((".effect", ".effectgroup")):
+        return False
+    assets_root = get_assets_root()
+    return bool(assets_root and is_path_within(path, assets_root))
 
-    from infernux.core.asset_types import SHADER_EXTENSIONS
+
+def _effect_source_can_sync(path: str, guid: str) -> bool:
     from infernux.core.assets import AssetManager
-    from infernux.engine.project_context import get_project_root
+    from infernux.engine.interaction.documents import DocumentRegistry, DocumentState
 
-    project_root = get_project_root()
-    database = AssetManager._asset_database
-    native = AssetManager._native_engine()
-    if database is None or native is None or not native.has_renderer:
-        return
+    registry = DocumentRegistry.instance()
+    return not AssetManager.has_pending_local_revision(path) and all(
+        document.state is DocumentState.READY and not document.is_dirty
+        and registry.active_save_ticket(document.document_id) is None
+        for document in registry.documents_for_resource(path, guid=guid)
+    )
 
-    for reference in source_asset.dependencies:
-        path = AssetManager._get_path_from_guid(reference.guid) or ""
-        if not path:
-            raise RenderEffectCompileError(
-                f"effect shader dependency GUID is unavailable: {reference.guid!r}"
-            )
-        if not os.path.isabs(path):
-            path = os.path.join(project_root, path) if project_root else path
-        path = resolved_path(path) if path else ""
-        if not path or source_extension(path) not in SHADER_EXTENSIONS:
+
+def _sync_editor_effect_source(document, path, guid, source_text, source_stamp):
+    from infernux.core.document_store import (
+        DocumentWriteCancelled, DocumentWriteSuperseded, PathWriteBusy,
+        capture_document_file_state, read_document_text_snapshot, write_document_text,
+    )
+    from infernux.engine.interaction.documents import DocumentRegistry
+
+    feature = get_render_effect_feature(document.feature_type)
+    merged = feature.with_parameter_defaults(document)
+    if merged is document or not _effect_source_can_sync(path, guid):
+        return document, source_text, source_stamp
+
+    feature.instantiate(RenderEffect(merged))
+    updated_text = dump_render_effect_document(merged)
+    try:
+        text, file_state = read_document_text_snapshot(path)
+        if text != source_text:
+            return document, source_text, source_stamp
+        write_document_text(path, updated_text, expected_file_state=file_state)
+        stat = os.stat(path)
+    except (OSError, RuntimeError, DocumentWriteCancelled, DocumentWriteSuperseded, PathWriteBusy) as exc:
+        from infernux.debug import Debug
+
+        Debug.log_warning(f"Could not sync RenderEffect defaults in '{path}': {exc}")
+        return document, source_text, source_stamp
+
+    registry = DocumentRegistry.instance()
+    for editor_document in registry.documents_for_resource(path, guid=guid):
+        controller = editor_document.controller
+        resource = getattr(controller, "resource", None)
+        if not isinstance(resource, RenderEffect):
             continue
-        try:
-            stat = os.stat(path)
-        except OSError as exc:
-            raise RenderEffectCompileError(
-                f"effect shader dependency is unavailable: {path!r}: {exc}"
-            ) from exc
-        stamp = (int(stat.st_mtime_ns), int(stat.st_size))
-        key = path_key(path)
-        if _RUNTIME_DEPENDENCY_STAMPS.get(key) == stamp:
-            continue
-
-        guid = database.get_guid_from_path(path)
-        result = (
-            AssetManager.reimport_asset(path)
-            if guid
-            else AssetManager.import_asset(path)
-        )
-        if not result:
-            detail = str(getattr(result, "error", "") or "shader import failed")
-            raise RenderEffectCompileError(
-                f"failed to prepare effect shader dependency {path!r}: {detail}"
+        resource._publish_compiled_source(merged, artifact_revision=resource.artifact_revision)
+        if controller.reload_from_resource(document_id=editor_document.document_id, resource_path=path):
+            registry.establish_loaded_baseline(
+                editor_document.document_id, durable_file_state=capture_document_file_state(path),
             )
-
-        # A first import creates metadata, while reimport owns the canonical
-        # runtime publication path. Complete that second half immediately so
-        # the graph cannot race its first fullscreen draw.
-        if not guid:
-            result = AssetManager.reimport_asset(path)
-            if not result:
-                detail = str(getattr(result, "error", "") or "shader reload failed")
-                raise RenderEffectCompileError(
-                    f"failed to publish effect shader dependency {path!r}: {detail}"
-                )
-        _RUNTIME_DEPENDENCY_STAMPS[key] = stamp
+    return merged, updated_text, (stat.st_mtime_ns, stat.st_size)
 
 
 @dataclass(frozen=True)
@@ -210,11 +210,15 @@ class RenderEffectArtifactRegistry:
     """Publish current effect products; failed sources have no live artifact."""
 
     _artifacts: dict[str, RenderEffectArtifact] = {}
+    _source_stamps: dict[str, tuple[int, int]] = {}
+    _source_documents: dict[str, RenderEffectAsset] = {}
     _compiling: set[str] = set()
     _revision = 0
     _topology_generation = 0
     _invalidated_sources: set[str] = set()
     _failed_sources: dict[str, str] = {}
+    _editor_effect_sources: dict[str, tuple[str, str, str | None]] = {}
+    _pending_editor_refresh: set[str] = set()
 
     @classmethod
     def topology_generation(cls) -> int:
@@ -227,11 +231,15 @@ class RenderEffectArtifactRegistry:
     @classmethod
     def clear(cls) -> None:
         cls._artifacts.clear()
+        cls._source_stamps.clear()
+        cls._source_documents.clear()
         cls._compiling.clear()
         cls._revision = 0
         cls._topology_generation = 0
         cls._invalidated_sources.clear()
         cls._failed_sources.clear()
+        cls._editor_effect_sources.clear()
+        cls._pending_editor_refresh.clear()
         _LIVE_EFFECT_GROUP_DOCUMENTS.clear()
         _clear_effect_group_expansions()
 
@@ -239,6 +247,8 @@ class RenderEffectArtifactRegistry:
     def invalidate(cls, path: str, *, guid: str = "", error: str) -> None:
         for key in {cls._source_key(path, guid), cls._source_key(path, "")}:
             cls._artifacts.pop(key, None)
+            cls._source_stamps.pop(key, None)
+            cls._source_documents.pop(key, None)
             cls._failed_sources[key] = error
         _LIVE_EFFECT_GROUP_DOCUMENTS.pop(path_key(path), None)
         _clear_effect_group_expansions()
@@ -256,6 +266,10 @@ class RenderEffectArtifactRegistry:
         for key, artifact in cls._artifacts.items():
             if any(record["feature_type"] == type_id for record in artifact.features):
                 cls._invalidated_sources.add(key)
+        cls._pending_editor_refresh.update(
+            key for key, (_, _, feature_type) in cls._editor_effect_sources.items()
+            if feature_type == type_id or (feature_type is None and key in cls._failed_sources)
+        )
         # This event is independent of parameter/document revisions. In
         # particular, a schema edit must reach bindings whose values did not
         # change, and cached group projections must be revalidated as well.
@@ -263,7 +277,32 @@ class RenderEffectArtifactRegistry:
         _clear_effect_group_expansions()
 
     @classmethod
-    def compile_and_publish(cls, path: str, *, guid: str = ""):
+    def refresh_editor_sources(cls) -> None:
+        """Reimport known sources after the new script publication is visible."""
+        if not cls._pending_editor_refresh:
+            return
+        from infernux.core.assets import AssetManager
+
+        pending = cls._pending_editor_refresh
+        effects = tuple(key for key in pending if cls._editor_effect_sources[key][2] is not None)
+        # Nested group failures are recorded before the parents that use them.
+        groups = tuple(
+            key for key in cls._failed_sources
+            if key in pending and cls._editor_effect_sources[key][2] is None
+        )
+        pending.intersection_update((*effects, *groups))
+        for key in (*effects, *groups):
+            path, guid, feature_type = cls._editor_effect_sources[key]
+            if guid and path_key(AssetManager._get_path_from_guid(guid) or "") != path_key(path):
+                cls._editor_effect_sources.pop(key)
+            elif feature_type is None or feature_type in _FEATURES:
+                if not _effect_source_can_sync(path, guid):
+                    continue
+                AssetManager._compile_render_effect_runtime(path, guid)
+            cls._pending_editor_refresh.discard(key)
+
+    @classmethod
+    def compile_and_publish(cls, path: str, *, guid: str = "", replace_live_document: bool = True):
         """Compile one source and atomically publish it after artifact IO succeeds."""
         source_path = resolved_path(path)
         key = cls._source_key(source_path, guid)
@@ -273,7 +312,11 @@ class RenderEffectArtifactRegistry:
             )
         cls._compiling.add(key)
         try:
-            result = cls._compile_and_publish_unchecked(source_path, guid=guid)
+            result = cls._compile_and_publish_unchecked(
+                source_path,
+                guid=guid,
+                replace_live_document=replace_live_document,
+            )
             cls._failed_sources.pop(key, None)
             cls._failed_sources.pop(cls._source_key(source_path, ""), None)
             return result
@@ -284,21 +327,81 @@ class RenderEffectArtifactRegistry:
             cls._compiling.discard(key)
 
     @classmethod
-    def _compile_and_publish_unchecked(cls, source_path: str, *, guid: str = ""):
+    def _compile_and_publish_unchecked(
+        cls,
+        source_path: str,
+        *,
+        guid: str = "",
+        replace_live_document: bool = True,
+    ):
+        key = cls._source_key(source_path, guid)
+        existing = cls._artifacts.get(key)
+        cache_current = key not in cls._invalidated_sources
+        source_stamp: tuple[int, int] | None = None
         try:
-            source_text = Path(source_path).read_text(encoding="utf-8")
+            st = os.stat(source_path)
+            source_stamp = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError as exc:
+            raise RenderEffectCompileError(f"failed to read render effect source: {exc}") from exc
+
+        cached_doc = cls._source_documents.get(key)
+        if (
+            existing is not None
+            and cache_current
+            and existing.kind == "effect"
+            and cached_doc is not None
+            and cls._source_stamps.get(key) == source_stamp
+        ):
+            _validate_declared_effect_dependencies(cached_doc)
+            return existing, cached_doc
+
+        try:
+            source_text = Path(source_path).read_text(encoding="utf-8", newline="")
             document = parse_render_effect_document(source_text)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise RenderEffectCompileError(f"failed to read render effect source: {exc}") from exc
 
+        group_key = path_key(source_path)
+        live_group_document = (
+            _LIVE_EFFECT_GROUP_DOCUMENTS.get(group_key)
+            if isinstance(document, RenderEffectGroupAsset) and not replace_live_document
+            else None
+        )
+        live_sources = None
+        if live_group_document is not None:
+            cached_live_sources = _EFFECT_GROUP_EXPANSIONS.get(group_key)
+            live_sources = (
+                list(cached_live_sources)
+                if cached_live_sources is not None
+                else _expand_render_effect_group_document(
+                    live_group_document,
+                    source_path,
+                    _group_guid=guid,
+                    _trail=(group_key,),
+                )
+            )
+            for source in live_sources:
+                cls._compile_feature_record(source)
+            if existing is not None and key not in cls._invalidated_sources:
+                _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(live_sources)
+                return existing, live_group_document
+
         group_sources = None
         features = None
+        editor_source = _is_editor_effect_document(source_path)
         if isinstance(document, RenderEffectAsset):
             _validate_declared_effect_dependencies(document)
+            if editor_source:
+                cls._editor_effect_sources[key] = (source_path, guid, document.feature_type)
+                document, source_text, source_stamp = _sync_editor_effect_source(
+                    document, source_path, guid, source_text, source_stamp,
+                )
             features = (cls._compile_feature_record(
                 RenderEffect(document, file_path=source_path, guid=guid)
             ),)
         else:
+            if editor_source:
+                cls._editor_effect_sources[key] = (source_path, guid, None)
             # A group's unchanged JSON does not establish that its referenced
             # effects are unchanged or still valid. Resolve and compile the
             # candidate leaves at import time, before accepting either cache.
@@ -307,7 +410,7 @@ class RenderEffectArtifactRegistry:
                 document,
                 source_path,
                 _group_guid=guid,
-                _trail=(path_key(source_path),),
+                _trail=(group_key,),
             )
             features = tuple(
                 cls._compile_feature_record(source) for source in group_sources
@@ -323,9 +426,16 @@ class RenderEffectArtifactRegistry:
             and existing.source_hash == source_hash
             and (features is None or existing.features == features)
         ):
+            if isinstance(document, RenderEffectAsset) and source_stamp is not None:
+                cls._source_stamps[key] = source_stamp
+                cls._source_documents[key] = document
             if group_sources is not None:
-                publish_live_effect_group_document(source_path, document)
-                _EFFECT_GROUP_EXPANSIONS[path_key(source_path)] = tuple(group_sources)
+                if live_group_document is None:
+                    publish_live_effect_group_document(source_path, document)
+                    _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(group_sources)
+                else:
+                    _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(live_sources)
+                    return existing, live_group_document
             return existing, document
 
         artifact_path = cls._artifact_path(source_path, guid)
@@ -339,9 +449,16 @@ class RenderEffectArtifactRegistry:
                 cls._artifacts[key] = persisted
                 cls._revision = max(cls._revision, persisted.revision)
                 cls._topology_generation += 1
+                if isinstance(document, RenderEffectAsset) and source_stamp is not None:
+                    cls._source_stamps[key] = source_stamp
+                    cls._source_documents[key] = document
                 if group_sources is not None:
-                    publish_live_effect_group_document(source_path, document)
-                    _EFFECT_GROUP_EXPANSIONS[path_key(source_path)] = tuple(group_sources)
+                    if live_group_document is None:
+                        publish_live_effect_group_document(source_path, document)
+                        _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(group_sources)
+                    else:
+                        _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(live_sources)
+                        return persisted, live_group_document
                 return persisted, document
 
         if features is None:
@@ -379,11 +496,18 @@ class RenderEffectArtifactRegistry:
         cls._revision = next_revision
         cls._artifacts[key] = artifact
         cls._invalidated_sources.discard(key)
+        if isinstance(document, RenderEffectAsset) and source_stamp is not None:
+            cls._source_stamps[key] = source_stamp
+            cls._source_documents[key] = document
         if existing is None or existing.structural_hash != structural_hash:
             cls._topology_generation += 1
         if group_sources is not None:
-            publish_live_effect_group_document(source_path, document)
-            _EFFECT_GROUP_EXPANSIONS[path_key(source_path)] = tuple(group_sources)
+            if live_group_document is None:
+                publish_live_effect_group_document(source_path, document)
+                _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(group_sources)
+            else:
+                _EFFECT_GROUP_EXPANSIONS[group_key] = tuple(live_sources)
+                return artifact, live_group_document
         return artifact, document
 
     @staticmethod
@@ -394,7 +518,7 @@ class RenderEffectArtifactRegistry:
         source_hash: str,
     ) -> RenderEffectArtifact | None:
         try:
-            payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+            payload = read_project_json(artifact_path)
             if (
                 type(payload) is not dict
                 or set(payload) != {
@@ -538,15 +662,27 @@ class RenderEffectFeature:
         # declaration's provenance while its defining namespace is available.
         object.__setattr__(self, "source_identity", _effect_class_identity(self.effect_class))
 
-    def validate_parameters(self, parameters: Mapping[str, Any]) -> None:
+    def parameter_fields(self):
         from infernux.components.fields import get_serialized_fields
 
-        fields = get_serialized_fields(self.effect_class)
-        unknown = sorted(set(parameters) - set(fields))
+        return get_serialized_fields(self.effect_class)
+
+    def validate_parameters(self, parameters: Mapping[str, Any]) -> None:
+        unknown = sorted(parameters.keys() - self.parameter_fields().keys())
         if unknown:
             raise RenderEffectCompileError(
                 f"effect feature {self.type_id!r} has unknown parameters: {unknown}"
             )
+
+    def with_parameter_defaults(self, source: RenderEffectAsset) -> RenderEffectAsset:
+        missing = self.parameter_fields().keys() - source.parameters.keys()
+        if not missing:
+            return source
+        defaults = self.effect_class().get_params_dict()
+        return replace(source, parameters={
+            **source.parameters,
+            **{name: value for name, value in defaults.items() if name in missing},
+        })
 
     def instantiate(self, source: RenderEffect):
         parameters = dict(source.to_asset().parameters)
@@ -747,6 +883,11 @@ def render_effect_feature(
 
 def get_render_effect_feature(type_id: str) -> RenderEffectFeature:
     _register_builtin_features()
+    if _COOKED_EFFECT_PATHS.get() is not None:
+        feature = _FEATURES.get(type_id)
+        if feature is None or not feature.effect_class.__module__.startswith("infernux.renderstack."):
+            raise RenderEffectCompileError(f"effect feature {type_id!r} is prepared at runtime")
+        return feature
     scope = _FEATURE_REGISTRATION_SCOPE.get()
     if scope is not None and str(type_id) in scope.pending:
         return scope.pending[str(type_id)]
@@ -1000,7 +1141,8 @@ def _compile_effect(
     *,
     binding_id: str,
 ) -> CompiledEffectBinding:
-    _prepare_runtime_dependencies(source)
+    if _COOKED_EFFECT_PATHS.get() is None:
+        _validate_declared_effect_dependencies(source.to_asset())
     feature = get_render_effect_feature(source.feature_type)
     instance = feature.instantiate(source)
     bus_snapshot = bus.snapshot()
@@ -1052,6 +1194,21 @@ def expand_render_effect_reference(
     _trail: tuple[str, ...] = (),
 ) -> list[RenderEffect]:
     """Resolve one effect or recursively flatten an ordered effect group."""
+    cooked_paths = _COOKED_EFFECT_PATHS.get()
+    if cooked_paths is not None:
+        path = cooked_paths.get(reference.guid)
+        if path is None:
+            raise RenderEffectCompileError(f"effect reference GUID cannot be resolved: {reference.guid!r}")
+        source_path = str(path)
+        if source_path in _trail:
+            raise RenderEffectCompileError(f"render effect group cycle detected at {source_path!r}")
+        document = read_render_effect_document(source_path)
+        if isinstance(document, RenderEffectAsset):
+            return [RenderEffect(document, file_path=source_path, guid=reference.guid)]
+        return _expand_render_effect_group_document(
+            document, source_path, _group_guid=reference.guid, _trail=(*_trail, source_path),
+        )
+
     from infernux.core.assets import AssetManager
 
     error = (AssetManager._current_asset_error(reference.guid)
@@ -1163,21 +1320,31 @@ def _apply_group_overrides(
     *,
     group_resource=None,
 ):
-    sources = list(sources)
-    for name, value in overrides.items():
-        if not any(source.has_parameter(name) for source in sources):
+    source_fields = [
+        (source, _group_source_fields(source))
+        for source in sources
+    ]
+    for name in overrides:
+        if not any(name in fields for _, fields in source_fields):
             raise RenderEffectCompileError(
                 f"effect group entry {entry_id!r} overrides unknown parameter {name!r}"
             )
     return [
         _OverriddenRenderEffect(
             source,
-            {name: value for name, value in overrides.items() if source.has_parameter(name)},
+            {name: value for name, value in overrides.items() if name in fields},
+            fields=fields,
             group_resource=group_resource,
             entry_id=entry_id,
         )
-        for source in sources
+        for source, fields in source_fields
     ]
+
+
+def _group_source_fields(source: RenderEffect):
+    if _COOKED_EFFECT_PATHS.get() is not None:
+        return source.to_asset().parameters.keys()
+    return get_render_effect_feature(source.feature_type).parameter_fields().keys()
 
 
 class _OverriddenRenderEffect(RenderEffect):
@@ -1188,10 +1355,12 @@ class _OverriddenRenderEffect(RenderEffect):
         source: RenderEffect,
         overrides: Mapping[str, Any],
         *,
+        fields,
         group_resource=None,
         entry_id: str = "",
     ) -> None:
         self._source = source
+        self._group_parameter_names = frozenset(fields)
         self._overrides = dict(overrides)
         self._group_resource = group_resource
         self._group_entry_id = str(entry_id or "")
@@ -1209,7 +1378,8 @@ class _OverriddenRenderEffect(RenderEffect):
         )
         # RenderEffect equality follows asset identity. Group projections can
         # share that GUID while owning different entries and must stay distinct.
-        _LIVE_EFFECT_GROUP_VIEWS[id(self)] = self
+        if _COOKED_EFFECT_PATHS.get() is None:
+            _LIVE_EFFECT_GROUP_VIEWS[id(self)] = self
 
     @property
     def feature_type(self) -> str:
@@ -1244,7 +1414,7 @@ class _OverriddenRenderEffect(RenderEffect):
         return path_key(str(getattr(self._group_resource, "file_path", "") or ""))
 
     def has_parameter(self, name: str) -> bool:
-        return self._source.has_parameter(name)
+        return str(name) in self._group_parameter_names
 
     def get_param(self, name: str, default: Any = None) -> Any:
         key = str(name)
@@ -1256,7 +1426,7 @@ class _OverriddenRenderEffect(RenderEffect):
         applicable = {
             str(name): self._finite_json_clone(value)
             for name, value in overrides.items()
-            if self._source.has_parameter(name)
+            if self.has_parameter(name)
         }
         source_asset = self._source.to_asset()
         parameters = dict(source_asset.parameters)

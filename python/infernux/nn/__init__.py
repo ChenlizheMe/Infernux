@@ -1,31 +1,176 @@
-"""Static CPU/Vulkan networks on Infernux's shared typed WorkItem compiler.
+"""Neural network layers, differentiation, and execution."""
 
-Each input signature captures a fixed value graph over shared model parameters.
-Call Module.recompile() after structure changes. This
-package shares the same Plan with offline calls and Engine-managed continuation.
-Model/checkpoint IO is cold by default, or managed with a completion window.
-Baked CPU/GPU models reuse built programs without importing the source compiler.
-"""
-from numpy import float32, int32, uint32, int64
+from numpy import complex64, float16, float32, float64, int8, int16, int32, int64, uint8, uint16, uint32, uint64
 
-from ._tensor import Tensor, Parameter, tensor, as_tensor
-from .modules import Module, Linear, Conv2d, PixelShuffle, Sigmoid, SlangUnary, ReLU, SiLU, ELU, Tanh, Softmax, LogSoftmax, Flatten, Sequential
-from .functional import functional_call, cat, stack, reshape, flatten, transpose, permute, sum, mean, sin, cos, square, exp, log, sqrt, argmax
-from .functional import squeeze, unsqueeze, ones_like, zeros_like
-from .functional import clamp, minimum, maximum
-from ._grad import no_grad, is_grad_enabled
-from ._random import rand, manual_seed, get_rng_state, set_rng_state
-from . import autograd, functional, optim, distributions, utils
-from .model import bake, export, load, save_checkpoint, load_checkpoint
-from .program import program, Program, Budget
-from .sources import Channel
 from infernux.execution import Clock
 from infernux.runtime_services import Signal
 
-__all__ = ["float32", "int32", "uint32", "int64", "Tensor", "Parameter", "tensor", "as_tensor", "Module", "Linear", "Conv2d", "PixelShuffle", "Sigmoid", "SlangUnary", "ReLU", "SiLU", "ELU", "Tanh", "Softmax", "LogSoftmax",
-           "Flatten", "cat", "stack", "reshape", "flatten", "transpose", "permute", "sum", "mean", "sin", "cos", "square", "exp", "log", "sqrt", "argmax",
-           "squeeze", "unsqueeze", "ones_like", "zeros_like", "no_grad", "is_grad_enabled",
-           "clamp", "minimum", "maximum", "functional_call",
-           "rand", "manual_seed", "get_rng_state", "set_rng_state",
-           "Sequential", "autograd", "functional", "optim", "distributions", "utils", "program", "Program", "Budget", "Channel", "Clock", "Signal",
-           "bake", "export", "load", "save_checkpoint", "load_checkpoint"]
+from . import amp, arena, attention, autograd, distributions, fft, functional, linalg, optim, utils
+from ._grad import enable_grad, is_grad_enabled, no_grad, set_grad_enabled
+from ._random import get_rng_state, manual_seed, rand, set_rng_state
+from ._tensor import Parameter, Tensor, as_tensor, empty, from_buffer, from_dlpack, ones, tensor, zeros
+from .amp import GradScaler, autocast, is_autocast_enabled
+from .arena import (
+    ArenaAllocationPlan,
+    ArenaPlacement,
+    ArenaSlotSpec,
+    CachingSlabAllocator,
+    LivenessArenaPlanner,
+    TransientArena,
+    default_slab_allocator,
+)
+from .attention import apply_rotary_pos_emb, build_rope_cache, scaled_dot_product_attention
+from .checkpoint import checkpoint, checkpoint_sequential
+from .custom_op import CustomOp
+from .dtypes import (
+    DType,
+    QuantizationSpec,
+    bfloat16,
+    bool_,
+    float8_e4m3fn,
+    float8_e5m2,
+    int4,
+    nf4,
+    resolve_dtype,
+    tf32,
+    uint4,
+)
+from .functional import (
+    adaptive_avg_pool2d,
+    add,
+    amax,
+    amin,
+    argmax,
+    argmin,
+    argsort,
+    associative_scan,
+    avg_pool2d,
+    bmm,
+    cat,
+    clamp,
+    cos,
+    cumsum,
+    div,
+    dropout,
+    einsum,
+    embedding,
+    exp,
+    flatten,
+    functional_call,
+    gather,
+    gelu,
+    group_norm,
+    interpolate,
+    layer_norm,
+    log,
+    matmul,
+    max_pool2d,
+    maximum,
+    mean,
+    minimum,
+    mul,
+    ones_like,
+    permute,
+    reshape,
+    rms_norm,
+    scatter_reduce,
+    sigmoid,
+    silu,
+    sin,
+    sort,
+    sqrt,
+    square,
+    squeeze,
+    stack,
+    std,
+    sub,
+    sum,
+    swiglu,
+    tanh,
+    topk,
+    transpose,
+    unsqueeze,
+    var,
+    where,
+    zeros_like,
+)
+from .model import bake, export, load, load_checkpoint, save_checkpoint
+from .neural_asset import (
+    NeuralAsset,
+    clear_shared_neural_asset_cache,
+    load_neural_asset,
+    load_neural_checkpoint,
+    save_neural_asset,
+)
+from .modules import (
+    GRU,
+    GELU,
+    LSTM,
+    AdaptiveAvgPool2d,
+    AvgPool2d,
+    BatchNorm2d,
+    Conv1d,
+    Conv2d,
+    Conv3d,
+    ConvTranspose1d,
+    ConvTranspose2d,
+    ConvTranspose3d,
+    Dropout,
+    ELU,
+    Embedding,
+    Flatten,
+    GroupNorm,
+    IncompatibleKeys,
+    LayerNorm,
+    Linear,
+    LogSoftmax,
+    MaxPool2d,
+    Module,
+    ModuleDict,
+    ModuleList,
+    MultiheadAttention,
+    ParameterList,
+    PixelShuffle,
+    ReLU,
+    RMSNorm,
+    RoPE,
+    Sequential,
+    Sigmoid,
+    SiLU,
+    SlangUnary,
+    Softmax,
+    SwiGLU,
+    Tanh,
+)
+from .program import Budget, Program, program
+
+__all__ = [
+    "float16", "float32", "float64", "bfloat16", "tf32", "float8_e4m3fn", "float8_e5m2",
+    "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+    "int4", "uint4", "nf4", "bool_", "complex64", "DType", "QuantizationSpec", "resolve_dtype",
+    "Tensor", "Parameter", "tensor", "as_tensor", "from_dlpack",
+    "Module", "Linear", "Conv1d", "Conv2d", "Conv3d", "ConvTranspose2d", "PixelShuffle",
+    "MaxPool2d", "AvgPool2d", "AdaptiveAvgPool2d",
+    "Sigmoid", "SlangUnary", "ReLU", "SiLU", "GELU", "ELU", "Tanh", "SwiGLU", "Dropout",
+    "Softmax", "LogSoftmax", "RMSNorm", "LayerNorm", "GroupNorm", "BatchNorm2d",
+    "Embedding", "RoPE", "MultiheadAttention", "GRU", "LSTM",
+    "Flatten", "Sequential", "ModuleList", "ModuleDict", "ParameterList", "IncompatibleKeys",
+    "build_rope_cache", "apply_rotary_pos_emb", "scaled_dot_product_attention",
+    "CustomOp", "checkpoint", "checkpoint_sequential",
+    "autocast", "is_autocast_enabled", "GradScaler",
+    "LivenessArenaPlanner", "ArenaSlotSpec", "ArenaPlacement", "ArenaAllocationPlan",
+    "TransientArena", "CachingSlabAllocator", "default_slab_allocator",
+    "cat", "stack", "reshape", "flatten", "transpose", "permute",
+    "add", "sub", "mul", "div", "matmul", "bmm", "einsum",
+    "sum", "mean", "var", "std", "amax", "amin", "argmax", "argmin", "cumsum", "associative_scan",
+    "where", "gather", "scatter_reduce", "topk", "sort", "argsort",
+    "sin", "cos", "square", "exp", "log", "sqrt", "gelu", "silu", "swiglu", "dropout",
+    "rms_norm", "layer_norm", "group_norm", "embedding",
+    "max_pool2d", "avg_pool2d", "adaptive_avg_pool2d", "interpolate",
+    "squeeze", "unsqueeze", "ones_like", "zeros_like", "clamp", "minimum", "maximum", "functional_call",
+    "no_grad", "enable_grad", "set_grad_enabled", "is_grad_enabled",
+    "rand", "manual_seed", "get_rng_state", "set_rng_state",
+    "autograd", "functional", "linalg", "fft", "attention", "amp", "arena", "optim", "distributions", "utils",
+    "program", "Program", "Budget", "Clock", "Signal",
+    "bake", "export", "load", "save_checkpoint", "load_checkpoint",
+]

@@ -74,6 +74,18 @@ class CompilerArtifact:
     autodiff_mode: str = "none"
     gradient_parameters: tuple[int, ...] = ()
     identity: str = ""
+    push_constant_bytes: int = 0
+    push_constant_min_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.task_metadata:
+            meta0 = self.task_metadata[0]
+            if self.push_constant_bytes == 0 and "push_constant_bytes" in meta0:
+                self.push_constant_bytes = int(meta0["push_constant_bytes"])
+            if self.push_constant_min_bytes == 0:
+                self.push_constant_min_bytes = int(meta0.get("push_constant_min_bytes", self.push_constant_bytes))
+        elif self.push_constant_min_bytes == 0 and self.push_constant_bytes > 0:
+            self.push_constant_min_bytes = int(self.push_constant_bytes)
 
     @property
     def native_dispatch(self) -> bool:
@@ -86,6 +98,10 @@ class CompilerArtifact:
     @property
     def graph_domain(self) -> str | None:
         return self.task_metadata[0].get("graph_domain") if self.native_dispatch else None
+
+    @property
+    def explicit_dispatch(self) -> bool:
+        return self.native_dispatch and self.task_metadata[0].get("explicit_dispatch", False)
 
     @property
     def count_parameter(self) -> int | None:
@@ -134,15 +150,53 @@ class CompilerArtifact:
             layouts = self.argument_layout["parameters"]
             if len(params) != len(layouts):
                 names = ", ".join(layout["name"] for layout in layouts)
-                raise ValueError(f"Slang compute parameters must supply GPU buffers in binding order ({names})")
-            for value, layout in zip(params, layouts, strict=True):
+                raise ValueError(f"Slang compute parameters must match the dispatch signature ({names})")
+            buffers = params
+            if self.explicit_dispatch:
+                buffers, groups = params[:-3], params[-3:]
+                if any(isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer))
+                       or not 0 < size <= 0x7fffffff for size in groups):
+                    raise ValueError("Slang dispatch sizes must be positive int32 group counts")
+                layouts = layouts[:-3]
+            for value, layout in zip(buffers, layouts, strict=True):
                 name, dtype = layout["name"], layout["dtype"]
-                if not isinstance(value, Buffer) or value.device != "gpu" or value._dtype.name != dtype:
+                if not isinstance(value, Buffer) or value.device != "gpu":
                     raise TypeError(f"Slang binding '{name}' requires a {dtype} GPU buffer")
                 value._require_open()
-            if self.domain_parameter is not None and len(params[self.domain_parameter].shape) > 3:
-                name = layouts[self.domain_parameter]["name"]
-                raise ValueError(f"Slang dispatch domain '{name}' must have at most three axes")
+                actual_dt = value._dtype.name
+                if dtype == "any":
+                    min_b = int(layout.get("min_bytes", 4))
+                    if value.nbytes < min_b:
+                        raise ValueError(f"Slang binding '{name}' requires at least {min_b} bytes, got {value.nbytes}")
+                    if layout.get("uniform") and "uniform" not in value._usage:
+                        raise TypeError(f"Slang ConstantBuffer binding '{name}' requires uniform buffer usage")
+                elif dtype == "vector2":
+                    if actual_dt != "vector2" and not (actual_dt == "float32" and value.nbytes % 8 == 0):
+                        raise TypeError(f"Slang binding '{name}' requires a vector2 or float32x2 GPU buffer")
+                elif dtype == "vector3":
+                    if actual_dt != "vector3" and not (actual_dt == "float32" and value.nbytes % 12 == 0):
+                        raise TypeError(f"Slang binding '{name}' requires a vector3 or float32x3 GPU buffer")
+                elif dtype == "vector4":
+                    if actual_dt != "vector4" and not (actual_dt == "float32" and value.nbytes % 16 == 0):
+                        raise TypeError(f"Slang binding '{name}' requires a vector4 or float32x4 GPU buffer")
+                elif dtype == "int3":
+                    if actual_dt != "int32" or value.nbytes % 12 != 0:
+                        raise TypeError(f"Slang binding '{name}' requires an int32x3 GPU buffer")
+                elif dtype == "uint3":
+                    if actual_dt != "uint32" or value.nbytes % 12 != 0:
+                        raise TypeError(f"Slang binding '{name}' requires a uint32x3 GPU buffer")
+                elif actual_dt != dtype:
+                    raise TypeError(f"Slang binding '{name}' requires a {dtype} GPU buffer")
+            if self.domain_parameter is not None:
+                dom_buf = params[self.domain_parameter]
+                dom_layout = layouts[self.domain_parameter]
+                dom_shape = dom_buf.shape
+                vec_lanes = {"vector2": 2, "vector3": 3, "vector4": 4, "int3": 3, "uint3": 3}.get(dom_layout["dtype"], 1)
+                if vec_lanes > 1 and dom_buf._dtype.lanes == 1 and len(dom_shape) >= 1 and dom_shape[-1] == vec_lanes:
+                    dom_shape = dom_shape[:-1] or (1,)
+                if len(dom_shape) > 3:
+                    name = dom_layout["name"]
+                    raise ValueError(f"Slang dispatch domain '{name}' must have at most three axes")
             return
         contract = self.continuation
         if not contract.eligible and not self.graph_dispatch:
@@ -194,6 +248,38 @@ class CompilerArtifact:
         if any(type(index) is not int for index in gradients) or set(gradients) != set(self.gradient_parameters):
             raise ValueError("Gradient bindings must exactly match the compiled gradient parameters")
         if self.native_dispatch:
+            if self.gradient_parameters:
+                grad_write_indices = {
+                    int(b["argument_indices"][0])
+                    for b in self.task_metadata[0].get("buffer_bindings", ())
+                    if b.get("is_grad", False) and int(b.get("access", 0)) in {2, 3}
+                }
+                checked_ranges = []
+                owner_id = host.identity if host is not None else None
+                for idx, val in enumerate(params):
+                    if isinstance(val, Buffer):
+                        val._require_open()
+                        if owner_id is None and val._host is not None:
+                            owner_id = val._host.identity
+                        if val._native is not None:
+                            checked_ranges.append(((val._native.resource_index, val._native.resource_generation), val._byte_offset, val._byte_offset + val.nbytes))
+                for idx in self.gradient_parameters:
+                    primal = params[idx]
+                    grad = gradients[idx]
+                    if not isinstance(grad, Buffer) or grad.device != "gpu" or grad.shape != primal.shape or grad._dtype != primal._dtype:
+                        raise ValueError("Gradient buffers must match their primal buffer shape and dtype")
+                    if idx in grad_write_indices:
+                        grad._require_writable()
+                    else:
+                        grad._require_open()
+                    if owner_id is not None and (grad._host is None or grad._host.identity != owner_id):
+                        raise ValueError("Differentiation buffers must belong to the executable's host")
+                    if grad._native is not None:
+                        rng = ((grad._native.resource_index, grad._native.resource_generation), grad._byte_offset, grad._byte_offset + grad.nbytes)
+                        if any(rng[0] == other and rng[1] < other_end and other_begin < rng[2]
+                               for other, other_begin, other_end in checked_ranges):
+                            raise ValueError("Differentiation requires disjoint primal and derivative buffer ranges")
+                        checked_ranges.append(rng)
             return b""
         layouts = tuple(self.argument_layout["parameters"])
         if bounds is not None:
@@ -252,8 +338,12 @@ class CompilerArtifact:
             else:
                 raise RuntimeError(f"Unsupported GPU compiler argument layout kind: {kind}")
         if self.autodiff_mode != "none":
-            if any(value.shape != params[self.domain_parameter].shape for value in params):
-                raise ValueError("Local differentiation buffers must have the same one-dimensional domain")
+            dom_count = params[self.domain_parameter].element_count
+            row_indices = set(self.gradient_parameters) | set(self.continuation.output_parameters)
+            for idx in row_indices:
+                val = params[idx]
+                if isinstance(val, Buffer) and val.element_count != dom_count:
+                    raise ValueError("Local differentiation row buffers must match the execution domain element count")
             for position, (storage, begin, end) in enumerate(resources):
                 if any(storage == other and begin < other_end and other_begin < end
                        for other, other_begin, other_end in resources[:position]):
@@ -278,15 +368,27 @@ def _compilation_request(params, autodiff_mode, gradient_parameters):
         raise ValueError("Local VJP requires explicit input-gradient and output-seed parameters")
     if autodiff_mode == "forward" and not indices:
         raise ValueError("Local JVP requires explicit tangent parameters")
-    checked = range(len(params)) if autodiff_mode != "none" else indices
-    for index in checked:
-        value = params[index]
-        if (not isinstance(value, Buffer) or value.device != "gpu" or len(value.shape) != 1
-                or value._dtype.scalar != np.dtype(np.float32)):
-            raise TypeError("Local differentiation requires one-dimensional GPU buffers with float32 scalar or vector elements")
+    for index, value in enumerate(params):
+        if index in indices:
+            if (not isinstance(value, Buffer) or value.device != "gpu" or len(value.shape) < 1
+                    or value._dtype.scalar != np.dtype(np.float32)):
+                raise TypeError("Differentiated parameters require GPU buffers with float32 scalar or vector elements")
+        elif autodiff_mode != "none":
+            if isinstance(value, Buffer):
+                if value.device != "gpu" or len(value.shape) < 1:
+                    raise TypeError("GPU differentiation requires GPU buffers or numeric scalars")
+            elif not isinstance(value, (bool, int, float, np.integer, np.floating)):
+                raise TypeError("GPU differentiation parameters must be GPU buffers or numeric scalars")
     return indices
 
-class ArtifactAbiMismatchError(RuntimeError):
+
+DispatchArtifact = CompilerArtifact
+
+class ArtifactFormatError(RuntimeError):
+    """Encoded GPU work cannot be read by this runtime."""
+
+
+class ArtifactAbiMismatchError(ArtifactFormatError):
     """An explicitly identified artifact ABI is not executable by this reader."""
 
 
@@ -300,12 +402,12 @@ def _validate_device_count(count):
 def _artifact_header_bytes(payload, *, path="<memory>"):
     payload = memoryview(payload).cast("B")
     if len(payload) < len(_CACHE_MAGIC) + 4 or payload[:len(_CACHE_MAGIC)] != _CACHE_MAGIC:
-        raise RuntimeError(f"Invalid Infernux GPU compiler cache artifact: {path}")
+        raise ArtifactFormatError(f"Invalid Infernux GPU compiler cache artifact: {path}")
     header_size = struct.unpack_from("<I", payload, len(_CACHE_MAGIC))[0]
     header_begin = len(_CACHE_MAGIC) + 4
     header_end = header_begin + header_size
     if header_end > len(payload):
-        raise RuntimeError(f"Truncated GPU compiler artifact header: {path}")
+        raise ArtifactFormatError(f"Truncated GPU compiler artifact header: {path}")
     return header_size
 
 
@@ -316,22 +418,24 @@ def _read_artifact_payload(payload, *, specialization: str | None = None, path="
     header_begin = len(_CACHE_MAGIC) + 4
     header_end = header_begin + header_size
     header = json.loads(payload[header_begin:header_end].tobytes())
+    if not isinstance(header, dict):
+        raise ArtifactFormatError(f"Invalid GPU compiler artifact header: {path}")
     abi = header.get("abi")
     if not isinstance(abi, str) or not abi:
-        raise RuntimeError(f"GPU compiler artifact omitted a valid ABI: {path}")
+        raise ArtifactFormatError(f"GPU compiler artifact omitted a valid ABI: {path}")
     if abi != _CACHE_ABI:
         raise ArtifactAbiMismatchError(f"Unsupported GPU compiler artifact ABI {abi}; recompile: {path}")
     fast_math = header.get("fast_math")
     if type(fast_math) is not bool or fast_math is not WORK_ITEM_FAST_MATH:
-        raise RuntimeError(f"GPU artifact omitted or changed its floating-point policy: {path}")
+        raise ArtifactFormatError(f"GPU artifact omitted or changed its floating-point policy: {path}")
     identity = json.loads(header["specialization"])
     if (identity["autodiff_mode"] != header["autodiff_mode"]
             or identity["gradient_parameters"] != header["gradient_parameters"]
             or identity["target"] != header["target"]
             or type(identity.get("fast_math")) is not bool or identity["fast_math"] is not fast_math):
-        raise RuntimeError(f"GPU artifact compilation identity mismatch: {path}")
+        raise ArtifactFormatError(f"GPU artifact compilation identity mismatch: {path}")
     if specialization is not None and header.get("specialization") != specialization:
-        raise RuntimeError(f"GPU compiler artifact specialization mismatch: {path}")
+        raise ArtifactFormatError(f"GPU compiler artifact specialization mismatch: {path}")
     tasks = []
     cursor = header_end
     for size in header["task_sizes"]:
@@ -339,7 +443,7 @@ def _read_artifact_payload(payload, *, specialization: str | None = None, path="
         tasks.append(payload[cursor:end].tobytes())
         cursor = end
     if cursor != len(payload):
-        raise RuntimeError(f"Invalid Infernux GPU compiler cache artifact size: {path}")
+        raise ArtifactFormatError(f"Invalid Infernux GPU compiler cache artifact size: {path}")
     artifact = CompilerArtifact(
         target=header["target"],
         tasks=tuple(tasks),
@@ -360,15 +464,20 @@ def _read_artifact_payload(payload, *, specialization: str | None = None, path="
 
 
 def _read_artifact(path: Path, *, specialization: str | None = None) -> tuple[dict, CompilerArtifact] | None:
+    from infernux.engine.platform_player_bootstrap import read_project_bytes
+
     try:
-        payload = path.read_bytes()
+        payload = read_project_bytes(path)
     except FileNotFoundError:
         return None
     return _read_artifact_payload(payload, specialization=specialization, path=str(path))
 
 
 def _decode_artifact(path: Path, *, specialization: str | None = None) -> CompilerArtifact | None:
-    result = _read_artifact(path, specialization=specialization)
+    try:
+        result = _read_artifact(path, specialization=specialization)
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ArtifactFormatError(f"Invalid GPU compiler artifact metadata: {path}: {error}") from error
     return None if result is None else result[1]
 
 

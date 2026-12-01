@@ -21,23 +21,14 @@
 #include <utility>
 #include <variant>
 #include <vector>
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-#include <vk_mem_alloc.h>
-#include <vulkan/vulkan.h>
-#endif
 
 namespace infernux
 {
 
 // Forward declarations
 class MeshRenderer;
-class InxVkCoreModular;
 class OwnedDiagnostic;
 class AssetDependencyGraph;
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-class ShaderProgram;
-struct MaterialUBOLayout;
-#endif
 struct ShaderProgramArtifact;
 namespace rhi
 {
@@ -59,15 +50,10 @@ enum class ShaderStageType
 };
 
 /**
- * @brief Bitmask flags indicating which RenderState fields the material has
- *        explicitly authored (Inspector edit, Python setter, or a full
- *        SetRenderState() call).
+ * @brief Identify render-state fields explicitly set by the material.
  *
- * Shader annotations only provide *defaults*: when ApplyShaderRenderMeta()
- * is called, only fields whose corresponding override bit is NOT set will be
- * updated. Authored fields always win. Switching the material to a different
- * shader clears all bits so the new shader's annotation defaults become the
- * baseline, after which explicit material edits take over again.
+ * ApplyShaderRenderMeta() supplies defaults for fields without overrides.
+ * Switching shaders clears the overrides and applies the new defaults.
  */
 enum class RenderStateOverride : uint32_t
 {
@@ -104,14 +90,6 @@ inline constexpr uint32_t kAllRenderStateOverrides =
 class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 {
   public:
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    struct DetachedUBO
-    {
-        VmaAllocator allocator = VK_NULL_HANDLE;
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-    };
-#endif
     InxMaterial() = default;
     InxMaterial(const std::string &name);
     InxMaterial(const std::string &name, const std::string &shaderName);
@@ -332,7 +310,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
     /// @brief Apply shader render-state annotations to this material.
     /// Render-state defaults imported from ShaderInfo.
-    /// set default RenderState values only for fields NOT manually overridden.
+    /// Set defaults for render-state fields that have no explicit override.
     void ApplyShaderRenderMeta(const std::string &cullMode, const std::string &depthWrite, const std::string &depthTest,
                                const std::string &blend, int queue, const std::string &passTag = "",
                                const std::string &stencil = "", const std::string &alphaClip = "");
@@ -439,8 +417,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return "material-textures:" + std::to_string(m_runtimeId);
     }
     void PublishTextureAssets(std::unordered_map<std::string, std::shared_ptr<rhi::RenderTexture>> textures);
-    std::unordered_set<std::string> ResolveRenderTextureAssets(
-        const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load);
+    std::unordered_set<std::string>
+    ResolveRenderTextureAssets(const std::function<std::shared_ptr<rhi::RenderTexture>(const std::string &)> &load);
     void InvalidateTextureAssets(const std::string &guid, bool deleted);
 
     /// Validate a Texture/RenderTexture asset GUID or builtin white/black/normal token.
@@ -515,87 +493,8 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
         return m_runtimeKey;
     }
 
-    // ========================================================================
-    // Multi-pass pipeline storage
-    //
-    // Each material can hold independent pipeline data per compile target
-    // (Forward, GBuffer, Shadow).  This replaces the old single-pipeline
-    // + bolt-on shadow pipeline design.
-    // ========================================================================
-
-    /// Per-pass shader publication and Vulkan pipeline state. This is kept
-    /// out of backend-neutral material documents, so WebGPU builds do not
-    /// inherit Vulkan shader/reflection types through InxMaterial.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    struct PassPipeline
-    {
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        std::shared_ptr<const ShaderProgram> shaderProgram;
-    };
-
-    /// Access per-pass pipeline data by compile target.
-    void SetPassPipeline(ShaderCompileTarget target, VkPipeline pipeline)
-    {
-        PassPipeline_(target).pipeline = pipeline;
-    }
-    [[nodiscard]] VkPipeline GetPassPipeline(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).pipeline;
-    }
-
-    void SetPassPipelineLayout(ShaderCompileTarget target, VkPipelineLayout layout)
-    {
-        PassPipeline_(target).layout = layout;
-    }
-    [[nodiscard]] VkPipelineLayout GetPassPipelineLayout(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).layout;
-    }
-
-    void SetPassDescriptorSet(ShaderCompileTarget target, VkDescriptorSet set)
-    {
-        PassPipeline_(target).descriptorSet = set;
-    }
-    [[nodiscard]] VkDescriptorSet GetPassDescriptorSet(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).descriptorSet;
-    }
-
-    void SetPassShaderProgram(ShaderCompileTarget target, std::shared_ptr<const ShaderProgram> program)
-    {
-        PassPipeline_(target).shaderProgram = std::move(program);
-    }
-    [[nodiscard]] const ShaderProgram *GetPassShaderProgram(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).shaderProgram.get();
-    }
-    [[nodiscard]] const std::shared_ptr<const ShaderProgram> &
-    GetPassShaderProgramPublication(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).shaderProgram;
-    }
-
-    /// Reset all pipeline data for a specific target.
-    void ClearPassPipeline(ShaderCompileTarget target)
-    {
-        PassPipeline_(target) = PassPipeline{};
-    }
-
-    /// Reset all pass pipelines.
-    void ClearAllPassPipelines()
-    {
-        for (int i = 0; i < static_cast<int>(ShaderCompileTarget::Count); ++i)
-            m_passPipelines[i] = PassPipeline{};
-    }
-
-    /// Check if a specific pass variant has a valid pipeline.
-    [[nodiscard]] bool HasPassPipeline(ShaderCompileTarget target) const
-    {
-        return PassPipeline_(target).pipeline != VK_NULL_HANDLE;
-    }
-#endif
+    static void RegisterRuntimeMaterial(const std::shared_ptr<InxMaterial> &material);
+    [[nodiscard]] static std::shared_ptr<InxMaterial> FindRuntimeMaterial(const std::string &runtimeKey);
 
     // ========================================================================
     // Serialization
@@ -604,7 +503,24 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     [[nodiscard]] std::string Serialize() const;
     bool Deserialize(const std::string &jsonStr);
     [[nodiscard]] nlohmann::json SerializeDocument() const;
+    [[nodiscard]] nlohmann::json SerializeAuthoringDocument() const;
     bool DeserializeDocument(const nlohmann::json &document);
+
+    // ========================================================================
+    // Transient Preview Overlay Stack (isolates uncommitted drag/hover state)
+    // ========================================================================
+
+    void BeginPreviewOverlay();
+    void EndPreviewOverlay(bool commit = false);
+    void ClearPreviewOverlays(bool commit = false);
+    [[nodiscard]] bool HasPreviewOverlay() const noexcept
+    {
+        return !m_previewOverlays.empty();
+    }
+    [[nodiscard]] size_t GetPreviewOverlayDepth() const noexcept
+    {
+        return m_previewOverlays.size();
+    }
 
     /// @brief Create a default lit opaque material (engine built-in)
     static std::shared_ptr<InxMaterial> CreateDefaultLit();
@@ -657,7 +573,7 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
 
     /// @brief Create a deep copy of this material (Unity: Object.Instantiate).
     /// Copies all properties, shader names, and render state.
-    /// GPU-transient state (pipelines, UBO) is NOT copied — lazily recreated.
+    /// The renderer recreates the pipeline and uniform buffer as needed.
     /// The clone has no GUID and no file path (runtime-only instance).
     [[nodiscard]] std::shared_ptr<InxMaterial> Clone() const;
     // Immutable authoring values, with renderer-owned mutable GPU caches.
@@ -698,7 +614,6 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     friend class MaterialLoader;
     friend class ShaderLoader;
     friend class Infernux;
-    friend class InxVkCoreModular;
     void ReportShaderProgramError(const std::string &message);
     void InvalidateShaderSelection() noexcept
     {
@@ -758,33 +673,6 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     uint64_t m_textureAssetRevision = 0;
     std::vector<std::string> m_shaderPropertyOrder;
 
-    // Vulkan-only multi-pass pipeline storage.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    // Indexed by ShaderCompileTarget: 0=Forward, 1=GBuffer, 2=Shadow
-    PassPipeline m_passPipelines[static_cast<int>(ShaderCompileTarget::Count)];
-
-    /// Internal accessor (mutable).
-    PassPipeline &PassPipeline_(ShaderCompileTarget target = ShaderCompileTarget::Forward)
-    {
-        return m_passPipelines[static_cast<int>(target)];
-    }
-    /// Internal accessor (const).
-    const PassPipeline &PassPipeline_(ShaderCompileTarget target = ShaderCompileTarget::Forward) const
-    {
-        return m_passPipelines[static_cast<int>(target)];
-    }
-#endif
-
-// Per-material Vulkan UBO. WebGPU and other backends own their material
-// buffers through their backend runtime rather than storing foreign handles in
-// the asset object.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    VkBuffer m_uboBuffer = VK_NULL_HANDLE;
-    VmaAllocator m_uboAllocator = VK_NULL_HANDLE;
-    VmaAllocation m_uboAllocation = VK_NULL_HANDLE;
-#endif
-    void *m_uboMappedData = nullptr;
-
     // Dirty flag for pipeline recreation
     bool m_pipelineDirty = true;
 
@@ -798,67 +686,30 @@ class InxMaterial : public std::enable_shared_from_this<InxMaterial>
     // but do not turn an imported default into an authored material override.
     uint64_t m_derivedVersion = 0;
 
+    struct PreviewOverlayFrame
+    {
+        std::string name;
+        ShaderAssetReference vertexShader;
+        ShaderAssetReference fragmentShader;
+        std::string passTag;
+        RenderState renderState;
+        uint32_t renderStateOverrides = 0;
+        std::unordered_map<std::string, MaterialProperty> properties;
+        std::unordered_map<std::string, MaterialTextureSampler> textureSamplers;
+        std::vector<std::string> shaderPropertyOrder;
+        uint64_t version = 0;
+        uint64_t derivedVersion = 0;
+    };
+    std::vector<PreviewOverlayFrame> m_previewOverlays;
+
     // True when the backing .mat file has been deleted from disk.
     // All holders should release or ignore a deleted material.
     bool m_isDeleted = false;
 
+    friend class Infernux;
+    friend class InxVkCoreModular;
+
   public:
-    // ========================================================================
-    // Per-Material UBO (Unity-style)
-    // ========================================================================
-
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    void SetUBOBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation, void *mappedData)
-    {
-        m_uboAllocator = allocator;
-        m_uboBuffer = buffer;
-        m_uboAllocation = allocation;
-        m_uboMappedData = mappedData;
-    }
-
-    /// @brief Cleanup UBO resources (call before material destruction)
-    void CleanupUBO(VkDevice device)
-    {
-        if (m_uboBuffer != VK_NULL_HANDLE && m_uboAllocator != VK_NULL_HANDLE) {
-            m_uboMappedData = nullptr;
-            vmaDestroyBuffer(m_uboAllocator, m_uboBuffer, m_uboAllocation);
-            m_uboBuffer = VK_NULL_HANDLE;
-            m_uboAllocation = VK_NULL_HANDLE;
-        }
-    }
-
-    [[nodiscard]] DetachedUBO DetachUBO() noexcept
-    {
-        DetachedUBO resource{m_uboAllocator, m_uboBuffer, m_uboAllocation};
-        m_uboAllocator = VK_NULL_HANDLE;
-        m_uboBuffer = VK_NULL_HANDLE;
-        m_uboAllocation = VK_NULL_HANDLE;
-        m_uboMappedData = nullptr;
-        return resource;
-    }
-
-    [[nodiscard]] VkBuffer GetUBOBuffer() const
-    {
-        return m_uboBuffer;
-    }
-    [[nodiscard]] VmaAllocation GetUBOAllocation() const
-    {
-        return m_uboAllocation;
-    }
-#endif
-    [[nodiscard]] void *GetUBOMappedData() const
-    {
-        return m_uboMappedData;
-    }
-    [[nodiscard]] bool HasUBO() const
-    {
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-        return m_uboBuffer != VK_NULL_HANDLE;
-#else
-        return false;
-#endif
-    }
-
     // ========================================================================
     // Properties Dirty Flag (for UBO sync optimization)
     // ========================================================================

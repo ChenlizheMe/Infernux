@@ -490,15 +490,26 @@ class NodeGraphEditorPanel(EditorPanel):
         return bool(view is not None and view.graph is not None)
 
     def command_graph_open_create(self, context: CommandContext) -> bool:
-        """Space: open the node-create palette at the canvas centre."""
+        """Space: open the node-create palette at the mouse cursor (falling back to canvas centre)."""
+        del context
         view = getattr(self, "_view", None)
         if view is None or view.graph is None:
             return False
         if view._node_create_request is not None:
             return False
-        cx = view._origin_x + view._canvas_w * 0.5
-        cy = view._origin_y + view._canvas_h * 0.5
-        gx, gy = view.screen_to_graph(cx, cy)
+        mx = float(getattr(view, "_last_mouse_x", 0.0))
+        my = float(getattr(view, "_last_mouse_y", 0.0))
+        if (
+            view._canvas_w > 0.0
+            and view._canvas_h > 0.0
+            and view._origin_x <= mx <= view._origin_x + view._canvas_w
+            and view._origin_y <= my <= view._origin_y + view._canvas_h
+        ):
+            sx, sy = mx, my
+        else:
+            sx = view._origin_x + view._canvas_w * 0.5
+            sy = view._origin_y + view._canvas_h * 0.5
+        gx, gy = view.screen_to_graph(sx, sy)
         view._request_node_creation(gx, gy)
         return True
 

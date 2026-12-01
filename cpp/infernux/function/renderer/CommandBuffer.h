@@ -1,19 +1,9 @@
 /**
  * @file CommandBuffer.h
- * @brief Deferred-recording command buffer for the Scriptable Render Pipeline.
+ * @brief Deferred commands for the Scriptable Render Pipeline.
  *
- * Provides the deferred command-buffer API used by ScriptableRenderContext.
- *
- * Design: Python calls (e.g. cmd.draw_renderers()) do NOT immediately operate
- * on Vulkan.  Instead, commands are recorded into a std::vector<RenderCommand>.
- * When ScriptableRenderContext::ExecuteCommandBuffer() is called, the commands
- * are translated into real Vulkan operations during the current frame's command
- * buffer recording.
- *
- * Why deferred?
- *   1. Python calls happen before a valid VkCommandBuffer is available.
- *   2. Deferred mode allows C++ to batch-optimize barriers and state changes.
- *   3. Transient render targets can be allocated lazily at execution time.
+ * Python records commands before a backend command buffer is available.
+ * ScriptableRenderContext executes the list during frame recording.
  */
 
 #pragma once

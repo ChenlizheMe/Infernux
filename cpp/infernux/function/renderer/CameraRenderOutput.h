@@ -25,8 +25,8 @@ std::shared_ptr<rhi::RenderTexture> PrepareCameraRenderOutput(Camera &camera, rh
     return camera.GetOutputTexture();
 }
 
-inline void ConfigureCameraRenderExtent(Camera &camera, const rhi::RenderTextureGeneration *target,
-                                        uint32_t width, uint32_t height)
+inline void ConfigureCameraRenderExtent(Camera &camera, const rhi::RenderTextureGeneration *target, uint32_t width,
+                                        uint32_t height)
 {
     if (target) {
         width = target->width;

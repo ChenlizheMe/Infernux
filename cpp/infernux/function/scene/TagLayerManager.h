@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -123,9 +125,9 @@ class TagLayerManager
 
     void InitDefaults();
 
-    std::vector<std::string> m_tags;             // Dynamic list, starts with built-ins
-    std::vector<std::string> m_layers;           // Always 32 slots
-    std::vector<uint32_t> m_layerCollisionMasks; // Always 32 slots, symmetric 32x32 matrix as bitmasks
+    std::vector<std::string> m_tags;                                    // Dynamic list, starts with built-ins
+    std::vector<std::string> m_layers;                                  // Always 32 slots
+    std::array<std::atomic<uint32_t>, kMaxLayers> m_layerCollisionMasks{}; // Symmetric 32x32 matrix as atomic bitmasks
 
     static const std::string s_emptyString;
 };

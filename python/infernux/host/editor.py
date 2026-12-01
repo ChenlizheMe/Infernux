@@ -25,24 +25,6 @@ _LEVEL_ALIASES = {
 }
 
 
-_MATERIAL_RENDER_STATE_OVERRIDES = {
-    "cullMode": "CULL_MODE",
-    "depthWriteEnable": "DEPTH_WRITE",
-    "depthTestEnable": "DEPTH_TEST",
-    "depthCompareOp": "DEPTH_COMPARE_OP",
-    "blendEnable": "BLEND_ENABLE",
-    "srcColorBlendFactor": "BLEND_MODE",
-    "dstColorBlendFactor": "BLEND_MODE",
-    "colorBlendOp": "BLEND_MODE",
-    "srcAlphaBlendFactor": "BLEND_MODE",
-    "dstAlphaBlendFactor": "BLEND_MODE",
-    "alphaBlendOp": "BLEND_MODE",
-    "renderQueue": "RENDER_QUEUE",
-    "alphaClipEnabled": "ALPHA_CLIP",
-    "alphaClipThreshold": "ALPHA_CLIP",
-}
-
-
 class EditorAutomationHost:
     """JSON-oriented access to editor capabilities used by automation plugins.
 
@@ -518,22 +500,13 @@ class EditorAutomationHost:
         Keep native enum resolution inside the host boundary. Even assigning
         the current default authors that field; repeating it is unchanged.
         """
-        result = dict(document)
-        if property_pointer == "/renderState":
-            names = set(_MATERIAL_RENDER_STATE_OVERRIDES.values()) | {"SURFACE_TYPE"}
-        elif property_pointer.startswith("/renderState/"):
-            name = _MATERIAL_RENDER_STATE_OVERRIDES.get(property_pointer.removeprefix("/renderState/"))
-            names = {name} if name is not None else set()
-        else:
-            names = set()
-        if names:
-            from infernux.lib import RenderStateOverride
+        from infernux.core.material import with_authored_render_state
 
-            overrides = int(result.get("renderStateOverrides", 0))
-            for name in names:
-                overrides |= int(getattr(RenderStateOverride, name))
-            result["renderStateOverrides"] = overrides
-        return result
+        if property_pointer == "/renderState":
+            return with_authored_render_state(document, (), whole_state=True)
+        if property_pointer.startswith("/renderState/"):
+            return with_authored_render_state(document, (property_pointer.removeprefix("/renderState/"),))
+        return document
 
     def publish_material_document(
         self,
@@ -1132,7 +1105,8 @@ class EditorAutomationHost:
                     details={"document_id": document.document_id,
                              "document_state": document.state.value},
                 )
-        if manager is None or not manager.save_current_scene():
+        # Scripts can mutate the native scene without creating an editor Undo entry.
+        if manager is None or not manager.save_current_scene(force=True):
             raise OperationError(
                 "scene.save_rejected", "The active scene could not be saved synchronously."
             )
@@ -1245,6 +1219,7 @@ class EditorAutomationHost:
         from infernux.engine.player_build_preflight import (
             publish_player_asset_catalog_for_host,
         )
+        from infernux.lib import ShaderCompilationError
 
         root = resolved_path(project_root)
         settings_path = os.path.join(root, "ProjectSettings", "BuildSettings.json")
@@ -1411,6 +1386,12 @@ class EditorAutomationHost:
                 runtime_type_records=tuple(catalog["runtime_type_records"]),
             )
             result = service.execute(request, plan)
+        except ShaderCompilationError as exc:
+            raise OperationError(
+                "player.build_failed",
+                str(exc),
+                details={"target": final_target, "diagnostics": exc.diagnostics},
+            ) from exc
         except BuildUnavailableError as exc:
             raise OperationError(
                 "player.target_unavailable",

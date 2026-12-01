@@ -168,11 +168,12 @@ class DataAsset(SerializableObject):
     def load(cls, path: str) -> "DataAsset":
         from infernux.core.assets import AssetManager
         from infernux.engine.path_utils import resolved_path
+        from infernux.engine.platform_player_bootstrap import read_project_bytes, read_project_json
 
         extension = os.path.splitext(path)[1].casefold()
         if extension == DATA_ASSET_EXTENSION:
             resolved, database = cls._resolve_project_path(path)
-            document = json.loads(Path(resolved).read_text(encoding="utf-8"))
+            document = read_project_json(resolved)
         elif extension == DATA_ASSET_ARTIFACT_EXTENSION:
             database = AssetManager.require_asset_database()
             resolved = resolved_path(
@@ -182,7 +183,7 @@ class DataAsset(SerializableObject):
             )
             if not database.get_guid_from_path(resolved):
                 raise RuntimeError("DataAsset artifact is not registered in the AssetDatabase")
-            document = decode_data_asset_artifact(Path(resolved).read_bytes())
+            document = decode_data_asset_artifact(read_project_bytes(resolved))
         else:
             raise ValueError(
                 "DataAsset loading requires an .inxdata source or .inxasset artifact"

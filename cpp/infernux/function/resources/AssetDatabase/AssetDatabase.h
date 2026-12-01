@@ -2,6 +2,7 @@
 
 #include <core/threading/JobSystem.h>
 #include <core/types/InxFwdType.h>
+#include <function/renderer/shader/ShaderDiagnostic.h>
 #include <function/resources/AssetDatabase/AssetIndex.h>
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetImporter/ImporterRegistry.h>
@@ -64,6 +65,7 @@ struct AssetMutationResult
     uint64_t queryGeneration = 0;
     std::string authoredMetadataGuid;
     std::optional<AtomicFileState> observedMetadata;
+    std::vector<ShaderDiagnostic> shaderDiagnostics;
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -82,6 +84,13 @@ struct AssetCatalogEntry
     std::string importError;
 };
 
+struct RefreshedShaderSource
+{
+    std::string guid;
+    std::string path;
+    std::string previousPath;
+};
+
 class AssetCatalogSnapshot final
 {
   public:
@@ -94,17 +103,17 @@ class AssetCatalogSnapshot final
     {
         return m_directories;
     }
-    /// Compiler inputs exist in Player snapshots without constructing Project-panel directories.
-    [[nodiscard]] const std::vector<std::pair<std::string, std::string>> &GetShaderSources() const noexcept
+    /// Secondary Surface candidates also exist in Player snapshots without editor directories.
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>> &GetRaySurfaceSources() const noexcept
     {
-        return m_shaderSources;
+        return m_raySurfaceSources;
     }
 
   private:
     friend class AssetDatabase;
     uint64_t m_generation = 0;
     std::unordered_map<std::string, std::vector<AssetCatalogEntry>> m_directories;
-    std::vector<std::pair<std::string, std::string>> m_shaderSources;
+    std::vector<std::pair<std::string, std::string>> m_raySurfaceSources;
 };
 
 /**
@@ -133,7 +142,27 @@ class AssetCatalogSnapshot final
  */
 class AssetDatabase : public NativeLifetimeOwner
 {
+    struct QuerySnapshot;
+
   public:
+    class ShaderCatalog
+    {
+      public:
+        [[nodiscard]] const std::string &GetProjectRoot() const noexcept { return m_projectRoot; }
+        [[nodiscard]] std::string GetGuidFromPath(const std::string &path) const;
+        [[nodiscard]] std::string GetPathFromGuid(const std::string &guid) const;
+        [[nodiscard]] std::string FindShaderPathById(const std::string &id, const std::string &stage) const;
+        [[nodiscard]] std::shared_ptr<const AssetCatalogSnapshot> GetCatalogSnapshot() const;
+
+      private:
+        friend class AssetDatabase;
+        ShaderCatalog(std::string root, std::shared_ptr<const QuerySnapshot> query)
+            : m_projectRoot(std::move(root)), m_query(std::move(query)) {}
+        std::string m_projectRoot;
+        std::shared_ptr<const QuerySnapshot> m_query;
+    };
+
+    [[nodiscard]] ShaderCatalog CaptureShaderCatalog() const;
     AssetDatabase();
     ~AssetDatabase();
 
@@ -170,6 +199,11 @@ class AssetDatabase : public NativeLifetimeOwner
     /// @brief Schedule filesystem enumeration and fingerprint collection.
     /// The worker never mutates AssetDatabase, metadata, or dependency state.
     void BeginRefresh();
+    /// First editor scan publishes repairable shader drafts as failed imports.
+    void BeginEditorStartupRefresh();
+    [[nodiscard]] std::vector<ShaderDiagnostic> TakeEditorStartupShaderDiagnostics();
+    [[nodiscard]] std::vector<RefreshedShaderSource> TakeRefreshedShaderSources();
+    [[nodiscard]] bool HasEditorRefreshWork() const;
     [[nodiscard]] FrameWorkSource GetCatalogWorkSource(FrameWorkOwner &owner);
 
     /// @brief Advance scan, worker import, and owner commit without blocking.
@@ -225,7 +259,7 @@ class AssetDatabase : public NativeLifetimeOwner
         std::function<void(std::string_view, const AssetMutationResult &, uint64_t, std::optional<float>)>;
     /// Prepare one external revision on the catalog worker and commit at the owner safe point.
     bool BeginWatcherImport(const std::string &path, WatcherImportReady ready, WatcherImportFinished finished,
-                            bool metadataOnly = false);
+                            bool metadataOnly = false, bool retrySourceFailure = false);
     void CompletePendingWatcherImport();
     [[nodiscard]] bool IsWatcherImportPending() const noexcept;
     using ModelReimportPublished = std::function<void(const AssetMutationResult &, uint64_t, std::optional<float>)>;
@@ -499,7 +533,7 @@ class AssetDatabase : public NativeLifetimeOwner
     // ========================================================================
 
     /// @brief Read exact source bytes without platform newline translation.
-    bool ReadFile(const std::string &filePath, std::vector<char> &content) const;
+    static bool ReadFile(const std::string &filePath, std::vector<char> &content);
 
     /// @brief Find shader file path by shader_id
     [[nodiscard]] std::string FindShaderPathById(const std::string &shaderId, const std::string &shaderType) const;
@@ -550,13 +584,15 @@ class AssetDatabase : public NativeLifetimeOwner
 
     struct PendingAssetScan
     {
-        explicit PendingAssetScan(uint64_t generation) : expectedQueryGeneration(generation)
+        PendingAssetScan(uint64_t generation, bool allowShaderDrafts)
+            : expectedQueryGeneration(generation), allowShaderDrafts(allowShaderDrafts)
         {
         }
 
         std::optional<AssetScanArtifact> artifact;
         std::exception_ptr failure;
         uint64_t expectedQueryGeneration = 0;
+        bool allowShaderDrafts = false;
     };
 
     struct CachedFileState
@@ -643,6 +679,8 @@ class AssetDatabase : public NativeLifetimeOwner
         uint64_t textureWorkingBytes = 0;
         std::string texturePlanningError;
         std::string error;
+        std::vector<ShaderDiagnostic> shaderDiagnostics;
+        bool allowShaderDrafts = false;
         std::thread::id producerThread;
 
         [[nodiscard]] uint64_t SidecarWorkspace() const noexcept
@@ -778,6 +816,13 @@ class AssetDatabase : public NativeLifetimeOwner
 
     using RuntimeArtifactRoots = std::unordered_map<std::string, std::string>;
 
+    struct RuntimeContentMount
+    {
+        ~RuntimeContentMount();
+        std::string mountId;
+    };
+    using RuntimeContentMounts = std::vector<std::shared_ptr<RuntimeContentMount>>;
+
     struct QuerySnapshot
     {
         uint64_t generation = 0;
@@ -787,6 +832,7 @@ class AssetDatabase : public NativeLifetimeOwner
         std::unordered_map<std::string, std::string> shaderGuids;
         std::unordered_map<std::string, std::string> importErrors;
         std::shared_ptr<const RuntimeArtifactRoots> runtimeArtifactRoots;
+        std::shared_ptr<const RuntimeContentMounts> runtimeContentMounts;
         std::shared_ptr<const AssetCatalogSnapshot> catalog;
     };
 
@@ -866,6 +912,7 @@ class AssetDatabase : public NativeLifetimeOwner
         std::chrono::steady_clock::time_point metadataWriteStarted;
         size_t metadataIdentityCursor = 0;
         std::unordered_map<std::string, std::string> authoredGuidPaths;
+        std::vector<ShaderDiagnostic> metadataShaderDiagnostics;
         size_t metadataMergeCursor = 0;
         size_t metadataPublicationEraseCursor = 0;
         size_t metadataPublicationMergeCursor = 0;
@@ -931,7 +978,9 @@ class AssetDatabase : public NativeLifetimeOwner
                                const std::unordered_map<std::string, CachedFileState> &fileStates,
                                const std::unordered_map<std::string, ImportResultState> &importResults,
                                uint64_t generation, bool includeCatalog = true);
-    [[nodiscard]] bool CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration);
+    void QueueRefreshScan(bool allowShaderDrafts);
+    [[nodiscard]] bool CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration,
+                                          bool allowShaderDrafts);
     void QueueRefreshMetadataPlan(const std::shared_ptr<PendingRefreshCommit> &state);
     void QueueRefreshMetadata(const std::shared_ptr<PendingRefreshCommit> &state, bool adopting);
     [[nodiscard]] bool ContinuePendingMetadataMerge(const std::shared_ptr<PendingRefreshCommit> &state);
@@ -1023,11 +1072,9 @@ class AssetDatabase : public NativeLifetimeOwner
     void BeginMeshArtifactRepair(const std::shared_ptr<AssetLoadTicket> &ticket);
     AssetRegistry *BoundRegistry() const;
 
-    std::string CreateOrLoadMetadata(const std::string &filePath, ResourceType type, bool readOnly,
-                                     bool persistMetadata, const std::string &identityKey,
-                                     std::optional<AtomicFileState> *expectedMetadata = nullptr,
-                                     const PathWriteScope &writeScope = {},
-                                     TextureSourceSnapshot *textureSource = nullptr, std::string *failure = nullptr);
+    std::string CreateOrLoadMetadata(AssetMutationResult &result, bool readOnly, const std::string &identityKey,
+                                     std::optional<AtomicFileState> *expectedMetadata,
+                                     const PathWriteScope &writeScope, TextureSourceSnapshot *textureSource);
     void DeleteMetadata(const std::string &filePath);
     void MoveMetadata(const std::string &oldFilePath, const std::string &newFilePath, const PathWriteScope &writeScope,
                       const InxResourceMeta *replacement = nullptr);
@@ -1081,6 +1128,7 @@ class AssetDatabase : public NativeLifetimeOwner
     size_t m_lastRefreshReusedCount = 0;
     size_t m_lastRefreshImportedCount = 0;
     std::vector<std::string> m_lastRefreshImportedPaths;
+    std::vector<RefreshedShaderSource> m_refreshedShaderSources;
     size_t m_lastRefreshImporterTaskCount = 0;
     size_t m_lastRefreshMetadataTaskCount = 0;
     size_t m_lastRefreshWorkerMetadataCount = 0;
@@ -1126,6 +1174,7 @@ class AssetDatabase : public NativeLifetimeOwner
     bool m_cookedRuntimeCatalogInstalled = false;
     std::array<uint64_t, static_cast<size_t>(CatalogIoStage::Count)> m_catalogIoCosts{};
     std::exception_ptr m_refreshFailure;
+    std::vector<ShaderDiagnostic> m_editorStartupShaderDiagnostics;
     bool m_preferApply = false;
 
   public:

@@ -3,7 +3,9 @@
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
 #include <function/renderer/shader/ShaderProgramCode.h>
+#include <glm/mat4x4.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -13,6 +15,23 @@ namespace infernux::lighting
 {
 
 struct ForwardPlusGridPipeline;
+
+struct ForwardPlusGraphBuffer
+{
+    const char *name;
+    rhi::Access initialAccess;
+    rhi::PipelineStage initialStages;
+    rhi::Access computeAccess;
+    bool writes;
+    bool rasterReads;
+};
+
+inline constexpr std::array<ForwardPlusGraphBuffer, 4> ForwardPlusGraphBuffers{{
+    {"CanonicalLights", rhi::Access::HostWrite, rhi::PipelineStage::Host, rhi::Access::ShaderRead, false, true},
+    {"TileHeaders", rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader, rhi::Access::ShaderWrite, true, true},
+    {"TileLightMasks", rhi::Access::ShaderRead, rhi::PipelineStage::FragmentShader, rhi::Access::ShaderWrite, true, true},
+    {"Constants", rhi::Access::HostWrite, rhi::PipelineStage::Host, rhi::Access::UniformRead, false, false},
+}};
 
 struct ForwardPlusGridConfig
 {
@@ -42,6 +61,9 @@ struct alignas(16) ForwardPlusGridConstants
 };
 
 static_assert(sizeof(ForwardPlusGridConstants) == 112);
+
+[[nodiscard]] ForwardPlusGridConstants MakeForwardPlusGridConstants(const glm::mat4 &projection,
+                                                                     const glm::mat4 &viewProjection);
 
 struct ForwardPlusGridFrame
 {
@@ -78,9 +100,9 @@ class ForwardPlusLightGrid
     ForwardPlusLightGrid(const ForwardPlusLightGrid &) = delete;
     ForwardPlusLightGrid &operator=(const ForwardPlusLightGrid &) = delete;
 
-    [[nodiscard]] bool Initialize(rhi::Device &device, uint32_t framesInFlight, const ShaderTargetCode &program);
-    [[nodiscard]] static std::shared_ptr<const ForwardPlusGridPipeline> CreateProgram(rhi::Device &device,
-                                                                                      const ShaderTargetCode &program);
+    [[nodiscard]] static std::shared_ptr<ForwardPlusGridPipeline> CreateProgram(rhi::Device &device,
+                                                                                const ShaderTargetCode &program);
+    [[nodiscard]] static bool TryPublishProgram(ForwardPlusGridPipeline &program);
     [[nodiscard]] bool Initialize(std::shared_ptr<const ForwardPlusGridPipeline> program, uint32_t framesInFlight);
     void Shutdown() noexcept;
 
@@ -93,6 +115,8 @@ class ForwardPlusLightGrid
     [[nodiscard]] bool IsValid() const noexcept;
     [[nodiscard]] uint32_t FrameCount() const noexcept;
     [[nodiscard]] const ForwardPlusGridFrame &Frame(uint32_t frameIndex) const;
+    [[nodiscard]] std::array<rhi::BufferBinding, ForwardPlusGraphBuffers.size()>
+    GraphBindings(uint32_t frameIndex, uint64_t canonicalLightBytes) const;
     [[nodiscard]] rhi::BindingLayoutHandle ConsumerLayout() const noexcept;
     [[nodiscard]] std::vector<ForwardPlusRetiredResources> TakeRetiredResources();
 
@@ -103,6 +127,13 @@ class ForwardPlusLightGrid
     std::shared_ptr<const ForwardPlusGridPipeline> m_program;
     std::vector<ForwardPlusGridFrame> m_frames;
     std::vector<ForwardPlusRetiredResources> m_retired;
+};
+
+struct ForwardPlusGraphWork
+{
+    ForwardPlusLightGrid *grid = nullptr;
+    uint32_t frameIndex = 0;
+    ForwardPlusGridConstants constants;
 };
 
 } // namespace infernux::lighting

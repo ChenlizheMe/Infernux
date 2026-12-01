@@ -70,7 +70,7 @@ class UICanvas(InxUIComponent):
         from .ui_frame import UIFrame
         from .enums import UILayoutDirection
         if not self.enabled or not self.game_object.active_in_hierarchy:
-            return release_layout(self)
+            return release_layout(self, canvas=self)
         elements = self._get_elements()
         if self.__dict__.get('_layout_frame_members') is not elements:
             self._layout_frames = tuple(element for element in elements if isinstance(element, UIFrame))
@@ -89,7 +89,7 @@ class UICanvas(InxUIComponent):
 
     def on_disable(self):
         from ._layout_driver import release_layout
-        release_layout(self)
+        release_layout(self, canvas=self)
 
     sort_order: int = int_field(0, range=(-1000, 1000), tooltip="Render order (lower = earlier)")
     target_camera: GameObjectRef = serialized_field(
@@ -175,11 +175,14 @@ class UICanvas(InxUIComponent):
         unchanged = is_unchanged_ui_value(self, name, value)
         super().__setattr__(name, value)
         if not name.startswith("_") and not unchanged:
-            if name in ('reference_width', 'reference_height'):
-                owner = self._try_get_game_object()
-                if owner is not None and owner.transform._has_rect_layout:
-                    from ._rect_transform import _bind_canvas
-                    _bind_canvas(self)
+            owner = self._try_get_game_object()
+            # Scene preflight deserializes detached components. Attaching a
+            # Canvas publishes its fields and membership to the owning scene.
+            if owner is None:
+                return
+            if name in ('reference_width', 'reference_height') and owner.transform._has_rect_layout:
+                from ._rect_transform import _bind_canvas
+                _bind_canvas(self)
             mark_runtime_ui_dirty()
             if name == "sort_order":
                 self._publish_canvas_membership_change()
@@ -294,7 +297,7 @@ class UICanvas(InxUIComponent):
             self._cached_elements_revision += 1
             from .inx_ui_screen_component import _invalidate_rect_cache
 
-            _invalidate_rect_cache()
+            _invalidate_rect_cache(canvas=self)
         elif version != self._cached_elements_version:
             from .inx_ui_screen_component import _invalidate_rect_cache
             from .ui_render_revision import _invalidate_ui_command_groups

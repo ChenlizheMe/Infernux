@@ -1,10 +1,24 @@
 """The Host's owned process uses the existing ready/request/response protocol."""
 import sys
+from pathlib import Path
+
+import pytest
 from infernux.host.context import configure
 from infernux.host.players import ManagedPlayers
 
 
-def test_ready_command_response_shutdown_and_relaunch(tmp_path):
+@pytest.mark.parametrize("response_read_failures", [0, 2])
+def test_ready_command_response_shutdown_and_relaunch(tmp_path, monkeypatch, response_read_failures):
+    read_text = Path.read_text
+
+    def read_after_publish(path, *args, **kwargs):
+        nonlocal response_read_failures
+        if path.name == "response.json" and path.exists() and response_read_failures:
+            response_read_failures -= 1
+            raise PermissionError("response rename handle is still closing")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_after_publish)
     configure(tmp_path)
     child = tmp_path / "controlled.py"
     child.write_text('''
@@ -20,7 +34,11 @@ while True:
     if not request.exists():
         time.sleep(0.002)
         continue
-    value = json.loads(request.read_text(encoding='utf-8'))
+    try:
+        value = json.loads(request.read_text(encoding='utf-8'))
+    except (FileNotFoundError, PermissionError):
+        time.sleep(0.002)
+        continue
     if value['command_id'] == seen:
         time.sleep(0.002)
         continue

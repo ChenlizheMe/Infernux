@@ -82,7 +82,7 @@ class PipelineReloadMixin:
             self.invalidate_graph()
             return
         self._save_current_pipeline_params()
-        invalidate_discovery_cache()
+        invalidate_discovery_cache(file_path)
         self._pipeline_module = published_module
         self._pipeline = None   # re-instantiate on next .pipeline access
         self.invalidate_graph() # clears _build_failed + _graph_desc

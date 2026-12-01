@@ -1,8 +1,8 @@
 #pragma once
 
-#include <core/FoundationApi.h>
 #include <array>
 #include <chrono>
+#include <core/FoundationApi.h>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -45,7 +45,9 @@ INFERNUX_FOUNDATION_API void RecordShaderBuildTime(ShaderBuildPhase phase, uint6
 class ShaderBuildTimer
 {
   public:
-    explicit ShaderBuildTimer(ShaderBuildPhase phase) noexcept : m_phase(phase), m_started(Clock::now()) {}
+    explicit ShaderBuildTimer(ShaderBuildPhase phase) noexcept : m_phase(phase), m_started(Clock::now())
+    {
+    }
     ShaderBuildTimer(const ShaderBuildTimer &) = delete;
     ShaderBuildTimer &operator=(const ShaderBuildTimer &) = delete;
     ~ShaderBuildTimer()

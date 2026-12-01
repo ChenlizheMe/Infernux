@@ -2,6 +2,7 @@
 #include "JsonPyBridge.h"
 #include "PythonCallback.h"
 #include "ResourceMetaPyView.h"
+#include "ShaderDiagnosticPyBridge.h"
 #include "function/resources/AssetDatabase/AssetDatabase.h"
 #include "function/resources/AssetDependencyGraph.h"
 #include "function/resources/InxResource/InxResourceMeta.h"
@@ -45,6 +46,9 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def_readwrite("resource_type", &AssetMutationResult::resourceType)
         .def_readwrite("error_code", &AssetMutationResult::errorCode)
         .def_readwrite("error", &AssetMutationResult::error)
+        .def_property_readonly("shader_diagnostics", [](const AssetMutationResult &result) {
+            return ShaderDiagnosticsToPython(result.shaderDiagnostics);
+        })
         .def_readwrite("query_generation", &AssetMutationResult::queryGeneration)
         .def_readonly("_authored_metadata_guid", &AssetMutationResult::authoredMetadataGuid)
         .def_readonly("_observed_metadata", &AssetMutationResult::observedMetadata)
@@ -102,6 +106,16 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def("complete_pending_refresh", &AssetDatabase::CompletePendingRefresh,
              py::call_guard<py::gil_scoped_release>(), "Wait for and commit the currently pending asynchronous refresh")
         .def_property_readonly("refresh_pending", &AssetDatabase::IsRefreshPending)
+        .def_property_readonly("_has_editor_refresh_work", &AssetDatabase::HasEditorRefreshWork)
+        .def("_take_refreshed_shader_sources", [](AssetDatabase &database) {
+            py::list result;
+            for (const auto &source : database.TakeRefreshedShaderSources())
+                result.append(py::make_tuple(source.guid, source.path, source.previousPath));
+            return result;
+        })
+        .def("_take_editor_startup_shader_diagnostics", [](AssetDatabase &database) {
+            return ShaderDiagnosticsToPython(database.TakeEditorStartupShaderDiagnostics());
+        })
         .def("flush_derived_index", &AssetDatabase::FlushDerivedIndex, py::arg("wait_for_pending_scan") = true,
              py::call_guard<py::gil_scoped_release>(), "Persist a dirty derived AssetIndex")
         .def("add_scan_root", &AssetDatabase::AddScanRoot, py::arg("path"),
@@ -131,7 +145,7 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
         .def(
             "_begin_watcher_import",
             [](AssetDatabase &database, const std::string &path, py::function onReady, py::function onFinished,
-               bool metadataOnly) {
+               bool metadataOnly, bool retrySourceFailure) {
                 auto ready = std::make_shared<PythonCallback>(std::move(onReady));
                 auto finished = std::make_shared<PythonCallback>(std::move(onFinished));
                 return database.BeginWatcherImport(
@@ -153,10 +167,10 @@ void RegisterAssetDatabaseBindings(py::module_ &m)
                             throw std::runtime_error(error.what());
                         }
                     },
-                    metadataOnly);
+                    metadataOnly, retrySourceFailure);
             },
             py::arg("path"), py::arg("on_ready"), py::arg("on_finished"), py::kw_only(),
-            py::arg("metadata_only") = false)
+            py::arg("metadata_only") = false, py::arg("retry_source_failure") = false)
         .def("_complete_pending_watcher_import", &AssetDatabase::CompletePendingWatcherImport,
              py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("_watcher_import_pending", &AssetDatabase::IsWatcherImportPending)

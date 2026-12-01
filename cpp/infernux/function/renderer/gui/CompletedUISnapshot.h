@@ -17,7 +17,9 @@ class CompletedUISnapshot
     }
 
   protected:
-    explicit CompletedUISnapshot(std::shared_ptr<const RenderWorldFrame> world) : m_world(std::move(world)) {}
+    explicit CompletedUISnapshot(std::shared_ptr<const RenderWorldFrame> world) : m_world(std::move(world))
+    {
+    }
 
   private:
     std::shared_ptr<const RenderWorldFrame> m_world;

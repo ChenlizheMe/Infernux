@@ -87,7 +87,7 @@ SemanticTypeDescriptor DescribeLight()
     add("color", "color", "VEC3", {1.0, 1.0, 1.0});
     add("use_color_temperature", "useColorTemperature", "BOOL", false)["hidden"] = true;
     add("color_temperature", "colorTemperature", "FLOAT", 6500.0)["range"] = {1000.0, 20000.0};
-    add("intensity", "intensity", "FLOAT", 1.0)["range"] = {0.0, 10.0};
+    add("intensity", "intensity", "FLOAT", 1.0)["slider"] = false;
     add("sun", "sun", "BOOL", false);
     add("sun_color_gradient", "sunColorGradient", "GRADIENT",
         color_gradient::ToJson(Light::DefaultSunColorGradient(), ColorGradientMode::Linear))["hdr"] = true;
@@ -105,7 +105,9 @@ SemanticTypeDescriptor DescribeLight()
     enumeration("render_mode", "renderMode", "LightRenderMode", {"Auto", "ForcePixel", "ForceVertex"},
                 {"light.render.auto", "light.render.force_pixel", "light.render.force_vertex"}, "Auto");
     type.fields.back().attributes["header"] = "light.section.rendering";
-    add("culling_mask", "cullingMask", "INT", 0xffffffffu);
+    auto &mask = add("culling_mask", "cullingMask", "INT", 0xffffffffu);
+    mask["range"] = {0u, 0xffffffffu};
+    mask["document_type"] = "FieldType.UINT";
     add("influence_domains", "influenceDomains", "INT", AllLightInfluenceDomains);
     add("baked", "baked", "BOOL", false)["header"] = "light.section.baking";
     return type;

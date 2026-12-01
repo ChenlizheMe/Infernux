@@ -392,6 +392,8 @@ class MeshRenderer(BuiltinComponent):
 
     def get_material_slot_names(self) -> List[str]:
         """Material slot names from the model file (e.g. 'Body', 'Glass')."""
+        if self.model_node_missing:
+            return []
         mesh = self.get_mesh_asset()
         if mesh is not None:
             names = list(mesh.material_slots)
@@ -413,6 +415,8 @@ class MeshRenderer(BuiltinComponent):
 
     def get_submesh_infos(self) -> List[dict]:
         """Get info dicts for each submesh: name, vertex/index counts, material slot."""
+        if self.model_node_missing:
+            return []
         mesh = self.get_mesh_asset()
         if mesh is None:
             return []
@@ -589,7 +593,26 @@ class MeshRenderer(BuiltinComponent):
         position. Bounds use the same coordinate space.
         """
         from infernux.compute import Buffer
+        from infernux.lib import _Infernux
+        from infernux.nn._tensor import Tensor
 
+        tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+        if isinstance(value, Tensor):
+            if value.device != "gpu" or not value.is_contiguous():
+                raise TypeError("MeshRenderer.set_vertex_buffer expects a contiguous GPU inx.buffer or nn.Tensor")
+            if value._dtype_desc.name != "float32" or value.ndim != 2 or value.shape[1] != 25:
+                raise ValueError("MeshRenderer vertex storage must use float32 shape (capacity, 25)")
+            if value._storage_offset != 0:
+                raise ValueError("MeshRenderer vertex storage must cover the whole GPU allocation")
+            value = value.as_buffer(shape=value.shape)
+        elif tb_cls is not None and isinstance(value, tb_cls):
+            if value.device != "gpu" or value.gpu_buffer is None or not value.is_contiguous:
+                raise TypeError("MeshRenderer.set_vertex_buffer expects a contiguous GPU _TensorBuffer")
+            if str(value.dtype) != "float32" or len(value.shape) != 2 or value.shape[1] != 25:
+                raise ValueError("MeshRenderer vertex storage must use float32 shape (capacity, 25)")
+            if int(value.effective_byte_offset) != 0:
+                raise ValueError("MeshRenderer vertex storage must cover the whole GPU allocation")
+            value = Buffer._wrap_native(value.gpu_buffer, shape=tuple(value.shape), dtype="float32", device="gpu")
         if not isinstance(value, Buffer) or value.device != "gpu":
             raise TypeError("MeshRenderer.set_vertex_buffer expects a GPU inx.buffer")
         value._require_open()
@@ -645,8 +668,12 @@ class MeshRenderer(BuiltinComponent):
     @property
     def model_subresource_id(self) -> str:
         """Stable imported subresource identity, when this is a model node."""
-        cpp = self._require_cpp_component()
-        return str(getattr(cpp, "model_subresource_id", "") or "")
+        return self._require_cpp_component().model_subresource_id
+
+    @property
+    def model_node_missing(self) -> bool:
+        """Whether the model node reference currently has no imported geometry."""
+        return self._cpp_component is not None and self._cpp_component.model_node_missing
 
     def clear_mesh_asset(self) -> None:
         """Clear the assigned asset mesh."""

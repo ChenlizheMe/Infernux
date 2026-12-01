@@ -10,6 +10,7 @@ class Collider;
 class Component;
 class GameObject;
 class Transform;
+struct ComponentRegistry;
 
 /// The actual component of a retained physics value, independent of body
 /// rebuilds and Scene membership. Capture before publishing a query
@@ -20,15 +21,32 @@ class PhysicsTargetReference
     PhysicsTargetReference() = default;
     explicit PhysicsTargetReference(const Component *component);
 
+    class RetainedOwnerScope
+    {
+      public:
+        RetainedOwnerScope(const Transform &provisional, const Transform &retained, uint64_t retainedId) noexcept;
+        ~RetainedOwnerScope();
+        RetainedOwnerScope(const RetainedOwnerScope &) = delete;
+        RetainedOwnerScope &operator=(const RetainedOwnerScope &) = delete;
+
+      private:
+        friend class PhysicsTargetReference;
+        static thread_local const RetainedOwnerScope *s_current;
+        const RetainedOwnerScope *m_previous;
+        const Transform &m_provisional;
+        const Transform &m_retained;
+        uint64_t m_retainedId;
+    };
+
     [[nodiscard]] Component *GetComponent() const;
     [[nodiscard]] Collider *GetCollider() const;
     [[nodiscard]] GameObject *GetGameObject() const;
 
   private:
-    // Native embedded hosts and the extension can own different static runtime
-    // registries. Resolve against the registry that published this value.
-    using Resolver = Component *(*)(uint64_t, uint64_t);
-    Resolver m_resolve = nullptr;
+    // Retain a weak reference to the owning RuntimeWorld's ComponentRegistry so
+    // resolution succeeds regardless of which world scope is currently active.
+    std::weak_ptr<const ComponentRegistry> m_registry;
+    std::weak_ptr<const ComponentRegistry> m_ownerRegistry;
     uint64_t m_componentId = 0;
     uint64_t m_componentGeneration = 0;
     // A GameObject owns its intrinsic Transform for its entire lifetime. Its

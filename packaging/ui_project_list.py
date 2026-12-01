@@ -31,7 +31,7 @@ SORT_SETTING = "project_sort"
 
 
 def project_modified_time(path: str) -> float:
-    """Newest mtime among the folders an editor session writes; cheap stats only."""
+    """Return the latest modification time among the editor's project folders."""
     newest = 0.0
     for relative in ("", "Assets", "ProjectSettings", "Library"):
         try:

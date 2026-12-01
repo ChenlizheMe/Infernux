@@ -128,7 +128,8 @@ class ParticleGpuContactRuntime
     [[nodiscard]] bool Create(rhi::Device &device, uint32_t particleCapacity, uint32_t continuationSnapshotCapacity,
                               const std::shared_ptr<ParticleComputeProgramCache> &programCache = {});
     [[nodiscard]] bool CreateCompatible(rhi::Device &device, uint32_t particleCapacity,
-                                        uint32_t continuationSnapshotCapacity, const ParticleGpuContactRuntime &previous,
+                                        uint32_t continuationSnapshotCapacity,
+                                        const ParticleGpuContactRuntime &previous,
                                         const std::shared_ptr<ParticleComputeProgramCache> &programCache);
     void Destroy() noexcept;
 

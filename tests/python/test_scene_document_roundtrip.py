@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from test_runtime_updates import clock_world as clock_world
+from tests.python.test_integration_physics import (
+    _collider_authoring_project,
+    _physics_play,
+)
+
 from test_integration_scene import (
     AssetRegistry,
     ComponentRef,
@@ -245,14 +251,14 @@ class TestSceneSerialization:
             )
             assert (
                 scene.find("ClearedEmbeddedTexture").get_component("MeshRenderer").material.get_texture("albedo_map")
-                == ""
+                is None
             )
             assert SceneDocumentTransaction(scene, document=scene.serialize_document()).run_to_completion(
                 raise_on_failure=False
             )
             assert (
                 scene.find("ClearedEmbeddedTexture").get_component("MeshRenderer").material.get_texture("albedo_map")
-                == ""
+                is None
             )
         finally:
             database.delete_asset(str(asset_path))
@@ -387,17 +393,17 @@ class TestSceneSerialization:
         assert loaded.find("Persistent").transform.position.x == pytest.approx(42)
         assert len(loaded.get_all_objects()) == 512
 
-    def test_runtime_scene_publish_rebuilds_scaled_collider_from_current_world_transform(self, scene):
+    def test_runtime_scene_publish_rebuilds_scaled_collider_from_current_world_transform(self, clock_world):
         from infernux.lib import Physics
 
+        sm = clock_world.start()
+        scene = sm.get_active_scene()
         platform = scene.create_game_object("RuntimeScaledPlatform")
         platform.transform.position = Vector3(0.0, 0.4, 16.0)
         platform.transform.local_scale = Vector3(5.0, 0.8, 18.0)
         platform.add_component("BoxCollider")
         document = scene.serialize_document()
 
-        sm = SceneManager.instance()
-        sm.play()
         transaction = SceneDocumentTransaction(scene, document=document)
         assert transaction.run_to_completion() is True
 
@@ -520,8 +526,8 @@ class TestSceneSerialization:
         prepared.discard()
 
     @pytest.mark.parametrize("pre_resolve", [False, True])
-    def test_scene_replacement_camera_reference_is_null_during_retired_disable(self, scene, pre_resolve):
-        SceneManager.instance().play()
+    def test_scene_replacement_camera_reference_is_null_during_retired_disable(self, clock_world, pre_resolve):
+        scene = clock_world.start().get_active_scene()
         camera_object = scene.create_game_object("RetiredCamera")
         camera_object.add_component("Camera")
         owner = scene.create_game_object("CameraCleanupOwner")
@@ -639,166 +645,142 @@ class TestSceneSerialization:
         assert _PlayLifecycleResetComponent.destroy_calls == 1
         assert _PlayLifecycleResetComponent.active_instance is play_component
 
-    def test_play_mode_isolates_and_restores_every_resident_scene(self, scene, tmp_path, monkeypatch):
+    def test_play_mode_isolates_and_restores_every_resident_scene(
+        self, scene, _collider_authoring_project, _physics_play,
+    ):
         from infernux.engine.interaction import DocumentRegistry
-        from infernux.engine.play_mode import PlayModeManager
-        from infernux.engine.project_context import get_project_root, set_project_root
+        from infernux.world import WorldManager
 
-        previous_root = get_project_root()
-        previous_scene_files = SceneFileManager._instance
-        project_root = tmp_path / "Project"
-        assets = project_root / "Assets"
-        assets.mkdir(parents=True)
-        primary_path = assets / "Primary.scene"
-        additive_path = assets / "Additive.scene"
-        native = SceneManager.instance()
+        state = _collider_authoring_project
+        native, scene_files = state.native, state.files
+        primary_document_id = scene_files.document_id
         additive = native.create_scene("AdditivePlayIsolation")
+        primary_object = scene.create_game_object("PrimaryPlayObject")
+        additive_object = additive.create_game_object("AdditivePlayObject")
+        primary_edit = primary_object.add_py_component(_StrictSceneComponent())
+        additive_edit = additive_object.add_py_component(_StrictSceneComponent())
+        primary_edit.value = 11
+        additive_edit.value = 22
 
-        try:
-            set_project_root(str(project_root))
-            scene_files = SceneFileManager()
-            monkeypatch.setattr(scene_files, "_restore_camera_state", lambda _path: None)
-            monkeypatch.setattr(scene_files, "_remember_last_scene", lambda _path: None)
-            scene_files._current_scene_path = str(primary_path)
-            scene_files._replace_scene_document(
-                kind="scene",
-                resource_path=str(primary_path),
-                title="Primary",
-                dirty=False,
+        additive_path = state.path.parent / "Additive.scene"
+        additive_path.write_text(additive.serialize_asset(), encoding="utf-8")
+        assert state.manager._asset_database.import_asset(str(additive_path)).succeeded
+        additive_document_id = scene_files.register_loaded_scene(additive, str(additive_path))
+        registry = DocumentRegistry.instance()
+        registry.mark_changed(primary_document_id)
+        registry.mark_changed(additive_document_id)
+        primary_revision = registry.require(primary_document_id).revision
+        additive_revision = registry.require(additive_document_id).revision
+        assert scene_files.activate_loaded_scene(additive)
+
+        runtime_additive = _physics_play.start()
+        assert {scene, additive}.issubset({item.scene for item in state.manager._scene_backups})
+        assert next(item for item in state.manager._scene_backups if item.was_active).scene is additive
+        with _physics_play.scope():
+            runtime_primary, = (
+                loaded for loaded in WorldManager.get_current_world().get_scenes()
+                if loaded.name == scene.name
             )
-            primary_document_id = scene_files.document_id
-            additive_document_id = scene_files.register_loaded_scene(
-                additive,
-                str(additive_path),
-            )
-
-            primary_object = scene.create_game_object("PrimaryPlayObject")
-            additive_object = additive.create_game_object("AdditivePlayObject")
-            primary_edit = primary_object.add_py_component(_StrictSceneComponent())
-            additive_edit = additive_object.add_py_component(_StrictSceneComponent())
-            primary_edit.value = 11
-            additive_edit.value = 22
-
-            registry = DocumentRegistry.instance()
-            registry.mark_changed(primary_document_id)
-            registry.mark_changed(additive_document_id)
-            primary_revision = registry.require(primary_document_id).revision
-            additive_revision = registry.require(additive_document_id).revision
-            assert scene_files.activate_loaded_scene(additive)
-
-            play = PlayModeManager()
-            play._save_scene_state()
-            assert {scene, additive}.issubset({item.scene for item in play._scene_backups})
-            assert next(item for item in play._scene_backups if item.was_active).scene is additive
-
-            assert play._prepare_loaded_scenes_for_play()
-            primary_play = primary_object.get_py_component(_StrictSceneComponent)
-            additive_play = additive_object.get_py_component(_StrictSceneComponent)
-            assert primary_play is not primary_edit
-            assert additive_play is not additive_edit
-            primary_object.name = "PrimaryRuntimeMutation"
-            additive_object.name = "AdditiveRuntimeMutation"
+            assert runtime_primary is not scene and runtime_additive is not additive
+            primary_runtime_object = runtime_primary.find("PrimaryPlayObject")
+            additive_runtime_object = runtime_additive.find("AdditivePlayObject")
+            assert primary_runtime_object is not primary_object
+            assert additive_runtime_object is not additive_object
+            primary_play = primary_runtime_object.get_py_component(_StrictSceneComponent)
+            additive_play = additive_runtime_object.get_py_component(_StrictSceneComponent)
+            assert primary_play is not primary_edit and primary_play.value == 11
+            assert additive_play is not additive_edit and additive_play.value == 22
+            primary_runtime_object.name = "PrimaryRuntimeMutation"
+            additive_runtime_object.name = "AdditiveRuntimeMutation"
             primary_play.value = 101
             additive_play.value = 202
 
-            assert play._restore_loaded_scenes_after_play()
-            restored_primary = scene.find("PrimaryPlayObject")
-            restored_additive = additive.find("AdditivePlayObject")
-            assert restored_primary is not None
-            assert restored_additive is not None
-            assert restored_primary.get_py_component(_StrictSceneComponent).value == 11
-            assert restored_additive.get_py_component(_StrictSceneComponent).value == 22
-            assert native.get_active_scene() is additive
-            assert scene_files.document_id == additive_document_id
-            assert registry.require(primary_document_id).revision == primary_revision
-            assert registry.require(additive_document_id).revision == additive_revision
-        finally:
-            native.set_active_scene(scene)
-            native.unload_scene(additive)
-            SceneFileManager._instance = previous_scene_files
-            set_project_root(previous_root)
+        assert scene.find("PrimaryPlayObject") is primary_object
+        assert additive.find("AdditivePlayObject") is additive_object
+        assert primary_object.get_py_component(_StrictSceneComponent) is primary_edit
+        assert additive_object.get_py_component(_StrictSceneComponent) is additive_edit
+        assert primary_edit.value == 11 and additive_edit.value == 22
 
-    def test_stop_recreates_authored_scene_set_after_runtime_single_replacement(self, scene, tmp_path, monkeypatch):
+        _physics_play.stop()
+        assert scene.find("PrimaryPlayObject") is primary_object
+        assert additive.find("AdditivePlayObject") is additive_object
+        assert primary_object.get_py_component(_StrictSceneComponent) is primary_edit
+        assert additive_object.get_py_component(_StrictSceneComponent) is additive_edit
+        assert primary_edit.value == 11 and additive_edit.value == 22
+        assert native.get_active_scene() is additive
+        assert scene_files.document_id == additive_document_id
+        assert registry.require(primary_document_id).revision == primary_revision
+        assert registry.require(additive_document_id).revision == additive_revision
+
+    def test_stop_recreates_authored_scene_set_after_runtime_single_replacement(
+        self, scene, _collider_authoring_project, _physics_play,
+    ):
         from infernux.engine.interaction import DocumentRegistry
-        from infernux.engine.play_mode import PlayModeManager
-        from infernux.engine.project_context import get_project_root, set_project_root
+        from infernux.world import WorldManager
 
-        previous_root = get_project_root()
-        previous_scene_files = SceneFileManager._instance
-        project_root = tmp_path / "Project"
-        assets = project_root / "Assets"
-        assets.mkdir(parents=True)
-        primary_path = assets / "Primary.scene"
-        additive_path = assets / "Additive.scene"
-        native = SceneManager.instance()
+        state = _collider_authoring_project
+        native, scene_files = state.native, state.files
+        primary_document_id = scene_files.document_id
         additive = native.create_scene("AuthoredAdditive")
+        primary_object = scene.create_game_object("PrimaryBeforePlay")
+        additive_object = additive.create_game_object("AdditiveBeforePlay")
+        primary_edit = primary_object.add_py_component(_StrictSceneComponent())
+        additive_edit = additive_object.add_py_component(_StrictSceneComponent())
+        primary_edit.value = 31
+        additive_edit.value = 47
+        additive_world_id = int(additive.world_id)
 
-        try:
-            set_project_root(str(project_root))
-            scene_files = SceneFileManager()
-            monkeypatch.setattr(scene_files, "_restore_camera_state", lambda _path: None)
-            monkeypatch.setattr(scene_files, "_remember_last_scene", lambda _path: None)
-            scene_files._current_scene_path = str(primary_path)
-            scene_files._replace_scene_document(
-                kind="scene",
-                resource_path=str(primary_path),
-                title="Primary",
-                dirty=False,
+        additive_path = state.path.parent / "Additive.scene"
+        additive_path.write_text(additive.serialize_asset(), encoding="utf-8")
+        assert state.manager._asset_database.import_asset(str(additive_path)).succeeded
+        additive_document_id = scene_files.register_loaded_scene(additive, str(additive_path))
+        assert scene_files.activate_loaded_scene(scene)
+        registry = DocumentRegistry.instance()
+        registry.mark_changed(primary_document_id)
+        registry.mark_changed(additive_document_id)
+        revisions = {
+            primary_document_id: registry.require(primary_document_id).revision,
+            additive_document_id: registry.require(additive_document_id).revision,
+        }
+
+        runtime_primary = _physics_play.start()
+        with _physics_play.scope():
+            runtime_additive, = (
+                loaded for loaded in WorldManager.get_current_world().get_scenes()
+                if loaded is not runtime_primary
             )
-            primary_document_id = scene_files.document_id
-            additive_document_id = scene_files.register_loaded_scene(
-                additive,
-                str(additive_path),
-            )
-            primary_object = scene.create_game_object("PrimaryBeforePlay")
-            additive_object = additive.create_game_object("AdditiveBeforePlay")
-            primary_object.add_py_component(_StrictSceneComponent()).value = 31
-            additive_object.add_py_component(_StrictSceneComponent()).value = 47
-            assert scene_files.activate_loaded_scene(scene)
+            runtime_additive_world_id = int(runtime_additive.world_id)
+            assert runtime_additive is not additive
+            assert runtime_primary.find("PrimaryBeforePlay") is not primary_object
+            assert runtime_additive.find("AdditiveBeforePlay") is not additive_object
 
-            registry = DocumentRegistry.instance()
-            registry.mark_changed(primary_document_id)
-            registry.mark_changed(additive_document_id)
-            revisions = {
-                primary_document_id: registry.require(primary_document_id).revision,
-                additive_document_id: registry.require(additive_document_id).revision,
-            }
-
-            play = PlayModeManager()
-            play._save_scene_state()
-            assert play._prepare_loaded_scenes_for_play()
-            additive_world_id = int(additive.world_id)
-
-            # A Play-time Single load retains the active native Scene and
-            # destroys every additive Scene. A later Additive load may also
-            # leave runtime-only worlds resident at the Stop boundary.
-            native.unload_scene(additive)
+            # Retire the runtime additive clone as a Single load would, then
+            # leave a runtime-only additive Scene resident for normal Stop.
+            native.unload_scene(runtime_additive)
             runtime_only = native.create_scene("RuntimeOnly")
             runtime_only.create_game_object("MustDisappearOnStop")
             runtime_only_world_id = int(runtime_only.world_id)
 
-            assert play._restore_loaded_scenes_after_play()
+        assert additive.find("AdditiveBeforePlay") is additive_object
+        assert additive_edit.value == 47
+        _physics_play.stop()
 
-            restored_additive = scene_files.scene_for_document(additive_document_id)
-            assert restored_additive is not None
-            assert int(restored_additive.world_id) != additive_world_id
-            assert restored_additive.find("AdditiveBeforePlay") is not None
-            assert restored_additive.find("AdditiveBeforePlay").get_py_component(_StrictSceneComponent).value == 47
-            assert scene.find("PrimaryBeforePlay") is not None
-            assert native.get_scene_by_world_id(runtime_only_world_id) is None
-            assert native.get_active_scene() is scene
-            assert scene_files.document_id == primary_document_id
-            assert scene_files.document_id_for_scene(restored_additive) == additive_document_id
-            for document_id, revision in revisions.items():
-                assert registry.require(document_id).revision == revision
-        finally:
-            native.set_active_scene(scene)
-            for index in range(int(native.scene_count) - 1, -1, -1):
-                candidate = native.get_scene_at(index)
-                if candidate is not None and candidate is not scene:
-                    native.unload_scene(candidate)
-            SceneFileManager._instance = previous_scene_files
-            set_project_root(previous_root)
+        restored_additive = scene_files.scene_for_document(additive_document_id)
+        assert restored_additive is additive
+        assert int(restored_additive.world_id) == additive_world_id
+        assert restored_additive.find("AdditiveBeforePlay") is additive_object
+        assert additive_object.get_py_component(_StrictSceneComponent) is additive_edit
+        assert additive_edit.value == 47
+        assert scene.find("PrimaryBeforePlay") is primary_object
+        assert primary_object.get_py_component(_StrictSceneComponent) is primary_edit
+        assert primary_edit.value == 31
+        assert native.get_scene_by_world_id(runtime_additive_world_id) is None
+        assert native.get_scene_by_world_id(runtime_only_world_id) is None
+        assert native.get_active_scene() is scene
+        assert scene_files.document_id == primary_document_id
+        assert scene_files.document_id_for_scene(restored_additive) == additive_document_id
+        for document_id, revision in revisions.items():
+            assert registry.require(document_id).revision == revision
 
     def test_python_component_replacement_rejects_new_registry_constraints(self, scene):
         class ReloadSource(InxComponent):

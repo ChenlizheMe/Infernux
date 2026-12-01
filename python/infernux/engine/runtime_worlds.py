@@ -302,6 +302,7 @@ class WorldRuntime:
         from infernux.scene import RuntimeSceneLoadState
         self.scene_loads = RuntimeSceneLoadState()
         self.data_assets = {}
+        self.nn_random = None
         from .runtime_dispatch import initial_runtime_world_epoch
         self.epoch = initial_runtime_world_epoch(
             registration.component_type for registration in self.type_registrations.values()
@@ -342,6 +343,7 @@ class WorldRuntime:
         self.script_registrations.clear()
         self.serializable_types.maps[0].clear()
         self.data_assets.clear()
+        self.nn_random = None
         self.updates.clear()
         from .runtime_dispatch import RuntimeRevisionEpoch
         self.epoch = RuntimeRevisionEpoch(0, {})
@@ -395,6 +397,7 @@ class RuntimeWorldSession:
         self._player_startup_records = player_startup_records
         self._preparations = deque()
         self._component_activations = deque()
+        self._cpu_work_modules = {}
         # Authored Scene identity -> Play Mode runtime identity for every cloned
         # object and component. The Editor keeps its selection across the Play
         # boundary by translating through these tables.
@@ -665,9 +668,17 @@ class RuntimeWorldSession:
         if handle.state == 'ready':
             SceneManager.instance()._set_primary_runtime_world(handle.id)
 
+    def can_retire_world(self, handle):
+        if handle.state == 'failed':
+            from infernux.lib import SceneManager
+            # A simulation failure retains its published graph. A failed
+            # preparation can already be a terminal handle without a graph.
+            return handle.id in SceneManager.instance()._runtime_world_ids
+        return handle.state in {'preparing', 'ready'}
+
     def destroy(self, handle):
         from infernux.lib import SceneManager
-        if self.closed or handle.state in {'failed', 'cancelled', 'destroyed', 'retiring'}:
+        if self.closed or not self.can_retire_world(handle):
             return
         for candidate, preparation in tuple(self._preparations):
             if candidate.id == handle.id:
@@ -781,7 +792,7 @@ class RuntimeWorldSession:
         if not self.closed and (self._preparations or self._component_activations):
             self.engine._frame_work.wake(self._source)
 
-    def close(self):
+    def close(self, *, defer_retirement=False):
         from infernux.lib import SceneManager
         if self.closed:
             return
@@ -797,12 +808,15 @@ class RuntimeWorldSession:
         for _identity, preparation in self._component_activations:
             preparation.cancel()
         self._component_activations.clear()
+        self._cpu_work_modules.clear()
+        published = set(manager._runtime_world_ids)
         for handle in manager._managed_runtime_world_handles:
             if handle.state == 'preparing':
                 self._cancel_reservation(handle, 'Play session closed')
-            elif handle.state == 'ready':
+            elif handle.id in published:
                 manager._begin_runtime_world_retirement(handle.id)
-        manager._collect_retired_runtime_worlds()
+        if not defer_retirement:
+            manager._collect_retired_runtime_worlds()
         manager._end_runtime_world_management_session()
         if self.engine._runtime_world_session is self:
             self.engine._runtime_world_session = None
@@ -828,6 +842,7 @@ class WorldScriptPublication:
         return sum(getattr(transaction, 'recovered_count', 0) for _identity, transaction in self.transactions)
 
     def commit(self):
+        from contextlib import nullcontext
         from infernux.lib import _Infernux
         from infernux.engine.runtime_dispatch import assert_runtime_dispatch_safe_point
         if self.rolled_back:
@@ -839,7 +854,8 @@ class WorldScriptPublication:
         assert_runtime_dispatch_safe_point()
         try:
             for identity, transaction in self.transactions:
-                with _Infernux._RuntimeWorldScope(identity):
+                scope = _Infernux._RuntimeWorldScope(identity) if identity is not None else nullcontext()
+                with scope:
                     result = transaction.commit()
                     if self.deletion:
                         self._result += result
@@ -852,13 +868,15 @@ class WorldScriptPublication:
             raise
 
     def rollback(self):
+        from contextlib import nullcontext
         from infernux.lib import _Infernux
         if self.rolled_back:
             return
         errors = []
         for identity, transaction in reversed(self.transactions):
             try:
-                with _Infernux._RuntimeWorldScope(identity):
+                scope = _Infernux._RuntimeWorldScope(identity) if identity is not None else nullcontext()
+                with scope:
                     transaction.rollback()
             except Exception as error:
                 errors.append(error)
@@ -868,9 +886,11 @@ class WorldScriptPublication:
             raise RuntimeError('failed to roll back World script publication') from errors[0]
 
     def finalize(self):
+        from contextlib import nullcontext
         from infernux.lib import _Infernux
         for identity, transaction in self.transactions:
-            with _Infernux._RuntimeWorldScope(identity):
+            scope = _Infernux._RuntimeWorldScope(identity) if identity is not None else nullcontext()
+            with scope:
                 finalize = getattr(transaction, 'finalize', None)
                 if finalize is not None:
                     finalize()

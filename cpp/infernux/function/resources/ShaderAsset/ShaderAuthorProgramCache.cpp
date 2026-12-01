@@ -1,12 +1,14 @@
 #include "ShaderAuthorProgramCache.h"
 #include "SlangCompiler.h"
 #include <algorithm>
+#include <core/serialization/BinaryCodec.h>
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetFormatRegistry.h>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <platform/filesystem/InxPath.h>
+#include <system_error>
 #include <unordered_map>
 
 namespace infernux
@@ -15,6 +17,25 @@ namespace
 {
 using namespace shader_target_archive;
 constexpr std::string_view AuthorProgramMagic = "INXSAUTH2";
+
+std::optional<std::string> ReadAuthorInput(const std::string &path)
+{
+    try {
+        FileInput file(ToFsPath(path));
+        const auto size = file.Size();
+        std::string text;
+        if (size > text.max_size())
+            throw std::length_error("Shader source does not fit in a memory buffer: " + path);
+        text.resize(static_cast<size_t>(size));
+        file.Read(text.data(), text.size());
+        return text;
+    } catch (const std::system_error &error) {
+        // A removed import is an observed absence and gets its diagnostic at the use site.
+        if (error.code() == std::errc::no_such_file_or_directory)
+            return std::nullopt;
+        throw;
+    }
+}
 
 const ShaderCacheInput *PathInput(const std::string &path, const std::vector<ShaderCacheInput> &inputs)
 {
@@ -130,9 +151,11 @@ ShaderCodeTarget RuntimeShaderAuthorTarget() noexcept
 #endif
 }
 
-ShaderAuthorSurfaceReader ShaderProjectSurfaceReader(const AssetDatabase &database)
+namespace
 {
-    return [&database,
+ShaderAuthorSurfaceReader ProjectSurfaces(const AssetDatabase::ShaderCatalog &catalog)
+{
+    return [catalog,
             sources =
                 std::shared_ptr<const ShaderAuthorSurfaceSources>{}]() mutable -> const ShaderAuthorSurfaceSources & {
         if (sources)
@@ -146,7 +169,7 @@ ShaderAuthorSurfaceReader ShaderProjectSurfaceReader(const AssetDatabase &databa
         };
         static std::mutex mutex;
         static std::vector<Entry> cache;
-        const auto snapshot = database.GetCatalogSnapshot();
+        const auto snapshot = catalog.GetCatalogSnapshot();
         const std::lock_guard lock(mutex);
         cache.erase(
             std::remove_if(cache.begin(), cache.end(), [](const auto &entry) { return entry.snapshot.expired(); }),
@@ -157,12 +180,9 @@ ShaderAuthorSurfaceReader ShaderProjectSurfaceReader(const AssetDatabase &databa
                 return *sources;
             }
         auto result = std::make_shared<ShaderAuthorSurfaceSources>();
-        for (const auto &[guid, path] : snapshot->GetShaderSources()) {
-            const auto *kind = asset_formats::FindShaderSourceKind(path);
-            if (!kind || std::string_view(kind->stage) != "fragment")
-                continue;
+        for (const auto &[guid, path] : snapshot->GetRaySurfaceSources()) {
             std::string relative;
-            if (!TryMakeRelativeFilesystemPath(path, database.GetProjectRoot(), relative))
+            if (!TryMakeRelativeFilesystemPath(path, catalog.GetProjectRoot(), relative))
                 continue;
             constexpr std::string_view cookedPrefix = "Library/Artifacts/Blob/";
             if (relative.compare(0, cookedPrefix.size(), cookedPrefix) == 0)
@@ -176,6 +196,56 @@ ShaderAuthorSurfaceReader ShaderProjectSurfaceReader(const AssetDatabase &databa
         return *sources;
     };
 }
+} // namespace
+
+ShaderAuthorSurfaceReader ShaderProjectSurfaceReader(const AssetDatabase &database)
+{
+    return ProjectSurfaces(database.CaptureShaderCatalog());
+}
+
+void ShaderAuthorObservations::AddInputs(const std::vector<ShaderCacheInput> &inputs)
+{
+    for (const auto &input : inputs)
+        files.emplace_back(input.path, input.revision);
+}
+
+void ShaderAuthorObservations::Append(const ShaderAuthorObservations &other)
+{
+    files.insert(files.end(), other.files.begin(), other.files.end());
+    ids.insert(ids.end(), other.ids.begin(), other.ids.end());
+    if (other.surfaces)
+        surfaces = other.surfaces;
+}
+
+ShaderAuthorObservationValidator::ShaderAuthorObservationValidator(const AssetDatabase &database)
+    : m_catalog(database.CaptureShaderCatalog()), m_surfaces(ProjectSurfaces(m_catalog))
+{
+}
+
+bool ShaderAuthorObservationValidator::IsCurrent(const ShaderAuthorObservations &observed)
+{
+    for (const auto &[path, revision] : observed.files) {
+        const auto [found, inserted] = m_files.try_emplace(path);
+        if (inserted)
+            if (const auto source = ReadAuthorInput(path))
+                found->second = binary_codec::Fnv1a64(*source);
+        if (found->second != revision)
+            return false;
+    }
+    if (observed.surfaces && m_surfaces() != *observed.surfaces)
+        return false;
+    for (const auto &[id, stage, expectedPath] : observed.ids) {
+        std::optional<std::string> path;
+        try {
+            path = m_catalog.FindShaderPathById(id, stage);
+        } catch (const std::invalid_argument &) {
+            // An ambiguous registration is distinct from an unregistered ID.
+        }
+        if (path != expectedPath)
+            return false;
+    }
+    return true;
+}
 
 std::string ShaderAuthorProgramSelection(std::string_view authorGuid, std::string_view vertexGuid,
                                          ShaderCodeTarget target)
@@ -187,7 +257,9 @@ std::string ShaderAuthorProgramSelection(std::string_view authorGuid, std::strin
     return selection;
 }
 
-std::string ShaderAuthorInputId(const AssetDatabase &database, const std::string &path)
+namespace
+{
+std::string ShaderAuthorInputId(const AssetDatabase::ShaderCatalog &database, const std::string &path)
 {
     const auto guid = database.GetGuidFromPath(path);
     std::string relative;
@@ -207,7 +279,7 @@ std::string ShaderAuthorInputId(const AssetDatabase &database, const std::string
     return guid;
 }
 
-std::vector<std::string> ShaderAuthorDependencies(const AssetDatabase &database,
+std::vector<std::string> ShaderAuthorDependencies(const AssetDatabase::ShaderCatalog &database,
                                                   const std::vector<ShaderCacheInput> &inputs)
 {
     // Several authored files can contribute to one generated Slang module.
@@ -227,7 +299,7 @@ std::vector<std::string> ShaderAuthorDependencies(const AssetDatabase &database,
 }
 
 std::optional<ShaderAuthorProgramRecord>
-FindShaderAuthorProgram(const AssetDatabase &database, std::string_view selection,
+FindProgram(const AssetDatabase::ShaderCatalog &database, std::string_view selection,
                         const ShaderAuthorSurfaceReader &surfaces, const std::vector<ShaderCacheInput> &loadedInputs,
                         std::vector<ShaderCacheInput> *matchedInputs, const std::string &buildCache)
 {
@@ -256,11 +328,9 @@ FindShaderAuthorProgram(const AssetDatabase &database, std::string_view selectio
                 return std::nullopt;
             if (!path.empty()) {
                 paths.emplace(id, path);
-                if (inserted) {
-                    std::vector<char> bytes;
-                    if (database.ReadFile(path, bytes))
-                        it->second = binary_codec::Fnv1a64({bytes.data(), bytes.size()});
-                }
+                if (inserted)
+                    if (const auto source = ReadAuthorInput(path))
+                        it->second = binary_codec::Fnv1a64(*source);
             }
         }
         if (it->second)
@@ -296,6 +366,101 @@ FindShaderAuthorProgram(const AssetDatabase &database, std::string_view selectio
         }
     }
     return std::nullopt;
+}
+
+FrozenShaderAuthorProgram PrepareProgram(const AssetDatabase::ShaderCatalog &database,
+                                         const ShaderSourceModule &source, const ShaderSourceModule &vertex,
+                                         ShaderCodeTarget target, const std::string &buildCache,
+                                         ShaderAuthorObservations *observed)
+{
+    FrozenShaderAuthorProgram program;
+    program.target = target;
+    const auto catalogSurfaces = ProjectSurfaces(database);
+    const auto surfaces = [&]() -> const ShaderAuthorSurfaceSources & {
+        const auto &sources = catalogSurfaces();
+        if (observed && !observed->surfaces)
+            observed->surfaces = sources;
+        return sources;
+    };
+    const auto vertexGuid = vertex.path.empty() ? std::string{} : database.GetGuidFromPath(vertex.path);
+    program.selection = ShaderAuthorProgramSelection(database.GetGuidFromPath(source.path), vertexGuid, target);
+    const auto capture = [&](const std::string &path, const std::string &text) {
+        program.inputs.push_back(MakeShaderCacheInput(ShaderAuthorInputId(database, path), text, path));
+    };
+    capture(source.path, source.source);
+    if (!vertex.path.empty())
+        capture(vertex.path, vertex.source);
+    if (auto cached = FindProgram(database, program.selection, surfaces, program.inputs, &program.inputs, buildCache)) {
+        program.record = std::move(*cached);
+        return program;
+    }
+    const auto read = [&](const std::string &path) -> std::optional<std::string> {
+        auto text = ReadAuthorInput(path);
+        if (!text) {
+            if (observed)
+                observed->files.emplace_back(path, std::nullopt);
+            return std::nullopt;
+        }
+        capture(path, *text);
+        if (observed)
+            observed->files.emplace_back(path, program.inputs.back().revision);
+        return text;
+    };
+    const auto resolveId = [&](const std::string &id, const std::string &stage) {
+        std::string path;
+        try {
+            path = database.FindShaderPathById(id, stage);
+        } catch (const std::invalid_argument &) {
+            if (observed)
+                observed->ids.emplace_back(id, stage, std::nullopt);
+            throw;
+        }
+        if (observed)
+            observed->ids.emplace_back(id, stage, path);
+        return path;
+    };
+    program.generated = SlangCompiler::Get().PrepareAuthorSource(source, read, ShaderAuthorPhase::Program, vertex,
+                                                                 surfaces, resolveId);
+    program.record.schema = program.generated.schema;
+    program.record.dependencies = ShaderAuthorDependencies(database, program.inputs);
+    return program;
+}
+} // namespace
+
+std::optional<ShaderAuthorProgramRecord>
+FindShaderAuthorProgram(const AssetDatabase &database, std::string_view selection,
+                        const ShaderAuthorSurfaceReader &surfaces, const std::vector<ShaderCacheInput> &loadedInputs,
+                        std::vector<ShaderCacheInput> *matchedInputs, const std::string &buildCache)
+{
+    return FindProgram(database.CaptureShaderCatalog(), selection, surfaces, loadedInputs, matchedInputs, buildCache);
+}
+
+FrozenShaderAuthorProgram FreezeShaderAuthorProgram(const AssetDatabase &database, const ShaderSourceModule &source,
+                                                    const ShaderSourceModule &vertex, ShaderCodeTarget target,
+                                                    const std::string &buildCache)
+{
+    return PrepareProgram(database.CaptureShaderCatalog(), source, vertex, target, buildCache, nullptr);
+}
+
+FrozenShaderAuthorProgram FreezeShaderAuthorProgram(const AssetDatabase::ShaderCatalog &catalog,
+                                                    const ShaderSourceModule &source, const ShaderSourceModule &vertex,
+                                                    ShaderAuthorObservations &observed)
+{
+    return PrepareProgram(catalog, source, vertex, RuntimeShaderAuthorTarget(), {}, &observed);
+}
+
+bool FrozenShaderAuthorProgram::Compile()
+{
+    if (record.compilation)
+        return false;
+    record.compilation =
+        std::make_shared<const ShaderCompilation>(SlangCompiler::Get().CompileAuthorProgram(generated, {target}));
+    return true;
+}
+
+bool FrozenShaderAuthorProgram::Store(const std::string &directory) const
+{
+    return StoreShaderAuthorProgram(directory, selection, inputs, record);
 }
 
 bool StoreShaderAuthorProgram(const std::string &cacheDirectory, std::string_view selection,

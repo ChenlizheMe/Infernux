@@ -10,9 +10,9 @@
 namespace infernux
 {
 class FrameWorkOwner;
-namespace vk
+namespace rhi
 {
-class ImageReadbackTicket;
+class TextureReadbackTicket;
 }
 
 enum class CaptureSource
@@ -68,7 +68,7 @@ class CaptureService
                                    uint64_t engineFrame, std::string outputPath);
     /// Attach a readback produced by the requested render frame. The captured
     /// frame replaces the request-time frame in the returned metadata.
-    [[nodiscard]] bool AttachReadback(uint64_t captureId, std::shared_ptr<vk::ImageReadbackTicket> ticket,
+    [[nodiscard]] bool AttachReadback(uint64_t captureId, std::shared_ptr<rhi::TextureReadbackTicket> ticket,
                                       uint64_t engineFrame);
     /// Fail before file publication, or cancel a still-queued file write.
     /// A write already executing is resolved by its actual IO result.

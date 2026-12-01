@@ -477,7 +477,9 @@ class EditorPanel(ClosablePanel):
                                            Theme.CONTENT_SPACING[0] * dpi, Theme.CONTENT_SPACING[1] * dpi)
                     ctx.push_ui_font(Theme.EDITOR_FONT_SIZE)
                     try:
-                        with read_model_frame():
+                        from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
+
+                        with PostGuiMutationQueue.instance().gui_draw_scope(), read_model_frame():
                             self.on_render_content(ctx)
                     except Exception as exc:
                         # A scripting error in one panel must not abort the

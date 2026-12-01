@@ -80,6 +80,134 @@ def seed_current_graph(stack, samples=0):
     return state
 
 
+def _record_lighting_builds(stack, generation, monkeypatch):
+    builds = []
+
+    def build(**kwargs):
+        graph = description(f"lighting-{len(builds)}", len(builds) + 1)
+        builds.append(graph)
+        state = stack._graph_state
+        state.artifact_generation = generation[0]
+        state.bindings = [object()]
+        state.upload_revisions = {"retained": len(builds)}
+        return graph
+
+    monkeypatch.setattr(stack, "build_graph", build)
+    return builds
+
+
+@pytest.mark.parametrize("pipeline_name", ["Default Forward", "Default Deferred"])
+def test_lighting_toggle_reuses_complete_graph_states_per_output(publication, monkeypatch, pipeline_name):
+    stack, generation, _console, _panel = publication
+    if pipeline_name == "Default Deferred":
+        from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline
+
+        stack.pipeline_class_name = pipeline_name
+        stack._pipeline = DefaultDeferredPipeline()
+        stack._pipeline._render_stack = stack
+    builds = _record_lighting_builds(stack, generation, monkeypatch)
+    contexts = [PublicationContext(samples) for samples in (0, 4)]
+    original = {}
+    for context in contexts:
+        stack.render(context, object())
+        state = stack._graph_state
+        original[context.output_samples] = (state, state.description, state.bindings, state.upload_revisions)
+    stack.set_pipeline_parameter("global_illumination", True)
+    for context in contexts:
+        stack.render(context, object())
+    assert len(builds) == 4
+
+    stack.set_pipeline_parameter("global_illumination", False)
+    for context in contexts:
+        stack.render(context, object())
+        state, graph, bindings, uploads = original[context.output_samples]
+        assert stack._graph_state is state
+        assert state.description is graph and state.bindings is bindings and state.upload_revisions is uploads
+        assert context.current_revision == graph.source_revision
+    assert len(builds) == 4
+
+
+def test_custom_lighting_pipeline_keeps_ordinary_invalidation(publication, monkeypatch):
+    from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+
+    class CustomLighting(DefaultForwardPipeline):
+        pass
+
+    stack, generation, _console, _panel = publication
+    stack._pipeline = CustomLighting()
+    stack._pipeline._render_stack = stack
+    builds = _record_lighting_builds(stack, generation, monkeypatch)
+    context = PublicationContext()
+    stack.render(context, object())
+    stack.set_pipeline_parameter("global_illumination", True)
+    stack.render(context, object())
+    stack.set_pipeline_parameter("global_illumination", False)
+    stack.render(context, object())
+    assert len(builds) == 3
+    assert stack._lighting_graph_variants is None
+
+
+def test_lighting_quality_toggle_and_same_value_do_not_rebuild(publication, monkeypatch):
+    from infernux.renderstack.ray_tracer import RayTracingQuality
+
+    stack, generation, _console, _panel = publication
+    builds = _record_lighting_builds(stack, generation, monkeypatch)
+    context = PublicationContext()
+    stack.set_pipeline_parameter("global_illumination", True)
+    stack.render(context, object())
+    high = stack._graph_state
+    stack.set_pipeline_parameter("global_illumination", True)
+    stack.set_pipeline_parameter("ray_quality", RayTracingQuality.HIGH)
+    stack.render(context, object())
+    assert stack._graph_state is high and len(builds) == 1
+
+    stack.set_pipeline_parameter("ray_quality", RayTracingQuality.LIGHTWEIGHT)
+    stack.render(context, object())
+    assert len(builds) == 2 and stack._graph_state is not high
+    stack.set_pipeline_parameter("ray_quality", RayTracingQuality.HIGH)
+    stack.render(context, object())
+    assert stack._graph_state is high and len(builds) == 2
+
+
+def test_direct_pipeline_lighting_assignment_uses_the_same_variant_cache(publication, monkeypatch):
+    stack, generation, _console, _panel = publication
+    builds = _record_lighting_builds(stack, generation, monkeypatch)
+    context = PublicationContext()
+    stack.render(context, object())
+    off = stack._graph_state
+    stack.pipeline.global_illumination = True
+    stack.render(context, object())
+    assert stack._graph_state is not off
+    stack.pipeline.global_illumination = False
+    stack.render(context, object())
+    assert stack._graph_state is off and len(builds) == 2
+
+
+@pytest.mark.parametrize("change", ["shader", "effect", "parameter", "platform", "explicit"])
+def test_lighting_variants_never_survive_source_or_other_configuration_changes(publication, monkeypatch, change):
+    stack, generation, _console, _panel = publication
+    builds = _record_lighting_builds(stack, generation, monkeypatch)
+    context = PublicationContext()
+    stack.render(context, object())
+    off = stack._graph_state.description
+    stack.set_pipeline_parameter("global_illumination", True)
+    stack.render(context, object())
+    assert stack._lighting_graph_variants
+    if change == "shader":
+        monkeypatch.setattr(Shader, "_runtime_revision", Shader._runtime_revision + 1)
+    elif change == "effect":
+        generation[0] += 1
+    elif change == "parameter":
+        stack.set_pipeline_parameter("gi_intensity", 2.0)
+    elif change == "platform":
+        monkeypatch.setenv("INFERNUX_RENDER_PROFILE", "mobile")
+    else:
+        stack.invalidate_graph()
+    stack.set_pipeline_parameter("global_illumination", False)
+    stack.render(context, object())
+    assert len(builds) == 3 and stack._graph_state.description is not off
+
+
 def test_rejected_effect_generation_waits_for_an_actual_change(publication, monkeypatch):
     stack, generation, console, panel = publication
     state = seed_current_graph(stack)

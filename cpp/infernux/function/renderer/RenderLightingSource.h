@@ -45,12 +45,10 @@ struct RenderLightSource
     bool operator==(const RenderLightSource &other) const noexcept
     {
         return id == other.id && type == other.type && sun == other.sun && timeOfDay == other.timeOfDay &&
-               position == other.position &&
-               direction == other.direction &&
-               right == other.right && up == other.up && linearColor == other.linearColor &&
-               intensity == other.intensity && range == other.range && innerSpotAngle == other.innerSpotAngle &&
-               outerSpotAngle == other.outerSpotAngle && areaSize == other.areaSize &&
-               areaTwoSided == other.areaTwoSided && shadows == other.shadows &&
+               position == other.position && direction == other.direction && right == other.right && up == other.up &&
+               linearColor == other.linearColor && intensity == other.intensity && range == other.range &&
+               innerSpotAngle == other.innerSpotAngle && outerSpotAngle == other.outerSpotAngle &&
+               areaSize == other.areaSize && areaTwoSided == other.areaTwoSided && shadows == other.shadows &&
                shadowStrength == other.shadowStrength && shadowBias == other.shadowBias &&
                shadowNormalBias == other.shadowNormalBias && shadowSoftness == other.shadowSoftness &&
                cullingMask == other.cullingMask && influenceDomains == other.influenceDomains;
@@ -81,16 +79,30 @@ struct LightSamplingDistribution
 std::shared_ptr<const LightSamplingDistribution>
 BuildLightSamplingDistribution(const std::vector<RenderLightSource> &lights);
 
-struct RenderEnvironmentPanorama
+struct RenderEnvironmentImage
 {
     std::string textureGuid;
     uint64_t contentGeneration = 0;
-    glm::vec4 radianceAndRotation{0.0f}; // Linear RGB multiplier, longitude rotation in turns.
+
+    bool operator==(const RenderEnvironmentImage &other) const noexcept
+    {
+        return textureGuid == other.textureGuid && contentGeneration == other.contentGeneration;
+    }
+    bool operator!=(const RenderEnvironmentImage &other) const noexcept
+    {
+        return !(*this == other);
+    }
+};
+
+struct RenderEnvironmentPanorama
+{
+    RenderEnvironmentImage image;
+    // RGB is the authored multiplier before the shared sky tint. W is longitude rotation in turns.
+    glm::vec4 radianceAndRotation{0.0f};
 
     bool operator==(const RenderEnvironmentPanorama &other) const noexcept
     {
-        return textureGuid == other.textureGuid && contentGeneration == other.contentGeneration &&
-               radianceAndRotation == other.radianceAndRotation;
+        return image == other.image && radianceAndRotation == other.radianceAndRotation;
     }
     bool operator!=(const RenderEnvironmentPanorama &other) const noexcept
     {

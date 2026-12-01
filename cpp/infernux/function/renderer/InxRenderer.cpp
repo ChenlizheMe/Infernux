@@ -10,7 +10,6 @@
 #include "EditorTools.h"
 #include "GameScreenOutputs.h"
 #include "GizmosDrawCallBuffer.h"
-#include "InxVkCoreModular.h"
 #include "MsaaPolicy.h"
 #include "OutlineRenderer.h"
 #include "ScenePickingService.h"
@@ -21,7 +20,6 @@
 #include "gui/InxGUIContext.h"
 #include "gui/InxGUISemantics.h"
 #include "gui/InxScreenUIRenderer.h"
-#include "gui/UIMaterialTextureResolver.h"
 #include "particle/BuiltinParticleProgram.h"
 #include "particle/ParticleGpuBounds.h"
 #include "particle/ParticleGpuCollisionScene.h"
@@ -32,12 +30,10 @@
 #include "particle/ParticleGpuSorter.h"
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
+#include "rhi/RhiBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
-#include "vk/RenderGraph.h"
-#include "vk/RhiVulkanTypes.h"
-#include "vk/VkHandle.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <charconv>
@@ -104,11 +100,11 @@ uint32_t ResolveMaxFramesInFlight() noexcept
 std::shared_ptr<rhi::RenderTexture> InxRenderer::CreateRenderTexture(const rhi::RenderTextureDesc &description,
                                                                      const std::string &assetGuid)
 {
-    if (!m_vkCore || !m_vkCore->GetDeviceContext().IsValid())
+    if (!m_vkCore || !m_vkCore->HasValidDevice())
         throw std::runtime_error("RenderTexture requires an initialized graphical engine");
     const auto worldId = SceneManager::Instance().CurrentWorld().id;
     const auto reference = m_gameScreenOutputs ? m_gameScreenOutputs->Config(worldId) : m_defaultGameOutput;
-    return m_renderTextures.Create(m_vkCore->GetDeviceContext().GetRhiDevice(), description, worldId, reference.width,
+    return m_renderTextures.Create(m_vkCore->GetRhiDevice(), description, worldId, reference.width,
                                    reference.height, assetGuid);
 }
 
@@ -119,7 +115,7 @@ std::shared_ptr<rhi::RenderTexture> InxRenderer::LoadRenderTexture(const std::st
         throw std::invalid_argument("RenderTexture requires an imported asset GUID: " + guid);
     const auto worldId = SceneManager::Instance().CurrentWorld().id;
     const auto reference = m_gameScreenOutputs ? m_gameScreenOutputs->Config(worldId) : m_defaultGameOutput;
-    return m_renderTextures.Load(m_vkCore->GetDeviceContext().GetRhiDevice(), guid, std::move(description), worldId,
+    return m_renderTextures.Load(m_vkCore->GetRhiDevice(), guid, std::move(description), worldId,
                                  reference.width, reference.height);
 }
 
@@ -135,9 +131,9 @@ void InxRenderer::ResizeRelativeRenderTextures(uint64_t worldId, uint32_t width,
     m_renderTextures.Resize(worldId, width, height);
 }
 
-InxRenderer::InxRenderer(vk::VulkanBackendContext &backend)
+InxRenderer::InxRenderer(rhi::BackendContext &backend)
 {
-    m_vkCore = std::make_unique<InxVkCoreModular>(backend, static_cast<int>(ResolveMaxFramesInFlight()));
+    m_vkCore = rhi::CreateRendererBackendHost(backend, static_cast<int>(ResolveMaxFramesInFlight()));
     m_vkCore->SetRenderTextureAssetLoader([this](const std::string &guid) { return LoadRenderTexture(guid); });
     m_view = std::make_unique<InxView>();
     m_view->SetPresentationSuspendHandler([this]() {
@@ -163,20 +159,14 @@ InxRenderer::~InxRenderer()
     SceneManager::Instance().SetRuntimeFramePublicationCallbacks({}, {});
     SceneRenderExtractor::SetMaterialPreparation({});
     SceneRenderBridge::Instance().RetireRuntimeWorld(SceneManager::Instance().CurrentWorld().id);
-    // ========================================================================
-    // Shutdown order matters!  Every subsystem holds a raw VkCore/device
-    // pointer, so they MUST be destroyed BEFORE m_vkCore.  We do ONE
-    // vkDeviceWaitIdle up front, then tear down subsystems without further
-    // GPU drains (each subsystem's individual WaitIdle is a no-op when the
-    // device is already idle and the flag below is checked).
-    // ========================================================================
+    // Drain the Vulkan device before shutting down its subsystems.
+    // Subsystems hold VkCore or device pointers, so release them before m_vkCore.
+    // The idle flag lets subsystem cleanup skip additional waits.
 
-    // 1. Single GPU drain — after this the device is idle, all subsequent
-    //    vkDeviceWaitIdle calls inside subsystem destructors are redundant.
-    const bool hasVulkanDevice = m_vkCore && m_vkCore->GetDeviceContext().IsValid();
-    if (hasVulkanDevice) {
+    const bool hasGpuDevice = m_vkCore && m_vkCore->HasValidDevice();
+    if (hasGpuDevice) {
         m_vkCore->WaitForPresentation();
-        m_vkCore->GetDeviceContext().WaitIdleForShutdown();
+        m_vkCore->WaitDeviceIdleForShutdown();
         m_vkCore->SetShuttingDown(true);
         m_vkCore->ReleaseActiveDrawLists();
     }
@@ -185,6 +175,7 @@ InxRenderer::~InxRenderer()
     //    render graphs → screen UI → render targets → auxiliary renderers → GUI.
     m_graphEvents.clear();
     m_gameRenderGraph = nullptr;
+    m_gameLightingTransitions.clear();
     m_gameRenderGraphs.clear();
     m_retiringGameGraphs.clear();
     m_sceneCameraPreviewGraph.reset();
@@ -211,9 +202,9 @@ InxRenderer::~InxRenderer()
     m_componentGizmos.reset();
     m_particleGpuDrawRegistry.reset();
 
-    if (hasVulkanDevice) {
-        m_vkCore->GetDeviceContext().GetRhiDevice().SetManagedHeapLimits({});
-        m_vkCore->ReleaseGpuPreviews();
+    if (hasGpuDevice) {
+        m_vkCore->GetRhiDevice().SetManagedHeapLimits({});
+        m_vkCore->EditorPreviews().ReleaseGpuPreviews();
     }
     m_gui.reset();
 
@@ -256,46 +247,13 @@ void InxRenderer::Init(int width, int height, InxAppMetadata appMetaData, const 
 
     INXLOG_DEBUG("Init View.");
     m_view->Init(width, height);
-    m_vkCore->SetWindowSize(static_cast<uint32_t>(m_view->m_framebufferWidth),
-                            static_cast<uint32_t>(m_view->m_framebufferHeight));
+    m_vkCore->SetWindowSize(static_cast<uint32_t>(m_view->GetFramebufferWidth()),
+                            static_cast<uint32_t>(m_view->GetFramebufferHeight()));
 
-    // Keep the native window hidden until the Player bootstrap has finished.
-    // A game may provide its own splash sequence, but the engine must not
-    // impose a visible loading window while Vulkan and runtime assets start.
-    if (!PumpStartupEvents())
-        throw std::runtime_error("Startup cancelled");
-
-    uint32_t extCount = 0;
-    auto ext = m_view->GetVkExtensions(&extCount);
-    if (!ext) {
-        throw std::runtime_error("Failed to get Vulkan extensions");
+    if (!m_vkCore->InitializeWindowPresentation(*m_view, m_appMetadata, m_rendererMetadata, pipelineCacheDirectory,
+                                                [this] { return PumpStartupEvents(); })) {
+        throw std::runtime_error("Failed to initialize window presentation");
     }
-
-    INXLOG_DEBUG("Vulkan extensions count: ", extCount);
-    for (uint32_t i = 0; i < extCount; ++i) {
-        INXLOG_DEBUG("Vulkan extension: ", ext[i]);
-    }
-
-    if (!m_vkCore->Init(m_appMetadata, m_rendererMetadata, extCount, const_cast<const char **>(ext),
-                        pipelineCacheDirectory)) {
-        throw std::runtime_error("Failed to initialize Vulkan instance");
-    }
-    if (!PumpStartupEvents())
-        throw std::runtime_error("Startup cancelled");
-
-    m_view->CreateSurface(&m_vkCore->m_instance, &m_vkCore->m_surface);
-    // Publish ownership before pumping cancellation: a close request here
-    // must release the surface even though PrepareSurface has not run yet.
-    m_vkCore->GetDeviceContext().SetExternalSurface(m_vkCore->m_surface);
-    if (!PumpStartupEvents())
-        throw std::runtime_error("Startup cancelled");
-
-    INXLOG_DEBUG("Prepare surface.");
-    if (!m_vkCore->PrepareSurface()) {
-        throw std::runtime_error("Failed to initialize Vulkan device or swapchain");
-    }
-    if (!PumpStartupEvents())
-        throw std::runtime_error("Startup cancelled");
 }
 
 void InxRenderer::PreparePipeline()
@@ -314,13 +272,13 @@ void InxRenderer::PreparePipeline()
 
         INXLOG_DEBUG("Init GUI.");
         m_gui = std::make_unique<InxGUI>(m_vkCore.get());
-        m_gui->Init(m_view->m_window);
+        m_gui->Init(m_view->GetNativeWindow());
         m_gui->RegisterTextureUploadWork(*m_frameWorkOwner);
         pumpStartup();
 
         // Initialize scene render target with default size
         m_sceneRenderTarget = std::make_unique<SceneRenderTarget>(m_vkCore.get());
-        m_sceneRenderTarget->SetMsaaSampleCount(m_vkCore->GetMaterialPipelineManager().GetSampleCount());
+        m_sceneRenderTarget->SetMsaaSamples(m_vkCore->GetMaterialSampleCount());
         m_sceneRenderTarget->Initialize(800, 600);
         ++m_sceneRenderTargetGeneration;
         pumpStartup();
@@ -352,7 +310,7 @@ void InxRenderer::PreparePipeline()
         EnsureScreenUIRenderer();
         pumpStartup();
 
-        m_vkCore->SetFrameComputeExecutor([this](VkCommandBuffer cmdBuf) {
+        m_vkCore->SetFrameComputeExecutor([this](rhi::CommandRecordingHandle cmdBuf) {
             if (!m_particleGpuSystemManager)
                 return;
             m_particleGpuSystemManager->Execute(cmdBuf);
@@ -364,12 +322,12 @@ void InxRenderer::PreparePipeline()
         m_vkCore->SetFrameComputeWorkPredicate(
             [this] { return m_particleGpuSystemManager && m_particleGpuSystemManager->HasPendingGpuWork(); });
         m_vkCore->SetFrameAsyncComputeExecutors(
-            [this](VkCommandBuffer cmdBuf) {
+            [this](rhi::CommandRecordingHandle cmdBuf) {
                 if (!m_particleGpuSystemManager)
                     return false;
                 return m_particleGpuSystemManager->RecordAsyncSimulation(cmdBuf);
             },
-            [this](VkCommandBuffer cmdBuf) {
+            [this](rhi::CommandRecordingHandle cmdBuf) {
                 return m_particleGpuSystemManager && m_particleGpuSystemManager->RecordAsyncExport(cmdBuf);
             },
             [this] {
@@ -391,8 +349,7 @@ void InxRenderer::PreparePipeline()
 
         ConfigureFrameSubmission();
 
-        // GUI is rendered via RenderGraph pass (no more imperative BeginRenderPass/EndRenderPass)
-        m_vkCore->SetGuiRenderCallback([this](vk::RenderContext &ctx) {
+        m_vkCore->SetGuiCommandRecorder([this](rhi::CommandRecordingHandle command) {
             struct EncodingScope
             {
                 const std::vector<std::pair<SceneRenderTarget *, bool>> &targets;
@@ -402,12 +359,9 @@ void InxRenderer::PreparePipeline()
                         target->RestoreDisplayEncoding();
                 }
             } scope{m_guiTargetEncodings};
-            // Finalize recording precedes GUI through the submission graph.
-            // Its planned pixels are sampled in this very submission, before
-            // OnWorkAccepted commits their encoding for later reuse.
             for (const auto &[target, encoded] : m_guiTargetEncodings)
                 target->SetRecordingDisplayEncoded(encoded);
-            m_gui->RecordCommand(ctx.GetCommandBuffer());
+            m_gui->RecordCommand(command);
         });
 
         // The Scene RenderGraph owns the outline passes and target layouts.
@@ -532,9 +486,7 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
     if (m_scheduledViews.empty())
         m_vkCore->ReleaseActiveDrawLists();
 
-    const auto keep = [this](const SceneRenderGraph *graph) {
-        graph->KeepGeometryResident();
-    };
+    const auto keep = [this](const SceneRenderGraph *graph) { graph->KeepGeometryResident(); };
     // The sweep includes both the views drawing now and screens between samples.
     m_objectBindingViews.clear();
     for (const auto &view : m_scheduledViews) {
@@ -561,21 +513,21 @@ void InxRenderer::CleanupDrawCallBuffers(const std::vector<SceneRenderGraph *> &
 
 void InxRenderer::LoadShader(const char *name, const std::vector<char> &code, const char *type)
 {
-    m_vkCore->LoadShader(name, code, type);
+    m_vkCore->ShaderPrograms().LoadShader(name, code, type);
 }
 
 void InxRenderer::SetShaderAssetResolver(std::function<bool(const std::string &, const std::string &)> resolver)
 {
     if (m_vkCore)
-        m_vkCore->SetShaderAssetResolver(std::move(resolver));
+        m_vkCore->ShaderPrograms().SetShaderAssetResolver(std::move(resolver));
 }
 
 bool InxRenderer::PublishShaderProgramArtifact(const ShaderProgramArtifact &artifact)
 {
     if (!m_vkCore)
         return false;
-    const bool unchanged = m_vkCore->HasShaderProgramArtifact(artifact.key);
-    if (!m_vkCore->PublishShaderProgramArtifact(artifact))
+    const bool unchanged = m_vkCore->ShaderPrograms().HasShaderProgramArtifact(artifact.key);
+    if (!m_vkCore->ShaderPrograms().PublishShaderProgramArtifact(artifact))
         return false;
     if (!unchanged && m_screenUIRenderer)
         m_screenUIRenderer->InvalidateMaterialProgram(artifact.key.stages);
@@ -588,9 +540,9 @@ bool InxRenderer::PublishShaderProgramArtifacts(const std::vector<ShaderProgramA
         return false;
     std::vector<ShaderStagePair> changed;
     for (const auto &artifact : artifacts)
-        if (!m_vkCore->HasShaderProgramArtifact(artifact.key))
+        if (!m_vkCore->ShaderPrograms().HasShaderProgramArtifact(artifact.key))
             changed.push_back(artifact.key.stages);
-    if (!m_vkCore->PublishShaderProgramArtifacts(artifacts))
+    if (!m_vkCore->ShaderPrograms().PublishShaderProgramArtifacts(artifacts))
         return false;
     if (m_screenUIRenderer)
         for (const auto &stages : changed)
@@ -603,11 +555,11 @@ void InxRenderer::InvalidateUIMaterialProgram(const ShaderStagePair &stages)
     // Reload can touch a UI pair that was never drawn. Such a pair has no UI
     // renderer owner, so invalidating draw caches alone would retain its
     // artifact and Forward modules until engine shutdown.
-    const auto oldProgram = m_vkCore ? m_vkCore->ShareShaderProgramArtifact(stages) : nullptr;
+    const auto oldProgram = m_vkCore ? m_vkCore->ShaderPrograms().ShareShaderProgramArtifact(stages) : nullptr;
     if (m_screenUIRenderer)
         m_screenUIRenderer->InvalidateMaterialProgram(stages);
     if (oldProgram)
-        m_vkCore->ReleaseUIShaderProgramArtifact(oldProgram->key);
+        m_vkCore->ShaderPrograms().ReleaseUIShaderProgramArtifact(oldProgram->key);
 }
 
 void InxRenderer::RetireShaderProgramArtifact(const ShaderProgramKey &key)
@@ -615,12 +567,12 @@ void InxRenderer::RetireShaderProgramArtifact(const ShaderProgramKey &key)
     if (m_screenUIRenderer)
         m_screenUIRenderer->InvalidateMaterialProgram(key.stages);
     if (m_vkCore)
-        m_vkCore->RetireShaderProgramArtifact(key);
+        m_vkCore->ShaderPrograms().RetireShaderProgramArtifact(key);
 }
 
 bool InxRenderer::HasShaderProgramArtifact(const ShaderProgramKey &programKey) const
 {
-    return m_vkCore && m_vkCore->HasShaderProgramArtifact(programKey);
+    return m_vkCore && m_vkCore->ShaderPrograms().HasShaderProgramArtifact(programKey);
 }
 
 std::shared_ptr<const ShaderProgramArtifact>
@@ -631,7 +583,7 @@ InxRenderer::ResolveShaderProgramArtifact(const std::shared_ptr<InxMaterial> &ma
         return nullptr;
     if (m_shaderProgramArtifactResolver)
         m_shaderProgramArtifactResolver(material, expectedDomain);
-    auto artifact = m_vkCore->ShareShaderProgramArtifact(material->GetShaderStages());
+    auto artifact = m_vkCore->ShaderPrograms().ShareShaderProgramArtifact(material->GetShaderStages());
     if (artifact &&
         (artifact->domain == ShaderProgramDomain::ScreenUI || artifact->domain == ShaderProgramDomain::WorldUI ||
          (expectedDomain && artifact->domain != *expectedDomain))) {
@@ -645,7 +597,7 @@ void InxRenderer::SetShaderProgramArtifactResolver(
 {
     m_shaderProgramArtifactResolver = std::move(resolver);
     if (m_vkCore)
-        m_vkCore->SetShaderProgramArtifactResolver(m_shaderProgramArtifactResolver);
+        m_vkCore->ShaderPrograms().SetShaderProgramArtifactResolver(m_shaderProgramArtifactResolver);
 }
 
 void InxRenderer::SetMaterialShaderDomainInspector(
@@ -673,7 +625,7 @@ void InxRenderer::StoreShaderRenderMeta(const std::string &shaderId, const std::
                                         const std::string &blend, int queue, const std::string &passTag,
                                         const std::string &stencil, const std::string &alphaClip)
 {
-    m_vkCore->StoreShaderRenderMeta(shaderId, cullMode, depthWrite, depthTest, blend, queue, passTag, stencil,
+    m_vkCore->ShaderPrograms().StoreShaderRenderMeta(shaderId, cullMode, depthWrite, depthTest, blend, queue, passTag, stencil,
                                     alphaClip);
 }
 
@@ -681,7 +633,7 @@ bool InxRenderer::HasShader(const std::string &name, const std::string &type) co
 {
     if (!m_vkCore)
         return false;
-    return m_vkCore->HasShader(name, type);
+    return m_vkCore->ShaderPrograms().HasShader(name, type);
 }
 
 bool InxRenderer::GetUserEvent()
@@ -875,8 +827,7 @@ uint64_t InxRenderer::SubmitTextureForImGui(const std::string &name, const unsig
 {
     if (!m_gui)
         throw std::logic_error("ImGui texture submission requires an initialized GUI");
-    const VkFilter vkFilter = filter == rhi::FilterMode::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-    return m_gui->SubmitTextureForImGui(name, pixels, byteCount, width, height, vkFilter, pinned,
+    return m_gui->SubmitTextureForImGui(name, pixels, byteCount, width, height, filter, pinned,
                                         std::move(canPublish));
 }
 
@@ -886,9 +837,27 @@ uint64_t InxRenderer::SubmitTextureForImGui(const std::string &name, std::shared
 {
     if (!m_gui)
         throw std::logic_error("ImGui texture submission requires an initialized GUI");
-    const VkFilter vkFilter = filter == rhi::FilterMode::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-    return m_gui->SubmitTextureForImGui(name, std::move(pixels), vkFilter, pinned, std::move(canPublish),
+    return m_gui->SubmitTextureForImGui(name, std::move(pixels), filter, pinned, std::move(canPublish),
                                         std::move(storage));
+}
+
+uint64_t InxRenderer::PublishImmediateRgba8TextureForImGui(const std::string &name, const unsigned char *pixels,
+                                                           size_t byteCount, int width, int height,
+                                                           rhi::FilterMode filter, bool pinned)
+{
+    if (!m_gui)
+        throw std::logic_error("ImGui texture publication requires an initialized GUI");
+    return m_gui->PublishImmediateRgba8TextureForImGui(name, pixels, byteCount, width, height, filter, pinned);
+}
+
+uint64_t InxRenderer::PublishComputeBufferTextureForImGui(const std::string &name,
+                                                          const std::shared_ptr<rhi::ComputeBuffer> &buffer,
+                                                          uint64_t byteOffset, int width, int height,
+                                                          rhi::FilterMode filter, bool pinned)
+{
+    if (!m_gui)
+        throw std::logic_error("ImGui GPU buffer texture publication requires an initialized GUI");
+    return m_gui->PublishComputeBufferTextureForImGui(name, buffer, byteOffset, width, height, filter, pinned);
 }
 
 uint64_t InxRenderer::QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid,
@@ -897,7 +866,7 @@ uint64_t InxRenderer::QueryImportedTextureForImGui(const std::string &name, cons
     pending = false;
     if (!m_gui || !m_vkCore || textureGuid.empty())
         return 0;
-    auto texture = m_vkCore->ResolveTextureForEditorPreview(textureGuid, progressed, pending);
+    auto texture = m_vkCore->EditorPreviews().ResolveTextureForEditorPreview(textureGuid, progressed, pending);
     return texture ? m_gui->PublishTextureViewForImGui(name, std::move(texture)) : 0;
 }
 
@@ -1299,35 +1268,25 @@ std::array<uint64_t, 4> InxRenderer::GetEditorScenePresentation()
     return {current, current ? m_sceneRenderedWorldId : 0, current ? 1ULL : 0ULL, readyWorld};
 }
 
-static std::shared_ptr<vk::ImageReadbackTicket>
-BeginTargetReadback(vk::VkResourceManager &resources, const SceneRenderTarget &target, vk::ImageReadbackOutput output)
-{
-    return resources.BeginImageReadback(target.GetColorImage(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                        VK_ACCESS_SHADER_READ_BIT, target.GetWidth(), target.GetHeight(),
-                                        target.GetColorFormat(), {}, {}, output);
-}
-
-std::shared_ptr<vk::ImageReadbackTicket> InxRenderer::RequestRenderTargetReadback(bool gameView)
+std::shared_ptr<rhi::TextureReadbackTicket> InxRenderer::RequestRenderTargetReadback(bool gameView)
 {
     if (gameView) {
-        const auto sample = AcquireGameScreenOutput(PrimaryScreenWorldId());
+        const auto sample =
+            m_gameScreenOutputs ? m_gameScreenOutputs->AcquireForReadback(PrimaryScreenWorldId()) : nullptr;
         if (!sample)
             throw std::logic_error("Game output has no GPU-completed sample");
         SceneRenderTarget target(m_vkCore.get());
         target.BindAttachments(sample->image);
-        auto readback = BeginTargetReadback(m_vkCore->GetResourceManager(), target, vk::ImageReadbackOutput::Pixels);
-        // BeginTargetReadback reserves its own completion epoch. Keep the pixel
-        // lease until that read finishes, independently from panel/world life.
+        auto readback = m_vkCore->BeginSceneTargetReadback(target, rhi::TextureReadbackOutput::Pixels);
         m_vkCore->GetRetirementQueue().Retire([sample] {});
         return readback;
     }
     if (!m_vkCore || !m_sceneRenderTarget || !m_sceneRenderTarget->IsReady())
         throw std::logic_error("Scene render target is not initialized");
-    return BeginTargetReadback(m_vkCore->GetResourceManager(), *m_sceneRenderTarget, vk::ImageReadbackOutput::Pixels);
+    return m_vkCore->BeginSceneTargetReadback(*m_sceneRenderTarget, rhi::TextureReadbackOutput::Pixels);
 }
 
-std::shared_ptr<vk::ImageReadbackTicket> InxRenderer::RequestImGuiTextureReadback(const std::string &name)
+std::shared_ptr<rhi::TextureReadbackTicket> InxRenderer::RequestImGuiTextureReadback(const std::string &name)
 {
     if (!m_gui)
         throw std::logic_error("GUI texture readback requires graphical renderer initialization");
@@ -1397,7 +1356,7 @@ uint64_t InxRenderer::RequestCapture(CaptureSource source, const std::string &ou
         rhi::RenderViewContext view;
         view.id = rhi::AllocateRenderViewId();
         view.source = output->id;
-        view.device = m_vkCore->GetDeviceContext().GetDeviceId();
+        view.device = m_vkCore->GetDeviceId();
         view.kind = rhi::RenderViewKind::Capture;
         view.output = rhi::RenderOutputKind::Readback;
         view.width = sample ? sample->image->width : config.width;
@@ -1463,8 +1422,7 @@ void InxRenderer::SubmitPendingCaptureReadbacks(bool frameSubmitted)
     const std::string presentationError = m_vkCore->ConsumePresentationReadbackError();
     const auto attach = [this](uint64_t id, const SceneRenderTarget &target) {
         (void)m_captureService->AttachReadback(
-            id, BeginTargetReadback(m_vkCore->GetResourceManager(), target, vk::ImageReadbackOutput::Mapped),
-            m_frameCount);
+            id, m_vkCore->BeginSceneTargetReadback(target, rhi::TextureReadbackOutput::Mapped), m_frameCount);
     };
     for (const PendingCapture &capture : pending) {
         try {
@@ -1526,8 +1484,7 @@ void InxRenderer::SubmitPendingCaptureReadbacks(bool frameSubmitted)
                     } else {
                         m_pendingCaptures.push_back(capture);
                     }
-                } else if (sample->worldId != capture.gameWorldId ||
-                           sample->generation != capture.sourceGeneration) {
+                } else if (sample->worldId != capture.gameWorldId || sample->generation != capture.sourceGeneration) {
                     m_captureService->Fail(capture.id,
                                            "Game capture completed sample does not match its requested source");
                     ReleaseGameScreenOutput("capture/" + std::to_string(capture.id));
@@ -1624,7 +1581,7 @@ void InxRenderer::ResizeSceneRenderTarget(uint32_t width, uint32_t height)
 std::unique_ptr<SceneRenderTarget> InxRenderer::ReplaceSceneRenderTarget(uint32_t width, uint32_t height)
 {
     auto replacementTarget = std::make_unique<SceneRenderTarget>(m_vkCore.get());
-    replacementTarget->SetMsaaSampleCount(m_sceneRenderTarget->GetMsaaSampleCount());
+    replacementTarget->SetMsaaSamples(m_sceneRenderTarget->GetMsaaSamples());
     if (!replacementTarget->Initialize(width, height)) {
         INXLOG_ERROR("Failed to prepare replacement Scene render target for resize to ", width, "x", height,
                      "; keeping the current generation.");
@@ -1635,8 +1592,7 @@ std::unique_ptr<SceneRenderTarget> InxRenderer::ReplaceSceneRenderTarget(uint32_
     if (m_outlineRenderer) {
         replacementOutline = std::make_unique<OutlineRenderer>();
         if (m_outlineRenderer->IsReady() && !replacementOutline->Initialize(m_vkCore.get(), replacementTarget.get())) {
-            const rhi::SubmissionSerial failedCandidateEpoch =
-                m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+            const rhi::SubmissionSerial failedCandidateEpoch = m_vkCore->GetLastReservedCompletionEpoch();
             replacementTarget->RetireResourcesAfter(m_vkCore->GetRetirementQueue(), failedCandidateEpoch);
             INXLOG_ERROR("Failed to prepare replacement Outline generation for Scene resize to ", width, "x", height,
                          "; keeping the current generation.");
@@ -1644,7 +1600,7 @@ std::unique_ptr<SceneRenderTarget> InxRenderer::ReplaceSceneRenderTarget(uint32_
         }
     }
 
-    const rhi::SubmissionSerial cutoverEpoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+    const rhi::SubmissionSerial cutoverEpoch = m_vkCore->GetLastReservedCompletionEpoch();
     if (m_sceneRenderGraph)
         m_sceneRenderGraph->InvalidateBeforeTargetReplacement();
 
@@ -1725,39 +1681,28 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
                                                            const std::string &bindingName,
                                                            particle::GpuParticleTextureRequest) {
         particle::GpuBillboardTextureLease lease;
-        TextureResolveResult resolved;
+        rhi::MaterialTextureResolution resolved;
         if (textureGuid.empty() || textureGuid == "white" || textureGuid == "black" || textureGuid == "normal") {
-            // SurfaceBinding already resolves ShaderInfo defaults. A property's
-            // spelling must never change the meaning of its texture value.
             const char *textureKey = textureGuid == "normal"  ? "_default_normal"
                                      : textureGuid == "black" ? "_default_black"
                                                               : "white";
-            auto residentSlot = core->GetTextureCache().Find(textureKey);
-            auto resident = residentSlot ? residentSlot->Acquire() : nullptr;
-            if (!resident || !resident->IsValid()) {
-                lease.status = particle::GpuBillboardTextureStatus::Pending;
-                return lease;
-            }
-            resolved.status = TextureResolveStatus::Ready;
-            resolved.binding.gpuSlot = std::move(residentSlot);
-            resolved.binding.gpuView = std::move(resident);
+            resolved = core->ResolveBuiltinUITexture(textureKey);
         } else {
-            resolved = core->ResolveTextureForMaterial(textureGuid, bindingName, nullptr, false);
+            resolved = core->ResolveMaterialTexture(textureGuid, bindingName, nullptr, false);
         }
 
-        if (resolved.status == TextureResolveStatus::Pending) {
+        if (resolved.status == rhi::MaterialTextureStatus::Pending) {
             lease.status = particle::GpuBillboardTextureStatus::Pending;
             return lease;
         }
-        if (resolved.status != TextureResolveStatus::Ready || !resolved.binding.gpuView ||
-            !resolved.binding.gpuView->IsValid()) {
+        if (resolved.status != rhi::MaterialTextureStatus::Ready || !resolved.gpuView || !resolved.gpuView->IsValid()) {
             lease.status = particle::GpuBillboardTextureStatus::Failed;
             return lease;
         }
-        lease.texture = resolved.binding.gpuView->GetView();
-        lease.sampler = resolved.binding.gpuView->GetSampler();
-        lease.gpuSlot = std::move(resolved.binding.gpuSlot);
-        lease.gpuView = std::move(resolved.binding.gpuView);
+        lease.texture = resolved.gpuView->GetView();
+        lease.sampler = resolved.gpuView->GetSampler();
+        lease.gpuSlot = std::move(resolved.gpuSlot);
+        lease.gpuView = std::move(resolved.gpuView);
         lease.status = particle::GpuBillboardTextureStatus::Ready;
         return lease;
     };
@@ -1765,20 +1710,19 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
                                                                       bool linearFiltering, bool repeat,
                                                                       particle::GpuParticleTextureRequest) {
         particle::GpuBillboardTextureLease lease;
-        auto resolved = core->ResolveTextureForVectorField(textureGuid, linearFiltering, repeat, false);
-        if (resolved.status == TextureResolveStatus::Pending) {
+        auto resolved = core->ResolveVectorFieldTexture(textureGuid, linearFiltering, repeat, false);
+        if (resolved.status == rhi::MaterialTextureStatus::Pending) {
             lease.status = particle::GpuBillboardTextureStatus::Pending;
             return lease;
         }
-        if (resolved.status != TextureResolveStatus::Ready || !resolved.binding.gpuView ||
-            !resolved.binding.gpuView->IsValid()) {
+        if (resolved.status != rhi::MaterialTextureStatus::Ready || !resolved.gpuView || !resolved.gpuView->IsValid()) {
             lease.status = particle::GpuBillboardTextureStatus::Failed;
             return lease;
         }
-        lease.texture = resolved.binding.gpuView->GetView();
-        lease.sampler = resolved.binding.gpuView->GetSampler();
-        lease.gpuSlot = std::move(resolved.binding.gpuSlot);
-        lease.gpuView = std::move(resolved.binding.gpuView);
+        lease.texture = resolved.gpuView->GetView();
+        lease.sampler = resolved.gpuView->GetSampler();
+        lease.gpuSlot = std::move(resolved.gpuSlot);
+        lease.gpuView = std::move(resolved.gpuView);
         lease.status = particle::GpuBillboardTextureStatus::Ready;
         return lease;
     };
@@ -1786,28 +1730,27 @@ particle::ParticleGpuSystemManager *InxRenderer::GetParticleGpuSystemManager()
     const auto compute = [](Program program) {
         return std::make_shared<const ShaderTargetCode>(particle::LoadBuiltinParticleProgram(program));
     };
-    const particle::GpuParticleSortProgram sort{
-        compute(Program::SortSmall), compute(Program::SortGenerate), compute(Program::SortHistogram),
-        compute(Program::SortScan), compute(Program::SortScatter)};
-    const particle::GpuParticleCullProgram cull{
-        compute(Program::CullReset), compute(Program::Cull), compute(Program::CullFinalize)};
-    const particle::GpuParticleBoundsProgram bounds{
-        compute(Program::BoundsPrepare), compute(Program::BoundsReset), compute(Program::BoundsReduce)};
-    const particle::GpuParticleMigrationProgram migration{
-        compute(Program::MigrationReset), compute(Program::Migration)};
+    const particle::GpuParticleSortProgram sort{compute(Program::SortSmall), compute(Program::SortGenerate),
+                                                compute(Program::SortHistogram), compute(Program::SortScan),
+                                                compute(Program::SortScatter)};
+    const particle::GpuParticleCullProgram cull{compute(Program::CullReset), compute(Program::Cull),
+                                                compute(Program::CullFinalize)};
+    const particle::GpuParticleBoundsProgram bounds{compute(Program::BoundsPrepare), compute(Program::BoundsReset),
+                                                    compute(Program::BoundsReduce)};
+    const particle::GpuParticleMigrationProgram migration{compute(Program::MigrationReset),
+                                                          compute(Program::Migration)};
     const particle::GpuParticleSpawnProgram spawn{compute(Program::SpawnAdvance), compute(Program::SpawnPrepare)};
-    const particle::GpuParticleRibbonProgram ribbon{
-        compute(Program::RibbonReset), compute(Program::RibbonInitialize), compute(Program::RibbonHistogram),
-        compute(Program::RibbonScan), compute(Program::RibbonScatter)};
+    const particle::GpuParticleRibbonProgram ribbon{compute(Program::RibbonReset), compute(Program::RibbonInitialize),
+                                                    compute(Program::RibbonHistogram), compute(Program::RibbonScan),
+                                                    compute(Program::RibbonScatter)};
     const particle::GpuParticleGraphicsPrograms geometry{
         particle::LoadBuiltinParticleGraphicsProgram(Program::Billboard),
         particle::LoadBuiltinParticleGraphicsProgram(Program::Mesh),
         particle::LoadBuiltinParticleGraphicsProgram(Program::Ribbon)};
-    if (!manager->Initialize(m_vkCore->GetDeviceContext(), m_vkCore->GetPipelineManager(),
-                             m_vkCore->GetResourceManager(), m_vkCore->GetRetirementQueue(), *m_particleGpuDrawRegistry,
-                             std::move(particleTextureResolver), std::move(particleVectorFieldTextureResolver),
-                             particle::ResolveSceneSkinnedMeshSource, sort, cull, bounds, migration, spawn,
-                             ribbon, compute(Program::StateGather), geometry)) {
+    if (!m_vkCore->InitializeParticleGpuSystemManager(
+            *manager, *m_particleGpuDrawRegistry, std::move(particleTextureResolver),
+            std::move(particleVectorFieldTextureResolver), particle::ResolveSceneSkinnedMeshSource, sort, cull, bounds,
+            migration, spawn, ribbon, compute(Program::StateGather), geometry)) {
         INXLOG_ERROR("Failed to initialize the GPU particle system manager");
         return nullptr;
     }
@@ -1889,7 +1832,7 @@ bool InxRenderer::RefreshMaterialPipeline(std::shared_ptr<InxMaterial> material)
     INXLOG_DEBUG("RefreshMaterialPipeline: material name = ", material->GetName());
 
     if (!m_vkCore) {
-        INXLOG_ERROR("RefreshMaterialPipeline: VkCore is null");
+        INXLOG_ERROR("Renderer backend is null");
         return false;
     }
 
@@ -1937,7 +1880,7 @@ std::shared_ptr<PreviewImage> InxRenderer::BeginMaterialPreviewGPU(const std::sh
     // thumbnail instead of being published into a mesh preview pipeline.
     if (!CanPreviewMaterialOnMesh(material))
         return nullptr;
-    return m_vkCore->BeginMaterialPreviewGPU(material, size, progressed, texturePending);
+    return m_vkCore->EditorPreviews().BeginMaterialPreviewGPU(material, size, progressed, texturePending);
 }
 
 bool InxRenderer::PrepareMeshPreviewMaterials(const std::vector<std::shared_ptr<InxMaterial>> &sources,
@@ -1945,7 +1888,7 @@ bool InxRenderer::PrepareMeshPreviewMaterials(const std::vector<std::shared_ptr<
 {
     if (!m_vkCore)
         return false;
-    return m_vkCore->PrepareMeshPreviewMaterials(sources, prepared, progressed);
+    return m_vkCore->EditorPreviews().PrepareMeshPreviewMaterials(sources, prepared, progressed);
 }
 
 std::shared_ptr<PreviewImage>
@@ -1953,7 +1896,7 @@ InxRenderer::BeginMeshPreviewGPU(const InxMesh &mesh, const std::vector<std::sha
                                  int size, std::shared_ptr<PreviewGeometryUpload> &geometry, bool &progressed,
                                  bool &materialsChanged)
 {
-    return m_vkCore ? m_vkCore->BeginMeshPreviewGPU(mesh, materials, size, geometry, progressed, materialsChanged)
+    return m_vkCore ? m_vkCore->EditorPreviews().BeginMeshPreviewGPU(mesh, materials, size, geometry, progressed, materialsChanged)
                     : nullptr;
 }
 
@@ -1973,19 +1916,19 @@ uint64_t InxRenderer::RenderMeshPreviewGPUImGuiCamera(const InxMesh &mesh,
 {
     if (!m_vkCore)
         return 0;
-    return m_vkCore->RenderMeshPreviewGPUImGuiCamera(mesh, materials, size, view, proj, cameraPos, geometry, progressed,
+    return m_vkCore->EditorPreviews().RenderMeshPreviewGPUImGuiCamera(mesh, materials, size, view, proj, cameraPos, geometry, progressed,
                                                      cloneMaterials);
 }
 
 uint64_t InxRenderer::GetMeshPreviewDisplayTextureId() const
 {
-    return m_vkCore ? m_vkCore->GetMeshPreviewDisplayTextureId() : 0;
+    return m_vkCore ? m_vkCore->EditorPreviews().GetMeshPreviewDisplayTextureId() : 0;
 }
 
 uint64_t InxRenderer::RenderModelAnimationPreview(const std::shared_ptr<InxMesh> &mesh, const std::string &take,
                                                   float seconds, int size, uint64_t dependencyRevision)
 {
-    return m_vkCore ? m_vkCore->RenderModelAnimationPreview(mesh, take, seconds, size, dependencyRevision) : 0;
+    return m_vkCore ? m_vkCore->EditorPreviews().RenderModelAnimationPreview(mesh, take, seconds, size, dependencyRevision) : 0;
 }
 
 void InxRenderer::InvalidateShaderCache(const std::string &shaderId, const std::string &shaderType)
@@ -1993,7 +1936,7 @@ void InxRenderer::InvalidateShaderCache(const std::string &shaderId, const std::
     INXLOG_DEBUG("InvalidateShaderCache called: ", shaderId);
 
     if (!m_vkCore) {
-        INXLOG_ERROR("InvalidateShaderCache: VkCore is null");
+        INXLOG_ERROR("InvalidateShaderCache: Renderer backend is null");
         return;
     }
 
@@ -2007,7 +1950,7 @@ void InxRenderer::InvalidateShaderCache(const std::string &shaderId, const std::
         graph->InvalidateFullscreenShader(shaderId);
     }
 
-    m_vkCore->InvalidateShaderCache(shaderId, shaderType);
+    m_vkCore->ShaderPrograms().InvalidateShaderCache(shaderId, shaderType);
 }
 
 void InxRenderer::InvalidateTextureCache(const std::string &texturePath)
@@ -2015,7 +1958,7 @@ void InxRenderer::InvalidateTextureCache(const std::string &texturePath)
     INXLOG_DEBUG("InvalidateTextureCache called: ", texturePath);
 
     if (!m_vkCore) {
-        INXLOG_ERROR("InvalidateTextureCache: VkCore is null");
+        INXLOG_ERROR("InvalidateTextureCache: Renderer backend is null");
         return;
     }
 
@@ -2033,7 +1976,7 @@ void InxRenderer::InvalidateMeshCache(const std::string &meshGuid)
 void InxRenderer::RemoveMaterialPipeline(const std::string &materialName)
 {
     if (!m_vkCore) {
-        INXLOG_ERROR("RemoveMaterialPipeline: VkCore is null");
+        INXLOG_ERROR("RemoveMaterialPipeline: Renderer backend is null");
         return;
     }
     m_vkCore->RemoveMaterialPipeline(materialName);
@@ -2177,33 +2120,16 @@ void InxRenderer::InvalidateGpuViewStateForSceneBoundary()
     // This is the authoring Scene-view boundary. Runtime views detect their
     // own camera/temporal revisions in SetCachedCameraView, or retire by World.
     // Primary reorder is not a source/temporal boundary.
+    m_consumedSceneFrame = {};
+    m_sceneRenderedWorldId = 0;
     if (m_sceneRenderGraph) {
-        auto replacement = std::make_unique<SceneRenderGraph>();
-        if (!replacement->Initialize(m_vkCore.get(), m_sceneRenderTarget.get(), rhi::RenderViewKind::Scene))
-            throw std::runtime_error("Failed to prepare the authoring Scene view successor");
-        replacement->SetParticleGpuDrawRegistry(m_particleGpuDrawRegistry.get());
-        replacement->SetScreenUIRenderer(m_screenUIRenderer.get());
-        replacement->SetEffectiveMsaaSamples(GetMsaaSamples());
-        if (m_sceneViewVisible && m_outlineRenderer)
-            replacement->SetOutlineRenderer(m_outlineRenderer.get());
-        auto *old = m_sceneRenderGraph.get();
-        if (m_vkCore->UsesDrawCalls(&old->GetCachedDrawCalls()) ||
-            m_vkCore->UsesShadowDrawCalls(&old->GetCachedShadowDrawCalls())) {
-            m_vkCore->SetDrawBufferBindings(nullptr);
-            m_vkCore->ReleaseActiveDrawLists();
-        }
-        m_scheduledViews.erase(std::remove_if(m_scheduledViews.begin(), m_scheduledViews.end(),
-                                              [old](const auto &view) { return view.graph == old; }),
-                               m_scheduledViews.end());
-        m_nextScheduledViews.erase(std::remove_if(m_nextScheduledViews.begin(), m_nextScheduledViews.end(),
-                                                  [old](const auto &view) { return view.graph == old; }),
-                                   m_nextScheduledViews.end());
-        m_viewSchedule = {};
-        m_viewScheduleDirty = true;
-        std::shared_ptr<SceneRenderGraph> retired(m_sceneRenderGraph.release());
-        m_sceneRenderGraph = std::move(replacement);
-        const auto epoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
-        m_vkCore->GetRetirementQueue().RetireAfter(epoch, [retired = std::move(retired)] {});
+        auto *graph = m_sceneRenderGraph.get();
+        DetachScheduledView(graph);
+        graph->InvalidateForSceneBoundary();
+        graph->SetParticleGpuDrawRegistry(m_particleGpuDrawRegistry.get());
+        graph->SetScreenUIRenderer(m_screenUIRenderer.get());
+        graph->SetEffectiveMsaaSamples(GetMsaaSamples());
+        graph->SetOutlineRenderer(m_sceneViewVisible ? m_outlineRenderer.get() : nullptr);
     }
 }
 
@@ -2238,16 +2164,14 @@ void InxRenderer::ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &rendere
     renderer.SetMaterialTextureResolver(
         [this](const std::string &textureGuid, const std::string &bindingName, const MaterialTextureSampler *sampler) {
             if (!m_vkCore)
-                throw std::logic_error("UI material texture resolver requires a live Vulkan core");
+                throw std::logic_error("UI material texture resolver requires a live renderer backend");
             if (textureGuid == "white" || textureGuid == "black" || textureGuid == "normal") {
                 const char *key = textureGuid == "normal"  ? "_default_normal"
                                   : textureGuid == "black" ? "_default_black"
                                                            : "white";
-                auto slot = m_vkCore->GetTextureCache().Find(key);
-                auto &device = m_vkCore->GetDeviceContext().GetRhiDevice();
-                return ResolveBuiltinUIMaterialTexture(slot, device, sampler);
+                return m_vkCore->ResolveBuiltinUITexture(key, sampler);
             }
-            return m_vkCore->ResolveTextureForMaterial(textureGuid, bindingName, sampler);
+            return m_vkCore->ResolveMaterialTexture(textureGuid, bindingName, sampler);
         });
     renderer.SetMaterialTextureGenerationResolver([](const std::string &textureGuid) -> uint64_t {
         if (textureGuid == "white" || textureGuid == "black" || textureGuid == "normal")
@@ -2256,15 +2180,15 @@ void InxRenderer::ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &rendere
     });
     renderer.SetMaterialProgramAcquire([this](const ShaderProgramKey &key) {
         if (m_vkCore)
-            m_vkCore->AcquireUIShaderProgramOwner(key);
+            m_vkCore->ShaderPrograms().AcquireUIShaderProgramOwner(key);
     });
     renderer.SetMaterialProgramRelease([this](const ShaderProgramKey &key) {
         if (m_vkCore)
-            m_vkCore->ReleaseUIShaderProgramOwner(key);
+            m_vkCore->ShaderPrograms().ReleaseUIShaderProgramOwner(key);
     });
     renderer.SetMaterialProgramReleaseSweep([this] {
         if (m_vkCore)
-            m_vkCore->SweepReleasedUIShaderProgramArtifacts();
+            m_vkCore->ShaderPrograms().SweepReleasedUIShaderProgramArtifacts();
     });
     renderer.SetMaterialIdentityValidator([](const std::string &guid, uint64_t generation) {
         const auto material = AssetRegistry::Instance().GetAsset<InxMaterial>(guid);
@@ -2279,7 +2203,7 @@ void InxRenderer::ConfigureScreenUIMaterialResolver(InxScreenUIRenderer &rendere
             throw std::runtime_error("UI material shader publication validator is unavailable for GUID " + guid);
         if (!m_uiMaterialShaderValidator(material, expectedDomain))
             return std::shared_ptr<const ShaderProgramArtifact>{}; // Ordinary UI material uses the built-in pipeline.
-        return m_vkCore->ShareShaderProgramArtifact(material->GetShaderStages());
+        return m_vkCore->ShaderPrograms().ShareShaderProgramArtifact(material->GetShaderStages());
     });
 }
 
@@ -2291,10 +2215,9 @@ void InxRenderer::EnsureScreenUIRenderer()
         throw std::runtime_error("Screen UI renderer requires the initialized Scene render target");
 
     auto renderer = std::make_unique<InxScreenUIRenderer>();
-    if (!renderer->Initialize(m_vkCore->GetDeviceContext(), m_sceneRenderTarget->GetColorFormat(),
-                              m_sceneRenderTarget->GetDepthFormat(), m_sceneRenderTarget->GetMsaaSampleCount(),
-                              m_vkCore->GetMaxFramesInFlight(),
-                              {m_vkCore->GetPerViewDescSetLayout(), m_vkCore->GetGlobalsDescSetLayout()})) {
+    if (!m_vkCore->InitializeScreenUIRenderer(*renderer, m_sceneRenderTarget->GetColorFormat(),
+                                              m_sceneRenderTarget->GetDepthFormat(),
+                                              m_sceneRenderTarget->GetMsaaSamples())) {
         throw std::runtime_error("Failed to initialize the shared Screen UI renderer");
     }
     renderer->SetRetirementQueue(&m_vkCore->GetRetirementQueue());
@@ -2331,19 +2254,11 @@ uint32_t InxRenderer::GetSupportedMsaaSampleMask() const
 {
     if (!m_vkCore)
         return 0;
-    const VkFormat colorFormat =
-        m_sceneRenderTarget ? m_sceneRenderTarget->GetColorFormat() : VK_FORMAT_R16G16B16A16_SFLOAT;
-    const VkFormat depthFormat =
-        m_sceneRenderTarget ? m_sceneRenderTarget->GetDepthFormat() : m_vkCore->GetDeviceContext().FindDepthFormat();
-    const auto &deviceContext = m_vkCore->GetDeviceContext();
-    const auto colorSamples = deviceContext.GetImageSampleCountMask(colorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                                                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    const auto resolveSamples = deviceContext.GetImageSampleCountMask(
-        colorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    const auto depthSamples =
-        deviceContext.GetImageSampleCountMask(depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    return GetSceneTargetSampleCountMask(colorSamples, resolveSamples, depthSamples);
+    const rhi::PixelFormat colorFormat =
+        m_sceneRenderTarget ? m_sceneRenderTarget->GetColorFormat() : rhi::PixelFormat::RGBA16SFloat;
+    const rhi::PixelFormat depthFormat =
+        m_sceneRenderTarget ? m_sceneRenderTarget->GetDepthFormat() : m_vkCore->FindDepthFormat();
+    return m_vkCore->GetSupportedSceneTargetSampleCountMask(colorFormat, depthFormat);
 }
 
 void InxRenderer::SetMsaaSamples(int samples)
@@ -2369,10 +2284,10 @@ bool InxRenderer::ApplyMsaaSamples(int samples, const char *source)
         return false;
     }
 
-    const VkSampleCountFlagBits vkSamples = rhi::ToVkSampleCount(ToRhiSampleCount(samples));
-    const bool sceneAligned = !m_sceneRenderTarget || m_sceneRenderTarget->GetMsaaSampleCount() == vkSamples;
-    const bool gameAligned = !m_gameScreenOutputs || m_gameScreenOutputs->Samples() == ToRhiSampleCount(samples);
-    const bool materialsAligned = !m_vkCore || m_vkCore->GetMaterialPipelineManager().GetSampleCount() == vkSamples;
+    const rhi::SampleCount rhiSamples = ToRhiSampleCount(samples);
+    const bool sceneAligned = !m_sceneRenderTarget || m_sceneRenderTarget->GetMsaaSamples() == rhiSamples;
+    const bool gameAligned = !m_gameScreenOutputs || m_gameScreenOutputs->Samples() == rhiSamples;
+    const bool materialsAligned = !m_vkCore || m_vkCore->GetMaterialSampleCount() == rhiSamples;
 
     if (sceneAligned && gameAligned && materialsAligned)
         return false;
@@ -2381,9 +2296,9 @@ bool InxRenderer::ApplyMsaaSamples(int samples, const char *source)
     std::unique_ptr<InxScreenUIRenderer> replacementScreenUI;
     std::unique_ptr<OutlineRenderer> replacementOutline;
 
-    auto createReplacement = [this, vkSamples](const SceneRenderTarget &source) {
+    auto createReplacement = [this, rhiSamples](const SceneRenderTarget &source) {
         auto replacement = std::make_unique<SceneRenderTarget>(m_vkCore.get());
-        replacement->SetMsaaSampleCount(vkSamples);
+        replacement->SetMsaaSamples(rhiSamples);
         if (!replacement->Initialize(source.GetWidth(), source.GetHeight(), source.GetFilterMode()))
             replacement.reset();
         return replacement;
@@ -2402,10 +2317,8 @@ bool InxRenderer::ApplyMsaaSamples(int samples, const char *source)
         replacementScreenUI = std::make_unique<InxScreenUIRenderer>();
         const SceneRenderTarget *screenUITarget =
             replacementSceneTarget ? replacementSceneTarget.get() : m_sceneRenderTarget.get();
-        if (!replacementScreenUI->Initialize(
-                m_vkCore->GetDeviceContext(), screenUITarget->GetColorFormat(), screenUITarget->GetDepthFormat(),
-                vkSamples, m_vkCore->GetMaxFramesInFlight(),
-                {m_vkCore->GetPerViewDescSetLayout(), m_vkCore->GetGlobalsDescSetLayout()})) {
+        if (!m_vkCore->InitializeScreenUIRenderer(*replacementScreenUI, screenUITarget->GetColorFormat(),
+                                                  screenUITarget->GetDepthFormat(), rhiSamples)) {
             INXLOG_ERROR("Failed to create the replacement Screen UI pipeline for ", samples,
                          "x MSAA; keeping all current resources.");
             return false;
@@ -2433,12 +2346,12 @@ bool InxRenderer::ApplyMsaaSamples(int samples, const char *source)
     // No command buffer is submitted after this snapshot and before the
     // generation commit. Every old object therefore shares one cross-queue
     // retirement boundary, including asynchronous particle compute/export.
-    const rhi::SubmissionSerial cutoverEpoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+    const rhi::SubmissionSerial cutoverEpoch = m_vkCore->GetLastReservedCompletionEpoch();
 
     // Material pipelines are the only fallible part of the publication step.
     // Prepare and commit their complete generation before replacing any live
     // render target so a pipeline build failure leaves the old frame coherent.
-    if (m_vkCore && !m_vkCore->CommitMaterialPipelineGeneration(vkSamples)) {
+    if (m_vkCore && !m_vkCore->CommitMaterialPipelineGeneration(rhiSamples)) {
         ++m_msaaRejectedRequestCount;
         INXLOG_ERROR("Failed to prepare the material pipeline generation for ", samples,
                      "x MSAA; keeping the previous setting.");
@@ -2509,11 +2422,11 @@ bool InxRenderer::ApplyMsaaSamples(int samples, const char *source)
 int InxRenderer::GetMsaaSamples() const
 {
     if (m_sceneRenderTarget)
-        return static_cast<int>(m_sceneRenderTarget->GetMsaaSampleCount());
+        return static_cast<int>(m_sceneRenderTarget->GetMsaaSamples());
     if (m_gameRenderTarget)
-        return static_cast<int>(m_gameRenderTarget->GetMsaaSampleCount());
+        return static_cast<int>(m_gameRenderTarget->GetMsaaSamples());
     if (m_vkCore)
-        return static_cast<int>(m_vkCore->GetMaterialPipelineManager().GetSampleCount());
+        return static_cast<int>(m_vkCore->GetMaterialSampleCount());
     return 4; // default
 }
 
@@ -2524,9 +2437,8 @@ void InxRenderer::SetEffectiveGraphMsaaSamples(int samples)
     for (auto &[cameraId, graph] : m_gameRenderGraphs) {
         const auto worldId = m_gameGraphWorlds.at(cameraId);
         const auto admitted = m_gameScreenOutputs ? m_gameScreenOutputs->Admitted(worldId) : nullptr;
-        graph->SetEffectiveMsaaSamples(admitted && !graph->HasOutputTexture()
-                                           ? static_cast<int>(rhi::ToVkSampleCount(admitted->samples))
-                                           : samples);
+        graph->SetEffectiveMsaaSamples(admitted && !graph->HasOutputTexture() ? static_cast<int>(admitted->samples)
+                                                                              : samples);
     }
 }
 
@@ -2539,12 +2451,11 @@ MsaaStateSnapshot InxRenderer::GetMsaaStateSnapshot() const
     snapshot.supportedSampleMask = GetSupportedMsaaSampleMask();
     snapshot.requestConflict = m_msaaRequestConflict;
     snapshot.sceneTargetAligned =
-        !m_sceneRenderTarget || static_cast<int>(m_sceneRenderTarget->GetMsaaSampleCount()) == snapshot.activeSamples;
+        !m_sceneRenderTarget || static_cast<int>(m_sceneRenderTarget->GetMsaaSamples()) == snapshot.activeSamples;
     snapshot.gameTargetAligned =
-        !m_gameRenderTarget || static_cast<int>(m_gameRenderTarget->GetMsaaSampleCount()) == snapshot.activeSamples;
+        !m_gameRenderTarget || static_cast<int>(m_gameRenderTarget->GetMsaaSamples()) == snapshot.activeSamples;
     snapshot.materialPipelinesAligned =
-        !m_vkCore ||
-        static_cast<int>(m_vkCore->GetMaterialPipelineManager().GetSampleCount()) == snapshot.activeSamples;
+        !m_vkCore || static_cast<int>(m_vkCore->GetMaterialSampleCount()) == snapshot.activeSamples;
     snapshot.sceneMsaaColorBytes = m_sceneRenderTarget ? m_sceneRenderTarget->GetMsaaColorResidentBytes() : 0;
     snapshot.gameMsaaColorBytes = m_gameRenderTarget ? m_gameRenderTarget->GetMsaaColorResidentBytes() : 0;
     snapshot.reconfigurationCount = m_msaaReconfigurationCount;
@@ -2556,6 +2467,7 @@ void InxRenderer::SetPresentMode(int mode)
 {
     m_vSyncCount = mode == 2 || mode == 3 ? 1 : 0;
     m_nextPlayerScreenFrame = {};
+    m_nextPacedPresentDeadline = {};
     if (m_vkCore) {
         m_vkCore->SetPresentMode(mode);
         RequestFullSpeedFrame();
@@ -2576,6 +2488,7 @@ void InxRenderer::SetVSyncCount(int count)
 #endif
     m_vSyncCount = count;
     m_nextPlayerScreenFrame = {};
+    m_nextPacedPresentDeadline = {};
 }
 
 int InxRenderer::GetPresentMode() const
@@ -2631,6 +2544,7 @@ void InxRenderer::SetPlayFpsCap(float fps)
 {
     m_playFpsCap = std::max(0.0f, fps);
     m_nextPlayerScreenFrame = {};
+    m_nextPacedPresentDeadline = {};
 }
 
 float InxRenderer::GetPlayFpsCap() const
@@ -2663,8 +2577,10 @@ void InxRenderer::SetPlayModeRendering(bool play)
     const bool changed = m_view && m_view->IsPlayMode() != play;
     if (m_view)
         m_view->SetPlayMode(play);
-    if (changed)
+    if (changed) {
+        m_nextPacedPresentDeadline = {};
         RequestFullSpeedFrame();
+    }
 }
 
 bool InxRenderer::IsPlayModeRendering() const

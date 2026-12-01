@@ -53,5 +53,5 @@ def deferred_raster_context(uv: shader.vec2, pixel: shader.vec2, depth: float, n
         slope = shader.vec2(dx, -dy) * shader.vec2(extent) * 0.5
         ndc = shader.vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
         plane = shader.vec4(-slope.x, -slope.y, 1.0, shader.dot(slope, ndc) - depth)
-        context.shadow_plane_ws = (shader.transpose(shader.camera().view_projection_matrix) @ plane).xyz
+        context.shadow_plane_ws = (plane @ shader.camera().view_projection_matrix).xyz
     return context

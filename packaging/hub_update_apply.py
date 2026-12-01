@@ -7,8 +7,18 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path, PurePosixPath
+
+_PACKAGING_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PACKAGING_DIR not in sys.path:
+    sys.path.insert(0, _PACKAGING_DIR)
+
+try:
+    from deelevate import launch_deelevated
+except ImportError:
+    launch_deelevated = None
 
 
 def _safe_path(value: object) -> PurePosixPath:
@@ -118,11 +128,14 @@ def apply_update(
                 live.unlink()
         raise
 
-    subprocess.Popen(
-        [os.fspath(executable)],
-        cwd=install_dir,
-        start_new_session=True,
-    )
+    if launch_deelevated is not None and sys.platform == "win32":
+        launch_deelevated(executable, cwd=install_dir)
+    else:
+        subprocess.Popen(
+            [os.fspath(executable)],
+            cwd=install_dir,
+            start_new_session=True,
+        )
 
 
 def main() -> int:

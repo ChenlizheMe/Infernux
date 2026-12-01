@@ -1,8 +1,11 @@
 #include "RhiComputeBuffer.h"
 #include "RhiComputeKernel.h"
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace infernux::rhi
 {
@@ -140,6 +143,11 @@ void ComputeBuffer::EnableOverwriteStorageReuse() noexcept
     m_state->m_reuseOverwrites = true;
 }
 
+void ComputeBuffer::EnableDisjointRingStorageReuse() noexcept
+{
+    m_state->m_disjointRingReuse = true;
+}
+
 std::shared_ptr<ComputeBuffer> ComputeBuffer::Freeze()
 {
     if (IsFrozen())
@@ -243,6 +251,80 @@ std::vector<uint8_t> ComputeBuffer::GetData(uint64_t offset, uint64_t byteSize)
     return std::move(result.front());
 }
 
+namespace
+{
+template <class Add, class Submit>
+void TransferCheckpointBatches(const std::vector<ComputeBufferRead> &ranges, Add add, Submit submit)
+{
+    constexpr uint64_t maxBytes = 8ull * 1024 * 1024;
+    uint64_t pendingBytes = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        for (uint64_t offset = 0; offset < ranges[i].byteSize;) {
+            const auto count = std::min(maxBytes - pendingBytes, ranges[i].byteSize - offset);
+            add(i, offset, count);
+            offset += count;
+            pendingBytes += count;
+            if (pendingBytes == maxBytes) {
+                submit();
+                pendingBytes = 0;
+            }
+        }
+    }
+    if (pendingBytes)
+        submit();
+}
+} // namespace
+
+std::vector<std::vector<uint8_t>> CaptureComputeRanges(ComputeHost &host,
+                                                      const std::vector<ComputeBufferRead> &ranges)
+{
+    std::vector<std::vector<uint8_t>> result;
+    result.reserve(ranges.size());
+    for (const auto &range : ranges)
+        result.emplace_back(static_cast<size_t>(range.byteSize));
+    std::vector<ComputeBufferRead> reads;
+    std::vector<uint8_t *> destinations;
+    TransferCheckpointBatches(
+        ranges,
+        [&](size_t i, uint64_t offset, uint64_t count) {
+            const auto &range = ranges[i];
+            reads.push_back({range.buffer, range.offset + offset, count});
+            destinations.push_back(result[i].data() + offset);
+        },
+        [&] {
+            const auto values = ReadComputeBatch(host, std::exchange(reads, {}));
+            for (size_t i = 0; i < values.size(); ++i)
+                std::memcpy(destinations[i], values[i].data(), values[i].size());
+            destinations.clear();
+        });
+    return result;
+}
+
+SubmissionTicket RestoreComputeRanges(ComputeHost &host, const std::vector<ComputeBufferRead> &ranges,
+                                       const std::vector<std::vector<uint8_t>> &bytes)
+{
+    if (bytes.size() != ranges.size())
+        throw std::invalid_argument("Compute checkpoint range count does not match its data");
+    for (size_t i = 0; i < ranges.size(); ++i)
+        if (bytes[i].size() != ranges[i].byteSize)
+            throw std::invalid_argument("Compute checkpoint range size does not match its data");
+    std::vector<ComputeBufferUpdate> updates;
+    SubmissionTicket ticket;
+    TransferCheckpointBatches(
+        ranges,
+        [&](size_t i, uint64_t offset, uint64_t count) {
+            const auto &range = ranges[i];
+            const auto *first = bytes[i].data() + offset;
+            updates.push_back({range.buffer, range.offset + offset, {first, first + count}});
+        },
+        [&] {
+            auto packet = PrepareComputeBatch(host, std::exchange(updates, {}), {});
+            ticket = packet->Submit();
+            packet->GetCompletion().Wait();
+        });
+    return ticket;
+}
+
 ComputeReadback::ComputeReadback(ComputeHost &host, std::shared_ptr<ComputeBuffer> source, uint64_t offset,
                                  uint64_t byteSize)
     : m_host(host), m_storage(std::make_shared<Storage>()), m_offset(offset), m_byteSize(byteSize)
@@ -291,11 +373,13 @@ void ComputeReadback::Record(ComputeRecordingContext &context) const
     }
 }
 
-std::shared_ptr<ComputeReadback::Storage> ComputeReadback::Attach(SubmissionTicket ticket) noexcept
+std::shared_ptr<ComputeReadback::Storage>
+ComputeReadback::Attach(SubmissionTicket ticket, const std::shared_ptr<ComputeExecutionReceipt> &receipt) noexcept
 {
     if (m_cancelled)
         return {};
     m_ticket = ticket;
+    m_receipt = receipt;
     m_sourceWriteSubmission = m_storage->source->GetLastWriteSubmission();
     m_source.reset();
     return m_storage;
@@ -327,13 +411,7 @@ void ComputeReadback::Storage::AppendRetainedStorage(std::vector<ComputeStorageB
 
 bool ComputeReadback::IsComplete()
 {
-    if (!m_complete && m_ticket.IsValid() && m_host.Queue().IsComplete(m_ticket)) {
-        m_complete = true;
-        if (m_storage)
-            m_storage->source.reset();
-        m_source.reset();
-    }
-    return m_complete;
+    return m_ticket.IsValid() && ObserveCompletion(false);
 }
 
 void ComputeReadback::Wait()
@@ -342,12 +420,15 @@ void ComputeReadback::Wait()
         throw std::logic_error("Compute readback was cancelled");
     if (!m_ticket.IsValid())
         throw std::logic_error("Compute readback has not been accepted");
-    if (m_complete)
-        return;
-    m_host.Queue().Wait(m_ticket);
-    m_complete = true;
-    m_storage->source.reset();
-    m_source.reset();
+    (void)ObserveCompletion(true);
+}
+
+bool ComputeReadback::ObserveCompletion(bool wait)
+{
+    const bool complete = ComputeCompletion::Observe(m_host, m_ticket, *m_receipt, wait);
+    if (complete && m_storage)
+        m_storage->source.reset();
+    return complete;
 }
 
 std::vector<uint8_t> ComputeReadback::GetData()

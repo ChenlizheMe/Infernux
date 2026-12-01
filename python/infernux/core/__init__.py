@@ -82,8 +82,20 @@ from .asset_reference_types import (
     AssetTypeRegistry,
     asset_type_registry,
 )
+from .handles import (
+    AssetGuid128,
+    AssetHandle32,
+    EntityHandle64,
+    entity_handle_from_value,
+    guid128_from_value,
+)
 
 __all__ = [
+    "AssetGuid128",
+    "AssetHandle32",
+    "EntityHandle64",
+    "entity_handle_from_value",
+    "guid128_from_value",
     "Material",
     "Texture",
     "RenderTexture",

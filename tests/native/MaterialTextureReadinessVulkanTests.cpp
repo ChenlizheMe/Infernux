@@ -1,7 +1,7 @@
 #include <SDL3/SDL.h>
-#include <function/renderer/MaterialDescriptor.h>
+#include <function/renderer/vk/runtime/MaterialDescriptor.h>
 #include <function/renderer/rhi/RhiTexture.h>
-#include <function/renderer/shader/ShaderProgram.h>
+#include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/InxMaterial/InxMaterial.h>

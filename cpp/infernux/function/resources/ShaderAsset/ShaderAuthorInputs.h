@@ -48,8 +48,9 @@ inline void ApplyShaderAuthorResources(ShaderCompilation &compilation,
                 resource.value.kind = element.lanes == 1 ? ShaderValueKind::Scalar : ShaderValueKind::Vector;
                 resource.value.columns = element.lanes;
                 resource.value.scalar = element.scalarType == rhi::ComputeScalarType::UInt32 ? ShaderScalarKind::UInt32
-                                        : element.scalarType == rhi::ComputeScalarType::Int32 ? ShaderScalarKind::Int32
-                                                                                             : ShaderScalarKind::Float32;
+                                        : element.scalarType == rhi::ComputeScalarType::Int32
+                                            ? ShaderScalarKind::Int32
+                                            : ShaderScalarKind::Float32;
             }
             if (kind == "Color2D" || kind == "Color3D" || kind == "History2D" || kind == "texture_2d") {
                 if (resource.binding.type == rhi::BindingType::SampledTexture)

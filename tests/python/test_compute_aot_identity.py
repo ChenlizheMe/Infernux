@@ -198,6 +198,8 @@ def test_same_source_has_same_artifact_identity_across_clean_project_roots(tmp_p
 
 
 def test_concurrent_gpu_cache_publishers_use_private_staging_files(tmp_path, monkeypatch):
+    from infernux.engine import filesystem
+
     path = tmp_path / "Assets/Scripts/Work.py"
     declaration = load_source(path, source_text(1)).solve
     params = (_gpu_buffer_descriptor((4,), np.int32),)
@@ -205,15 +207,15 @@ def test_concurrent_gpu_cache_publishers_use_private_staging_files(tmp_path, mon
         request = frontend._prepare_kernel_artifact(declaration.function, params)
         artifact = request.request.compile()
 
-    rename = frontend.os.rename
+    replace_path = filesystem.replace_path
     writers_ready = Barrier(2)
 
     def publish(source, destination):
         writers_ready.wait(timeout=10)
-        rename(source, destination)
+        replace_path(source, destination)
 
     with monkeypatch.context() as guard:
-        guard.setattr(frontend.os, "rename", publish)
+        guard.setattr(filesystem, "replace_path", publish)
         with ThreadPoolExecutor(max_workers=2) as workers:
             list(workers.map(request.store, (artifact, artifact)))
     assert request.load().tasks == artifact.tasks

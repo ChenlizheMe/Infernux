@@ -456,7 +456,6 @@ def wire_project_callbacks(bs: EditorBootstrap) -> None:
 
         errors = AssetLoadErrors.instance()
         if errors is not None and errors.error(file_path):
-            errors.show(file_path)
             return False
         try:
             return _open_asset_impl(kind, file_path)

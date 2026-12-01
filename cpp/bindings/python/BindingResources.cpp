@@ -15,6 +15,7 @@
 #include <function/resources/AssetRegistry/AssetSource.h>
 #include <function/resources/InxFileLoader/InxTextureLoader.hpp>
 #include <function/resources/InxMaterial/InxMaterial.h>
+#include <function/resources/InxNeural/InxNeuralAsset.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
 #include <function/resources/InxTexture/TextureLoader.h>
 #include <function/resources/InxTexture/TexturePixels.h>
@@ -197,12 +198,23 @@ void RegisterResourceBindings(py::module_ &m)
         .def_property_readonly("retained_bytes", &VerifiedFile::RetainedBytes);
 #if defined(INX_PLATFORM_WINDOWS) && (defined(_M_X64) || defined(__x86_64__))
     m.attr("_native_cpu_program_target") = "windows-x86_64";
+#elif defined(INX_PLATFORM_ANDROID) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "android-arm64";
+#elif defined(INX_PLATFORM_ANDROID) && defined(__x86_64__)
+    m.attr("_native_cpu_program_target") = "android-x86_64";
 #elif defined(INX_PLATFORM_LINUX) && defined(__x86_64__)
     m.attr("_native_cpu_program_target") = "linux-x86_64";
+#elif defined(INX_PLATFORM_LINUX) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "linux-arm64";
+#elif defined(INX_PLATFORM_MACOS) && defined(__aarch64__)
+    m.attr("_native_cpu_program_target") = "macos-arm64";
+#elif defined(INX_PLATFORM_MACOS) && defined(__x86_64__)
+    m.attr("_native_cpu_program_target") = "macos-x86_64";
 #else
     m.attr("_native_cpu_program_target") = py::none();
 #endif
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS) || defined(__EMSCRIPTEN__)
     py::class_<NativeModule, std::shared_ptr<NativeModule>>(m, "_NativeModule")
         .def_static("load", &NativeModule::Load, py::arg("file"), py::arg("symbols"),
                     py::call_guard<py::gil_scoped_release>())
@@ -434,7 +446,12 @@ void RegisterResourceBindings(py::module_ &m)
         .def_readwrite("exists", &DocumentFileState::exists)
         .def_readwrite("size", &DocumentFileState::size)
         .def_readwrite("modified_ns", &DocumentFileState::modifiedNs)
-        .def_readwrite("content_hash", &DocumentFileState::contentHash);
+        .def_readwrite("content_hash", &DocumentFileState::contentHash)
+        .def_property_readonly("file_revision", [](const DocumentFileState &state) -> py::object {
+            if (!state.revision)
+                return py::none();
+            return py::make_tuple(state.revision->identity, state.revision->data.modified, state.revision->changed);
+        });
 
     py::enum_<FileWriteMode>(m, "FileWriteMode")
         .value("Replace", FileWriteMode::Replace)
@@ -903,6 +920,12 @@ void RegisterResourceBindings(py::module_ &m)
         // Generic property access
         .def("has_property", bindings::MaterialNameMethod(&InxMaterial::HasProperty), py::arg("name"),
              "Check if material has a property")
+        .def("_property_kind", [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) {
+            const auto *prop = mat.GetProperty(name);
+            if (!prop)
+                throw py::key_error("Material property does not exist");
+            return MaterialPropertyTypeNames[static_cast<size_t>(prop->type)];
+        }, py::arg("name"))
         .def(
             "get_property",
             [](const InxMaterial &mat, const bindings::MaterialPropertyName &name) -> py::object {
@@ -928,6 +951,13 @@ void RegisterResourceBindings(py::module_ &m)
         .def("clear_pipeline_dirty", &InxMaterial::ClearPipelineDirty, "Clear the pipeline dirty flag")
         .def("get_pipeline_hash", &InxMaterial::GetPipelineHash, "Get a hash of the pipeline configuration")
         .def("get_version", &InxMaterial::GetVersion, "Monotonic version counter incremented on every property change")
+        .def_property_readonly(
+            "runtime_key",
+            [](const std::shared_ptr<InxMaterial> &self) {
+                InxMaterial::RegisterRuntimeMaterial(self);
+                return self->GetMaterialKey();
+            },
+            "Stable runtime key registered for GUID-less UI/scene materials")
         // Serialization
         .def("serialize", &InxMaterial::Serialize, "Serialize material to JSON string")
         .def("deserialize", &InxMaterial::Deserialize, py::arg("json_str"), "Deserialize material from JSON string")
@@ -935,6 +965,20 @@ void RegisterResourceBindings(py::module_ &m)
             "serialize_document",
             [](const InxMaterial &material) { return JsonToPython(material.SerializeDocument()); },
             "Serialize material to a Python document")
+        .def(
+            "serialize_authoring_document",
+            [](const InxMaterial &material) { return JsonToPython(material.SerializeAuthoringDocument()); },
+            "Serialize committed authoring material document, ignoring uncommitted preview overlays")
+        .def("begin_preview_overlay", &InxMaterial::BeginPreviewOverlay,
+             "Push a transient preview overlay frame isolating uncommitted drag/hover edits")
+        .def("end_preview_overlay", &InxMaterial::EndPreviewOverlay, py::arg("commit") = false,
+             "Pop the active preview overlay frame, either committing or restoring base state")
+        .def("clear_preview_overlays", &InxMaterial::ClearPreviewOverlays, py::arg("commit") = false,
+             "Unwind all active preview overlay frames")
+        .def("has_preview_overlay", &InxMaterial::HasPreviewOverlay,
+             "Return whether a transient preview overlay is currently active")
+        .def_property_readonly("preview_overlay_depth", &InxMaterial::GetPreviewOverlayDepth,
+                               "Current nesting depth of transient preview overlays")
         .def(
             "deserialize_document",
             [](InxMaterial &material, py::handle document) {
@@ -1050,6 +1094,51 @@ void RegisterResourceBindings(py::module_ &m)
         // Alpha clip
         .def_readwrite("alpha_clip_enabled", &RenderState::alphaClipEnabled, "Whether alpha clipping is enabled")
         .def_readwrite("alpha_clip_threshold", &RenderState::alphaClipThreshold, "Alpha clip threshold (0.0-1.0)");
+
+    struct NeuralBlobPyView
+    {
+        std::shared_ptr<const SharedNeuralBlob> blob;
+    };
+    py::class_<NeuralBlobPyView, std::shared_ptr<NeuralBlobPyView>>(m, "_NeuralBlobPyView", py::buffer_protocol())
+        .def_buffer([](NeuralBlobPyView &view) {
+            return py::buffer_info(const_cast<uint8_t *>(view.blob ? view.blob->Data() : nullptr), sizeof(uint8_t),
+                                   py::format_descriptor<uint8_t>::format(), 1,
+                                   {static_cast<py::ssize_t>(view.blob ? view.blob->byteSize : 0)}, {sizeof(uint8_t)},
+                                   true);
+        });
+
+    py::class_<InxNeuralAsset, std::shared_ptr<InxNeuralAsset>>(m, "_InxNeuralAsset")
+        .def_property_readonly("asset_key", &InxNeuralAsset::GetAssetKey)
+        .def_property_readonly("format_version", &InxNeuralAsset::GetFormatVersion)
+        .def_property_readonly("metadata_json", &InxNeuralAsset::GetMetadataJson)
+        .def_property_readonly("resident_bytes", &InxNeuralAsset::GetResidentBytes)
+        .def_property_readonly("blob_count", &InxNeuralAsset::GetBlobCount)
+        .def(
+            "blob_memoryview",
+            [](const InxNeuralAsset &asset, const std::string &tensorName) {
+                auto blob = asset.GetBlob(tensorName);
+                if (!blob)
+                    throw std::runtime_error("NeuralAsset tensor blob not found: " + tensorName);
+                auto holder = std::make_shared<NeuralBlobPyView>();
+                holder->blob = std::move(blob);
+                return py::memoryview(py::cast(std::move(holder)));
+            },
+            py::arg("tensor_name"));
+
+    m.def(
+        "_neural_registry_load_or_get",
+        [](const std::string &assetKey, const std::string &archivePath, bool preferMmap) {
+            py::gil_scoped_release release;
+            return NeuralWeightRegistry::Instance().LoadOrGetFromVfs(assetKey, archivePath, preferMmap);
+        },
+        py::arg("asset_key"), py::arg("archive_path"), py::arg("prefer_mmap") = true);
+    m.def("_neural_registry_find",
+          [](const std::string &assetKey) { return NeuralWeightRegistry::Instance().Find(assetKey); });
+    m.def("_neural_registry_evict",
+          [](const std::string &assetKey) { return NeuralWeightRegistry::Instance().Evict(assetKey); });
+    m.def("_neural_registry_clear", []() { NeuralWeightRegistry::Instance().Clear(); });
+    m.def("_neural_registry_resident_bytes", []() { return NeuralWeightRegistry::Instance().TotalResidentBytes(); });
+    m.def("_neural_registry_cached_count", []() { return NeuralWeightRegistry::Instance().CachedAssetCount(); });
 }
 
 } // namespace infernux

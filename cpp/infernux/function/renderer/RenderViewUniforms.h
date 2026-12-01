@@ -8,15 +8,15 @@ namespace infernux
 {
 
 [[nodiscard]] inline UniformBufferObject BuildViewCameraUniform(const glm::mat4 &view, const glm::mat4 &projection,
-                                                                const glm::mat4 &previousViewProjection,
-                                                                float nearClip, float farClip)
+                                                                const glm::mat4 &previousViewProjection, float nearClip,
+                                                                float farClip)
 {
     UniformBufferObject camera{};
-    camera.model = glm::mat4(1.0f);
     camera.view = view;
     camera.proj = projection;
+    camera.viewProj = projection * view;
     camera.previousViewProj = previousViewProjection;
-    camera.inverseViewProj = glm::inverse(projection * view);
+    camera.inverseViewProj = glm::inverse(camera.viewProj);
     camera.projectionParams = {nearClip, farClip, 1.0f / farClip, nearClip / farClip};
     camera.zBufferParams = depth::LinearizationParams(nearClip, farClip);
     return camera;
@@ -41,9 +41,9 @@ struct RenderViewShaderOptions
 }
 
 [[nodiscard]] inline EngineGlobalsUBO BuildRenderViewGlobals(EngineGlobalsUBO globals,
-                                                              const UniformBufferObject &camera,
-                                                              const rhi::RenderViewContext &target,
-                                                              const RenderViewShaderOptions &options)
+                                                             const UniformBufferObject &camera,
+                                                             const rhi::RenderViewContext &target,
+                                                             const RenderViewShaderOptions &options)
 {
     const glm::vec2 extent(target.width, target.height);
     globals.screenParams = {extent, 1.0f / extent};

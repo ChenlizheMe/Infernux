@@ -158,7 +158,8 @@ def test_linked_preload_uses_cooked_pair_until_imported_source_changes(engine, d
     assert (fragment, True) in compiled and (vertex, False) not in compiled
 
 
-def test_standalone_dependency_failure_preserves_every_published_generation(engine, dependency_sources):
+@pytest.mark.parametrize("via_refresh", [False, True], ids=("reimport", "refresh"))
+def test_standalone_dependency_failure_preserves_every_published_generation(engine, dependency_sources, via_refresh):
     prefix, create, registry = dependency_sources
     library, _ = create("Library", ".shaderlib.py", LIBRARY)
     candidates = []
@@ -178,16 +179,25 @@ def test_standalone_dependency_failure_preserves_every_published_generation(engi
     assert all(versions)
 
     library.write_text(REVISED_SHARED_COLOR, encoding="utf-8")
-    rejected = AssetManager.reimport_asset(str(library))
-    assert not rejected and rejected.database_committed
-    assert rejected.error_code == AssetMutationErrorCode.RUNTIME_APPLY_FAILED
-    assert "has no export 'optional_color'" in rejected.error
+    if via_refresh:
+        AssetManager._run_catalog_refresh(engine.get_asset_database().refresh)
+        diagnostic, = _compile_diagnostics(library)
+        assert "has no export 'optional_color'" in diagnostic.message
+    else:
+        rejected = AssetManager.reimport_asset(str(library))
+        assert not rejected and rejected.database_committed
+        assert rejected.error_code == AssetMutationErrorCode.RUNTIME_APPLY_FAILED
+        assert "has no export 'optional_color'" in rejected.error
     assert [registry.get_asset_version(guid) for guid in stages] == versions
     assert all(engine.is_shader_loaded(guid, "fragment") for guid in stages)
 
     library.write_text(REVISED_SHARED_COLOR + OPTIONAL_COLOR, encoding="utf-8")
-    accepted = AssetManager.reimport_asset(str(library))
-    assert accepted, accepted.error
+    if via_refresh:
+        AssetManager._run_catalog_refresh(engine.get_asset_database().refresh)
+        assert not _compile_diagnostics(library)
+    else:
+        accepted = AssetManager.reimport_asset(str(library))
+        assert accepted, accepted.error
     assert [registry.get_asset_version(guid) for guid in stages] == [v + 1 for v in versions]
 
 
@@ -254,6 +264,150 @@ def test_dependency_move_keeps_guid_and_reports_rejected_runtime_candidate(engin
     assert database.get_guid_from_path(str(library)) == library_guid
 
 
+@pytest.mark.parametrize("relocation", ["project", "watcher", "refresh"])
+def test_editor_shader_relocation_publishes_in_background(engine, scene, dependency_sources, monkeypatch, relocation):
+    from threading import Event, get_ident
+
+    from infernux._compiler import shader
+    from infernux.engine.import_coordinator import AssetFsEventKind
+    from infernux.engine.resources_manager import ResourcesManager
+    from infernux.engine.ui.project_file_ops import rename_destination
+    from infernux.engine.undo import ProjectAssetRenameCommand
+    from test_material_preview_retirement import pump_until
+
+    prefix, create, registry = dependency_sources
+    library, library_guid = create("Library", ".shaderlib.py", LIBRARY)
+    name = prefix + "MovedConsumer"
+    stage, stage_guid = create("Stage", ".frag.py", _fullscreen_source(name, library))
+    assert Shader.reload(str(stage))
+    version = registry.get_asset_version(stage_guid)
+    moved = Path(rename_destination(str(library), prefix + "Moved"))
+    assert moved == library.with_name(prefix + "Moved.shaderlib.py")
+    database = engine.get_asset_database()
+    monkeypatch.setattr(ResourcesManager, "_instance", None)
+    manager = ResourcesManager(database.project_root, engine)
+    handler = manager._ensure_event_handler()
+    entered, proceed = Event(), Event()
+    owner = get_ident()
+    prepare = shader._prepare_source
+
+    def hold(text, path, *args, **kwargs):
+        if Path(path) == moved and not kwargs["metadata_only"]:
+            assert get_ident() != owner
+            entered.set()
+            assert proceed.wait(10)
+        return prepare(text, path, *args, **kwargs)
+
+    def settle(_):
+        if relocation == "refresh":
+            manager.process_pending_reloads()
+            if database._has_editor_refresh_work:
+                return False
+        else:
+            handler.process_pending_reloads()
+        return not handler.pending_count
+
+    monkeypatch.setattr(shader, "_prepare_source", hold)
+    try:
+        if relocation == "refresh":
+            manager._startup_prepared = True
+            Path(str(library) + ".meta").replace(Path(str(moved) + ".meta"))
+            library.replace(moved)
+            database.refresh()
+            assert not database.refresh_pending and database._has_editor_refresh_work
+            manager.process_pending_reloads()
+        elif relocation == "watcher":
+            library.replace(moved)
+            handler._coordinator.submit(AssetFsEventKind.MOVED, str(library), destination=str(moved),
+                                        debounce_seconds=0)
+            handler.process_pending_reloads()
+        else:
+            command = ProjectAssetRenameCommand(str(library), str(moved), asset_database=database)
+            command.execute()
+        assert database.get_guid_from_path(str(moved)) == library_guid
+        assert not database.get_guid_from_path(str(library))
+        assert entered.wait(5) and library_guid in handler._registered_shader_imports
+        assert not _compile_diagnostics(moved)
+        assert registry.get_asset_version(stage_guid) == version
+
+        proceed.set()
+        pump_until(engine, settle)
+        diagnostic, = _compile_diagnostics(moved)
+        assert "ShaderLib source does not exist" in diagnostic.message
+        assert path_key(diagnostic.source_file) == path_key(stage)
+        assert registry.get_asset_version(stage_guid) == version
+
+        stage.write_text(_fullscreen_source(name, moved), encoding="utf-8")
+        if relocation == "refresh":
+            database.begin_refresh()
+        else:
+            handler._coordinator.submit(AssetFsEventKind.MODIFIED, str(stage), debounce_seconds=0)
+        pump_until(engine, settle)
+        assert registry.get_asset_version(stage_guid) == version + 1
+        assert not _compile_diagnostics(moved)
+    finally:
+        proceed.set()
+        handler.cleanup()
+
+
+def test_refreshed_material_pair_publishes_shared_defaults_together(engine, dependency_sources, monkeypatch):
+    from infernux.engine.resources_manager import ResourcesManager
+
+    prefix, create, registry = dependency_sources
+    vertex_name = prefix + " Vertex"
+    fragment_name = prefix + " Surface"
+    vertex, vertex_guid = create("Vertex", ".vert.py", _vertex_source(vertex_name))
+    fragment, fragment_guid = create("Surface", ".frag.py", _surface_source(fragment_name, signal=True))
+    material = _linked_material(engine, create, "Material", vertex=(vertex_guid, vertex_name),
+                                fragment=(fragment_guid, fragment_name))
+    guids = (vertex_guid, fragment_guid)
+    versions = [registry.get_asset_version(guid) for guid in guids]
+    database = engine.get_asset_database()
+    monkeypatch.setattr(ResourcesManager, "_instance", None)
+    handler = ResourcesManager(database.project_root, engine)._ensure_event_handler()
+    try:
+        for path in (vertex, fragment):
+            path.write_text(path.read_text(encoding="utf-8").replace("default=0.25", "default=0.5"), encoding="utf-8")
+        AssetManager._run_catalog_refresh(database.refresh)
+        assert len(handler._registered_shader_imports) == 1
+        first = next(iter(handler._registered_shader_imports.values()))[2]
+        fragment.write_text(fragment.read_text(encoding="utf-8") + "\n# Latest save\n", encoding="utf-8")
+        AssetManager._run_catalog_refresh(database.refresh)
+        assert first.superseded and len(handler._registered_shader_imports) == 1
+        assert [registry.get_asset_version(guid) for guid in guids] == versions
+        handler.process_pending_reloads(force=True)
+        assert not handler.pending_count
+        assert [registry.get_asset_version(guid) for guid in guids] == [version + 1 for version in versions]
+        assert not _compile_diagnostics(vertex) and not _compile_diagnostics(fragment)
+        assert engine.refresh_material_pipeline(material.native)
+
+        unrelated, unrelated_guid = create("Independent", ".frag.py", _fullscreen_source(prefix + "Independent"))
+        assert Shader.reload(str(unrelated))
+        unrelated_version = registry.get_asset_version(unrelated_guid)
+        unpublished = [registry.get_asset_version(guid) for guid in guids]
+        vertex.write_text(_vertex_source(vertex_name).replace("default=0.25", "default=0.6"), encoding="utf-8")
+        fragment.write_text(_surface_source(fragment_name, signal=True).replace("default=0.25", "default=0.7"),
+                            encoding="utf-8")
+        unrelated.write_text(_fullscreen_source(prefix + "Independent").replace("vec4(1.0)", "vec4(0.7)"),
+                             encoding="utf-8")
+        AssetManager._run_catalog_refresh(database.refresh)
+        assert len(handler._registered_shader_imports) == 2
+        handler.process_pending_reloads(force=True)
+        assert [registry.get_asset_version(guid) for guid in guids] == unpublished
+        assert registry.get_asset_version(unrelated_guid) == unrelated_version + 1
+        assert any("disagree on material field" in entry.message
+                   for path in (vertex, fragment) for entry in _compile_diagnostics(path))
+
+        fragment.write_text(fragment.read_text(encoding="utf-8").replace("default=0.7", "default=0.6"),
+                            encoding="utf-8")
+        AssetManager._run_catalog_refresh(database.refresh)
+        handler.process_pending_reloads(force=True)
+        assert [registry.get_asset_version(guid) for guid in guids] == [version + 1 for version in unpublished]
+        assert not _compile_diagnostics(vertex) and not _compile_diagnostics(fragment)
+    finally:
+        handler.cleanup()
+
+
 def test_same_name_vertex_save_rejects_all_pairs_before_retiring_any_program(engine, dependency_sources):
     prefix, create, _ = dependency_sources
     name = prefix + " Vertex"
@@ -284,8 +438,10 @@ def test_same_name_vertex_save_rejects_all_pairs_before_retiring_any_program(eng
         assert engine.refresh_material_pipeline(material.native)
 
 
-@pytest.mark.parametrize("recreate_at", ("same-path", "different-path"))
-def test_recreated_dependency_clears_the_resolved_deleted_source_diagnostic(engine, dependency_sources, recreate_at):
+@pytest.mark.parametrize("removal,recreate_at", (("direct", "same-path"), ("direct", "different-path"),
+                                               ("refresh", "different-path")))
+def test_recreated_dependency_clears_the_resolved_deleted_source_diagnostic(engine, dependency_sources,
+                                                                             removal, recreate_at):
     prefix, create, registry = dependency_sources
     library, library_guid = create("DeletedLibrary", ".shaderlib.py", LIBRARY)
     name = prefix + " Consumer"
@@ -293,8 +449,12 @@ def test_recreated_dependency_clears_the_resolved_deleted_source_diagnostic(engi
     assert Shader.reload(str(stage))
     version = registry.get_asset_version(stage_guid)
     library.unlink()  # External delete notification follows the filesystem mutation.
-    deleted = AssetManager.delete_asset(str(library))
-    assert deleted and not engine.get_asset_database().get_path_from_guid(library_guid)
+    database = engine.get_asset_database()
+    if removal == "refresh":
+        AssetManager._run_catalog_refresh(database.refresh)
+    else:
+        assert AssetManager.delete_asset(str(library))
+    assert not database.get_path_from_guid(library_guid)
     assert registry.get_asset_version(stage_guid) == version
     diagnostic, = _compile_diagnostics(library)
     assert library.name in diagnostic.message

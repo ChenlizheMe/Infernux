@@ -18,6 +18,8 @@ class ForwardIndirectDelta(shader.fullscreen):
     gi_saturation = shader.parameter.float(default=1.0)
     ssao_strength = shader.parameter.float(default=0.0)
     ssao_contrast = shader.parameter.float(default=1.0)
+    ssao_min_visibility = shader.parameter.float(default=0.4)
+    ssao_contact_offset = shader.parameter.float(default=0.1)
     diffuse_enabled = shader.parameter.bool(default=False)
 
     def main(self, ctx: shader.fragment_input) -> shader.vec4:
@@ -33,6 +35,8 @@ class ForwardIndirectDelta(shader.fullscreen):
         if self.diffuse_enabled:
             diffuse = adjust_diffuse_lighting(
                 shader.load(self.diffuse_irradiance, pixel, 0), self.gi_intensity, self.gi_saturation)
-        visibility = ambient_occlusion_factor(self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast)
+        visibility = ambient_occlusion_factor(
+            self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast,
+            self.ssao_min_visibility, self.ssao_contact_offset)
         delta = shader.lighting._indirect_delta(surface, shading, metadata.y, visibility, diffuse)
         return shader.vec4(delta, 1.0)

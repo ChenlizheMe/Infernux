@@ -33,6 +33,7 @@ from infernux.engine.component_restore import (
     clone_game_object_transactionally,
     serialize_game_object_document_authoritatively,
 )
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play
 
 
 class _PrefabTargetComponent(InxComponent):
@@ -163,34 +164,35 @@ def test_prefab_source_identity_survives_clone_document_and_unpack(scene, tmp_pa
     assert instance._prefab_source_document == baseline
 
 
-def test_cold_and_cached_prefab_instances_awaken_after_configuration_without_template_worlds(scene, tmp_path):
-    source = scene.create_game_object("CachedAwakePrefab")
-    source.add_py_component(_PrefabTargetComponent())
-    source.add_py_component(_PrefabAwakeRecorder())
-    path = tmp_path / "cached-awake.prefab"
-    assert save_prefab(source, str(path))
+def test_cold_and_cached_prefab_instances_awaken_after_configuration_without_template_worlds(tmp_path, _physics_play):
+    scene = _physics_play.start()
     manager = SceneManager.instance()
-    manager.play()
-    before_worlds = [manager.get_scene_at(index).world_id for index in range(manager.scene_count)]
-    _PrefabAwakeRecorder._placements.clear()
+    with _physics_play.scope():
+        source = scene.create_game_object("CachedAwakePrefab")
+        source.add_py_component(_PrefabTargetComponent())
+        source.add_py_component(_PrefabAwakeRecorder())
+        path = tmp_path / "cached-awake.prefab"
+        assert save_prefab(source, str(path))
+        before_worlds = [manager.get_scene_at(index).world_id for index in range(manager.scene_count)]
+        _PrefabAwakeRecorder._placements.clear()
 
-    first = instantiate_prefab(
-        file_path=str(path),
-        scene=scene,
-        configure_created=lambda obj: setattr(obj.transform, "position", Vector3(5.0, 0.0, 0.0)),
-    )
-    assert first is not None and first.get_py_component(_PrefabTargetComponent).value == 19
-    assert _PrefabAwakeRecorder._placements == [5.0]
-    assert [manager.get_scene_at(index).world_id for index in range(manager.scene_count)] == before_worlds
+        first = instantiate_prefab(
+            file_path=str(path),
+            scene=scene,
+            configure_created=lambda obj: setattr(obj.transform, "position", Vector3(5.0, 0.0, 0.0)),
+        )
+        assert first is not None and first.get_py_component(_PrefabTargetComponent).value == 19
+        assert _PrefabAwakeRecorder._placements == [5.0]
+        assert [manager.get_scene_at(index).world_id for index in range(manager.scene_count)] == before_worlds
 
-    second = instantiate_prefab(
-        file_path=str(path),
-        scene=scene,
-        configure_created=lambda obj: setattr(obj.transform, "position", Vector3(8.0, 0.0, 0.0)),
-    )
-    assert second is not None and second.get_py_component(_PrefabTargetComponent).value == 19
-    assert _PrefabAwakeRecorder._placements == [5.0, 8.0]
-    assert [manager.get_scene_at(index).world_id for index in range(manager.scene_count)] == before_worlds
+        second = instantiate_prefab(
+            file_path=str(path),
+            scene=scene,
+            configure_created=lambda obj: setattr(obj.transform, "position", Vector3(8.0, 0.0, 0.0)),
+        )
+        assert second is not None and second.get_py_component(_PrefabTargetComponent).value == 19
+        assert _PrefabAwakeRecorder._placements == [5.0, 8.0]
+        assert [manager.get_scene_at(index).world_id for index in range(manager.scene_count)] == before_worlds
 
 
 def test_prefab_rejected_configuration_leaves_no_objects_or_pending_components(scene, tmp_path):

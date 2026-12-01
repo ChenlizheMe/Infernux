@@ -26,6 +26,7 @@ namespace infernux::inxpack
 // This is the only supported InxPack container layout.
 inline constexpr std::array<char, 8> kMagic = {'I', 'N', 'X', 'P', 'K', 'G', '\0', '\0'};
 inline constexpr uint32_t kAlignment = 64u;
+inline constexpr uint32_t kPageAlignment = 4096u;
 
 enum class Codec : uint8_t
 {
@@ -55,6 +56,9 @@ struct WriteOptions
     // A text header adds an INM envelope; the same byte-bounded IO and checksum apply.
     std::shared_ptr<const std::string> textHeader;
     PathWriteScope writeScope;
+    // Optional 4KB OS page alignment (4096u) for zero-copy mmap streaming archives.
+    bool pageAlign = false;
+    bool forceStore = false;
 };
 
 struct MemorySource
@@ -78,6 +82,7 @@ struct Entry
     uint64_t storedBytes = 0;
     uint64_t rawBytes = 0;
     Codec codec = Codec::Store;
+    uint32_t alignment = kAlignment;
 };
 
 struct Manifest
@@ -93,6 +98,12 @@ struct Manifest
     uint64_t archiveBytes = 0;
     std::array<uint8_t, 32> archiveHash{};
     std::vector<Entry> entries;
+};
+
+struct ArchiveLayout
+{
+    Manifest manifest;
+    uint64_t absolutePayloadOffset = 0;
 };
 
 struct WriteEntry
@@ -173,6 +184,10 @@ INFERNUX_FOUNDATION_API Manifest Write(const std::filesystem::path &destination,
 
 /// Read and validate the current fixed header, TOC and package identity.
 INFERNUX_FOUNDATION_API Manifest ReadManifest(const std::filesystem::path &path);
+
+/// Read and validate the archive directory together with its absolute payload file offset for VFS streaming/mmap.
+INFERNUX_FOUNDATION_API ArchiveLayout InspectArchiveLayout(const std::filesystem::path &path);
+INFERNUX_FOUNDATION_API ArchiveLayout InspectArchiveLayout(FileInput &file, const std::filesystem::path &path);
 
 /// Validate and extract the package.  Empty allowedRoots means no root filter.
 /// The destination and its descendants must be plain directories (no links).

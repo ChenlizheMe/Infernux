@@ -2,12 +2,14 @@ import infernux.shader as shader
 from infernux.shader.lib.color import luminance
 
 
-def ambient_occlusion_factor(visibility: shader.Color2D, pixel: shader.ivec2, strength: float, contrast: float) -> float:
+def ambient_occlusion_factor(visibility: shader.Color2D, pixel: shader.ivec2, strength: float,
+                             contrast: float, min_visibility: float, contact_offset: float) -> float:
     if strength <= 0.0:
         return 1.0
     contact = shader.load(visibility, pixel, 0).x
-    contact /= 1.0 + (contrast - 1.0) * (1.0 - contact)
-    return shader.mix(shader.pow(shader.saturate(0.1 + contact), 2.0 * strength), 1.0, 0.4)
+    contact /= 1.0 + (shader.max(0.25, contrast) - 1.0) * (1.0 - contact)
+    visibility_factor = shader.pow(shader.saturate(contact_offset + contact), 2.0 * strength)
+    return shader.mix(visibility_factor, 1.0, shader.saturate(min_visibility))
 
 
 def adjust_diffuse_lighting(diffuse: shader.vec4, intensity: float, saturation: float) -> shader.vec4:

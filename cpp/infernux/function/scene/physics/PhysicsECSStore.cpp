@@ -26,10 +26,12 @@
 #include "../SceneManager.h"
 #include "../Transform.h"
 #include "../TransformECSStore.h"
+#include "../WorldStoreBundle.h"
 #include "PhysicsWorld.h"
 #include <core/config/EngineConfig.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 
@@ -38,6 +40,9 @@ namespace infernux
 
 namespace
 {
+std::atomic<uint32_t> s_nextBodyIdentity{0};
+std::atomic<uint64_t> s_nextJointIdentity{1};
+
 uint64_t ActorHandleKey(PhysicsECSStore::ActorHandle handle)
 {
     return (static_cast<uint64_t>(handle.generation) << 32U) | handle.index;
@@ -63,6 +68,15 @@ bool CanAuthor(const PhysicsActorData &actor) noexcept
            !actor.owner->IsDestroying();
 }
 
+Collider *FindPrimaryCollider(const PhysicsActorData &actor)
+{
+    for (auto *collider : actor.colliders)
+        if (collider->IsEnabled() && !collider->IsBeingDestroyed() &&
+            collider->GetGameObject()->IsActiveInHierarchy())
+            return collider;
+    return nullptr;
+}
+
 std::vector<uint32_t> ConsumeBroadphase(std::vector<uint32_t> &requests, std::unordered_set<uint32_t> &accepted)
 {
     std::vector<uint32_t> result;
@@ -81,24 +95,23 @@ std::vector<uint32_t> ConsumeBroadphase(std::vector<uint32_t> &requests, std::un
 
 PhysicsECSStore &PhysicsECSStore::Instance()
 {
-    // Intentionally leaked (see SceneManager::Instance) — Collider
-    // destructors must always find a live store.
-    static PhysicsECSStore *instance = new PhysicsECSStore();
-    return *instance;
+    return *WorldStoreBundle::Active().physics;
 }
 
 uint32_t PhysicsECSStore::AllocateBodyIdentity()
 {
-    if (m_nextBodyIdentity == UINT32_MAX)
+    const uint32_t id = s_nextBodyIdentity.fetch_add(1, std::memory_order_relaxed);
+    if (id == UINT32_MAX)
         throw std::overflow_error("Physics body identity space exhausted");
-    return m_nextBodyIdentity++;
+    return id;
 }
 
 uint64_t PhysicsECSStore::AllocateJointIdentity()
 {
-    if (m_nextJointIdentity == 0)
+    const uint64_t id = s_nextJointIdentity.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0)
         throw std::overflow_error("Physics joint identity space exhausted");
-    return m_nextJointIdentity++;
+    return id;
 }
 
 void PhysicsECSStore::RegisterRuntimeWorld(RuntimeWorld &world)
@@ -405,14 +418,7 @@ void PhysicsECSStore::RegisterActor(ActorHandle handle)
     auto &world = PhysicsWorld::Instance();
     if (!world.IsInitialized())
         return;
-    actor.primaryCollider = nullptr;
-    for (auto *collider : actor.colliders) {
-        if (collider->IsEnabled() && !collider->IsBeingDestroyed() &&
-            collider->GetGameObject()->IsActiveInHierarchy()) {
-            actor.primaryCollider = collider;
-            break;
-        }
-    }
+    actor.primaryCollider = FindPrimaryCollider(actor);
     const bool dynamicOwner = actor.rigidbody && actor.rigidbody->IsEnabled();
     const bool active = actor.owner->IsActiveInHierarchy() && (dynamicOwner || actor.primaryCollider);
     if (dynamicOwner)
@@ -422,10 +428,11 @@ void PhysicsECSStore::RegisterActor(ActorHandle handle)
         if (!active && !replace)
             return;
         auto *transform = actor.owner->GetTransform();
+        auto &tfStore = transform->Store();
         glm::vec3 position, scale;
         glm::quat rotation;
         {
-            TransformECSStore::PhysicsPoseReadScope authoring(TransformECSStore::Instance());
+            TransformECSStore::PhysicsPoseReadScope authoring(tfStore);
             position = transform->GetPosition();
             rotation = transform->GetWorldRotation();
             scale = transform->GetWorldScale();
@@ -443,8 +450,7 @@ void PhysicsECSStore::RegisterActor(ActorHandle handle)
             auto &body = GetRigidbody(actor.rigidbody->GetECSHandle());
             body.lastSyncedPosition = position;
             body.lastSyncedRotation = rotation;
-            body.lastAuthoredPoseRevision =
-                TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle());
+            body.lastAuthoredPoseRevision = tfStore.GetAuthoredPoseRevision(transform->GetECSHandle());
         }
         // Creation staged the complete current author pose and geometry.
         // Earlier dirtiness may have been dequeued before a body existed.
@@ -665,6 +671,8 @@ const RigidbodyECSData &PhysicsECSStore::GetRigidbody(RigidbodyHandle handle) co
 
 size_t PhysicsECSStore::GetAliveRigidbodyCount(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->GetAliveRigidbodyCount(world);
     const auto *queues = FindQueues(world);
     return queues ? queues->aliveRigidbodyCount : 0;
 }
@@ -746,6 +754,8 @@ void PhysicsECSStore::MarkAuthoredHierarchyDirty(GameObject *root, bool rotation
 
 const std::vector<PhysicsECSStore::ActorHandle> &PhysicsECSStore::ConsumeDirtyActors(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->ConsumeDirtyActors(world);
     auto &queues = RequireQueues(world);
     queues.dirtyScratch.clear();
     queues.dirtyScratch.reserve(queues.dirtyActors.size());
@@ -761,23 +771,30 @@ const std::vector<PhysicsECSStore::ActorHandle> &PhysicsECSStore::ConsumeDirtyAc
 
 bool PhysicsECSStore::HasDirtyColliders(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasDirtyColliders(world);
     const auto *queues = FindQueues(world);
     return queues && !queues->dirtyActors.empty();
 }
 
 void PhysicsECSStore::NotifyCollisionSceneChanged() noexcept
 {
-    if (++m_collisionSceneRevision == 0)
-        ++m_collisionSceneRevision;
+    const uint64_t rev = m_collisionSceneRevision.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (rev == 0)
+        m_collisionSceneRevision.fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t PhysicsECSStore::GetCollisionSceneRevision() const noexcept
 {
-    return m_collisionSceneRevision + PhysicMaterial::GetSurfaceRevision();
+    return m_collisionSceneRevision.load(std::memory_order_relaxed) + PhysicMaterial::GetSurfaceRevision();
 }
 
 void PhysicsECSStore::MarkAllCollidersDirty(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->MarkAllCollidersDirty(world);
+        return;
+    }
     NotifyCollisionSceneChanged();
     (void)RequireQueues(world);
     for (const auto handle : m_actorPool.GetAliveHandles())
@@ -799,6 +816,8 @@ void PhysicsECSStore::QueueBodyCreation(ActorHandle handle)
 
 std::vector<PhysicsECSStore::ActorHandle> PhysicsECSStore::ConsumePendingBodyCreations(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->ConsumePendingBodyCreations(world);
     auto &queues = RequireQueues(world);
     std::vector<ActorHandle> pending;
     pending.swap(queues.pendingCreations);
@@ -812,12 +831,35 @@ std::vector<PhysicsECSStore::ActorHandle> PhysicsECSStore::ConsumePendingBodyCre
 
 bool PhysicsECSStore::HasPendingBodyCreations(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasPendingBodyCreations(world);
     const auto *queues = FindQueues(world);
     return queues && !queues->pendingCreationSet.empty();
 }
 
+void PhysicsECSStore::CollectPendingNewBodyOwners(const RuntimeWorld &world,
+                                                  std::unordered_set<GameObject *> &owners) const
+{
+    const auto *queues = FindQueues(world);
+    if (!queues)
+        return;
+    for (const auto handle : queues->pendingCreations) {
+        if (!IsValid(handle))
+            continue;
+        const auto &actor = GetActor(handle);
+        if (actor.runtimeWorld == &world && actor.bodyId == UINT32_MAX && CanAuthor(actor) &&
+            actor.owner->IsActiveInHierarchy() && ((actor.rigidbody && actor.rigidbody->IsEnabled()) ||
+                                                   FindPrimaryCollider(actor)))
+            owners.insert(actor.owner);
+    }
+}
+
 void PhysicsECSStore::QueueBroadphaseAdd(RuntimeWorld &world, uint32_t bodyId)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->QueueBroadphaseAdd(world, bodyId);
+        return;
+    }
     if (bodyId == UINT32_MAX)
         return;
     auto &queues = RequireQueues(world);
@@ -827,24 +869,42 @@ void PhysicsECSStore::QueueBroadphaseAdd(RuntimeWorld &world, uint32_t bodyId)
 
 bool PhysicsECSStore::CancelBroadphaseAdd(const RuntimeWorld &world, uint32_t bodyId)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->CancelBroadphaseAdd(world, bodyId);
     auto *queues = FindQueues(world);
     return bodyId != UINT32_MAX && queues && queues->broadphaseAddSet.erase(bodyId);
 }
 
 std::vector<uint32_t> PhysicsECSStore::ConsumePendingBroadphaseAdds(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->ConsumePendingBroadphaseAdds(world);
     auto &queues = RequireQueues(world);
     return ConsumeBroadphase(queues.broadphaseAdds, queues.broadphaseAddSet);
 }
 
 bool PhysicsECSStore::HasPendingBroadphaseAdds(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasPendingBroadphaseAdds(world);
     const auto *queues = FindQueues(world);
     return queues && !queues->broadphaseAdds.empty();
 }
 
+bool PhysicsECSStore::HasPendingBroadphaseAdd(const RuntimeWorld &world, uint32_t bodyId) const noexcept
+{
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasPendingBroadphaseAdd(world, bodyId);
+    const auto *queues = FindQueues(world);
+    return bodyId != UINT32_MAX && queues && queues->broadphaseAddSet.count(bodyId) != 0;
+}
+
 void PhysicsECSStore::QueueBroadphaseRemove(RuntimeWorld &world, uint32_t bodyId)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->QueueBroadphaseRemove(world, bodyId);
+        return;
+    }
     if (bodyId == UINT32_MAX)
         return;
     auto &queues = RequireQueues(world);
@@ -854,18 +914,24 @@ void PhysicsECSStore::QueueBroadphaseRemove(RuntimeWorld &world, uint32_t bodyId
 
 bool PhysicsECSStore::CancelBroadphaseRemove(const RuntimeWorld &world, uint32_t bodyId)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->CancelBroadphaseRemove(world, bodyId);
     auto *queues = FindQueues(world);
     return bodyId != UINT32_MAX && queues && queues->broadphaseRemoveSet.erase(bodyId);
 }
 
 std::vector<uint32_t> PhysicsECSStore::ConsumePendingBroadphaseRemoves(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->ConsumePendingBroadphaseRemoves(world);
     auto &queues = RequireQueues(world);
     return ConsumeBroadphase(queues.broadphaseRemoves, queues.broadphaseRemoveSet);
 }
 
 bool PhysicsECSStore::HasPendingBroadphaseRemoves(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasPendingBroadphaseRemoves(world);
     const auto *queues = FindQueues(world);
     return queues && !queues->broadphaseRemoves.empty();
 }
@@ -929,6 +995,10 @@ void PhysicsECSStore::CancelPendingJoint(Joint &joint) noexcept
 
 void PhysicsECSStore::DrainPendingJoints(RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->DrainPendingJoints(world);
+        return;
+    }
     auto &queues = RequireQueues(world);
     if (queues.drainingPendingJoints)
         return;
@@ -961,6 +1031,10 @@ void PhysicsECSStore::DrainPendingJoints(RuntimeWorld &world)
 
 void PhysicsECSStore::ClearPendingJoints(const RuntimeWorld &world) noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->ClearPendingJoints(world);
+        return;
+    }
     auto *queues = FindQueues(world);
     if (!queues)
         return;
@@ -973,12 +1047,18 @@ void PhysicsECSStore::ClearPendingJoints(const RuntimeWorld &world) noexcept
 
 bool PhysicsECSStore::HasPendingJointDependencies(const RuntimeWorld &world) const noexcept
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world))
+        return world.stores.physics->HasPendingJointDependencies(world);
     const auto *queues = FindQueues(world);
     return queues && queues->pendingJointsDirty && queues->pendingJointHead;
 }
 
 void PhysicsECSStore::ClearWorldPendingQueues(const RuntimeWorld &world)
 {
+    if (world.stores.physics && world.stores.physics.get() != this && !FindQueues(world)) {
+        world.stores.physics->ClearWorldPendingQueues(world);
+        return;
+    }
     auto *queues = FindQueues(world);
     if (!queues)
         return;

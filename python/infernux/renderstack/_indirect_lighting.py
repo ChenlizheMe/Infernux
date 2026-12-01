@@ -7,18 +7,41 @@ from infernux.renderstack.ray_tracer import RayTracingContext, RayTracingQuality
 
 
 class IndirectLightingParameters(SerializedFieldCollectorMixin):
+    def __setattr__(self, name, value):
+        if name in {"global_illumination", "ray_quality"} and not getattr(self, "_inf_deserializing", False):
+            owner = getattr(self, "_render_stack", None)
+            if owner is not None and owner._pipeline is self:
+                owner.set_pipeline_parameter(name, value)
+                return
+            previous = getattr(self, name)
+            super().__setattr__(name, value)
+            if previous != getattr(self, name) and hasattr(self, "_standalone_graphs"):
+                self._standalone_graphs.clear()
+                self._standalone_rejected_textures.clear()
+                self._standalone_desc = None
+            return
+        super().__setattr__(name, value)
+
     ssao: bool = serialized_field(
         default=False, header="renderstack.ssao", display_name_key="renderstack.lighting_enabled",
         info_text="renderstack.ssao_dependency",
     )
     ssao_strength: float = serialized_field(
-        default=0.5, range=(0.0, 1.0), slider=True, display_name_key="renderstack.ssao_strength",
+        default=0.5, range=(0.0, 8.0), slider=False, display_name_key="renderstack.ssao_strength",
     )
     ssao_contrast: float = serialized_field(
-        default=1.0, range=(0.25, 4.0), slider=True, display_name_key="renderstack.ssao_contrast",
+        default=1.0, range=(0.25, 8.0), slider=False, display_name_key="renderstack.ssao_contrast",
     )
     ssao_radius: float = serialized_field(
-        default=0.5, range=(0.05, 4.0), slider=True, display_name_key="renderstack.ssao_radius",
+        default=0.5, range=(0.05, 4.0), slider=False, display_name_key="renderstack.ssao_radius",
+    )
+    ssao_min_visibility: float = serialized_field(
+        default=0.4, range=(0.0, 1.0), slider=False, display_name_key="renderstack.ssao_min_visibility",
+        tooltip="renderstack.ssao_min_visibility_hint",
+    )
+    ssao_contact_offset: float = serialized_field(
+        default=0.1, range=(0.0, 0.5), slider=False, display_name_key="renderstack.ssao_contact_offset",
+        tooltip="renderstack.ssao_contact_offset_hint",
     )
     global_illumination: bool = serialized_field(
         default=False, header="renderstack.global_illumination", display_name_key="renderstack.lighting_enabled",
@@ -47,5 +70,6 @@ class IndirectLightingParameters(SerializedFieldCollectorMixin):
             graph, surface=surface, geometry=geometry,
             quality=self.ray_quality, gi_intensity=self.gi_intensity, gi_saturation=self.gi_saturation,
             ssao_strength=self.ssao_strength, ssao_contrast=self.ssao_contrast,
+            ssao_min_visibility=self.ssao_min_visibility, ssao_contact_offset=self.ssao_contact_offset,
             use_ambient_visibility=self.ssao or not mobile_profile_active(),
         )

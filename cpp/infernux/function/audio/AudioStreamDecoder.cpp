@@ -11,11 +11,48 @@
 #include <climits>
 #include <cstdio>
 #include <stdexcept>
+#include <vector>
 
 namespace infernux
 {
 struct AudioStreamDecoder::Impl
 {
+    std::unique_ptr<FileInput> input;
+    uint64_t sourceBytes = 0, position = 0;
+    std::vector<unsigned char> vorbisBytes;
+
+    static size_t ReadSource(void *opaque, void *out, size_t count)
+    {
+        auto &source = *static_cast<Impl *>(opaque);
+        const auto bytes = static_cast<size_t>((std::min<uint64_t>)(count, source.sourceBytes - source.position));
+        try {
+            source.input->ReadAt(source.position, out, bytes);
+            source.position += bytes;
+            return bytes;
+        } catch (const std::exception &) {
+            return 0;
+        }
+    }
+
+    template <class Origin> static unsigned int SeekSource(void *opaque, int offset, Origin origin)
+    {
+        auto &source = *static_cast<Impl *>(opaque);
+        const auto base = origin == 0 ? 0 : origin == 1 ? source.position : source.sourceBytes;
+        if (offset < 0 && static_cast<uint64_t>(-static_cast<int64_t>(offset)) > base)
+            return 0;
+        const auto next = offset < 0 ? base - static_cast<uint64_t>(-static_cast<int64_t>(offset))
+                                     : base + static_cast<uint64_t>(offset);
+        if (next > source.sourceBytes)
+            return 0;
+        source.position = next;
+        return 1;
+    }
+
+    template <class Cursor> static unsigned int TellSource(void *opaque, Cursor *cursor)
+    {
+        *cursor = static_cast<Cursor>(static_cast<Impl *>(opaque)->position);
+        return 1;
+    }
     drwav wav{};
     drmp3 mp3{};
     drflac *flac = nullptr;
@@ -47,14 +84,13 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
 {
     auto &d = *m_impl;
     const auto file = ToFsPath(path);
+    d.input = std::make_unique<FileInput>(file, FileInput::Sharing::Snapshot);
+    d.sourceBytes = d.input->Size();
     auto ext = FromFsPath(file.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
     if (ext == ".wav") {
-#ifdef _WIN32
-        const bool opened = drwav_init_file_w(&d.wav, file.c_str(), nullptr);
-#else
-        const bool opened = drwav_init_file(&d.wav, file.c_str(), nullptr);
-#endif
+        const bool opened = drwav_init(&d.wav, Impl::ReadSource, Impl::SeekSource<drwav_seek_origin>,
+                                       Impl::TellSource<drwav_int64>, &d, nullptr);
         if (!opened)
             throw std::runtime_error("Cannot open WAV: " + path);
         d.kind = Impl::Kind::Wav;
@@ -62,11 +98,8 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
         d.rate = d.wav.sampleRate;
         d.channels = d.wav.channels;
     } else if (ext == ".mp3") {
-#ifdef _WIN32
-        const bool opened = drmp3_init_file_w(&d.mp3, file.c_str(), nullptr);
-#else
-        const bool opened = drmp3_init_file(&d.mp3, file.c_str(), nullptr);
-#endif
+        const bool opened = drmp3_init(&d.mp3, Impl::ReadSource, Impl::SeekSource<drmp3_seek_origin>,
+                                       Impl::TellSource<drmp3_int64>, nullptr, &d, nullptr);
         if (!opened)
             throw std::runtime_error("Cannot open MP3: " + path);
         d.kind = Impl::Kind::Mp3;
@@ -76,11 +109,8 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
         if (!drmp3_seek_to_pcm_frame(&d.mp3, 0))
             throw std::runtime_error("Cannot rewind MP3: " + path);
     } else if (ext == ".flac") {
-#ifdef _WIN32
-        d.flac = drflac_open_file_w(file.c_str(), nullptr);
-#else
-        d.flac = drflac_open_file(file.c_str(), nullptr);
-#endif
+        d.flac = drflac_open(Impl::ReadSource, Impl::SeekSource<drflac_seek_origin>,
+                             Impl::TellSource<drflac_int64>, &d, nullptr);
         if (!d.flac)
             throw std::runtime_error("Cannot open FLAC: " + path);
         d.kind = Impl::Kind::Flac;
@@ -88,15 +118,26 @@ AudioStreamDecoder::AudioStreamDecoder(const std::string &path) : m_impl(std::ma
         d.rate = d.flac->sampleRate;
         d.channels = d.flac->channels;
     } else if (ext == ".ogg") {
-#ifdef _WIN32
-        FILE *input = _wfopen(file.c_str(), L"rb");
-#else
-        FILE *input = std::fopen(file.c_str(), "rb");
-#endif
-        if (!input)
-            throw std::runtime_error("Cannot open Ogg: " + path);
         int error = 0;
-        d.vorbis = stb_vorbis_open_file(input, true, &error, nullptr);
+        if (d.input->IsVirtual()) {
+            // stb_vorbis has no random-access callback API. Retain just this
+            // compressed Ogg source in memory for the decoder's lifetime.
+            if (d.sourceBytes > INT_MAX)
+                throw std::runtime_error("Ogg source exceeds decoder size limit: " + path);
+            d.vorbisBytes.resize(static_cast<size_t>(d.sourceBytes));
+            d.input->ReadAt(0, d.vorbisBytes.data(), d.vorbisBytes.size());
+            d.vorbis = stb_vorbis_open_memory(d.vorbisBytes.data(), static_cast<int>(d.vorbisBytes.size()),
+                                             &error, nullptr);
+        } else {
+#ifdef _WIN32
+            FILE *input = _wfopen(file.c_str(), L"rb");
+#else
+            FILE *input = std::fopen(file.c_str(), "rb");
+#endif
+            if (!input)
+                throw std::runtime_error("Cannot open Ogg: " + path);
+            d.vorbis = stb_vorbis_open_file(input, true, &error, nullptr);
+        }
         if (!d.vorbis)
             throw std::runtime_error("Cannot decode Ogg: " + path);
         d.kind = Impl::Kind::Vorbis;

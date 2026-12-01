@@ -160,7 +160,7 @@ bool VkSwapchainManager::BuildGeneration(const VkDeviceContext &context, uint32_
         return false;
     }
 
-    // Choose optimal settings
+    // Choose swapchain settings supported by the surface.
     VkSurfaceFormatKHR surfaceFormat = ChooseSurfaceFormat(swapchainSupport.formats);
     VkPresentModeKHR presentMode = ChoosePresentMode(swapchainSupport.presentModes);
     VkExtent2D extent = ChooseExtent(swapchainSupport.capabilities, width, height);
@@ -233,6 +233,7 @@ bool VkSwapchainManager::BuildGeneration(const VkDeviceContext &context, uint32_
         return false;
     }
     generation.imageUsage = createInfo.imageUsage;
+    generation.sharing = createInfo.imageSharingMode;
     generation.presentMode = presentMode;
 
     // Store format and extent
@@ -337,7 +338,8 @@ SwapchainResult VkSwapchainManager::AcquireNextImage(uint32_t frameSlot, uint32_
     return SwapchainResult::Success;
 }
 
-SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t imageIndex, bool paceDisplay)
+SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t imageIndex, bool paceDisplay,
+                                           rhi::PresentationCallTiming *timing)
 {
     if (imageIndex >= m_generation.renderFinishedSemaphores.size()) {
         INXLOG_ERROR("Present received invalid image index ", imageIndex, " for ",
@@ -359,24 +361,23 @@ SwapchainResult VkSwapchainManager::Present(VulkanQueueManager &queues, uint32_t
     presentInfo.pResults = nullptr;
 
     const uint64_t presentId = m_generation.presentId + 1;
-    const bool fifo = m_generation.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
-                      m_generation.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
 #if defined(__ANDROID__)
     // Android SurfaceFlinger signals vkWaitForPresentKHR only after hardware scanout
     // (1-2 VSyncs after GPU completion), which serializes rendering to one frame in flight.
-    const bool allowDisplayWait = false;
+    (void)paceDisplay;
+    const bool trackDisplay = false;
 #else
-    const bool allowDisplayWait = m_preferredPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
-                                  m_preferredPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    const bool fifo = m_generation.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                      m_generation.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    const bool trackDisplay = paceDisplay && fifo && m_dispatch.waitForPresent;
 #endif
-    const bool trackDisplay = paceDisplay && fifo && allowDisplayWait && m_dispatch.waitForPresent;
     VkPresentIdKHR idInfo{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
     if (trackDisplay) {
         idInfo.swapchainCount = 1;
         idInfo.pPresentIds = &presentId;
         presentInfo.pNext = &idInfo;
     }
-    VkResult result = queues.Present(presentInfo);
+    VkResult result = queues.Present(presentInfo, timing);
 
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
         return SwapchainResult::SurfaceLost;
@@ -421,6 +422,23 @@ SwapchainResult VkSwapchainManager::WaitForDisplaySlot(uint64_t timeoutNanosecon
 // ============================================================================
 // Accessors
 // ============================================================================
+
+VkImageCreateInfo VkSwapchainManager::GetImageDescription() const noexcept
+{
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.extent = {m_generation.extent.width, m_generation.extent.height, 1};
+    info.format = m_generation.imageFormat;
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = m_generation.imageUsage;
+    info.sharingMode = m_generation.sharing;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return info;
+}
 
 VkImageView VkSwapchainManager::GetImageView(size_t index) const
 {

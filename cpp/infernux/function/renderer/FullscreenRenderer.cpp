@@ -1,5 +1,6 @@
 #include "FullscreenRenderer.h"
 
+#include "rhi/RhiBindingComparison.h"
 #include "rhi/RhiDevice.h"
 #include "shader/DeviceShaderProgram.h"
 #include "shader/ShaderValueCopy.h"
@@ -86,8 +87,14 @@ void PrepareInputs(FullscreenPipelineEntry &entry, const std::string &schemaText
     const auto &resources = entry.program->GetResources();
     for (uint32_t index = 0; index < resources.size(); ++index) {
         const auto &resource = resources[index];
-        if (resource.set == 1)
+        if (resource.set == 1) {
+            const auto &binding = resource.binding;
+            if (binding.type == rhi::BindingType::UniformBuffer || binding.type == rhi::BindingType::StorageBuffer)
+                entry.viewBufferBindings.push_back(binding.binding);
+            else
+                entry.viewTextureBindings.push_back(binding.binding);
             continue;
+        }
         entry.resourceIndices.push_back(index);
         if (resource.binding.type == rhi::BindingType::SampledTexture ||
             resource.binding.type == rhi::BindingType::Sampler ||
@@ -202,6 +209,42 @@ size_t FullscreenPipelineKeyHash::operator()(const FullscreenPipelineKey &key) c
     return hash;
 }
 
+rhi::GraphicsPipelineDesc DescribeFullscreenPipeline(const FullscreenPipelineKey &key)
+{
+    if (key.colorCount == 0 || key.colorCount > key.colorFormats.size())
+        throw std::invalid_argument("Fullscreen pass exceeds the color attachment limit: " + key.shaderName);
+    if (!key.program)
+        throw std::invalid_argument("Fullscreen pipeline requires a compiled author program: " + key.shaderName);
+    ValidateFullscreenColorOutputs(*key.program, key.colorFormats.data(), key.colorCount);
+
+    rhi::GraphicsPipelineDesc desc;
+    desc.useDynamicRendering = key.useDynamicRendering;
+    desc.renderTargetLayout = key.renderTargetLayout;
+    desc.topology = rhi::PrimitiveTopology::TriangleList;
+    desc.raster.cullMode = rhi::CullMode::None;
+    desc.raster.frontFace = rhi::FrontFace::Clockwise;
+    desc.samples = key.samples;
+    desc.colorTargetCount = key.colorCount;
+    for (uint32_t index = 0; index < key.colorCount; ++index) {
+        const auto format = key.colorFormats[index];
+        if (key.alphaBlend && rhi::IsIntegerFormat(format))
+            throw std::invalid_argument("Fullscreen integer color attachments cannot enable blending: " + key.shaderName);
+        desc.colorTargets[index].format = format;
+        desc.colorTargets[index].blendEnabled = key.alphaBlend;
+        desc.colorTargets[index].writeMask = key.colorWriteMask;
+    }
+    desc.depth = key.depth;
+    if (key.useDynamicRendering) {
+        desc.renderingSignature.colorFormatCount = key.colorCount;
+        desc.renderingSignature.colorFormats = key.colorFormats;
+        desc.renderingSignature.samples = key.samples;
+        desc.renderingSignature.depthFormat = key.depthFormat;
+        if (rhi::IsStencilFormat(key.depthFormat))
+            desc.renderingSignature.stencilFormat = key.depthFormat;
+    }
+    return desc;
+}
+
 struct FullscreenPipelineCache::Impl
 {
     struct PipelineEntry
@@ -223,54 +266,22 @@ struct FullscreenPipelineCache::Impl
         auto &entry = pipeline->m_entry;
         if (!key.useDynamicRendering && !key.renderTargetLayout.IsValid())
             return pipeline;
-        if (key.colorCount == 0 || key.colorCount > key.colorFormats.size() ||
-            key.colorCount > device->GetCapabilities().limits.maxColorAttachments)
+        if (key.colorCount > device->GetCapabilities().limits.maxColorAttachments)
             throw std::invalid_argument("Fullscreen pass exceeds the device color attachment limit: " + key.shaderName);
-        if (!key.program)
-            throw std::invalid_argument("Fullscreen pipeline requires a compiled author program: " + key.shaderName);
-        ValidateFullscreenColorOutputs(*key.program, key.colorFormats.data(), key.colorCount);
+        auto desc = DescribeFullscreenPipeline(key);
         const uint32_t colorBytes = FullscreenColorBytes(key.colorFormats.data(), key.colorCount);
         if (colorBytes > device->GetCapabilities().limits.maxColorAttachmentBytesPerSample)
             throw std::invalid_argument("Fullscreen pass exceeds the device color bytes-per-sample limit: " +
                                         key.shaderName);
 
-        rhi::GraphicsPipelineDesc desc;
-        desc.useDynamicRendering = key.useDynamicRendering;
-        desc.renderTargetLayout = key.renderTargetLayout;
-        desc.topology = rhi::PrimitiveTopology::TriangleList;
-        desc.raster.cullMode = rhi::CullMode::None;
-        desc.raster.frontFace = rhi::FrontFace::Clockwise;
-        desc.samples = key.samples;
-        desc.colorTargetCount = key.colorCount;
-        for (uint32_t index = 0; index < key.colorCount; ++index) {
-            if (key.alphaBlend && rhi::IsIntegerFormat(key.colorFormats[index]))
-                throw std::invalid_argument("Fullscreen integer color attachments cannot enable blending: " +
-                                            key.shaderName);
-            desc.colorTargets[index].format = key.colorFormats[index];
-            desc.colorTargets[index].blendEnabled = key.alphaBlend;
-            desc.colorTargets[index].writeMask = key.colorWriteMask;
-        }
-        desc.depth = key.depth;
-        if (key.useDynamicRendering) {
-            desc.renderingSignature.colorFormatCount = key.colorCount;
-            desc.renderingSignature.colorFormats = key.colorFormats;
-            desc.renderingSignature.samples = key.samples;
-            desc.renderingSignature.depthFormat = key.depthFormat;
-            if (rhi::IsStencilFormat(key.depthFormat))
-                desc.renderingSignature.stencilFormat = key.depthFormat;
-        }
         // Geometry's shared view layout includes Forward+ buffers even when a
         // fullscreen entry only reads canonical lights. Reflect its actual set-1
         // subset so unused storage bindings do not consume the device's limit.
-        entry.program =
-            std::make_shared<DeviceShaderProgram>(*device, SelectGraphicsShaderEntries(*key.program->code));
-        const auto &resources = entry.program->GetResources();
-        entry.hasPerView =
-            std::any_of(resources.begin(), resources.end(), [](const auto &resource) { return resource.set == 1; });
+        entry.program = std::make_shared<DeviceShaderProgram>(*device, SelectGraphicsShaderEntries(*key.program->code));
         entry.program->Apply(desc);
         PrepareInputs(entry, key.program->schema);
         if (prepare) {
-            pipeline->m_preparation = host->PreparePipeline(desc);
+            pipeline->m_preparation = device->PrepareGraphicsPipeline(desc);
             if (!pipeline->m_preparation.publish)
                 throw std::runtime_error("Fullscreen pipeline preparation failed: " + key.shaderName);
         } else {
@@ -288,9 +299,10 @@ struct FullscreenPipelineCache::Impl
         }
         auto pipeline = CreatePipeline(key, prepare);
         if (pipelines.size() == capacity) {
-            const auto oldest = std::min_element(
-                pipelines.begin(), pipelines.end(),
-                [](const auto &left, const auto &right) { return left.second.lastUse < right.second.lastUse; });
+            const auto oldest =
+                std::min_element(pipelines.begin(), pipelines.end(), [](const auto &left, const auto &right) {
+                    return left.second.lastUse < right.second.lastUse;
+                });
             pipelines.erase(oldest);
         }
         pipelines.emplace(key, PipelineEntry{pipeline, ++useSequence});
@@ -322,14 +334,22 @@ void FullscreenPipeline::Publish(rhi::GraphicsPipelineHandle pipeline)
     m_entry.program = std::shared_ptr<DeviceShaderProgram>(owner, owner->program.get());
 }
 
-bool FullscreenPipeline::TryPublish()
+void FullscreenPipeline::WaitUntilReady() const
 {
     if (m_preparation.completion.IsValid() && !m_preparation.completion.IsComplete())
+        JobSystem::Get().WaitPassiveCompletion(m_preparation.completion);
+    if (m_preparation.wait && m_preparation.ready && !m_preparation.ready())
+        m_preparation.wait();
+}
+
+bool FullscreenPipeline::TryPublish()
+{
+    if ((m_preparation.completion.IsValid() && !m_preparation.completion.IsComplete()) ||
+        (m_preparation.ready && !m_preparation.ready()))
         return false;
     if (m_preparation.publish) {
-        auto publish = std::exchange(m_preparation.publish, {});
-        m_preparation.completion = {};
-        Publish(publish());
+        auto preparation = std::exchange(m_preparation, {});
+        Publish(preparation.publish());
     }
     if (m_entry.program && !m_entry.pipeline.IsValid())
         throw std::runtime_error("Fullscreen pipeline creation failed: " + m_shaderName);
@@ -371,6 +391,7 @@ struct FullscreenRenderer::Impl
     {
         rhi::BufferHandle buffer;
         uint64_t capacity = 0;
+        std::vector<char> uploadedBytes;
     };
     struct FrameParameters
     {
@@ -378,12 +399,28 @@ struct FullscreenRenderer::Impl
         size_t next = 0;
         std::vector<char> scratch;
     };
+    struct BindingSlot
+    {
+        rhi::BindGroupDesc description;
+        rhi::BindGroupHandle handle;
+    };
+    struct BindingVersions
+    {
+        BindingSlot first;
+        std::unique_ptr<BindingSlot> second;
+        bool firstUsedLast = true;
+    };
+    struct FrameBindings
+    {
+        std::vector<BindingVersions> slots;
+        size_t next = 0;
+    };
     std::shared_ptr<FullscreenRendererHost> host;
     std::shared_ptr<FullscreenPipelineCache> pipelines;
     rhi::Device *device = nullptr;
     rhi::SamplerHandle linearSampler;
     rhi::SamplerHandle nearestSampler;
-    std::vector<std::vector<rhi::BindGroupHandle>> frameBindGroups;
+    std::vector<FrameBindings> frameBindGroups;
     std::vector<FrameParameters> frameParameters;
 
     [[nodiscard]] uint32_t CurrentFrame() const noexcept
@@ -393,34 +430,82 @@ struct FullscreenRenderer::Impl
         return host->GetCurrentFrame() % static_cast<uint32_t>(frameBindGroups.size());
     }
 
-    void ReleaseBindGroups(uint32_t frame)
+    void StartBindingFrame(uint32_t frame)
     {
-        if (!device || frame >= frameBindGroups.size())
-            return;
-        for (const auto handle : frameBindGroups[frame])
-            device->Release(handle);
-        frameBindGroups[frame].clear();
+        auto &bindings = frameBindGroups[frame];
+        // The slot's prior recording has retired. Trim bindings that were
+        // unused in that recording while preserving its stable draw slots.
+        for (size_t index = bindings.next; index < bindings.slots.size(); ++index)
+            ReleaseBindings(bindings.slots[index]);
+        bindings.slots.resize(bindings.next);
+        bindings.next = 0;
     }
 
-    rhi::BufferHandle UploadParameters(uint32_t frame, const void *data, uint64_t bytes)
+    void ReleaseBindings(const BindingVersions &slot)
+    {
+        device->Release(slot.first.handle);
+        if (slot.second)
+            device->Release(slot.second->handle);
+    }
+
+    rhi::BindGroupHandle Bindings(uint32_t frame, const rhi::BindGroupDesc &description)
+    {
+        auto &bindings = frameBindGroups[frame];
+        if (bindings.next == bindings.slots.size())
+            bindings.slots.emplace_back();
+        auto &slot = bindings.slots[bindings.next++];
+        if (slot.first.handle.IsValid() && rhi::SameBindGroupResources(slot.first.description, description)) {
+            slot.firstUsedLast = true;
+            return slot.first.handle;
+        }
+        if (slot.second && slot.second->handle.IsValid() &&
+            rhi::SameBindGroupResources(slot.second->description, description)) {
+            slot.firstUsedLast = false;
+            return slot.second->handle;
+        }
+
+        // Two physical bindings can alternate for a history read in this
+        // frame slot. Keep both until a third version replaces the older one.
+        const bool replaceFirst = !slot.first.handle.IsValid() || !slot.firstUsedLast;
+        if (!replaceFirst && !slot.second)
+            slot.second = std::make_unique<BindingSlot>();
+        const auto replacement = device->CreateBindGroup(description);
+        if (!replacement.IsValid())
+            throw std::runtime_error("Fullscreen bind group creation failed");
+        auto &entry = replaceFirst ? slot.first : *slot.second;
+        device->Release(entry.handle);
+        entry = {description, replacement};
+        slot.firstUsedLast = replaceFirst;
+        return replacement;
+    }
+
+    rhi::BufferHandle UploadParameters(uint32_t frame, const std::vector<char> &bytes)
     {
         auto &parameters = frameParameters[frame];
         if (parameters.next == parameters.buffers.size())
             parameters.buffers.emplace_back();
         auto &slot = parameters.buffers[parameters.next++];
-        if (slot.capacity < bytes) {
-            device->Release(slot.buffer);
+        // A slot retains both the allocation and its last published payload.
+        // Compare after binding live parameters, histories and buffer spans.
+        if (slot.uploadedBytes == bytes)
+            return slot.buffer;
+        slot.uploadedBytes.clear();
+        slot.uploadedBytes.reserve(bytes.size());
+        if (slot.capacity < bytes.size()) {
             rhi::BufferDesc description;
-            description.byteSize = bytes;
+            description.byteSize = bytes.size();
             description.usage = rhi::BufferUsageFlags::Uniform;
             description.memory = rhi::BufferMemory::Upload;
-            slot.buffer = device->CreateBuffer(description);
-            slot.capacity = bytes;
-            if (!slot.buffer.IsValid())
+            const auto replacement = device->CreateBuffer(description);
+            if (!replacement.IsValid())
                 throw std::runtime_error("Fullscreen parameter buffer allocation failed");
+            device->Release(slot.buffer);
+            slot.buffer = replacement;
+            slot.capacity = description.byteSize;
         }
-        if (!device->WriteBuffer(slot.buffer, 0, data, bytes))
+        if (!device->WriteBuffer(slot.buffer, 0, bytes.data(), bytes.size()))
             throw std::runtime_error("Fullscreen parameter upload failed");
+        slot.uploadedBytes.assign(bytes.begin(), bytes.end());
         return slot.buffer;
     }
 };
@@ -469,8 +554,9 @@ void FullscreenRenderer::Destroy()
 {
     if (!m_impl)
         return;
-    for (uint32_t frame = 0; frame < m_impl->frameBindGroups.size(); ++frame)
-        m_impl->ReleaseBindGroups(frame);
+    for (const auto &frame : m_impl->frameBindGroups)
+        for (const auto &slot : frame.slots)
+            m_impl->ReleaseBindings(slot);
     for (auto &frame : m_impl->frameParameters)
         for (const auto &slot : frame.buffers)
             m_impl->device->Release(slot.buffer);
@@ -479,6 +565,11 @@ void FullscreenRenderer::Destroy()
         m_impl->device->Release(m_impl->nearestSampler);
     }
     m_impl.reset();
+}
+
+std::shared_ptr<FullscreenPipeline> FullscreenRenderer::PreparePipeline(const FullscreenPipelineKey &key)
+{
+    return m_impl->pipelines->PreparePipeline(key);
 }
 
 const FullscreenPipelineEntry &FullscreenRenderer::EnsurePipeline(const FullscreenPipelineKey &key)
@@ -493,6 +584,8 @@ const FullscreenPipelineEntry &FullscreenPipelineCache::EnsurePipeline(const Ful
 {
     const auto pipeline = m_impl->AcquirePipeline(key, false);
     if (!pipeline->TryPublish()) {
+        if (!pipeline->m_preparation.completion.IsValid())
+            throw std::logic_error("Fullscreen pipeline must be published before recording: " + key.shaderName);
         JobSystem::Get().WaitPassiveCompletion(pipeline->m_preparation.completion);
         (void)pipeline->TryPublish();
     }
@@ -538,8 +631,9 @@ void FullscreenRenderer::ResetPool()
 {
     if (!m_impl || m_impl->frameBindGroups.empty())
         return;
-    m_impl->ReleaseBindGroups(m_impl->CurrentFrame());
-    m_impl->frameParameters[m_impl->CurrentFrame()].next = 0;
+    const auto frame = m_impl->CurrentFrame();
+    m_impl->StartBindingFrame(frame);
+    m_impl->frameParameters[frame].next = 0;
 }
 
 std::shared_ptr<const FullscreenProgram> FullscreenRenderer::AcquireProgram(const std::string &name) const
@@ -648,13 +742,12 @@ void FullscreenRenderer::DrawProgram(rhi::GraphicsCommandEncoder &encoder, const
     }
     for (const auto &span : parameters.buffers) {
         const auto &input = inputs[span.input];
-        const auto count = static_cast<uint32_t>((input.byteSize - input.dataByteOffset) /
-                                                 span.element.GetElementStride());
+        const auto count =
+            static_cast<uint32_t>((input.byteSize - input.dataByteOffset) / span.element.GetElementStride());
         std::memcpy(bytes.data() + span.offset, &input.dataByteOffset, sizeof(input.dataByteOffset));
         std::memcpy(bytes.data() + span.count, &count, sizeof(count));
     }
-    const auto uniform =
-        bytes.empty() ? rhi::BufferHandle{} : m_impl->UploadParameters(frame, bytes.data(), bytes.size());
+    const auto uniform = bytes.empty() ? rhi::BufferHandle{} : m_impl->UploadParameters(frame, bytes);
     const std::array<rhi::BufferBinding, 2> uniforms = {{
         {0, rhi::BindingType::UniformBuffer, uniform, 0, bytes.size()},
         view.globals,
@@ -663,21 +756,14 @@ void FullscreenRenderer::DrawProgram(rhi::GraphicsCommandEncoder &encoder, const
     std::array<rhi::BindGroupDesc, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groups;
     for (size_t index = 0; index < layouts.size(); ++index) {
         groups[index].layout = layouts[index];
-        groups[index].lifetime = rhi::BindGroupLifetime::FrameTransient;
+        groups[index].lifetime = rhi::BindGroupLifetime::ViewPersistent;
     }
     const auto &resources = entry.program->GetResources();
-    if (entry.hasPerView) {
-        auto &group = groups[1];
-        for (const auto &resource : resources) {
-            if (resource.set != 1)
-                continue;
-            const auto &binding = resource.binding;
-            if (binding.type == rhi::BindingType::UniformBuffer || binding.type == rhi::BindingType::StorageBuffer)
-                group.buffers[group.bufferCount++] = view.perView->buffers[binding.binding];
-            else
-                group.textures[group.textureCount++] = view.perView->textures[binding.binding];
-        }
-    }
+    auto &viewGroup = groups[1];
+    for (const auto binding : entry.viewBufferBindings)
+        viewGroup.buffers[viewGroup.bufferCount++] = view.perView->buffers[binding];
+    for (const auto binding : entry.viewTextureBindings)
+        viewGroup.textures[viewGroup.textureCount++] = view.perView->textures[binding];
     for (size_t index = 0; index < entry.resourceIndices.size(); ++index) {
         const auto &resource = resources[entry.resourceIndices[index]];
         auto &group = groups[resource.set];
@@ -700,13 +786,8 @@ void FullscreenRenderer::DrawProgram(rhi::GraphicsCommandEncoder &encoder, const
         }
     }
     encoder.BindPipeline(entry.pipeline);
-    for (uint32_t index = 0; index < layouts.size(); ++index) {
-        const auto group = m_impl->device->CreateBindGroup(groups[index]);
-        if (!group.IsValid())
-            throw std::runtime_error("Fullscreen bind group creation failed");
-        m_impl->frameBindGroups[frame].push_back(group);
-        encoder.BindGroup(entry.pipeline, index, group);
-    }
+    for (uint32_t index = 0; index < layouts.size(); ++index)
+        encoder.BindGroup(entry.pipeline, index, m_impl->Bindings(frame, groups[index]));
     encoder.Draw(3);
 }
 

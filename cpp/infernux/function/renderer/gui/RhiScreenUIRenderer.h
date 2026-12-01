@@ -28,6 +28,8 @@ class TextGeometry;
 struct TextureCpuData;
 struct MaterialTextureSampler;
 class RhiSceneRenderer;
+class RhiRenderGraph;
+struct RenderViewPlan;
 
 /// Backend-neutral RHI Screen & World UI consumer shared across RHI Player hosts.
 /// Records runtime UI commands into immutable snapshots and renders them via
@@ -96,6 +98,10 @@ class RhiScreenUIRenderer final
     [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world, Commands commands);
     [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world);
 
+    [[nodiscard]] bool PrepareViewPipelines(const RenderViewPlan &plan, const RhiRenderGraph &graph);
+    [[nodiscard]] bool PrepareScreenPipelines(const CompletedUIFrame &ui, int list,
+                                              const MaterialPassPipelineDescriptor &target);
+
     bool Render(const CompletedUIFrame &ui, const rhi::GraphicsCommandEncoder &commands, int list, uint32_t width,
                 uint32_t height, const MaterialPassPipelineDescriptor &target);
     bool RenderWorld(const CompletedUIFrame &ui, const rhi::GraphicsCommandEncoder &commands,
@@ -106,6 +112,9 @@ class RhiScreenUIRenderer final
     using MaterialBinding = UIShaderMaterialBinding;
     struct Geometry;
     struct Snapshot;
+
+    [[nodiscard]] bool PrepareWorldPipelines(const CompletedUIFrame &ui, uint32_t cullingMask,
+                                             const MaterialPassPipelineDescriptor &target);
 
     struct BindingBoundary
     {

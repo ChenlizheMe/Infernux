@@ -409,6 +409,53 @@ int main()
             }
         }
         std::cout << "TEXT_LAYOUT_GEOMETRY_EQUIVALENCE cases=" << cases << std::endl;
+
+        {
+            const std::vector<std::string> streamChunks = {
+                "Hello ", "streaming ", "world, ", "中文增量排版测试：",
+                "第一行自动折行 ", "next line\n", "explicit break ", "and final token!"
+            };
+            for (float wrap : {0.f, 95.f, 180.f}) {
+                auto params = explicitChain;
+                params.fontSize = 18.f;
+                params.wrapWidth = wrap;
+                params.letterSpacing = 0.25f;
+                params.lineHeight = 1.15f;
+                params.text.clear();
+                infernux::textlayout::TextLayoutResult prev =
+                    infernux::textlayout::LayoutTextIncremental(params, nullptr);
+                for (const auto &chunk : streamChunks) {
+                    params.text += chunk;
+                    const auto inc = infernux::textlayout::LayoutTextIncremental(params, &prev);
+                    const auto full = infernux::textlayout::LayoutText(params);
+                    assert(inc.lines.size() == full.lines.size());
+                    assert(inc.glyphs.size() == full.glyphs.size());
+                    assert(inc.characters.size() == full.characters.size());
+                    assert(std::abs(inc.totalWidth - full.totalWidth) < .002f);
+                    assert(std::abs(inc.totalHeight - full.totalHeight) < .002f);
+                    for (size_t li = 0; li < inc.lines.size(); ++li) {
+                        assert(inc.lines[li].startOffset == full.lines[li].startOffset);
+                        assert(inc.lines[li].endOffset == full.lines[li].endOffset);
+                        assert(inc.lines[li].glyphStart == full.lines[li].glyphStart);
+                        assert(inc.lines[li].glyphEnd == full.lines[li].glyphEnd);
+                        assert(std::abs(inc.lines[li].width - full.lines[li].width) < .002f);
+                    }
+                    for (size_t gi = 0; gi < inc.glyphs.size(); ++gi) {
+                        assert(inc.glyphs[gi].codepoint == full.glyphs[gi].codepoint);
+                        assert(inc.glyphs[gi].line == full.glyphs[gi].line);
+                        assert(std::abs(inc.glyphs[gi].originX - full.glyphs[gi].originX) < .002f);
+                        assert(std::abs(inc.glyphs[gi].originY - full.glyphs[gi].originY) < .002f);
+                    }
+                    prev = inc;
+                }
+                params.text = "Mutated prefix: " + params.text;
+                const auto fallbackInc = infernux::textlayout::LayoutTextIncremental(params, &prev);
+                const auto fallbackFull = infernux::textlayout::LayoutText(params);
+                assert(fallbackInc.glyphs.size() == fallbackFull.glyphs.size());
+                assert(std::abs(fallbackInc.totalWidth - fallbackFull.totalWidth) < .002f);
+            }
+            std::cout << "TEXT_LAYOUT_INCREMENTAL_EQUIVALENCE=passed" << std::endl;
+        }
     } // Draw-list storage is released before the atlas/context.
 
     const int fontCount = io.Fonts->Fonts.Size;

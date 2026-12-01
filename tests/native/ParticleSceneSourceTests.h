@@ -170,10 +170,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
         }
     } owner{resources.context};
     owner.retirement.BindSerialSource([] { return rhi::SubmissionSerial{1}; });
-    if (!Require(owner.manager.Initialize(resources.context, resources.pipelines, resources.resources, owner.retirement,
-                                          owner.draws, {}, {}, ResolveSceneSkinnedMeshSource, sortProgram, cullProgram,
-                                          boundsProgram, migrationProgram, spawnProgram, {}, {},
-                                          particle_test::GeometryPrograms()),
+    if (!Require(InitializeVulkanParticleGpuSystemManager(
+                     owner.manager, resources.context, resources.pipelines, resources.resources, owner.retirement,
+                     owner.draws, {}, {}, ResolveSceneSkinnedMeshSource, sortProgram, cullProgram, boundsProgram,
+                     migrationProgram, spawnProgram, {}, {}, particle_test::GeometryPrograms()),
                  "Scene source particle manager initialization failed"))
         return false;
     auto program = prototype;
@@ -278,7 +278,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) { result[0] = snapshot[0]; }
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0,
                              nullptr, 0, nullptr);
-        owner.manager.Execute(command);
+        owner.manager.Execute(rhi::CommandRecordingHandle{command});
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,

@@ -37,7 +37,7 @@ struct ComputeBufferBinding
     bool readOnlyStorage = false;
 };
 
-/// Read-only publications resolved by a frame graph, independent of the
+/// Resource publications resolved by a frame graph, independent of the
 /// numerical allocations owned by Work. The captured owners live until the
 /// graphics submission that recorded their dispatch actually completes.
 struct ComputeGraphReads
@@ -61,12 +61,14 @@ struct ComputeGraphReads
         std::shared_ptr<const void> owner;
         PixelFormat format = PixelFormat::Undefined;
         SampleCount samples = SampleCount::One;
-        bool storage = false;
+        TextureUsageFlags usage = TextureUsageFlags::None;
+        TextureViewDimension dimension = TextureViewDimension::Texture2D;
         std::array<uint32_t, 3> extent{};
         bool operator==(const Texture &other) const noexcept
         {
             return view == other.view && sampler == other.sampler && owner == other.owner && format == other.format &&
-                   samples == other.samples && storage == other.storage && extent == other.extent;
+                   samples == other.samples && usage == other.usage && dimension == other.dimension &&
+                   extent == other.extent;
         }
     };
     std::unordered_map<std::string, Buffer> buffers;
@@ -174,7 +176,11 @@ PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
                     std::vector<ComputeDispatchDesc> dispatches, std::vector<ComputeBufferRead> reads = {},
                     std::vector<ComputeBufferCopy> copies = {},
                     const std::vector<ComputeDispatchBlockUse> &blocks = {});
-enum class ComputeBatchSignature { Capture, Omit };
+enum class ComputeBatchSignature
+{
+    Capture,
+    Omit
+};
 /// Native scheduling can use the dispatch count without building a work identity.
 INFERNUX_RENDER_CORE_API std::shared_ptr<PreparedComputeBatch>
 PrepareComputeBatch(ComputeHost &host, std::vector<ComputeBufferUpdate> updates,
@@ -245,6 +251,11 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     {
         return m_graphWorkgroupSize;
     }
+    /// Shader entry point of a named-module kernel; empty for raw SPIR-V words.
+    [[nodiscard]] const std::string &GetEntryPoint() const noexcept
+    {
+        return m_entryPoint;
+    }
     [[nodiscard]] INFERNUX_RENDER_CORE_API uint32_t GetPushConstantBytes() const noexcept;
     [[nodiscard]] ComputeHost &GetHost() noexcept
     {
@@ -269,6 +280,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     INFERNUX_RENDER_CORE_API void Wait();
     /// During resource preparation, publish a deferred pipeline when its job completes.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool TryPreparePipeline();
+    INFERNUX_RENDER_CORE_API void WaitForPipeline();
 
     /// Validated, immutable dispatch payload. RecordOne neither submits nor
     /// attaches a compute ticket. A graphics caller must retain this owner
@@ -460,6 +472,7 @@ class ComputeKernel final : public std::enable_shared_from_this<ComputeKernel>
     std::vector<std::weak_ptr<const RetainedBindingGroup>> m_retainedGroups;
     std::shared_ptr<const ShaderTargetCode> m_graphProgram;
     std::array<uint32_t, 3> m_graphWorkgroupSize{1, 1, 1};
+    std::string m_entryPoint;
     std::vector<ShaderResourceLayout> m_graphReadBindings;
     std::vector<uint32_t> m_bufferBindings;
     std::vector<BindingType> m_bufferBindingTypes;
@@ -568,12 +581,19 @@ class ComputeWorkRecipe final : public std::enable_shared_from_this<ComputeWorkR
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
     Instantiate(std::vector<ComputeWorkInput> inputs = {},
                 const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs = {}) const;
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
+    InstantiateIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                       const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs = {}) const;
 
   private:
     friend class ComputeWorkInstance;
     [[nodiscard]] std::shared_ptr<ComputeWorkInstance>
     Bind(std::vector<ComputeWorkInput> inputs, const std::vector<std::shared_ptr<ComputeBuffer>> &retained,
          const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const;
+    [[nodiscard]] std::shared_ptr<ComputeWorkInstance>
+    BindIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                const std::vector<std::shared_ptr<ComputeBuffer>> &retained,
+                const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const;
     ComputeHost m_host;
     std::vector<ComputeWorkSlot> m_slots;
     std::vector<ComputeWorkPort> m_ports;
@@ -592,6 +612,9 @@ class ComputeWorkInstance final
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
     Rebind(std::vector<ComputeWorkInput> inputs,
            const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs = {}) const;
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
+    RebindIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                  const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs = {}) const;
     /// One pass's immutable borrowed publications, sharing this instance's
     /// exact private allocations rather than cloning another set of outputs.
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<ComputeWorkInstance>
@@ -638,13 +661,13 @@ class ComputeWorkInstance final
 class ComputeCompletion final
 {
   public:
-    /// Poll without waiting. Queue-published completion stays true after teardown;
-    /// a retired host cannot resolve work that never actually completed.
+    /// Poll without waiting. Completed success or failure remains observable
+    /// after teardown. Failure raises an exception.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool IsComplete();
-    /// Observe retirement already published by the queue without polling it.
+    /// Observe a terminal success or failure already published by the queue.
     [[nodiscard]] bool HasRetired() const noexcept
     {
-        return m_receipt->complete;
+        return m_receipt->IsSettled();
     }
     /// Explicit synchronization for this ticket, including shutdown. Frame
     /// continuation uses IsComplete; this never admits unrelated queued work.
@@ -666,6 +689,9 @@ class ComputeCompletion final
 
   private:
     friend class PreparedComputeBatch;
+    friend class ComputeReadback;
+    [[nodiscard]] static bool Observe(const ComputeHost &host, SubmissionTicket ticket,
+                                      const ComputeExecutionReceipt &receipt, bool wait);
     ComputeCompletion(const ComputeHost &host, SubmissionTicket ticket,
                       std::shared_ptr<ComputeExecutionReceipt> receipt)
         : m_host(host), m_ticket(ticket), m_receipt(std::move(receipt))
@@ -721,6 +747,8 @@ class PreparedComputeBatch final
     /// Host preparation resolves the latest logical endpoints. A caller may
     /// include preservation in the writer when the complete packet fits.
     [[nodiscard]] INFERNUX_RENDER_CORE_API bool RequiresPreparation() const;
+    /// Prepare these pipelines with the packet without recording extra dispatches.
+    INFERNUX_RENDER_CORE_API void RequirePipelines(const std::vector<std::shared_ptr<ComputeKernel>> &kernels);
     /// Synchronous consumers may wait for this batch's actual pipeline job.
     /// nullopt means no pipeline job can advance this batch.
     [[nodiscard]] INFERNUX_RENDER_CORE_API std::optional<bool> WaitForPreparation(uint64_t maxWaitNanoseconds);
@@ -731,8 +759,8 @@ class PreparedComputeBatch final
         bool ready;
         std::shared_ptr<PreparedComputeBatch> copy;
     };
-    [[nodiscard]] INFERNUX_RENDER_CORE_API PreservationPreparation
-    PreparePreservation(uint64_t maxBytes, bool managed, bool inlineIfFits = false);
+    [[nodiscard]] INFERNUX_RENDER_CORE_API PreservationPreparation PreparePreservation(uint64_t maxBytes, bool managed,
+                                                                                       bool inlineIfFits = false);
     /// Revoke unaccepted payload and endpoints, even while result handles live.
     /// Accepted GPU work cannot be cancelled and remains queue-owned.
     INFERNUX_RENDER_CORE_API bool Cancel() noexcept;
@@ -772,6 +800,7 @@ class PreparedComputeBatch final
     std::vector<std::shared_ptr<ComputeReadback>> m_readbacks;
     std::shared_ptr<ComputeExecutionReceipt> m_receipt = std::make_shared<ComputeExecutionReceipt>();
     SubmissionTicket m_ticket;
+    bool m_pipelinePrerequisitesPending = false;
     uint64_t m_uploadBytes = 0;
     uint64_t m_uploadStagingBytes = 0;
     uint64_t m_copyBytes = 0;

@@ -53,6 +53,53 @@ from infernux.lib import (
     Vector3,
     quatf,
 )
+from tests.python.test_player_resident_scene_api import player_runtime as player_runtime
+
+
+def test_scene_preload_waits_for_an_unpublished_asset_catalog_entry(monkeypatch):
+    from infernux.engine.runtime_scene_transaction import SceneDocumentTransaction
+
+    database = SimpleNamespace(refresh_pending=True, get_path_from_guid=lambda _guid: "")
+    transaction = SceneDocumentTransaction(object(), document={}, asset_database=database).start()
+    monkeypatch.setattr(transaction, "_collect_document_dependencies", lambda: (("new-model", "Mesh"),))
+    started = []
+    monkeypatch.setattr(transaction, "_start_model_preflight", lambda *, admit: started.append(admit))
+
+    assert not transaction.poll()
+    assert transaction.status == "document_ready" and not started
+    database.refresh_pending = False
+    database.get_path_from_guid = lambda _guid: "Assets/NewModel.glb"
+    assert not transaction.poll()
+    assert started == [False]
+
+
+def test_editor_scene_catalog_wait_excludes_registered_builtin_scripts():
+    from infernux.ui.ui_text import UIText
+
+    def record(component_id, identity):
+        return {
+            "component_id": component_id, "type_id": identity, "enabled": True,
+            "execution_order": 0, "data": {},
+        }
+
+    builtin_identity = (
+        f"python:{UIText._get_intrinsic_script_guid()}:{UIText._get_type_guid()}:infernux.ui.ui_text:UIText"
+    )
+    project_guid = "5d1a293d337e494a881245f659314086"
+    project_identity = f"python:{project_guid}:bb2c2a1fd0614ad99aa9c147a7fa364f:Scripts.New:New"
+    paths = {}
+    database = SimpleNamespace(
+        refresh_pending=True, _watcher_import_pending=False, model_reimport_pending=False,
+        get_path_from_guid=paths.get,
+    )
+    document = {"objects": [{"id": 1, "children": [], "components": [
+        record(1, builtin_identity), record(2, project_identity),
+    ]}]}
+    transaction = SceneDocumentTransaction(object(), document=document, asset_database=database)
+
+    assert transaction._waiting_for_scene_catalog()
+    paths[project_guid] = "Assets/Scripts/New.py"
+    assert not transaction._waiting_for_scene_catalog()
 
 
 @pytest.fixture
@@ -342,7 +389,7 @@ class TestSceneLifecycle:
         # whose authored-project boundary intentionally rejects this isolated
         # temporary scene outside Assets.
         monkeypatch.setattr(SceneFileManager, "_instance", None)
-        monkeypatch.setattr(PublicSceneManager, "_runtime_scene_service", None)
+        monkeypatch.setattr(PublicSceneManager._load_state(), "_runtime_scene_service", None)
         monkeypatch.setattr(PublicSceneManager, "_is_in_play_mode", staticmethod(lambda: False))
         monkeypatch.setattr(
             PublicSceneManager,
@@ -384,81 +431,87 @@ class TestSceneLifecycle:
             if additive is not None:
                 native.unload_scene(additive)
 
-    def test_player_service_additive_loads_cataloged_scene_into_running_world(self, scene, tmp_path):
-        from infernux.engine.player_scene import PlayerSceneService
+    def test_player_service_additive_loads_cataloged_scene_into_running_world(self, scene, tmp_path, player_runtime):
+        from infernux.engine.build_settings import normalize_build_settings
         from infernux.engine.player_service_graph import PlayerRuntimeAssetCatalog
+        from infernux.lib import _Infernux
+        from infernux.scene import LoadSceneMode, SceneManager as PublicSceneManager
+        from tests.python.test_player_resident_scene_api import _activate_player, _configure_player_contract
 
         manager = SceneManager.instance()
-        source = scene.create_game_object("PlayerWorldSource")
+        authored_source = scene.create_game_object("PlayerWorldSource")
+        initial_document = json.loads(json.dumps(scene.serialize_document()))
+        initial_document["name"] = "PlayerCatalogInitial"
         document = json.loads(json.dumps(scene.serialize_document()))
         document["name"] = "PlayerCatalogAdditive"
         document["objects"][0]["name"] = "PlayerWorldAdditive"
 
-        cooked_path = tmp_path / "Content" / "PlayerCatalogAdditive.scene"
-        cooked_path.parent.mkdir(parents=True)
-        cooked_path.write_text(json.dumps(encode_runtime_scene_artifact(document)), encoding="utf-8")
-        artifact_id = "content:scene-player-additive"
+        content = tmp_path / "Content"
+        content.mkdir()
+        artifacts, entries = [], []
+        for label, payload in (("Initial", initial_document), ("Additive", document)):
+            cooked_path = content / f"PlayerCatalog{label}.scene"
+            cooked_path.write_text(json.dumps(encode_runtime_scene_artifact(payload)), encoding="utf-8")
+            artifact_id = f"content:scene-player-{label.lower()}"
+            guid = f"player-{label.lower()}-scene-guid"
+            artifacts.append({
+                "runtime_artifact_id": artifact_id,
+                "runtime_path": f"Content/PlayerCatalog{label}.scene",
+                "package": "Game_Data/Content.inxpkg",
+                "logical_type": "scene",
+                "asset_guid": guid,
+                "dependencies": [],
+            })
+            entries.append({
+                "guid": guid,
+                "runtime_path": f"Assets/Scenes/PlayerCatalog{label}.scene",
+                "primary_runtime_artifact_id": artifact_id,
+                "runtime_artifact_ids": [artifact_id],
+                "dependencies": [],
+            })
         catalog = PlayerRuntimeAssetCatalog.from_documents(
-            str(tmp_path),
-            {
-                "artifacts": [
-                    {
-                        "runtime_artifact_id": artifact_id,
-                        "runtime_path": "Content/PlayerCatalogAdditive.scene",
-                        "package": "Game_Data/Content.inxpkg",
-                        "logical_type": "scene",
-                        "asset_guid": "player-additive-scene-guid",
-                        "dependencies": [],
-                    }
-                ]
-            },
-            {
-                "entries": [
-                    {
-                        "guid": "player-additive-scene-guid",
-                        "runtime_path": "Assets/Scenes/PlayerCatalogAdditive.scene",
-                        "primary_runtime_artifact_id": artifact_id,
-                        "runtime_artifact_ids": [artifact_id],
-                        "dependencies": [],
-                    }
-                ]
-            },
+            str(tmp_path), {"artifacts": artifacts}, {"entries": entries},
         )
-        service = PlayerSceneService()
-        service.bind_runtime_catalog(catalog)
-        baseline_worlds = {int(manager.get_scene_at(index).world_id) for index in range(int(manager.scene_count))}
-        additive = None
-        manager.play()
-        try:
-            assert (
-                service.request_prepared_load(
-                    "player-additive-scene-guid",
-                    mode="additive",
-                )
-                is True
-            )
-            deadline = time.monotonic() + 3.0
-            while service.is_load_pending and time.monotonic() < deadline:
-                service.process_pending_load()
-                time.sleep(0.001)
-            assert service.is_load_pending is False, service.last_error
-            assert service.last_error == ""
-            assert manager.get_active_scene() is scene
-            assert scene.find("PlayerWorldSource") is source
+        settings = tmp_path / "ProjectSettings" / "BuildSettings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(normalize_build_settings({
+            "scene_guids": ["player-initial-scene-guid", "player-additive-scene-guid"],
+        })), encoding="utf-8")
+        session = player_runtime.session
+        _configure_player_contract(session, catalog)
+        assert session.load_scene("player-initial-scene-guid")
+        _activate_player(player_runtime)
+        with _Infernux._RuntimeWorldScope(session._runtime_world_id):
+            runtime_scene = PublicSceneManager.get_active_scene()
+            source = runtime_scene.find("PlayerWorldSource")
+            assert source is not None and source is not authored_source
+            assert manager.is_playing()
+            service = PublicSceneManager._load_state()._runtime_scene_service
+            baseline_worlds = {int(manager.get_scene_at(index).world_id) for index in range(int(manager.scene_count))}
+            additive = None
+            try:
+                assert PublicSceneManager.wait_for_load_scene("player-additive-scene-guid", LoadSceneMode.ADDITIVE)
+                deadline = time.monotonic() + 5.0
+                while PublicSceneManager.is_scene_load_pending() and time.monotonic() < deadline:
+                    PublicSceneManager.process_pending_load()
+                    time.sleep(0.001)
+                assert not PublicSceneManager.is_scene_load_pending(), service.last_error
+                assert service.last_error == ""
+                assert PublicSceneManager.get_active_scene() is runtime_scene
+                assert runtime_scene.find("PlayerWorldSource") is source
 
-            additive = next(
-                manager.get_scene_at(index)
-                for index in range(int(manager.scene_count))
-                if int(manager.get_scene_at(index).world_id) not in baseline_worlds
-            )
-            assert additive.name == "PlayerCatalogAdditive"
-            assert additive.find("PlayerWorldAdditive") is not None
-        finally:
-            service.cancel_pending_load()
-            if manager.is_playing():
-                manager.stop()
-            if additive is not None:
-                manager.unload_scene(additive)
+                additive = next(
+                    manager.get_scene_at(index)
+                    for index in range(int(manager.scene_count))
+                    if int(manager.get_scene_at(index).world_id) not in baseline_worlds
+                )
+                assert additive.name == "PlayerCatalogAdditive"
+                assert additive.find("PlayerWorldAdditive") is not None
+                assert additive._runtime_world_id == runtime_scene._runtime_world_id == session._runtime_world_id
+            finally:
+                service.cancel_pending_load()
+                if additive is not None:
+                    PublicSceneManager.unload_scene(additive)
 
     def test_world_queries_and_root_scene_move_preserve_identity(self, scene):
         from infernux.scene import GameObjectQuery, SceneManager as PublicSceneManager

@@ -182,6 +182,18 @@ class _ProjectDeleteSemanticContext:
     def button(self, label: str, callback, width: float = 0.0, height: float = 0.0) -> None:
         self.buttons[label] = callback
 
+    @staticmethod
+    def get_item_rect_max_x() -> float:
+        return 0.0
+
+    @staticmethod
+    def get_item_rect_min_y() -> float:
+        return 0.0
+
+    @staticmethod
+    def draw_triangle_filled(*_args) -> None:
+        pass
+
     def close_current_popup(self) -> None:
         self.closed = True
 
@@ -253,8 +265,9 @@ def test_project_delete_confirmation_rejects_reentrant_double_submit(tmp_path):
     assert ctx.closed is True
 
 
-def test_asset_error_cancel_does_not_repeat_until_user_reopens(monkeypatch, tmp_path):
+def test_asset_error_reports_without_blocking_and_offers_inline_recovery(monkeypatch, tmp_path):
     from types import SimpleNamespace
+    from infernux.core.assets import AssetManager
     from infernux.engine.ui.asset_load_errors import AssetLoadErrors
     from infernux.engine.path_utils import lexical_path_key
 
@@ -273,43 +286,45 @@ def test_asset_error_cancel_does_not_repeat_until_user_reopens(monkeypatch, tmp_
     core = EditorInteractionCore()
     monkeypatch.setattr(EditorInteractionCore, "_instance", core)
     monkeypatch.setattr(AssetLoadErrors, "_instance", None)
-    deleted = []
-    errors = AssetLoadErrors(database, SimpleNamespace(delete=lambda paths: deleted.extend(paths) or True))
+    delete_requests, revealed = [], []
+    errors = AssetLoadErrors(database, SimpleNamespace(
+        request_delete=lambda paths: delete_requests.extend(paths),
+        reveal=revealed.append,
+    ))
     errors.poll()
-    dialog = errors._dialog
-    assert dialog.entry["path"] == str(asset)
+    errors.report(str(asset), failure["error"])
+    errors.poll()
+    assert core.modals.active_stack == ()
+
     ctx = _ProjectDeleteSemanticContext()
-    dialog.render(ctx)
-    assert {"asset.load_error.dialog", "asset.load_error.retry", "asset.load_error.ignore",
-            "asset.load_error.delete", "asset.load_error.reveal"}.issubset(ctx.semantics)
-    next(callback for label, callback in ctx.buttons.items() if label.endswith("##ignore"))()
-    errors.poll()
-    assert dialog.entry is None
-    assert asset.read_bytes() == damaged and not deleted
+    errors.render_recovery(ctx, str(asset))
+    actions = {label.partition("##")[2]: callback for label, callback in ctx.buttons.items()}
+    assert set(actions) == {"asset.load_error.retry", "asset.load_error.delete", "asset.load_error.reveal"}
+    assert ctx.opened == []
+    actions["asset.load_error.delete"]()
+    actions["asset.load_error.reveal"]()
+    assert delete_requests == revealed == [str(asset)]
+    assert asset.read_bytes() == damaged
     with monkeypatch.context() as lookup:
         lookup.setattr(__import__("os").path, "realpath", lambda *_: pytest.fail("Inspector lookup touched disk"))
         assert errors.error(str(asset)) == failure["error"]
     assert errors.errors[lexical_path_key(str(asset))]["error"] == failure["error"]
 
-    errors.report(str(asset), failure["error"])
-    errors.poll()
-    assert dialog.entry is not None
-    failures.clear()
-    database.query_generation += 1
-    errors.poll()
-    ctx = _ProjectDeleteSemanticContext()
-    dialog.render(ctx)
-    assert dialog.entry is None and ctx.closed
-    assert asset.read_bytes() == damaged and not deleted
+    def reimport(path, *, database):
+        assert path == str(asset)
+        if asset.read_bytes() == damaged:
+            return False
+        failures.clear()
+        database.query_generation += 1
+        return True
 
-    failures.append(failure)
-    database.query_generation += 1
-    errors.poll()
-    ctx = _ProjectDeleteSemanticContext()
-    dialog.render(ctx)
-    next(callback for label, callback in ctx.buttons.items() if label.endswith("##delete"))()
-    assert deleted == [str(asset)]
-    assert dialog.entry is None
+    monkeypatch.setattr(AssetManager, "reimport_asset", staticmethod(reimport))
+    actions["asset.load_error.retry"]()
+    assert errors.error(str(asset)) == failure["error"]
+    asset.write_bytes(b"{}")
+    actions["asset.load_error.retry"]()
+    assert not errors.error(str(asset))
+    assert core.modals.active_stack == ()
 
 
 def test_project_script_delete_uses_meta_guid_when_database_path_lookup_misses(monkeypatch, tmp_path):

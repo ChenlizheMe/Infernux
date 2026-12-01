@@ -51,7 +51,7 @@ class AssetManager:
     ) -> Optional[Any] | SandboxPath: ...
     @classmethod
     def load_by_guid(cls, guid: str, asset_type: Optional[Type] = ...) -> Optional[Any]:
-        """Load an asset by its globally unique identifier."""
+        """Load by GUID; Player particle assets return cooked ParticleArtifact values."""
         ...
     @classmethod
     @overload

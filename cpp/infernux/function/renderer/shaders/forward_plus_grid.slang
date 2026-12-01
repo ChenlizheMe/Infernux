@@ -57,12 +57,29 @@ bool overlaps_tile(CanonicalLightData light) {
     if (light.metadata.x == 3u) {
         radius += 0.5 * length(float2(light.area_right_width.w, light.area_up_height.w));
     }
+    float3 spot_axis = light.direction_spot.xyz;
+    float spot_axis_length = length(spot_axis);
+    bool spot = light.metadata.x == 2u && spot_axis_length > 0.0;
+    float cone_cos = clamp(light.direction_spot.w, -1.0, 1.0);
+    float cone_sin = sqrt(max(0.0, 1.0 - cone_cos * cone_cos));
+    if (spot) spot_axis /= spot_axis_length;
     for (uint index = 0u; index < 6u; ++index) {
         float4 plane = tile_planes[index];
-        float support = radius * tile_plane_lengths[index];
+        float plane_length = tile_plane_lengths[index];
+        float sphere_support = radius * plane_length;
+        float support = sphere_support;
+        if (spot && plane_length > 0.0) {
+            float axial = dot(plane.xyz, spot_axis);
+            if (axial < cone_cos * plane_length) {
+                // The maximizing direction lies on the cone rim. The apex is
+                // also in the range, so the support cannot be negative.
+                float radial = length(cross(plane.xyz, spot_axis));
+                support = radius * max(0.0, axial * cone_cos + radial * cone_sin);
+            }
+        }
         // Outward rounding for float dot products keeps a tangent sphere in
         // the list; this is relative to the terms, not a world-unit padding.
-        float roundoff = 0.000001 * (dot(abs(plane), abs(center)) + support);
+        float roundoff = 0.000001 * (dot(abs(plane), abs(center)) + sphere_support);
         if (dot(plane, center) + support < -roundoff) return false;
     }
     return true;

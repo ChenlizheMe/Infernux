@@ -27,9 +27,9 @@ struct OrderedWorldUIElement
 // Engine camera space is left-handed, so larger positive Z is farther away.
 // Equal-depth elements retain their authored order in either projection.
 template <typename Element, typename ResolvePlacement>
-[[nodiscard]] std::vector<OrderedWorldUIElement>
-OrderWorldUIElements(const std::vector<Element> &elements, const glm::mat4 &view, uint32_t mask,
-                     ResolvePlacement placementOf)
+[[nodiscard]] std::vector<OrderedWorldUIElement> OrderWorldUIElements(const std::vector<Element> &elements,
+                                                                      const glm::mat4 &view, uint32_t mask,
+                                                                      ResolvePlacement placementOf)
 {
     std::vector<OrderedWorldUIElement> order;
     order.reserve(elements.size());

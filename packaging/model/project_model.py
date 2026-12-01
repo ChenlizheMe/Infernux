@@ -1,16 +1,26 @@
 import os
+import csv
 import hashlib
+import importlib.metadata
 import ntpath
 import sys
 import json
 import subprocess
 import shutil
+import threading
 import zipfile
 import uuid
 import runpy
 import sysconfig
+from concurrent.futures import Future
+from pathlib import Path
 
-from hub_utils import is_frozen, merge_child_env_utf8
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+from hub_utils import is_frozen, merge_child_env_utf8, replace_path
 from hub_utils import write_project_lock, remove_project_lock
 from hub_utils import remove_directory_tree as _remove_tree
 from project_paths import inspect_existing_project, new_project_target
@@ -19,12 +29,15 @@ from project_python_runtime import (
     project_runtime_executable,
     project_runtime_exists,
     project_runtime_settings_path,
+    project_venv_executable,
     read_project_python_version,
     write_project_python_version,
 )
 from python_runtime_catalog import PythonRuntimeId
 from python_runtime import PythonRuntimeError, PythonRuntimeManager
 from python_execution import prepare_private_runtime_paths, python_executable_path
+from runtime_requirements import runtime_package_specs
+from runtime_script_relocation import RELOCATE_RUNTIME_SCRIPTS
 from version_manager import release_update_kind, wheel_platform_compatible, wheel_python_version, wheel_release
 from wheel_identity import validate_wheel_identity
 from engine_wheel import read_project_template, runtime_package_script
@@ -238,11 +251,34 @@ def _wheel_target_relative_path(member_name: str) -> str:
     return safe_name
 
 
+def _infer_scripts_and_python(site_packages: str, python_exe: str | None = None) -> tuple[Path, Path]:
+    site_path = Path(site_packages).resolve()
+    if python_exe:
+        py_path = Path(python_exe).resolve()
+        py_dir = py_path.parent
+        if sys.platform == "win32":
+            scripts = py_dir if py_dir.name.lower() == "scripts" else py_dir / "Scripts"
+        else:
+            scripts = py_dir if py_dir.name == "bin" else py_dir / "bin"
+        return scripts, py_path
+
+    if site_path.parent.name.lower() == "lib" and len(site_path.parents) >= 2:
+        prefix = site_path.parents[1]
+        scripts = prefix / "Scripts"
+        venv_py = scripts / "python.exe"
+        return scripts, (venv_py if venv_py.is_file() else prefix / "python.exe")
+    if len(site_path.parents) >= 3 and site_path.parents[1].name == "lib":
+        prefix = site_path.parents[2]
+        scripts = prefix / "bin"
+        return scripts, scripts / "python"
+
+    scripts = site_path.parent / ("Scripts" if sys.platform == "win32" else "bin")
+    return scripts, Path(sys.executable).resolve()
+
+
 def _remove_installed_distribution(site_packages: str, distribution_name: str) -> None:
     normalized_package = distribution_name.replace("-", "_").lower()
     dist_info_prefix = distribution_name.replace("_", "-").lower() + "-"
-    # These entrances belonged to the former uppercase package/flat facade.
-    # An upgrade must leave only the wheel's real lowercase package and stubs.
     retired_entrances = (
         {"infernux.py", "infernux.pyi", "infernux-stubs"}
         if normalized_package == "infernux" else set()
@@ -251,6 +287,19 @@ def _remove_installed_distribution(site_packages: str, distribution_name: str) -
 
     for name in names:
         lower_name = name.lower()
+        if lower_name.startswith(dist_info_prefix) and lower_name.endswith(".dist-info"):
+            record_file = Path(site_packages) / name / "RECORD"
+            if record_file.is_file():
+                try:
+                    with record_file.open("r", encoding="utf-8", newline="") as stream:
+                        for row in csv.reader(stream):
+                            if not row or not row[0].startswith(".."):
+                                continue
+                            candidate = (Path(site_packages) / row[0]).resolve()
+                            if candidate.is_file() and candidate.parent.name.lower() in {"scripts", "bin"}:
+                                candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if lower_name == normalized_package or lower_name in retired_entrances or (
             lower_name.startswith(dist_info_prefix) and lower_name.endswith(".dist-info")
         ):
@@ -261,7 +310,117 @@ def _remove_installed_distribution(site_packages: str, distribution_name: str) -
                 os.remove(path)
 
 
-def _install_wheel_direct(wheel_path: str, site_packages: str, distribution_name: str) -> None:
+def _generate_wheel_entry_points(
+    site_packages: str,
+    distribution_name: str,
+    *,
+    python_exe: str | None = None,
+) -> list[str]:
+    """Create console/GUI script launchers from unpacked wheel entry_points.txt."""
+    dist_info_prefix = distribution_name.replace("_", "-").lower() + "-"
+    site_path = Path(site_packages).resolve()
+    dist_infos = [
+        item
+        for item in sorted(site_path.glob("*.dist-info"))
+        if item.name.replace("_", "-").lower().startswith(dist_info_prefix)
+    ]
+    if not dist_infos:
+        return []
+
+    scripts_dir, target_python = _infer_scripts_and_python(site_packages, python_exe)
+    created: list[str] = []
+
+    for info in dist_infos:
+        distribution = importlib.metadata.Distribution.at(info)
+        entries = [
+            entry
+            for entry in distribution.entry_points
+            if entry.group in {"console_scripts", "gui_scripts"}
+        ]
+        if not entries:
+            continue
+
+        # Prefer in-process distlib ScriptMaker (fast, works even for offline/mock prefixes).
+        try:
+            import shlex
+            from pip._vendor.distlib.scripts import ScriptMaker, enquote_executable
+
+            class _WheelScriptMaker(ScriptMaker):
+                def _build_shebang(self, executable, post_interp):
+                    if os.name == "nt":
+                        return super()._build_shebang(executable, post_interp)
+                    return (
+                        b"#!/bin/sh\n'''exec' "
+                        + executable
+                        + post_interp
+                        + b' "$0" "$@"\n'
+                        + b"' '''\n"
+                    )
+
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            record = info / "RECORD"
+            rows = (
+                list(csv.reader(record.open(encoding="utf-8", newline="")))
+                if record.is_file()
+                else []
+            )
+            rewritten: dict[str, list[str]] = {}
+            maker = _WheelScriptMaker(None, str(scripts_dir))
+            py_target = str(target_python)
+            maker.executable = (
+                enquote_executable(py_target) if os.name == "nt" else shlex.quote(py_target)
+            )
+            maker.clobber = True
+            maker.variants = {""}
+            maker.set_mode = True
+            for entry in entries:
+                if Path(entry.name).name != entry.name or any(c in entry.name for c in "/\\:"):
+                    raise ValueError(f"Invalid wheel entry point name: {entry.name!r}")
+                outputs = maker.make(
+                    f"{entry.name} = {entry.value}",
+                    {"gui": entry.group == "gui_scripts"},
+                )
+                for output in outputs:
+                    out_path = Path(output)
+                    created.append(str(out_path))
+                    rel = os.path.relpath(out_path, site_path).replace(os.sep, "/")
+                    rewritten[rel] = [rel, "", str(out_path.stat().st_size)]
+            rows = [row for row in rows if row and row[0].replace("\\", "/") not in rewritten]
+            rows.extend(rewritten.values())
+            with record.open("w", encoding="utf-8", newline="") as stream:
+                csv.writer(stream, lineterminator="\n").writerows(rows)
+            continue
+        except ImportError:
+            pass
+
+        # Frozen Hub fallback: execute RELOCATE_RUNTIME_SCRIPTS inside the target runtime.
+        if target_python.is_file():
+            _run_hidden(
+                [
+                    str(target_python),
+                    "-I",
+                    "-c",
+                    RELOCATE_RUNTIME_SCRIPTS,
+                    python_executable_path(str(target_python)),
+                    distribution_name,
+                ],
+                timeout=120,
+            )
+            for entry in entries:
+                suffix = ".exe" if sys.platform == "win32" else ""
+                candidate = scripts_dir / f"{entry.name}{suffix}"
+                if candidate.is_file():
+                    created.append(str(candidate))
+    return created
+
+
+def _install_wheel_direct(
+    wheel_path: str,
+    site_packages: str,
+    distribution_name: str,
+    *,
+    python_exe: str | None = None,
+) -> None:
     # This path deliberately bypasses pip, so it must retain pip's platform
     # and metadata checks before removing a working project installation.
     if not wheel_platform_compatible(wheel_path):
@@ -289,6 +448,7 @@ def _install_wheel_direct(wheel_path: str, site_packages: str, distribution_name
                 os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 with wheel.open(member) as src, open(target_path, "wb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+        _generate_wheel_entry_points(site_packages, distribution_name, python_exe=python_exe)
     except (OSError, zipfile.BadZipFile) as exc:
         raise RuntimeError(
             f"Failed to install the Infernux wheel into the project runtime.\n{wheel_path}\n{exc}"
@@ -329,8 +489,263 @@ class ProjectModel:
             raise RuntimeError("The project folder is unavailable.")
         self.replace_project_runtime(record.path, version)
 
+    def _preflight_plugin_compatibility(self, project_dir: str, target_version: str) -> None:
+        """Verify enabled plugins in InxPlugins.json support the target engine release."""
+        registry_path = Path(project_dir) / "ProjectSettings" / "InxPlugins.json"
+        if not registry_path.is_file():
+            return
+        try:
+            document = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Project plugin registry is unreadable: {registry_path}") from exc
+        if not isinstance(document, dict):
+            return
+        compat_raw = target_version.split("-", 1)[0].split("+", 1)[0]
+        try:
+            target_compat = Version(compat_raw)
+        except ValueError:
+            return
+        incompatible: list[str] = []
+        for record in document.get("installed", ()):
+            if not isinstance(record, dict) or not record.get("enabled", True):
+                continue
+            spec_text = str(record.get("engine", "") or "").strip()
+            if not spec_text:
+                continue
+            try:
+                spec = SpecifierSet(spec_text)
+            except ValueError:
+                continue
+            if target_compat not in spec:
+                ref = str(record.get("reference") or record.get("name") or "unknown")
+                incompatible.append(f"{ref} (requires Infernux {spec_text})")
+        if incompatible:
+            joined = ", ".join(incompatible)
+            raise RuntimeError(
+                f"Installed plugins are incompatible with Infernux {target_version}: {joined}"
+            )
+
+    @staticmethod
+    def _scan_dist_info_packages(site_packages: str | Path) -> dict[str, tuple[str, str]]:
+        """Return ``{canonical_name: (version, install_spec)}`` for distributions in *site_packages*."""
+        site_path = Path(site_packages)
+        if not site_path.is_dir():
+            return {}
+        found: dict[str, tuple[str, str]] = {}
+        for info in sorted(site_path.glob("*.dist-info")):
+            try:
+                dist = importlib.metadata.Distribution.at(info)
+                raw_name = str(dist.metadata["Name"] or "").strip()
+                version = str(dist.metadata["Version"] or "").strip()
+                if not raw_name or not version:
+                    continue
+                canonical = canonicalize_name(raw_name)
+                spec = f"{raw_name}=={version}"
+                direct_url_file = info / "direct_url.json"
+                if direct_url_file.is_file():
+                    direct = json.loads(direct_url_file.read_text(encoding="utf-8"))
+                    url = str(direct.get("url", "")).strip()
+                    if url:
+                        if "vcs_info" in direct and isinstance(direct["vcs_info"], dict):
+                            vcs = direct["vcs_info"]
+                            if vcs.get("vcs") and vcs.get("commit_id"):
+                                spec = f"{vcs['vcs']}+{url}@{vcs['commit_id']}"
+                            else:
+                                spec = url
+                        elif direct.get("dir_info", {}).get("editable") and url.startswith("file://"):
+                            from urllib.parse import unquote, urlparse
+
+                            parsed = urlparse(url)
+                            local_path = unquote(parsed.path)
+                            if sys.platform == "win32" and local_path.startswith("/") and len(local_path) > 2 and local_path[2] == ":":
+                                local_path = local_path[1:]
+                            spec = f"-e {local_path}"
+                        else:
+                            spec = url
+                found[canonical] = (version, spec)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return found
+
+    def _golden_baseline_packages(self, python_version: str) -> dict[str, str]:
+        baseline: dict[str, str] = {}
+        if self.runtime_manager is not None and hasattr(self.runtime_manager, "private_runtime_root"):
+            try:
+                golden_root = Path(self.runtime_manager.private_runtime_root(python_version))
+                if sys.platform == "win32":
+                    golden_site = golden_root / "Lib" / "site-packages"
+                else:
+                    golden_site = golden_root / "lib" / PythonRuntimeId.parse(python_version).unix_library_stem / "site-packages"
+                for name, (ver, _spec) in self._scan_dist_info_packages(golden_site).items():
+                    baseline[name] = ver
+            except Exception:
+                pass
+        return baseline
+
+    def _snapshot_user_packages(self, project_dir: str, old_python_version: str) -> list[str]:
+        """Collect user-installed third-party packages and authored/plugin Python requirements."""
+        core_managed = {
+            "infernux",
+            "pip",
+            "setuptools",
+            "wheel",
+            "packaging",
+            "llvmlite",
+            *(canonicalize_name(Requirement(pkg).name) for pkg, _ in runtime_package_specs()),
+        }
+        explicit_specs: list[str] = []
+        explicit_names: set[str] = set()
+
+        def _record_spec(raw_line: str) -> None:
+            cleaned = raw_line.strip()
+            if not cleaned or cleaned.startswith("#"):
+                return
+            if cleaned.startswith(("-r ", "--requirement ", "-c ", "--constraint ", "--")):
+                return
+            if cleaned.startswith(("-e ", "--editable ")):
+                explicit_specs.append(cleaned)
+                return
+            try:
+                req = Requirement(cleaned)
+                cname = canonicalize_name(req.name)
+                if cname == "infernux":
+                    return
+                if cname not in explicit_names:
+                    explicit_names.add(cname)
+                    explicit_specs.append(cleaned)
+            except Exception:
+                if cleaned not in explicit_specs:
+                    explicit_specs.append(cleaned)
+
+        req_file = Path(project_dir) / "ProjectSettings" / "requirements.txt"
+        if req_file.is_file():
+            try:
+                for line in req_file.read_text(encoding="utf-8").splitlines():
+                    _record_spec(line)
+            except OSError:
+                pass
+
+        plugins_file = Path(project_dir) / "ProjectSettings" / "InxPlugins.json"
+        if plugins_file.is_file():
+            try:
+                plugins_doc = json.loads(plugins_file.read_text(encoding="utf-8"))
+                if isinstance(plugins_doc, dict):
+                    for record in plugins_doc.get("installed", ()):
+                        if isinstance(record, dict) and record.get("enabled", True):
+                            for item in record.get("python_requirements", ()):
+                                if isinstance(item, dict) and item.get("requirement"):
+                                    _record_spec(str(item["requirement"]))
+                                elif isinstance(item, str):
+                                    _record_spec(item)
+                    for dep in plugins_doc.get("python_dependencies", ()):
+                        if not isinstance(dep, dict):
+                            continue
+                        for owner in dep.get("owners", ()):
+                            if isinstance(owner, dict) and str(owner.get("reference", "")).startswith("@"):
+                                for spec_val in owner.get("requirements", ()):
+                                    _record_spec(str(spec_val))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+
+        # Diff existing project site-packages against golden runtime baseline.
+        try:
+            old_runtime_dir = Path(project_runtime_directory(project_dir, old_python_version))
+            if sys.platform == "win32":
+                old_site = old_runtime_dir / "Lib" / "site-packages"
+            else:
+                old_site = (
+                    old_runtime_dir
+                    / "lib"
+                    / PythonRuntimeId.parse(old_python_version).unix_library_stem
+                    / "site-packages"
+                )
+            installed_map = self._scan_dist_info_packages(old_site)
+            golden_map = self._golden_baseline_packages(old_python_version)
+            for cname, (ver, spec) in installed_map.items():
+                if cname in core_managed or cname in explicit_names:
+                    continue
+                if golden_map and golden_map.get(cname) == ver:
+                    continue
+                if not golden_map and cname in core_managed:
+                    continue
+                explicit_names.add(cname)
+                explicit_specs.append(spec)
+        except Exception:
+            pass
+
+        return explicit_specs
+
+    def _reinstall_user_packages(
+        self,
+        python_exe: str,
+        packages: list[str],
+        *,
+        on_status=None,
+    ) -> None:
+        if not packages or not os.path.isfile(python_exe):
+            return
+        if on_status:
+            on_status(f"Restoring {len(packages)} project Python package(s)...")
+        install_args: list[str] = [
+            python_exe,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--no-warn-script-location",
+        ]
+        for spec in packages:
+            if spec.startswith("-e "):
+                install_args.extend(["-e", spec[3:].strip()])
+            elif spec.startswith("--editable "):
+                install_args.extend(["--editable", spec[len("--editable ") :].strip()])
+            else:
+                install_args.append(spec)
+        _run_hidden(install_args, timeout=1800)
+
+    def upgrade_project_engine_async(
+        self,
+        project_dir_or_id: str,
+        version: str,
+        *,
+        on_status=None,
+        on_complete=None,
+        on_error=None,
+    ) -> Future[str]:
+        """Upgrade a project's engine runtime asynchronously on a worker thread."""
+        future: Future[str] = Future()
+
+        def _worker() -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                target_dir = project_dir_or_id
+                if not os.path.isdir(target_dir) and self.db is not None:
+                    record = self.db.get_project(project_dir_or_id)
+                    if record is None:
+                        raise RuntimeError("The project folder is unavailable.")
+                    target_dir = record.path
+                self.replace_project_runtime(target_dir, version, on_status=on_status)
+            except BaseException as exc:
+                future.set_exception(exc)
+                if on_error is not None:
+                    on_error(exc)
+                return
+            future.set_result(target_dir)
+            if on_complete is not None:
+                on_complete(target_dir)
+
+        thread = threading.Thread(
+            target=_worker,
+            name="InfernuxProjectEngineUpgrade",
+            daemon=True,
+        )
+        thread.start()
+        return future
+
     def replace_project_runtime(self, project_dir: str, version: str, *, on_status=None) -> None:
-        """Install the selected engine into a fresh project-owned runtime."""
+        """Upgrade or reinstall the selected engine into the project's runtime transactionally."""
         if not os.path.isdir(project_dir):
             raise RuntimeError("The project folder is unavailable.")
         manager = self.version_manager
@@ -344,26 +759,138 @@ class ProjectModel:
         if not wheel:
             raise RuntimeError(f"Install Infernux {version} in Hub first.")
         validate_wheel_identity(wheel)
+        self._preflight_plugin_compatibility(project_dir, version)
+
         token = uuid.uuid4().hex
         write_project_lock(project_dir, os.getpid(), token, "version-change", "preparing")
         try:
+            old_python_version = read_project_python_version(project_dir)
+            user_packages = self._snapshot_user_packages(project_dir, old_python_version)
             settings = project_runtime_settings_path(project_dir)
-            previous = settings.read_bytes()
-            abi_changed = read_project_python_version(project_dir) != python_version
-            if abi_changed:
-                write_project_python_version(project_dir, python_version)
-            try:
-                manager.write_project_version(project_dir, version)
-            except Exception:
+            previous_settings = settings.read_bytes()
+            version_pin_path = Path(project_dir) / ".infernux-version"
+            previous_pin = version_pin_path.read_bytes() if version_pin_path.is_file() else None
+            abi_changed = old_python_version != python_version
+
+            def _restore_pins() -> None:
                 if abi_changed:
-                    temporary = settings.with_suffix(".json.tmp")
-                    temporary.write_bytes(previous)
-                    os.replace(temporary, settings)
-                raise
-            if on_status:
-                on_status("Removing previous project runtime...")
-            _remove_tree(os.path.join(os.path.abspath(project_dir), ".runtime"))
-            self._provision_project_runtime(project_dir, version, on_status=on_status)
+                    tmp_settings = settings.with_suffix(".json.tmp")
+                    tmp_settings.write_bytes(previous_settings)
+                    os.replace(tmp_settings, settings)
+                if previous_pin is not None:
+                    tmp_pin = version_pin_path.with_suffix(".tmp")
+                    tmp_pin.write_bytes(previous_pin)
+                    os.replace(tmp_pin, version_pin_path)
+
+            live_runtime = Path(os.path.abspath(project_dir)) / ".runtime"
+            staging_runtime = Path(os.path.abspath(project_dir)) / ".runtime.upgrade_staging"
+            backup_runtime = Path(os.path.abspath(project_dir)) / ".runtime.backup"
+            for leftover in (staging_runtime, backup_runtime):
+                if leftover.exists():
+                    _remove_tree(leftover)
+
+            uses_default_provisioner = (
+                is_frozen()
+                and "_provision_project_runtime" not in self.__dict__
+                and getattr(type(self), "_provision_project_runtime", None) is _DEFAULT_PROVISION_PROJECT_RUNTIME
+            )
+
+            if uses_default_provisioner:
+                # Stage the entire upgraded runtime + wheel + user packages in .runtime.upgrade_staging
+                # before touching the live .runtime directory.
+                runtime_id = PythonRuntimeId.parse(python_version)
+                staged_py_root = staging_runtime / runtime_id.directory_name
+                final_py_root = live_runtime / runtime_id.directory_name
+                final_python = os.path.join(
+                    str(final_py_root),
+                    "python.exe" if sys.platform == "win32" else os.path.join("bin", "python"),
+                )
+                try:
+                    if on_status:
+                        on_status("Staging upgraded Python runtime...")
+                    try:
+                        staged_python = self.runtime_manager.create_project_runtime(
+                            str(staged_py_root),
+                            version=python_version,
+                            on_status=on_status,
+                        )
+                    except PythonRuntimeError as exc:
+                        raise RuntimeError(str(exc)) from exc
+
+                    staged_site = (
+                        staged_py_root / "Lib" / "site-packages"
+                        if sys.platform == "win32"
+                        else staged_py_root / "lib" / runtime_id.unix_library_stem / "site-packages"
+                    )
+                    prepare_private_runtime_paths(staged_py_root)
+                    if on_status:
+                        on_status("Installing Infernux engine files...")
+                    _install_wheel_direct(wheel, str(staged_site), "infernux", python_exe=staged_python)
+                    self._reinstall_user_packages(staged_python, user_packages, on_status=on_status)
+                    marker_file = staging_runtime / ".infernux-wheel"
+                    marker_file.write_text(_wheel_install_fingerprint(wheel), encoding="utf-8", newline="\n")
+
+                    if abi_changed:
+                        write_project_python_version(project_dir, python_version)
+                    manager.write_project_version(project_dir, version)
+
+                    if on_status:
+                        on_status("Activating upgraded project runtime...")
+                    if live_runtime.exists():
+                        replace_path(live_runtime, backup_runtime)
+                    replace_path(staging_runtime, live_runtime)
+
+                    if hasattr(self.runtime_manager, "_relocate_runtime_scripts"):
+                        self.runtime_manager._relocate_runtime_scripts(final_python, final_python)
+                    if on_status:
+                        on_status("Validating project runtime...")
+                    ProjectModel.validate_python_runtime(final_python)
+                except BaseException:
+                    if backup_runtime.exists():
+                        if live_runtime.exists():
+                            _remove_tree(live_runtime)
+                        replace_path(backup_runtime, live_runtime)
+                    if staging_runtime.exists():
+                        _remove_tree(staging_runtime)
+                    _restore_pins()
+                    raise
+                finally:
+                    if backup_runtime.exists():
+                        try:
+                            _remove_tree(backup_runtime)
+                        except OSError:
+                            pass
+            else:
+                if abi_changed:
+                    write_project_python_version(project_dir, python_version)
+                try:
+                    manager.write_project_version(project_dir, version)
+                except BaseException:
+                    _restore_pins()
+                    raise
+                if on_status:
+                    on_status("Removing previous project runtime...")
+                if live_runtime.exists():
+                    replace_path(live_runtime, backup_runtime)
+                try:
+                    self._provision_project_runtime(project_dir, version, on_status=on_status)
+                    target_py = self._get_project_python(project_dir)
+                    if user_packages and os.path.isfile(target_py):
+                        self._reinstall_user_packages(target_py, user_packages, on_status=on_status)
+                except BaseException:
+                    if live_runtime.exists():
+                        _remove_tree(live_runtime)
+                    if backup_runtime.exists():
+                        replace_path(backup_runtime, live_runtime)
+                    _restore_pins()
+                    raise
+                finally:
+                    if backup_runtime.exists():
+                        try:
+                            _remove_tree(backup_runtime)
+                        except OSError:
+                            pass
+
             if on_status:
                 on_status("Writing project editor settings...")
             self._create_vscode_workspace(project_dir)
@@ -459,6 +986,10 @@ class ProjectModel:
                 f.write("[Project]\n")
                 f.write(f"name = {project_name}\n")
                 f.write("path = .\n")
+            _write_json_document(
+                os.path.join(staging_dir, "ProjectSettings", "Project.json"),
+                {"name": project_name},
+            )
 
             if engine_version:
                 from version_manager import VersionManager
@@ -563,11 +1094,7 @@ class ProjectModel:
         """
         if is_frozen():
             return project_runtime_executable(project_dir, _project_python_version(project_dir))
-        # Dev mode: classic .venv
-        venv_dir = os.path.join(project_dir, ".venv")
-        if sys.platform == "win32":
-            return os.path.join(venv_dir, "Scripts", "python.exe")
-        return os.path.join(venv_dir, "bin", "python")
+        return project_venv_executable(project_dir)
 
     def _provision_project_runtime(self, project_dir: str, engine_version: str, *, on_status=None) -> None:
         created_runtime = self._create_project_runtime(project_dir, on_status=on_status)
@@ -683,7 +1210,7 @@ class ProjectModel:
 
         if on_status:
             on_status("Installing Infernux engine files...")
-        _install_wheel_direct(wheel, site_packages, "infernux")
+        _install_wheel_direct(wheel, site_packages, "infernux", python_exe=project_python)
         if on_status:
             on_status("Validating project runtime...")
         ProjectModel.validate_python_runtime(project_python)
@@ -805,7 +1332,11 @@ class ProjectModel:
     @staticmethod
     def _vscode_python_path(project_dir: str) -> str:
         """Return the interpreter path VSCode should store in settings.json."""
-        if is_frozen():
-            relative = os.path.relpath(ProjectModel._get_project_python(project_dir), project_dir)
+        project_python = ProjectModel._get_project_python(project_dir)
+        if is_frozen() or os.path.isfile(project_python):
+            relative = os.path.relpath(project_python, project_dir)
             return "${workspaceFolder}/" + relative.replace("\\", "/")
         return sys.executable.replace("\\", "/")
+
+
+_DEFAULT_PROVISION_PROJECT_RUNTIME = ProjectModel._provision_project_runtime

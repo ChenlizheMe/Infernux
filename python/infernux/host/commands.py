@@ -220,18 +220,36 @@ class MainThreadCommandQueue:
             self._wake_callback = callback
 
     def run_sync(
-        self, name: str, fn: Callable[[], Any], *, timeout_ms: int | None = None
+        self, name: str, fn: Callable[[], Any], *, timeout_ms: int | None = None,
+        await_completion: bool = False,
     ) -> Any:
         if timeout_ms is None:
             owner = _COMMAND_OWNER.get()
             timeout_ms = owner.timeout_ms if owner is not None else 30000
-        return self.submit(name, fn, timeout_ms=timeout_ms).result(
-            timeout=max(timeout_ms, 1) / 1000.0
-        )
+        timeout = max(timeout_ms, 1) / 1000.0
+        deadline = time.monotonic() + timeout if await_completion else None
+        value = self.submit(name, fn, timeout_ms=timeout_ms).result(timeout=timeout)
+        if deadline is not None:
+            from concurrent.futures import Future
+
+            if isinstance(value, Future):
+                try:
+                    return value.result(timeout=max(0, deadline - time.monotonic()))
+                except TimeoutError as exc:
+                    if value.done():
+                        return value.result()
+                    raise CommandTimeoutError(name, may_have_applied=True) from exc
+        return value
+
+    def bind_owner_thread(self) -> None:
+        with self._owner_lock:
+            thread_id = threading.get_ident()
+            if self._main_thread_id is not None and self._main_thread_id != thread_id:
+                raise RuntimeError("Host commands can only be drained by the engine owner thread")
+            self._main_thread_id = thread_id
 
     def drain(self, max_commands: int | None = 16, *, can_continue=None, batch_scope=None) -> int:
-        with self._owner_lock:
-            self._main_thread_id = threading.get_ident()
+        self.bind_owner_thread()
         processed = 0
         # Callback-posted commands wait for another safe point; never recurse
         # through Awake/Start/OnDestroy in this drain.

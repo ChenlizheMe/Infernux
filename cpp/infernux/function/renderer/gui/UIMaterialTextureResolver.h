@@ -1,8 +1,8 @@
 #pragma once
 
-#include "../MaterialDescriptor.h"
 #include "../MaterialSamplerState.h"
-#include "../vk/VulkanRhiDevice.h"
+#include "../rhi/RhiDevice.h"
+#include "../rhi/RhiTextureResolve.h"
 
 namespace infernux
 {
@@ -10,13 +10,13 @@ namespace infernux
 // Builtin UI textures have no asset GUID to resolve through the ordinary
 // material texture path. Keep an overridden sampler alive with the image view
 // retained by the UI descriptor, including while an old descriptor retires.
-inline TextureResolveResult ResolveBuiltinUIMaterialTexture(const std::shared_ptr<rhi::TextureGpuViewSlot> &slot,
-                                                            vk::VulkanRhiDevice &device,
-                                                            const MaterialTextureSampler *samplerOverride)
+inline rhi::MaterialTextureResolution ResolveBuiltinUIMaterialTexture(
+    const std::shared_ptr<rhi::TextureGpuViewSlot> &slot, rhi::Device &device,
+    const MaterialTextureSampler *samplerOverride)
 {
     const auto source = slot ? slot->Acquire() : nullptr;
     if (!source || !source->IsValid())
-        return {TextureResolveStatus::Pending, {}};
+        return {rhi::MaterialTextureStatus::Pending};
 
     auto publication = source;
     if (samplerOverride && samplerOverride->HasOverrides()) {
@@ -25,12 +25,10 @@ inline TextureResolveResult ResolveBuiltinUIMaterialTexture(const std::shared_pt
 
         publication = rhi::WithTextureSampler(device, source, desc);
         if (!publication)
-            return {TextureResolveStatus::Failed, {}};
+            return {rhi::MaterialTextureStatus::Failed};
     }
 
-    return {TextureResolveStatus::Ready,
-            {device.Resolve(publication->GetView()), device.Resolve(publication->GetSampler()), slot,
-             std::move(publication)}};
+    return {rhi::MaterialTextureStatus::Ready, slot, std::move(publication), 1};
 }
 
 } // namespace infernux

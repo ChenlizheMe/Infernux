@@ -4,6 +4,7 @@
 #include "RenderGraphDescription.h"
 #include "RenderGraphFullscreen.h"
 #include "RenderGraphTransfer.h"
+#include "RenderGraphWork.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiComputeBuffer.h"
@@ -234,10 +235,11 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
             const auto *binding = FindGraphWorkBinding(graph, command->workBinding);
             require(binding && binding->recipe, "Compute pass references an unknown work binding");
             const auto &physical = slots.at(binding->name);
+            const auto &dispatches = binding->recipe->GetDispatches();
             for (const auto &required : binding->recipe->GetRequiredInputs())
                 require(contains(physical[required.slot], required.offset, required.byteSize),
                         "Compute work requires a complete input writer: " + binding->name);
-            for (const auto &dispatch : binding->recipe->GetDispatches()) {
+            for (const auto &dispatch : dispatches) {
                 for (uint32_t index = 0; index < dispatch.bindings.size(); ++index) {
                     const auto &item = dispatch.bindings[index];
                     const auto identity = physical[item.range.slot];
@@ -258,14 +260,17 @@ void ValidateWorkDataflow(const RenderGraphDescription &graph,
                     add(physical[slot], write.offset, write.byteSize);
                 }
             }
+            for (const auto &write : ResolveGraphWorkTextureOverwrites(graph, pass, view)) {
+                const auto &output = textureContents.at(std::string(write.texture));
+                add(output.identity, 0, uint64_t(output.width) * output.height);
+            }
         } else if (command && command->type == GraphCommandType::CopyBuffer) {
             const auto &source = *buffers.at(command->sourceResource);
             const auto &destination = *buffers.at(command->destinationResource);
             const auto [sourceOffset, destinationOffset, count] = GraphBufferCopyRegion(*command, source, destination);
             writable(destination);
             require(identities.at(source.name).allocation != identities.at(destination.name).allocation ||
-                        sourceOffset + count <= destinationOffset ||
-                        destinationOffset + count <= sourceOffset,
+                        sourceOffset + count <= destinationOffset || destinationOffset + count <= sourceOffset,
                     "CopyBuffer source and destination ranges overlap in one allocation");
             const auto known = intervals::Intersect(initialized[identities.at(source.name).allocation],
                                                     {{sourceOffset, sourceOffset + count}});
@@ -453,19 +458,28 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
                 }
             }
             for (const auto &pass : desc.passes) {
-                const bool sampled =
-                    std::any_of(pass.commands.begin(), pass.commands.end(), [&](const GraphCommandDesc &command) {
-                        return command.BindsResource(tex.name) ||
-                               (command.type == GraphCommandType::FullscreenQuad &&
-                                std::find(pass.readTextures.begin(), pass.readTextures.end(), tex.name) !=
-                                    pass.readTextures.end());
-                    });
-                const bool sampledByMaterial =
-                    std::any_of(pass.commands.begin(), pass.commands.end(), [&](const GraphCommandDesc &command) {
-                        return command.type != GraphCommandType::FullscreenQuad && command.BindsResource(tex.name);
-                    });
-                if (sampled && ((tex.samples != 1 && sampledByMaterial) ||
-                                (tex.IsDepth() && !generation->description.sampledDepth))) {
+                const auto *command = pass.PrimaryCommand();
+                if (!command)
+                    continue;
+                const bool attachmentOnlyDepth = tex.IsDepth() && !generation->description.sampledDepth;
+                if (command->type == GraphCommandType::ComputeWork) {
+                    // Multisampling is a reflected type, but sampling must be enabled on the import.
+                    if (attachmentOnlyDepth) {
+                        const auto port = std::find_if(command->inputBindings.begin(), command->inputBindings.end(),
+                                                       [&](const auto &input) { return input.second == tex.name; });
+                        if (port != command->inputBindings.end()) {
+                            INXLOG_ERROR("Graph compute input '", pass.name, ".", port->first,
+                                         "' requires Sampled usage for texture '", tex.name, "'");
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                const bool fullscreen = command->type == GraphCommandType::FullscreenQuad;
+                const bool sampled = command->BindsResource(tex.name) ||
+                                     (fullscreen && std::find(pass.readTextures.begin(), pass.readTextures.end(),
+                                                              tex.name) != pass.readTextures.end());
+                if (sampled && ((tex.samples != 1 && !fullscreen) || attachmentOnlyDepth)) {
                     INXLOG_ERROR("Material sampling requires resolved color; depth sampling requires sampledDepth: ",
                                  tex.name);
                     return false;
@@ -772,6 +786,12 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             case GraphBufferAccessType::TransferWrite:
                 requiredUsage = static_cast<uint32_t>(GraphBufferUsage::TransferDestination);
                 break;
+            case GraphBufferAccessType::VertexRead:
+                requiredUsage = static_cast<uint32_t>(GraphBufferUsage::Vertex);
+                break;
+            case GraphBufferAccessType::IndexRead:
+                requiredUsage = static_cast<uint32_t>(GraphBufferUsage::Index);
+                break;
             }
             if ((buffer->second->usage & requiredUsage) == 0) {
                 INXLOG_ERROR("SceneRenderGraph::ApplyPythonGraph: pass '", pass.name, "' buffer '", access.resource,
@@ -994,9 +1014,8 @@ bool ValidateRenderGraphDescription(const RenderGraphDescription &desc, const rh
             try {
                 ValidateFullscreenColorOutputs(*command->fullscreenProgram, formats.data(),
                                                static_cast<uint32_t>(pass.writeColors.size()));
-                const auto &program = *command->fullscreenProgram;
-                const auto parameters = FullscreenRenderer::PrepareParameters(program, command->parameters);
-                for (const auto &input : PrepareGraphFullscreenInputs(desc, pass, *command, program, parameters)) {
+                const auto bindings = PrepareGraphFullscreenBindings(desc, pass, *command, *command->fullscreenProgram);
+                for (const auto &input : bindings.inputs) {
                     if (!input.texture)
                         continue;
                     const auto &binding = input.resource->binding;

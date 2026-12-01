@@ -1,19 +1,7 @@
-"""
-Unified layout utilities and field renderers for Inspector panel sub-modules.
+"""Shared field renderers, layout helpers, and value comparisons for the Inspector.
 
-All inspector code (components, render-stack, materials) **must** use the
-functions in this module for a consistent look and feel.  DO NOT duplicate
-field-rendering logic in individual inspector modules.
-
-Hierarchy of abstractions
-~~~~~~~~~~~~~~~~~~~~~~~~~
-1.  **Constants** — drag-speeds, padding, minimum widths.
-2.  **Layout helpers** — ``field_label``, ``max_label_w``, ``pretty_field_name``.
-3.  **Enum helpers** — robust Python-Enum / pybind11-enum compat.
-4.  **Unified field renderers** — ``render_serialized_field`` (FieldType-based),
-    ``render_material_property`` (Material JSON type-system).
-5.  **Change-detection** — ``has_field_changed``, ``float_close``.
-6.  **Misc UI widgets** — ``render_info_text``, ``render_apply_revert``.
+Use ``render_serialized_field`` for component fields and
+``render_material_property`` for material fields.
 """
 
 from __future__ import annotations
@@ -71,9 +59,10 @@ def preserve_ui_float_precision(candidate, original):
             preserve_ui_float_precision(value, previous)
             for value, previous in zip(candidate, original)
         )
+    from infernux.components.adaptive_list import AdaptiveListProxy
     if (
-        type(candidate) is list
-        and type(original) is list
+        isinstance(candidate, (list, AdaptiveListProxy))
+        and isinstance(original, (list, AdaptiveListProxy))
         and len(candidate) == len(original)
     ):
         return [
@@ -433,21 +422,24 @@ def render_serialized_field(ctx, wid, display_name, metadata, current_value, lab
 def has_field_changed(field_type, old_value, new_value) -> bool:
     """Check whether a serialized field value has actually changed.
 
-    Uses tolerance comparison for floats and identity check for vec
-    types (``render_serialized_field`` already creates a new vec object
-    only when the value differs).
+    Uses tolerance comparison for floats, identity check for vec
+    types, and NaN/ndarray-safe structural comparison for everything else.
     """
     from infernux.components.fields import FieldType
+    from infernux.engine.undo._base import safe_values_equal
 
     if field_type == FieldType.FLOAT:
         if isinstance(new_value, (int, float)) and isinstance(old_value, (int, float)):
+            import math
+            if math.isnan(float(new_value)) and math.isnan(float(old_value)):
+                return False
             return not float_close(float(new_value), float(old_value))
     elif field_type in (FieldType.VEC2, FieldType.VEC3, FieldType.VEC4):
         return new_value is not old_value
     elif field_type == FieldType.COLOR:
         from infernux.components.fields import rgba_equal
         return not rgba_equal(old_value, new_value)
-    return new_value != old_value
+    return not safe_values_equal(old_value, new_value)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

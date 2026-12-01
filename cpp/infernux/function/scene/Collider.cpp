@@ -76,11 +76,11 @@ nlohmann::json &Collider::AddSemanticField(SemanticTypeDescriptor &type, std::st
 // Constructor / Destructor
 // ============================================================================
 
-Collider::Collider()
+Collider::Collider() : m_store(&PhysicsECSStore::Instance())
 {
     // Native geometry cooking is also legal before a numerical world starts.
     (void)PhysicsWorld::Instance();
-    m_ecsHandle = PhysicsECSStore::Instance().AllocateCollider(this);
+    m_ecsHandle = m_store->AllocateCollider(this);
 }
 
 Collider::~Collider()
@@ -90,12 +90,26 @@ Collider::~Collider()
     if (m_physicMaterial.HasGuid())
         AssetDependencyGraph::Instance().RemoveRuntimeDependency(GetInstanceGuid(), m_physicMaterial.GetGuid());
     DetachActor();
-    PhysicsECSStore::Instance().ReleaseCollider(m_ecsHandle);
+    m_store->ReleaseCollider(m_ecsHandle);
+}
+
+void Collider::MigrateToStore(PhysicsECSStore &targetStore)
+{
+    if (m_store == &targetStore)
+        return;
+    ColliderECSData copied = Data();
+    copied.actorHandle = {};
+    DetachActor();
+    m_store->ReleaseCollider(m_ecsHandle);
+    m_store = &targetStore;
+    m_ecsHandle = m_store->AllocateCollider(this);
+    copied.owner = this;
+    DataMut() = copied;
 }
 
 void Collider::EnsureActor()
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     auto &data = DataMut();
     if (store.IsValid(data.actorHandle))
         return;
@@ -107,24 +121,24 @@ void Collider::EnsureActor()
 
 void Collider::OnHierarchyPublished()
 {
-    PhysicsECSStore::Instance().AttachCollider(this);
+    m_store->AttachCollider(this);
 }
 
 PhysicsActorData &Collider::ActorMut()
 {
     EnsureActor();
-    return PhysicsECSStore::Instance().GetActor(Data().actorHandle);
+    return m_store->GetActor(Data().actorHandle);
 }
 
 const PhysicsActorData &Collider::Actor() const
 {
     const_cast<Collider *>(this)->EnsureActor();
-    return PhysicsECSStore::Instance().GetActor(Data().actorHandle);
+    return m_store->GetActor(Data().actorHandle);
 }
 
 uint32_t Collider::GetBodyId() const
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (!store.IsValid(Data().actorHandle)) {
         if (!GetGameObject() || IsBeingDestroyed() || IsDestroyed())
             return 0xFFFFFFFF;
@@ -145,7 +159,11 @@ Rigidbody *Collider::GetAttachedRigidbody() const
 
 uint32_t Collider::GetSharedBodyId(const GameObject *gameObject)
 {
-    auto &store = PhysicsECSStore::Instance();
+    if (!gameObject)
+        return 0xFFFFFFFF;
+    auto *scene = gameObject->GetScene();
+    auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+    auto &store = world ? *world->stores.physics : PhysicsECSStore::Instance();
     const auto handle = store.FindActor(gameObject);
     return store.IsValid(handle) ? store.GetActor(handle).bodyId : 0xFFFFFFFF;
 }
@@ -159,18 +177,18 @@ void Collider::Awake()
     EnsureActor();
     if (!Data().deserialized)
         AutoFitToMesh();
-    PhysicsECSStore::Instance().QueueBodyCreation(Data().actorHandle);
+    m_store->QueueBodyCreation(Data().actorHandle);
 }
 
 void Collider::OnEnable()
 {
     EnsureActor();
-    PhysicsECSStore::Instance().RefreshActor(Data().actorHandle);
+    m_store->RefreshActor(Data().actorHandle);
 }
 
 void Collider::OnDisable()
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (!IsBeingDestroyed() && store.IsValid(Data().actorHandle))
         store.RefreshActor(Data().actorHandle);
 }
@@ -187,7 +205,7 @@ void Collider::SetIsTrigger(bool trigger)
     if (d.isTrigger == trigger)
         return;
     d.isTrigger = trigger;
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 
     const uint32_t bodyId = GetBodyId();
     if (bodyId != UINT32_MAX)
@@ -214,7 +232,7 @@ static void ApplyMaterialToBody(Collider *self)
     if (bodyId == 0xFFFFFFFF)
         return;
 
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = self->Store();
     const auto handle = store.GetCollider(self->GetECSHandle()).actorHandle;
     if (store.IsValid(handle))
         PhysicsWorld::Instance().UpdateBodyShape(store.GetActor(handle));
@@ -281,7 +299,7 @@ void Collider::SetMaterialBinding(AssetRef<PhysicMaterial> material, bool instan
     if (m_physicMaterial.HasGuid())
         graph.AddRuntimeDependency(GetInstanceGuid(), m_physicMaterial.GetGuid());
     ApplyMaterialToBody(this);
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 }
 
 void Collider::SetPhysicMaterialGuid(const std::string &guid)
@@ -371,7 +389,7 @@ void Collider::AutoFitToMesh()
 
 void Collider::DetachActor()
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     const auto handle = Data().actorHandle;
     DataMut().actorHandle = {};
     if (store.IsValid(handle))
@@ -383,7 +401,7 @@ void Collider::RebuildShape()
     if (!GetGameObject())
         return; // Prepared component values have no actor to refresh yet.
     EnsureActor();
-    PhysicsECSStore::Instance().RefreshActor(Data().actorHandle);
+    m_store->RefreshActor(Data().actorHandle);
 }
 
 // ============================================================================

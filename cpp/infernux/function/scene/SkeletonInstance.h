@@ -87,6 +87,8 @@ class SkeletonInstance final : public Component
     std::unique_ptr<Component> Clone() const override;
 
   private:
+    friend class GameObject;
+    void ReleasePoseBindings();
     void LoadDefinition(const std::string &guid);
     void BindHierarchy(bool createMissing);
     void RefreshBindings() const;

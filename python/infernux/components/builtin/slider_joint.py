@@ -13,7 +13,8 @@ class SliderJoint(BuiltinComponent):
     _cpp_type_name = "SliderJoint"
     _component_category_ = "Physics"
 
-    anchor, connected_body, enable_collision = joint_fields("SliderJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("SliderJoint")
     axis = CppProperty.from_native("SliderJoint", "axis")
     use_limits = CppProperty.from_native("SliderJoint", "use_limits")
     minimum_distance = CppProperty.from_native("SliderJoint", "minimum_distance")

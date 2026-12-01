@@ -166,7 +166,52 @@ class TextureHandle(GraphTextureDesc):
         return hash(self.name)
 
 
+def _unwrap_gpu_buffer_candidate(value):
+    """Accept a GPU compute.Buffer, contiguous GPU nn.Tensor, or GPU _TensorBuffer."""
+    from infernux.nn._tensor import Tensor
+
+    if isinstance(value, Tensor):
+        if value.device != "gpu" or not value.is_contiguous():
+            raise ValueError("RenderGraph buffer import requires a contiguous GPU Tensor or compute.Buffer")
+        return value.as_buffer(shape=value.shape or (1,))
+    tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+    if tb_cls is not None and isinstance(value, tb_cls):
+        backing = value.gpu_buffer
+        if backing is None or not value.is_contiguous:
+            raise ValueError("RenderGraph buffer import requires a contiguous GPU _TensorBuffer")
+        import numpy as np
+        from infernux.compute import Buffer
+
+        dt_map = {
+            "float32": np.float32,
+            "tf32": np.float32,
+            "int32": np.int32,
+            "uint32": np.uint32,
+            "int64": np.int64,
+        }
+        dt_name = str(value.dtype)
+        if dt_name in dt_map:
+            np_dt = dt_map[dt_name]
+            shp = tuple(value.shape) or (1,)
+        else:
+            nbytes = int(value.nbytes)
+            if nbytes % 4 != 0:
+                raise ValueError("RenderGraph sub-32-bit _TensorBuffer import requires a 4-byte-multiple byte length")
+            np_dt = np.uint32
+            shp = (max(1, nbytes // 4),)
+        return Buffer._wrap_native(
+            backing,
+            shape=shp,
+            dtype=np_dt,
+            device="gpu",
+            byte_offset=int(value.effective_byte_offset),
+            readonly=bool(value.is_readonly),
+        )
+    return value
+
+
 def _describe_imported_buffer(buffer):
+    buffer = _unwrap_gpu_buffer_candidate(buffer)
     description = getattr(buffer, "description", None)
     if (getattr(buffer, "device", None) != "gpu"
             or description is None
@@ -174,7 +219,7 @@ def _describe_imported_buffer(buffer):
             or description.lanes not in (1, 2, 3, 4)
             or getattr(buffer, "closed", True)
             or getattr(buffer, "_native", None) is None):
-        raise ValueError("import_buffer requires an open 32-bit scalar or vector GPU compute.Buffer")
+        raise ValueError("import_buffer requires an open 32-bit scalar or vector GPU compute.Buffer or Tensor")
     return description
 
 
@@ -189,6 +234,7 @@ class BufferInput:
     __slots__ = ("_layout", "_native", "_requirement")
 
     def __init__(self, initial):
+        initial = _unwrap_gpu_buffer_candidate(initial)
         self._layout = self._describe_value(initial)
         self._native = _Infernux._GraphBufferInput(initial._native, self._layout.byte_offset, self._layout.byte_length)
         self._requirement = None
@@ -238,12 +284,16 @@ class BufferInput:
             raise ValueError("an output index requires a tuple result")
         slot, = targets
         if isinstance(result, Tensor):
-            with result.as_buffer() as buffer:
+            buffer = result.as_buffer(shape=slot._layout.shape)
+            try:
                 slot._publish(buffer)
+            finally:
+                buffer._close(flush=False)
         else:
             slot._publish(result)
 
     def _publish(self, value):
+        value = _unwrap_gpu_buffer_candidate(value)
         layout = self._describe_value(value)
         if (layout.shape, layout.byte_offset) != (self._layout.shape, self._layout.byte_offset):
             raise ValueError("Render buffer input publication must preserve its shape and byte offset")
@@ -251,10 +301,11 @@ class BufferInput:
 
     @staticmethod
     def _describe_value(value):
-        from infernux.compute import _accepted_buffer_version
+        from infernux.compute import _accepted_buffer_version, _flush_coalesced
 
         layout = _describe_imported_buffer(value)
         value._require_open()
+        _flush_coalesced(getattr(value, "_host", None))
         _accepted_buffer_version(value)
         return layout
 
@@ -407,6 +458,7 @@ class RenderPassBuilder:
         self._override_material = ""
         self._renderer_selection = None
         self._input_bindings: Dict[str, str] = {}  # shader resource -> graph resource
+        self._complete_texture_writes: tuple[str, ...] = ()
         self._light_index = 0
         self._screen_ui_list = 0
         self._world_ui_layer_mask = 0xffffffff
@@ -423,6 +475,7 @@ class RenderPassBuilder:
         self._copy_buffer_offset = 0
         self._work_binding = ""
         self._side_effect = False
+        self._async_compute = True
         self._events: list[GraphEventDesc] = []
 
     @property
@@ -937,13 +990,31 @@ class RenderPassBuilder:
         self._copy_buffer_offset = offset
         return self
 
-    def compute_work(self, binding: WorkBinding) -> "RenderPassBuilder":
-        """Record the common prepared work in this frame's graphics submission."""
+    def compute_work(self, binding: WorkBinding, *, writes_all: Sequence[str] = ()) -> "RenderPassBuilder":
+        """Record the common prepared work in this frame's graphics submission.
+
+        ``writes_all`` names write-only 2D storage texture bindings. Each
+        dispatch with a matching graph-defined 2D extent must write every texel
+        of the bound output. The graph can then drop unused earlier writes.
+        """
         if self._pass_type != "compute":
             raise ValueError("compute_work() requires graph.add_compute_pass()")
         if not isinstance(binding, WorkBinding) or binding._graph is not self._graph:
             raise ValueError("WorkBinding does not belong to this RenderGraph")
+        if isinstance(writes_all, str):
+            raise ValueError("writes_all requires a sequence of nonempty shader binding names")
+        ports = tuple(writes_all)
+        if any(not isinstance(name, str) or not name for name in ports):
+            raise ValueError("writes_all requires a sequence of nonempty shader binding names")
+        self._complete_texture_writes = tuple(dict.fromkeys(ports))
         self._action, self._work_binding = "compute_work", binding.name
+        return self
+
+    def set_async_compute(self, enabled: bool = True) -> "RenderPassBuilder":
+        """Configure whether this compute pass may execute on the async compute queue."""
+        if self._pass_type != "compute":
+            raise ValueError("set_async_compute() requires graph.add_compute_pass()")
+        self._async_compute = bool(enabled)
         return self
 
     def present(self, source) -> "RenderPassBuilder":
@@ -1016,7 +1087,6 @@ class RenderGraph:
         self._temporal_jitter = False
         self._scene_radiance = None
         # Diffuse GI may record a corrected image: (shader id, textures, parameters).
-        self._scene_radiance_feedback = None
         # Built-in TAA writes the scene radiance history itself.
         # Built-in pipelines own anti-aliasing; the legacy TAA effect passes through.
         self._builtin_anti_aliasing = False
@@ -1559,13 +1629,10 @@ class RenderGraph:
         if color is None:
             scene = self.current_pass_result
             color = scene.sample("color") if scene is not None and scene.has("color") else self.get_texture("color")
-        shader_id, textures, params = self._scene_radiance_feedback or ("infernux/internal/fullscreen_copy", {}, {})
         with self.add_pass("Record Scene Radiance") as record:
-            record.set_textures({"source_tex": color, **textures})
-            for key, value in params.items():
-                record.set_param(key, value)
+            record.set_texture("source_tex", color)
             record.write_color(history[1])
-            record.fullscreen_quad(shader_id)
+            record.fullscreen_quad("infernux/internal/fullscreen_copy")
 
     def get_texture(self, name: str) -> Optional[TextureHandle]:
         """Look up a texture by its string alias.
@@ -1712,6 +1779,8 @@ class RenderGraph:
 
         if not isinstance(work, Work):
             raise TypeError("bind_work requires compute.Work")
+        if work.device != "gpu":
+            raise ValueError("render graph Work requires GPU buffers")
         native = work._require_open()
         binding_name = self._scoped_name(str(name).strip())
         if not str(name).strip() or any(binding.name == binding_name for binding in self._work_bindings):
@@ -1775,7 +1844,11 @@ class RenderGraph:
             description = buffer._layout
             byte_size = description.byte_length
         else:
+            from infernux.compute import _flush_coalesced
+
+            buffer = _unwrap_gpu_buffer_candidate(buffer)
             description = _describe_imported_buffer(buffer)
+            _flush_coalesced(getattr(buffer, "_host", None))
             byte_size = buffer.nbytes
             if int(buffer._native.last_write_serial) == 0:
                 raise ValueError("import_buffer requires an accepted producer; pending compute work is not ready")
@@ -2054,9 +2127,11 @@ class RenderGraph:
         """Add a transfer-domain texture or buffer copy pass."""
         return self._add_typed_pass(name, "copy")
 
-    def add_compute_pass(self, name: str) -> RenderPassBuilder:
+    def add_compute_pass(self, name: str, *, async_compute: bool = True) -> RenderPassBuilder:
         """Add common GPU work to the current graphics graph."""
-        return self._add_typed_pass(name, "compute")
+        builder = self._add_typed_pass(name, "compute")
+        builder._async_compute = bool(async_compute)
+        return builder
 
     def add_present_pass(self, name: str) -> RenderPassBuilder:
         """Add the final graph export pass."""
@@ -2559,6 +2634,7 @@ class RenderGraph:
                 accesses.append(access)
             pd.buffer_accesses = accesses
             pd.side_effect = p._side_effect
+            pd.async_compute = bool(p._async_compute)
             pd.events = p._events
 
             if p._clear_color is not None:
@@ -2590,6 +2666,8 @@ class RenderGraph:
                 if p._renderer_selection is not None:
                     command.renderer_selection = p._renderer_selection._native
                 command.input_bindings = list(p._input_bindings.items())
+                if p._complete_texture_writes:
+                    command.complete_texture_writes = list(p._complete_texture_writes)
                 command.light_index = p._light_index
                 command.screen_ui_list = p._screen_ui_list
                 if p._action == "draw_world_ui":

@@ -1129,3 +1129,82 @@ def test_created_fragment_template_declares_its_material_inputs_and_sliders(tmp_
     for target in definition.compile()["targets"]:
         entries = {entry["name"] for entry in target["entries"]}
         assert {"vertex_main", "fragment_main", "fragment_gbuffer", "fragment_depth"} <= entries
+
+
+def test_inspector_directives_on_frag_and_vert_keep_gpu_program_invariant(tmp_path):
+    from infernux._compiler.shader import _lower_source
+
+    frag_source = '''import infernux.shader as shader
+
+
+class StyledSurface(shader.surface):
+    shader_id = "tests/styled_surface"
+    albedo_map = shader.material.texture_2d(label="Base Map", inline="base_color", section="Surface Inputs")
+    base_color = shader.material.color(label="Base Color")
+    normal_map = shader.material.texture_2d(default="normal", label="Normal Map", inline="normal_scale")
+    normal_scale = shader.material.float(default=1.0, range=(0.0, 2.0), slider=False, visible_if="normal_map")
+    mode = shader.material.int(default=0, label="Mode", choices=("Fast", "Quality"), indent=1)
+    tint_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0), st=True)
+    hidden_bias = shader.material.float(default=0.25, hidden=True)
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        uv = ctx.uv0 * self.tint_st.xy + self.tint_st.zw
+        base = shader._surface_sample(self.albedo_map, uv)
+        return shader.SurfaceData(albedo=base.rgb * self.base_color.rgb, smoothness=0.5, alpha=base.a * self.base_color.a)
+'''
+    plain_frag = '''import infernux.shader as shader
+
+
+class StyledSurface(shader.surface):
+    shader_id = "tests/styled_surface"
+    albedo_map = shader.material.texture_2d(label="Base Map")
+    base_color = shader.material.color(label="Base Color")
+    normal_map = shader.material.texture_2d(default="normal", label="Normal Map")
+    normal_scale = shader.material.float(default=1.0, range=(0.0, 2.0))
+    mode = shader.material.int(default=0, label="Mode")
+    tint_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0))
+    hidden_bias = shader.material.float(default=0.25)
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        uv = ctx.uv0 * self.tint_st.xy + self.tint_st.zw
+        base = shader._surface_sample(self.albedo_map, uv)
+        return shader.SurfaceData(albedo=base.rgb * self.base_color.rgb, smoothness=0.5, alpha=base.a * self.base_color.a)
+'''
+    assert parse_shader(frag_source, str(tmp_path / "styled.frag.py"), "styled").generated_source == (
+        parse_shader(plain_frag, str(tmp_path / "styled.frag.py"), "styled").generated_source
+    )
+
+    vert_source = '''import infernux.shader as shader
+
+
+class StyledVertex(shader.vert):
+    shader_id = "tests/styled_vert"
+    height_map = shader.material.texture_2d(label="Height Map", inline="amplitude", section="Vertex Wave")
+    amplitude = shader.material.float(default=0.2, range=(0.0, 2.0), slider=False)
+    wave_mode = shader.material.int(default=0, choices=("Sine", "Gerstner"), tooltip="Wave profile")
+
+    def deform(self, vertex: shader.VertexData, ctx: shader.VertexContext) -> shader.VertexData:
+        vertex.position_os.y += self.amplitude
+        return vertex
+'''
+    vert_code, _, vert_schema_json, _ = _lower_source(
+        vert_source, str(tmp_path / "styled.vert.py"), "styled_vert", None, False, None, (),
+    )
+    assert "float amplitude;" in vert_code
+    import json
+    vert_schema = json.loads(vert_schema_json)
+    vfields = {item["name"]: item for item in vert_schema["parameters"]}
+    assert vfields["height_map"]["inline"] == "amplitude"
+    assert vfields["height_map"]["section"] == "Vertex Wave"
+    assert vfields["amplitude"]["slider"] is False
+    assert vfields["wave_mode"]["choices"] == ["Sine", "Gerstner"]
+
+    bad_inline = frag_source.replace('inline="base_color"', 'inline="missing_param"')
+    with pytest.raises(SyntaxError, match="inline target"):
+        parse_shader(bad_inline, str(tmp_path / "bad_inline.frag.py"), "bad_inline")
+
+    bad_choices = frag_source.replace(
+        'choices=("Fast", "Quality")', 'choices=()'
+    )
+    with pytest.raises(SyntaxError, match="choices"):
+        parse_shader(bad_choices, str(tmp_path / "bad_choices.frag.py"), "bad_choices")

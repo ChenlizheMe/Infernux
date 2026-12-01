@@ -12,6 +12,7 @@ import re
 import shutil
 import time
 
+from infernux._source_kinds import source_extension
 from infernux.debug import Debug
 from infernux.engine.asset_creation import AssetCreationResult
 from infernux.engine.path_utils import (
@@ -59,11 +60,11 @@ FRAGMENT_SHADER_TEMPLATE = '''import infernux.shader as shader
 
 class {shader_id}(shader.surface):
     shader_id = "project/{file_stem}"
+    albedo_map = shader.material.texture_2d(label="基础贴图", inline="base_color", section="Surface Inputs")
     base_color = shader.material.color(label="颜色")
     metallic = shader.material.float(range=(0.0, 1.0), label="金属度")
     smoothness = shader.material.float(default=0.5, range=(0.0, 1.0), label="光滑度")
-    albedo_map = shader.material.texture_2d()
-    albedo_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0))
+    albedo_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0), st=True)
 
     def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
         uv = ctx.uv0 * self.albedo_map_st.xy + self.albedo_map_st.zw
@@ -138,10 +139,9 @@ def _asset_name_error(name: str) -> str:
     return ""
 
 def get_unique_name(current_path: str, base_name: str, extension: str = "") -> str:
-    """Return a *base_name* that doesn't clash with existing entries in *current_path*.
+    """Return a unique base name within the current directory.
 
-    *extension* is considered when checking for conflicts but is NOT appended
-    to the returned string.
+    Include the extension when checking for collisions. Return the base name.
     """
     name = base_name + extension
     full_path = os.path.join(current_path, name)
@@ -162,6 +162,15 @@ def get_unique_name(current_path: str, base_name: str, extension: str = "") -> s
         if counter > 999:
             break
     return f"{base_name}{counter}"
+
+
+def _split_asset_filename(name: str) -> tuple[str, str]:
+    """Keep author-source compound suffixes intact while naming Project files."""
+    # source_extension owns shader classification. Particle scripts are also
+    # static programs, while that shared query intentionally reports .py.
+    extension = ".particle.py" if name.casefold().endswith(".particle.py") else source_extension(name)
+    extension = name[-len(extension):] if extension else ""
+    return (name[:-len(extension)], extension) if extension else (name, "")
 
 
 def plan_asset_paste(
@@ -206,7 +215,7 @@ def plan_asset_paste(
         if os.path.isdir(source):
             base, extension = name, ""
         else:
-            base, extension = os.path.splitext(name)
+            base, extension = _split_asset_filename(name)
 
         counter = 0
         while True:
@@ -272,7 +281,7 @@ def _notify_asset_moved(
 ):
     from infernux.core.assets import AssetManager
 
-    result = AssetManager.move_asset(
+    result = AssetManager._move_project_asset(
         old_path,
         new_path,
         database=asset_database,
@@ -418,7 +427,7 @@ def move_paths_batch(
                 and all(guid for _source, _destination, guid in asset_relocation_entries)
             )
             if use_native_batch:
-                results = AssetManager.move_assets_batch(move_pairs, database=database, write_scope=write_scope)
+                results = AssetManager._move_project_assets(move_pairs, database=database, write_scope=write_scope)
                 if len(results) != len(move_pairs) or any(not result for result in results):
                     message = next(
                         (str(getattr(result, "error", "") or "") for result in results if not result),
@@ -538,7 +547,7 @@ def move_item_to_directory(item_path: str, dest_dir: str, asset_database=None):
     name = os.path.basename(item_abs)
     new_path = os.path.join(dest_abs, name)
     if os.path.exists(new_path) and not same_path(new_path, item_abs):
-        base, ext = os.path.splitext(name)
+        base, ext = _split_asset_filename(name)
         if os.path.isdir(item_abs):
             base = name
             ext = ""
@@ -548,7 +557,7 @@ def move_item_to_directory(item_path: str, dest_dir: str, asset_database=None):
     return move_path(item_abs, new_path, asset_database)
 
 
-def _copy_file_as_new_asset(source: str, destination: str) -> None:
+def _copy_file_as_new_asset(source: str, destination: str, *, write_scope=None) -> None:
     """Copy one source file while regenerating asset-owned identities."""
     if source.lower().endswith(".particlegraph"):
         from dataclasses import replace
@@ -556,17 +565,32 @@ def _copy_file_as_new_asset(source: str, destination: str) -> None:
 
         from infernux.particle.asset import ParticleGraphAsset
 
-        graph = ParticleGraphAsset.load(source)
-        replace(
-            graph,
+        from infernux.core.document_store import write_document_text
+        from infernux.lib import DocumentFileState
+
+        graph = replace(
+            ParticleGraphAsset.load(source),
             stable_id=uuid.uuid4().hex,
             name=os.path.splitext(os.path.basename(destination))[0],
-        ).save(destination)
+        )
+        # Source creation belongs to this copy. The normal importer publishes
+        # the new GUID's AOT product after all copied sources are present.
+        write_document_text(destination, graph.canonical_json() + "\n",
+                            expected_file_state=DocumentFileState(), write_scope=write_scope)
         return
-    shutil.copy2(source, destination)
+    created = False
+    try:
+        with open(source, "rb") as original, open(destination, "xb") as copied:
+            created = True
+            shutil.copyfileobj(original, copied)
+        shutil.copystat(source, destination)
+    except Exception:
+        if created:
+            os.remove(destination)
+        raise
 
 
-def copy_path_as_new_asset(source: str, destination: str, asset_database=None):
+def copy_path_as_new_asset(source: str, destination: str, asset_database=None, *, write_scope=None):
     """Copy a file or directory as a distinct asset and import the result.
 
     Sidecar metadata is never copied. ParticleGraph owns an additional AOT
@@ -583,10 +607,27 @@ def copy_path_as_new_asset(source: str, destination: str, asset_database=None):
     if os.path.isdir(source_abs) and is_path_within(destination_abs, source_abs):
         return None
 
+    with asset_mutation_scope((source_abs, destination_abs),
+                              directories=(source_abs, destination_abs), write_scope=write_scope) as scope:
+        if not os.path.exists(source_abs) or os.path.exists(destination_abs):
+            return None
+        return _copy_path_as_new_asset_owned(source_abs, destination_abs, asset_database, write_scope=scope)
+
+
+class _AssetCopyFailure(RuntimeError):
+    def __init__(self, error, *, owns_destination: bool):
+        super().__init__(str(error))
+        self.owns_destination = owns_destination
+
+
+def _copy_path_as_new_asset_owned(source_abs, destination_abs, asset_database, *, write_scope):
+
     copied_files: list[str] = []
+    created_root = False
     try:
         if os.path.isdir(source_abs):
-            os.makedirs(destination_abs)
+            os.mkdir(destination_abs)
+            created_root = True
             for directory, dirnames, filenames in os.walk(source_abs):
                 dirnames[:] = [
                     name for name in dirnames if not name.lower().endswith(".meta")
@@ -602,27 +643,31 @@ def copy_path_as_new_asset(source: str, destination: str, asset_database=None):
                     if filename.lower().endswith(".meta"):
                         continue
                     target = os.path.join(target_directory, filename)
-                    _copy_file_as_new_asset(os.path.join(directory, filename), target)
+                    _copy_file_as_new_asset(os.path.join(directory, filename), target, write_scope=write_scope)
                     copied_files.append(target)
         else:
             if source_abs.lower().endswith(".meta"):
                 return None
             os.makedirs(os.path.dirname(destination_abs), exist_ok=True)
-            _copy_file_as_new_asset(source_abs, destination_abs)
+            _copy_file_as_new_asset(source_abs, destination_abs, write_scope=write_scope)
+            created_root = True
             copied_files.append(destination_abs)
-    except Exception:
-        if os.path.isdir(destination_abs):
+    except Exception as error:
+        if created_root and os.path.isdir(destination_abs):
             shutil.rmtree(destination_abs, ignore_errors=True)
-        elif os.path.exists(destination_abs):
+        elif created_root and os.path.exists(destination_abs):
             try:
                 os.remove(destination_abs)
             except OSError:
                 pass
-        raise
+        raise _AssetCopyFailure(error, owns_destination=created_root and os.path.exists(destination_abs)) from error
 
-    if asset_database:
-        for copied_file in copied_files:
-            _import_new_asset(copied_file, asset_database)
+    try:
+        if asset_database:
+            for copied_file in copied_files:
+                _import_new_asset(copied_file, asset_database, write_scope=write_scope)
+    except Exception as error:
+        raise _AssetCopyFailure(error, owns_destination=True) from error
     return destination_abs
 
 
@@ -643,10 +688,10 @@ def _write_new_text_asset(path: str, content: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def _import_new_asset(path: str, asset_database) -> str:
+def _import_new_asset(path: str, asset_database, *, write_scope=None) -> str:
     from infernux.core.assets import AssetManager
 
-    result = AssetManager.import_asset(path, database=asset_database)
+    result = AssetManager._import_project_asset(path, asset_database, write_scope=write_scope)
     if not result or not result.guid:
         raise RuntimeError(result.error or f"AssetDatabase failed to import '{path}'")
     if path.lower().endswith(".prefab"):
@@ -1104,8 +1149,10 @@ def create_render_effect(
     from infernux.renderstack.render_effect_compiler import get_render_effect_feature
 
     try:
-        get_render_effect_feature(feature_type)
-        content = dump_render_effect_document(RenderEffectAsset(feature_type=feature_type))
+        feature = get_render_effect_feature(feature_type)
+        content = dump_render_effect_document(
+            feature.with_parameter_defaults(RenderEffectAsset(feature_type=feature_type))
+        )
     except (TypeError, ValueError) as exc:
         return AssetCreationResult(False, str(exc))
 
@@ -1177,22 +1224,66 @@ def create_timelinefsm(current_path: str, fsm_name: str, asset_database=None):
 # Delete & Rename
 # ---------------------------------------------------------------------------
 
+def _quarantine_root_for_delete(item_path: str, asset_database=None) -> str:
+    """Return a same-volume hidden quarantine directory inside the project."""
+    project_root = ""
+    if asset_database is not None:
+        project_root = str(getattr(asset_database, "project_root", "") or "").strip()
+    if not project_root:
+        try:
+            from infernux.engine.project_context import get_project_root
+
+            project_root = str(get_project_root() or "").strip()
+        except Exception:
+            project_root = ""
+    base_dir = (
+        os.path.join(project_root, "Library", ".inx-trash")
+        if project_root and os.path.isdir(project_root)
+        else os.path.join(os.path.dirname(os.path.abspath(item_path)), ".inx-trash")
+    )
+    os.makedirs(base_dir, exist_ok=True)
+    import uuid
+
+    tx_dir = os.path.join(base_dir, uuid.uuid4().hex)
+    os.makedirs(tx_dir, exist_ok=True)
+    return tx_dir
+
+
+def _move_with_transient_retry(src: str, dst: str, attempts: int = 5) -> None:
+    import gc
+
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            gc.collect()
+            time.sleep(0.08 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
 def delete_item(item_path: str, asset_database=None, *, write_scope=None):
-    """Delete a file or directory from the filesystem and notify AssetDatabase."""
+    """Move the asset to quarantine before retiring its database entry.
+
+    If the move fails, leave the asset, its metadata, and its GUID registered.
+    """
     if not item_path or not os.path.exists(item_path):
         return False
 
-    is_dir = os.path.isdir(item_path)
     with asset_mutation_scope((item_path,), directories=(item_path,),
                               asset_database=asset_database, delete=True, write_scope=write_scope) as write_scope:
         is_dir = os.path.isdir(item_path)
+        from infernux.core.assets import AssetManager
+        database = asset_database if asset_database is not None else AssetManager._asset_database
+
         deleted_children = []
         if is_dir:
-            from infernux.core.assets import AssetManager
-            database = asset_database if asset_database is not None else AssetManager.require_asset_database()
-            # Capture child identities before deleting their sidecars. Directory
-            # deletion must publish the same retirement as deleting each asset;
-            # waiting for filesystem watcher events permits stale same-path imports.
+            if database is None:
+                database = AssetManager.require_asset_database()
+            # Capture child identities before moving the source files.
             for directory, subdirectories, filenames in os.walk(item_path):
                 subdirectories.sort()
                 for filename in sorted(filenames):
@@ -1202,57 +1293,80 @@ def delete_item(item_path: str, asset_database=None, *, write_scope=None):
                     guid = database.get_guid_from_path(path)
                     if guid:
                         deleted_children.append((path, guid))
+
         deleted_script_guid = ""
-        if is_dir or item_path.lower().endswith('.py'):
-            from infernux.components.script_loader import clear_deleted_script_errors
-            clear_deleted_script_errors(item_path)
         if not is_dir and item_path.lower().endswith('.py'):
-            if asset_database is not None:
-                deleted_script_guid = str(asset_database.get_guid_from_path(item_path) or "").strip()
+            if database is not None:
+                deleted_script_guid = str(database.get_guid_from_path(item_path) or "").strip()
             if not deleted_script_guid:
                 from infernux.core.asset_types import read_meta_guid
                 deleted_script_guid = read_meta_guid(item_path)
 
-        # Notify BEFORE removing the file — GUID is still resolvable at this point
-        if not is_dir:
-            from infernux.core.assets import AssetManager
-            if not AssetManager.delete_asset(
-                item_path,
-                database=asset_database,
-                guid_hint=deleted_script_guid,
-                write_scope=write_scope,
-            ):
-                raise RuntimeError(f"AssetDatabase failed to delete '{item_path}'")
+        # Phase 1: Atomically quarantine target (and its root .meta sidecar) into
+        # same-volume `.inx-trash/<tx>`. If ANY file inside `item_path` is held
+        # open exclusively by another process, Windows blocks the rename here
+        # before changing any metadata or GUID mappings.
+        trash_dir = ""
+        moved_pairs: list[tuple[str, str]] = []
+        meta_path = item_path + ".meta"
         try:
-            if is_dir:
-                shutil.rmtree(item_path)
-            else:
-                # On Windows, transient locks (antivirus, indexer, font loader)
-                # can prevent deletion.  Retry with increasing delays.
-                import gc
-                last_exc = None
-                for _attempt in range(5):
-                    try:
-                        os.remove(item_path)
-                        last_exc = None
-                        break
-                    except PermissionError as pe:
-                        last_exc = pe
-                        gc.collect()
-                        time.sleep(0.15 * (_attempt + 1))
-                if last_exc is not None:
-                    Debug.log_warning(
-                        f"Cannot delete '{os.path.basename(item_path)}': "
-                        f"file may be in use by another process. ({last_exc})"
-                    )
-                    return False
-        except OSError as _exc:
-            Debug.log_warning(f"Delete failed: {type(_exc).__name__}: {_exc}")
+            trash_dir = _quarantine_root_for_delete(item_path, database)
+            quarantined_target = os.path.join(trash_dir, "target")
+            _move_with_transient_retry(item_path, quarantined_target)
+            moved_pairs.append((quarantined_target, item_path))
+            if os.path.exists(meta_path):
+                quarantined_meta = os.path.join(trash_dir, "target.meta")
+                _move_with_transient_retry(meta_path, quarantined_meta)
+                moved_pairs.append((quarantined_meta, meta_path))
+        except OSError as exc:
+            # Roll back a partial quarantine move before changing the asset registration.
+            for q_src, orig_dst in reversed(moved_pairs):
+                try:
+                    if os.path.exists(q_src) and not os.path.exists(orig_dst):
+                        os.replace(q_src, orig_dst)
+                except OSError:
+                    pass
+            if trash_dir:
+                shutil.rmtree(trash_dir, ignore_errors=True)
+            Debug.log_warning(
+                f"Cannot delete '{os.path.basename(item_path)}': "
+                f"file may be in use by another process. ({type(exc).__name__}: {exc})"
+            )
             return False
 
-        for path, guid in deleted_children:
-            if not AssetManager.delete_asset(path, database=database, guid_hint=guid, write_scope=write_scope):
-                raise RuntimeError(f"AssetDatabase failed to delete '{path}'")
+        # Phase 2: Source & sidecar are safely off the live path; commit catalog retirement.
+        if is_dir or item_path.lower().endswith('.py'):
+            from infernux.components.script_loader import clear_deleted_script_errors
+            clear_deleted_script_errors(item_path)
+
+        try:
+            if not is_dir:
+                if not AssetManager.delete_asset(
+                    item_path,
+                    database=asset_database,
+                    guid_hint=deleted_script_guid,
+                    write_scope=write_scope,
+                ):
+                    raise RuntimeError(f"AssetDatabase failed to delete '{item_path}'")
+            else:
+                for path, guid in deleted_children:
+                    if not AssetManager.delete_asset(path, database=database, guid_hint=guid, write_scope=write_scope):
+                        raise RuntimeError(f"AssetDatabase failed to delete '{path}'")
+        except Exception:
+            # Restore quarantined files if catalog commit unexpectedly rejected deletion.
+            for q_src, orig_dst in reversed(moved_pairs):
+                try:
+                    if os.path.exists(q_src) and not os.path.exists(orig_dst):
+                        os.replace(q_src, orig_dst)
+                except OSError:
+                    pass
+            if trash_dir:
+                shutil.rmtree(trash_dir, ignore_errors=True)
+            raise
+
+        # Phase 3: Purge quarantined payload on disk.
+        if trash_dir:
+            shutil.rmtree(trash_dir, ignore_errors=True)
 
         if is_dir:
             from infernux.engine.interaction import AssetMutationKind, AssetMutationService
@@ -1275,8 +1389,8 @@ def rename_destination(old_path: str, new_name: str) -> str:
     if _asset_name_error(safe_name):
         return ""
     if os.path.isfile(old_path):
-        _, extension = os.path.splitext(old_path)
-        if extension and not safe_name.lower().endswith(extension.lower()):
+        _base, extension = _split_asset_filename(os.path.basename(old_path))
+        if extension and not safe_name.casefold().endswith(extension.casefold()):
             safe_name += extension
     return os.path.join(os.path.dirname(old_path), safe_name)
 

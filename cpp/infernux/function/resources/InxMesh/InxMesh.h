@@ -21,6 +21,7 @@ namespace infernux
 class InxSkinnedMesh;
 class InxMaterial;
 class InxResourceMeta;
+class ModelMeshIdentityIndex;
 
 /**
  * @brief A contiguous range within a shared vertex/index buffer.
@@ -248,10 +249,9 @@ class InxMesh
     {
         return m_importedScale;
     }
-    void SetImportMetadata(std::shared_ptr<const InxResourceMeta> metadata) noexcept
-    {
-        m_importMetadata = std::move(metadata);
-    }
+    void SetImportMetadata(std::shared_ptr<const InxResourceMeta> metadata);
+    [[nodiscard]] const std::vector<std::string> *FindModelMeshPath(const std::string &identity) const;
+    [[nodiscard]] std::string FindModelMeshIdentity(const std::vector<std::string> &path) const;
     [[nodiscard]] const std::shared_ptr<const InxResourceMeta> &GetImportMetadata() const noexcept
     {
         return m_importMetadata;
@@ -443,6 +443,7 @@ class InxMesh
     std::vector<ImportedModelNode> m_modelNodes;
     std::shared_ptr<const InxSkinnedMesh> m_skinnedData;
     std::shared_ptr<const InxResourceMeta> m_importMetadata;
+    std::shared_ptr<const ModelMeshIdentityIndex> m_modelMeshIdentities;
     std::optional<FileRevision> m_primaryArtifactRevision;
     MeshIndexFormat m_indexFormat = MeshIndexFormat::Auto;
     MeshCompression m_compression = MeshCompression::Off;

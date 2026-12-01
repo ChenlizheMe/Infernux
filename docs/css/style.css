@@ -151,8 +151,7 @@ img { max-width: 100%; }
    body::before: film grain (compositor-only stepped jitter).
    body::after: CRT scanlines, aperture vignette and edge chroma. */
 body::before, body::after { content: ""; position: fixed; pointer-events: none; z-index: 9000; }
-/* Oversized by exactly one 180px noise tile: the jitter stays seamless while
-   the layer is ~2.3x smaller than a 200% overlay (GPU memory scales with DPR²). */
+/* Extend the grain layer by one 180px tile on each side for the jitter animation. */
 body::before {
     top: -180px; left: -180px; width: calc(100% + 360px); height: calc(100% + 360px);
     background: var(--grain); opacity: 0.075;

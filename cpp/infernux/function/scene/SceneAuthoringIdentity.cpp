@@ -39,57 +39,79 @@ uint64_t ReadRuntimeId(const Json &value, bool nullable)
     return id;
 }
 
+template <class Id>
+void RewriteIdentity(Json &value, Id &id, bool nullable, bool declaration, const std::string &path)
+{
+    try {
+        value = id(value, nullable, declaration);
+    } catch (const std::invalid_argument &error) {
+        throw std::invalid_argument(path + ": " + error.what());
+    }
+}
+
 template <class ObjectId, class ComponentId>
-void RewriteFields(Json &value, ObjectId &objectId, ComponentId &componentId)
+void RewriteFields(Json &value, ObjectId &objectId, ComponentId &componentId, const std::string &path)
 {
     if (value.is_array()) {
-        for (auto &item : value)
-            RewriteFields(item, objectId, componentId);
+        for (size_t index = 0; index < value.size(); ++index)
+            RewriteFields(value[index], objectId, componentId, path + "[" + std::to_string(index) + "]");
     } else if (value.is_object()) {
         const auto type = value.find("$type");
         if (type != value.end() && *type == "game_object_ref") {
-            value.at("object_id") = objectId(value.at("object_id"), true, false);
+            RewriteIdentity(value.at("object_id"), objectId, true, false, path + ".object_id");
             return;
         }
         if (type != value.end() && *type == "component_ref") {
-            value.at("game_object_id") = objectId(value.at("game_object_id"), true, false);
+            RewriteIdentity(value.at("game_object_id"), objectId, true, false, path + ".game_object_id");
             if (value.contains("component_id"))
-                value["component_id"] = componentId(value.at("component_id"), true, false);
+                RewriteIdentity(value["component_id"], componentId, true, false, path + ".component_id");
             return;
         }
-        for (auto &item : value)
-            RewriteFields(item, objectId, componentId);
+        for (auto &[name, item] : value.items())
+            RewriteFields(item, objectId, componentId, path + "." + name);
     }
 }
 
 template <class ObjectId, class ComponentId>
-void RewriteDeclarations(Json &object, ObjectId &objectId, ComponentId &componentId)
+void RewriteDeclarations(Json &object, ObjectId &objectId, ComponentId &componentId, const std::string &path)
 {
-    object.at("id") = objectId(object.at("id"), false, true);
+    RewriteIdentity(object.at("id"), objectId, false, true, path + ".id");
     auto &transform = object.at("transform");
-    transform.at("component_id") = componentId(transform.at("component_id"), false, true);
-    for (auto &component : object.at("components"))
-        component.at("component_id") = componentId(component.at("component_id"), false, true);
-    for (auto &child : object.at("children"))
-        RewriteDeclarations(child, objectId, componentId);
+    RewriteIdentity(transform.at("component_id"), componentId, false, true, path + ".transform.component_id");
+    auto &components = object.at("components");
+    for (size_t index = 0; index < components.size(); ++index)
+        RewriteIdentity(components.at(index).at("component_id"), componentId, false, true,
+                        path + ".components[" + std::to_string(index) + "].component_id");
+    auto &children = object.at("children");
+    for (size_t index = 0; index < children.size(); ++index)
+        RewriteDeclarations(children.at(index), objectId, componentId, path + ".children[" + std::to_string(index) + "]");
 }
 
 template <class ObjectId, class ComponentId>
-void RewriteReferences(Json &object, ObjectId &objectId, ComponentId &componentId)
+void RewriteReferences(Json &object, ObjectId &objectId, ComponentId &componentId, const std::string &path)
 {
-    for (auto &component : object.at("components")) {
+    auto &components = object.at("components");
+    for (size_t index = 0; index < components.size(); ++index) {
+        auto &component = components.at(index);
         const std::string type = component.at("type_id").get<std::string>();
         auto &fields = component.at("data");
-        if (type.rfind("native:infernux.", 0) == 0)
-            ComponentFactory::RewriteDocumentComponentReferences(
-                type.substr(16), fields, [&](const Json &value) { return componentId(value, true, false); });
+        const auto fieldsPath = path + ".components[" + std::to_string(index) + "].data";
+        if (type.rfind("native:infernux.", 0) == 0) {
+            try {
+                ComponentFactory::RewriteDocumentComponentReferences(
+                    type.substr(16), fields, [&](const Json &value) { return componentId(value, true, false); });
+            } catch (const std::invalid_argument &error) {
+                throw std::invalid_argument(fieldsPath + ": " + error.what());
+            }
+        }
         if (type.rfind("python:", 0) == 0)
-            RewriteFields(fields, objectId, componentId);
+            RewriteFields(fields, objectId, componentId, fieldsPath);
     }
     // Prefab baselines/provenance and arbitrary native property dictionaries
     // belong to other namespaces. Never rewrite integers merely by field name.
-    for (auto &child : object.at("children"))
-        RewriteReferences(child, objectId, componentId);
+    auto &children = object.at("children");
+    for (size_t index = 0; index < children.size(); ++index)
+        RewriteReferences(children.at(index), objectId, componentId, path + ".children[" + std::to_string(index) + "]");
 }
 
 template <class ObjectId, class ComponentId>
@@ -98,12 +120,13 @@ void RewriteDocument(Json &document, ObjectId objectId, ComponentId componentId)
     if (!document.is_object() || !document.contains("objects") || !document["objects"].is_array())
         throw std::invalid_argument("Scene authoring document requires an objects array");
     // Reserve all declarations before assigning missing-reference placeholders.
-    for (auto &object : document["objects"])
-        RewriteDeclarations(object, objectId, componentId);
-    for (auto &object : document["objects"])
-        RewriteReferences(object, objectId, componentId);
+    auto &objects = document["objects"];
+    for (size_t index = 0; index < objects.size(); ++index)
+        RewriteDeclarations(objects[index], objectId, componentId, "objects[" + std::to_string(index) + "]");
+    for (size_t index = 0; index < objects.size(); ++index)
+        RewriteReferences(objects[index], objectId, componentId, "objects[" + std::to_string(index) + "]");
     if (document.contains("mainCameraComponentId"))
-        document["mainCameraComponentId"] = componentId(document.at("mainCameraComponentId"), false, false);
+        RewriteIdentity(document["mainCameraComponentId"], componentId, false, false, "mainCameraComponentId");
 }
 
 class Encoder
@@ -154,7 +177,8 @@ class Decoder
     Json operator()(const Json &value, bool nullable, bool declaration)
     {
         if (!value.is_string())
-            throw std::invalid_argument("Scene authoring document identities must be GUID strings");
+            throw std::invalid_argument(std::string("Scene authoring document identities must be GUID strings; found ") +
+                                        value.type_name());
         const auto &guid = value.get_ref<const std::string &>();
         if (nullable && guid.empty())
             return uint64_t{0};

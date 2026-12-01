@@ -160,6 +160,8 @@ class InputReadScope final
 {
   public:
     explicit InputReadScope(InputFrameLease lease, uint64_t worldId = 0) noexcept;
+    InputReadScope(InputFrameLease lease, uint64_t worldId,
+                   std::shared_ptr<InputFrameReadState> readState) noexcept;
     ~InputReadScope();
     InputReadScope(const InputReadScope &) = delete;
     InputReadScope &operator=(const InputReadScope &) = delete;
@@ -214,6 +216,7 @@ class InputManager
     /// Exactly once per new WorldFrame admission; scope entry never consumes.
     [[nodiscard]] InputFrameLease BeginWorldFrameInput(uint64_t worldId, InputFrameLease external,
                                                        uint64_t logicalFrameIndex);
+    [[nodiscard]] std::shared_ptr<InputFrameReadState> AcquireWorldReadState(uint64_t worldId);
     void RetireWorldInput(uint64_t worldId) noexcept;
     [[nodiscard]] std::shared_ptr<InputFrameReadState> RetainWorldInputReadState();
     [[nodiscard]] uint64_t GetInputReadRevision() const noexcept;
@@ -733,7 +736,6 @@ class InputManager
     ScreenState m_screenState;
     uint64_t m_frameIndex = 0;
     friend class InputReadScope;
-    [[nodiscard]] std::shared_ptr<InputFrameReadState> AcquireWorldReadState(uint64_t worldId);
     [[nodiscard]] std::shared_ptr<InputFrameReadState> FindWorldReadState(uint64_t worldId) noexcept;
     [[nodiscard]] InputFrameSample *OverrideReadFrame();
     std::unordered_map<uint64_t, std::shared_ptr<InputFrameReadState>> m_worldReadStates;

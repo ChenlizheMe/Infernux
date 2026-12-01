@@ -2,11 +2,13 @@
 
 #include "RhiCapabilities.h"
 #include "RhiDescriptors.h"
+#include "RhiPipelinePreparation.h"
 #include "RhiResourceIndex.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -19,8 +21,8 @@ namespace infernux::rhi
 /// RHI ABI version. The major component changes whenever a plugin must be
 /// rebuilt; the minor component is for additive contracts understood by the
 /// existing device vtable.
-inline constexpr uint32_t kRhiApiVersionMajor = 8;
-inline constexpr uint32_t kRhiApiVersionMinor = 1;
+inline constexpr uint32_t kRhiApiVersionMajor = 10;
+inline constexpr uint32_t kRhiApiVersionMinor = 0;
 inline constexpr uint32_t kRhiApiVersion = (kRhiApiVersionMajor << 16u) | kRhiApiVersionMinor;
 
 [[nodiscard]] constexpr bool IsRhiApiVersionCompatible(uint32_t version) noexcept
@@ -110,8 +112,8 @@ struct BindlessTextureTableBinding final
 struct DeviceLifetime final
 {
     // Resource releases take a shared lock while device Reset/destruction
-    // takes the exclusive lock. The atomic remains useful for cheap validity
-    // probes, but is not used as a release-vs-teardown synchronization point.
+    // takes the exclusive lock. The atomic supports validity checks, while
+    // the lock synchronizes releases with teardown.
     mutable std::shared_mutex gate;
     std::atomic<bool> alive{true};
 };
@@ -194,7 +196,20 @@ class Device
     [[nodiscard]] virtual BindingLayoutHandle CreateBindingLayout(const BindingLayoutDesc &desc) = 0;
     [[nodiscard]] virtual BindGroupHandle CreateBindGroup(const BindGroupDesc &desc) = 0;
     [[nodiscard]] virtual GraphicsPipelineHandle CreateGraphicsPipeline(const GraphicsPipelineDesc &desc) = 0;
+    /// Prepare a pipeline for a pending view. The owner polls readiness and
+    /// publishes before recording. An empty ticket rejects the request.
+    /// Keep the device and program alive until publication or work retirement.
+    [[nodiscard]] virtual GraphicsPipelinePreparation PrepareGraphicsPipeline(const GraphicsPipelineDesc &)
+    {
+        return {};
+    }
     [[nodiscard]] virtual ComputePipelineHandle CreateComputePipeline(const ComputePipelineDesc &desc) = 0;
+    /// Prepare a compute pipeline for deferred dispatch. Use the same
+    /// readiness and publication rules as PrepareGraphicsPipeline.
+    [[nodiscard]] virtual ComputePipelinePreparation PrepareComputePipeline(const ComputePipelineDesc &)
+    {
+        return {};
+    }
 
     virtual bool WriteBuffer(BufferHandle handle, uint64_t offset, const void *data, uint64_t byteSize) = 0;
     /// Borrow a host-visible range; this neither copies nor waits for GPU work.
@@ -260,6 +275,22 @@ class Device
     {
         (void)request;
         return {};
+    }
+
+    virtual void SetManagedHeapLimits(std::function<uint64_t()> deviceLocal, uint64_t otherHeap = 0)
+    {
+        (void)deviceLocal;
+        (void)otherHeap;
+    }
+
+    [[nodiscard]] virtual bool HasDeviceLocalAllocationPressure() const noexcept
+    {
+        return false;
+    }
+
+    [[nodiscard]] virtual uint64_t TakeDeviceLocalAllocationPressure() noexcept
+    {
+        return 0;
     }
 };
 

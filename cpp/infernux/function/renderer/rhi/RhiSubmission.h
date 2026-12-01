@@ -45,12 +45,9 @@ struct SubmissionTicket
     }
 };
 
-/// Owner-thread observation of one actually accepted graphics work batch.
-/// No native timeline, device, resource or callback is owned by this value.
-struct WorkCompletionReceipt
+/// A terminal outcome published by the owner of an accepted submission.
+struct SubmissionCompletion
 {
-    SubmissionTicket submission;
-
     [[nodiscard]] bool Succeeded() const noexcept
     {
         return m_status == Status::Succeeded;
@@ -78,6 +75,13 @@ struct WorkCompletionReceipt
         Failed,
     };
     Status m_status = Status::Pending;
+};
+
+/// Owner-thread observation of one actually accepted graphics work batch.
+/// No native timeline, device, resource or callback is owned by this value.
+struct WorkCompletionReceipt : SubmissionCompletion
+{
+    SubmissionTicket submission;
 };
 
 struct SubmissionDependency

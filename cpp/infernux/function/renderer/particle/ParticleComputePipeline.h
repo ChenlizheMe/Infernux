@@ -4,10 +4,12 @@
 #include "ParticleShaderCode.h"
 
 #include <function/renderer/rhi/RhiCommand.h>
+#include <function/renderer/rhi/RhiComputePipelinePublication.h>
 #include <function/renderer/rhi/RhiDevice.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -28,36 +30,20 @@ inline std::vector<rhi::BufferBinding> ParticleBufferBindings(std::initializer_l
 /// emitter or view resources.
 struct ParticleComputeProgram
 {
-    ParticleComputeProgram(rhi::Device &owner, const ShaderTargetCode &code,
-                           const std::vector<rhi::BindingLayoutHandle> &publishedLayouts = {})
-        : device(owner), shader(owner, code, {0}, publishedLayouts)
-    {
-        const auto &name = code.entries.front().name;
-        const auto storageLimit = device.GetCapabilities().limits.maxStorageBuffersPerStage;
-        const auto &resources = shader.GetResources();
-        const auto storageCount = std::count_if(resources.begin(), resources.end(), [](const auto &resource) {
-            return resource.binding.type == rhi::BindingType::StorageBuffer;
-        });
-        if (storageLimit && storageCount > storageLimit)
-            throw std::runtime_error("Particle stage " + name + " requires " + std::to_string(storageCount) +
-                                     " storage buffers, device supports " + std::to_string(storageLimit));
-        rhi::ComputePipelineDesc description;
-        shader.Apply(description);
-        rootConstantBytes = description.pushConstantBytes;
-        pipeline = device.CreateComputePipeline(description);
-        if (!pipeline.IsValid())
-            throw std::runtime_error("Particle compute pipeline creation failed for " + name);
-    }
+    INFERNUX_PARTICLE_RUNTIME_API ParticleComputeProgram(
+        rhi::Device &owner, const ShaderTargetCode &code,
+        const std::vector<rhi::BindingLayoutHandle> &publishedLayouts = {}, bool prepare = false);
+    INFERNUX_PARTICLE_RUNTIME_API ~ParticleComputeProgram();
 
-    ~ParticleComputeProgram()
-    {
-        device.Release(pipeline);
-    }
+    [[nodiscard]] bool TryPublish(bool wait = false);
 
     rhi::Device &device;
     DeviceShaderProgram shader;
     rhi::ComputePipelineHandle pipeline;
     uint32_t rootConstantBytes = 0;
+
+  private:
+    std::optional<rhi::ComputePipelinePublication> m_preparation;
 };
 
 /// The particle manager retains programs and shared buffer layouts across
@@ -81,31 +67,46 @@ class ParticleComputeProgramCache
 
     [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API rhi::BindingLayoutHandle AcquireStorageLayout(uint32_t bindingCount);
 
-    [[nodiscard]] std::shared_ptr<const ParticleComputeProgram> Acquire(const CompiledParticleShader &code)
-    {
-        const auto existing = m_programs.find(code);
-        if (existing != m_programs.end())
-            return existing->second;
-        auto program = std::make_shared<const ParticleComputeProgram>(m_device, *code);
-        m_programs.emplace(code, program);
-        return program;
-    }
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API std::shared_ptr<const ParticleComputeProgram>
+    Acquire(const CompiledParticleShader &code);
+
+    [[nodiscard]] INFERNUX_PARTICLE_RUNTIME_API bool Prepare(const CompiledParticleShader &code, bool wait);
+    [[nodiscard]] bool Prepare(const ShaderTargetCode &code,
+                               const std::vector<rhi::BindingLayoutHandle> &publishedLayouts, bool wait);
+    INFERNUX_PARTICLE_RUNTIME_API void Prune();
 
   private:
+    const std::shared_ptr<ParticleComputeProgram> &GetProgram(const CompiledParticleShader &code, bool prepare);
+    std::shared_ptr<ParticleComputeProgram> GetProgram(const ShaderTargetCode &code,
+                                                      const std::vector<rhi::BindingLayoutHandle> &publishedLayouts,
+                                                      bool prepare);
+
     struct ReflectedProgram
     {
         ShaderTargetCode code;
         std::vector<rhi::BindingLayoutHandle> layouts;
-        std::shared_ptr<const ParticleComputeProgram> program;
+        std::shared_ptr<ParticleComputeProgram> program;
         uint64_t lastUse;
     };
 
     rhi::Device &m_device;
     std::array<rhi::BindingLayoutHandle, rhi::BindingLayoutDesc::MaxEntries + 1> m_storageLayouts{};
-    std::unordered_map<CompiledParticleShader, std::shared_ptr<const ParticleComputeProgram>> m_programs;
+    std::unordered_map<CompiledParticleShader, std::shared_ptr<ParticleComputeProgram>> m_programs;
     std::unordered_multimap<size_t, ReflectedProgram> m_reflected;
     uint64_t m_sequence = 0;
 };
+
+inline constexpr uint32_t ParticleSpawnBindingCount = 6;
+inline constexpr uint32_t ParticleCollisionSceneBindingCount = 7;
+inline constexpr uint32_t ParticleContactBindingCount = 9;
+inline constexpr uint32_t ParticleContinuationBindingCount = 10;
+
+inline std::vector<rhi::BindingLayoutHandle> ParticleSimulationLayouts(
+    rhi::BindingLayoutHandle spawn, rhi::BindingLayoutHandle continuation,
+    rhi::BindingLayoutHandle collisionScene, rhi::BindingLayoutHandle contacts)
+{
+    return {{}, {}, {}, spawn, {}, continuation, collisionScene, contacts};
+}
 
 /// Bindings for one workspace, using the ports retained by the prepared entry.
 class ParticleComputePipeline

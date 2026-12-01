@@ -133,11 +133,14 @@ class EngineSourceScopes(FileSystemEventHandler):
         if restart:
             from infernux.debug import Debug
             from infernux.engine.play_mode import PlayModeManager
+            from infernux.engine.ui.editor_restart_dialog import notify_editor_restart_required
 
             play = PlayModeManager.instance()
             if play is not None and play.is_playing:
                 play.pause()
-            Debug.log_error("Loaded engine core/native source changed; restart the editor: " + ", ".join(sorted(restart)))
+            ordered_restart = tuple(sorted(restart))
+            Debug.log_error("Loaded engine core/native source changed; restart the editor: " + ", ".join(ordered_restart))
+            notify_editor_restart_required(self.resources._project_path, ordered_restart)
 
     def prepare(self, modules, owner):
         return tuple(resolved_path(module.__file__) for name, module in modules.items() if name in PANEL_MODULES)

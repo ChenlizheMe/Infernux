@@ -13,7 +13,8 @@ class HingeJoint(BuiltinComponent):
     _cpp_type_name = "HingeJoint"
     _component_category_ = "Physics"
 
-    anchor, connected_body, enable_collision = joint_fields("HingeJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("HingeJoint")
     axis = CppProperty.from_native("HingeJoint", "axis")
     use_limits = CppProperty.from_native("HingeJoint", "use_limits")
     minimum_angle = CppProperty.from_native("HingeJoint", "minimum_angle")

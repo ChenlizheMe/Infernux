@@ -3,7 +3,7 @@
  * @brief BoxCollider implementation — Jolt BoxShape creation & serialization.
  */
 
-// Jolt/Jolt.h MUST be the very first include in this TU
+// Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/EmptyShape.h>

@@ -30,9 +30,16 @@ glm::vec4 RoughnessChannels(const MaterialSlotData &data)
     return data.packedMetallicRoughness ? glm::vec4(0, 1, 0, 0) : glm::vec4(1, 0, 0, 0);
 }
 
-float UsesRoughnessMap(const MaterialSlotData &data)
+int SmoothnessSource(const MaterialSlotData &data)
 {
-    return data.textureGuids[static_cast<size_t>(ModelTexture::Roughness)].empty() ? 0.0f : 1.0f;
+    return data.textureGuids[static_cast<size_t>(ModelTexture::Roughness)].empty() ? 2 : 3;
+}
+
+bool UsesEmission(const MaterialSlotData &data)
+{
+    return !data.textureGuids[static_cast<size_t>(ModelTexture::Emission)].empty() ||
+           ((data.emissionColor.r > 0.0f || data.emissionColor.g > 0.0f || data.emissionColor.b > 0.0f) &&
+            data.emissionColor.a != 0.0f);
 }
 glm::vec4 SourceBaseColor(const MaterialSlotData &data)
 {
@@ -86,11 +93,12 @@ bool InxMesh::MatchesMaterialCopy(uint32_t slot, const InxMaterial &material) co
             return false;
     }
     return material.GetName() == name && material.GetFilePath() == path && state == material.GetRenderState() &&
-           matches("base_color", SourceBaseColor(data)) && matches("emission_color", data.emissionColor) &&
-           matches("normal_scale", data.normalScale) && matches("occlusion_strength", data.occlusionStrength) &&
+           matches("base_color", SourceBaseColor(data)) && matches("emission_enabled", UsesEmission(data)) &&
+           matches("emission_color", data.emissionColor) && matches("normal_scale", data.normalScale) &&
+           matches("occlusion_strength", data.occlusionStrength) &&
            matches("metallic_channels", MetallicChannels(data)) &&
            matches("smoothness_channels", RoughnessChannels(data)) &&
-           matches("smoothness_from_roughness", UsesRoughnessMap(data)) && matches("metallic", data.metallic) &&
+           matches("smoothness_source", SmoothnessSource(data)) && matches("metallic", data.metallic) &&
            matches("smoothness", data.smoothness);
 }
 
@@ -104,6 +112,7 @@ std::shared_ptr<InxMaterial> InxMesh::CreateMaterialCopy(uint32_t slot) const
     auto material = base->Clone();
     const auto &data = m_materialSlotData[slot];
     material->SetColor("base_color", SourceBaseColor(data));
+    material->SetBool("emission_enabled", UsesEmission(data));
     material->SetColor("emission_color", data.emissionColor);
     material->SetFloat("metallic", data.metallic);
     material->SetFloat("smoothness", data.smoothness);
@@ -116,7 +125,7 @@ std::shared_ptr<InxMaterial> InxMesh::CreateMaterialCopy(uint32_t slot) const
     material->SetFloat("occlusion_strength", data.occlusionStrength);
     material->SetVector4("metallic_channels", MetallicChannels(data));
     material->SetVector4("smoothness_channels", RoughnessChannels(data));
-    material->SetFloat("smoothness_from_roughness", UsesRoughnessMap(data));
+    material->SetInt("smoothness_source", SmoothnessSource(data));
     auto state = material->GetRenderState();
     ApplySourceSurface(state, data);
     material->SetRenderState(state);

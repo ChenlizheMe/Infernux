@@ -119,7 +119,8 @@ class ValueCodecRegistry:
             return value
         if isinstance(value, (bool, int, str, type(None))):
             return value
-        if isinstance(value, (list, tuple)):
+        from .adaptive_list import AdaptiveListProxy
+        if isinstance(value, (list, tuple, AdaptiveListProxy)):
             return [self.encode(item, f"{path}[{index}]") for index, item in enumerate(value)]
         if isinstance(value, dict):
             if not all(isinstance(key, str) for key in value):
@@ -231,10 +232,11 @@ class ValueCodecRegistry:
             return
 
         if field_type == FieldType.LIST:
-            if not isinstance(value, list):
+            from .adaptive_list import AdaptiveListProxy
+            if not isinstance(value, (list, AdaptiveListProxy)):
                 raise TypeError(f"{path}: LIST field requires an array")
             element_field = self._list_element_field(
-                field_meta_or_type, element_type or FieldType.UNKNOWN
+                field_meta_or_type, element_type or FieldType.UNKNOWN, path
             )
             for index, item in enumerate(value):
                 self.validate(item, element_field, f"{path}[{index}]")
@@ -311,12 +313,9 @@ class ValueCodecRegistry:
             return SerializableObject._deserialize(value)
         if field_type == FieldType.LIST:
             element_field = self._list_element_field(
-                field_meta_or_type, element_type or FieldType.UNKNOWN
+                field_meta_or_type, element_type or FieldType.UNKNOWN, path
             )
-            return [
-                self._decode(item, element_field, f"{path}[{index}]")
-                for index, item in enumerate(value)
-            ]
+            return [self._decode(item, element_field, f"{path}[{index}]") for index, item in enumerate(value)]
 
         from infernux.math import Vector2, Vector3, vec4f
         vector_types = {
@@ -351,13 +350,18 @@ class ValueCodecRegistry:
         return field_meta_or_type, None
 
     @staticmethod
-    def _list_element_field(field_meta_or_type: Any, element_type: Any) -> Any:
+    def _list_element_field(field_meta_or_type: Any, element_type: Any, path: str) -> Any:
+        from .fields import FieldType
+
+        is_default = path.endswith(".default") or ".default[" in path
+        if (not is_default and getattr(field_meta_or_type, "fixed_shape", None) is None
+                and element_type in (FieldType.BOOL, FieldType.INT, FieldType.FLOAT, FieldType.STRING)):
+            return FieldType.UNKNOWN
         if not hasattr(field_meta_or_type, "field_type"):
             return element_type
         element_field = copy.copy(field_meta_or_type)
         element_field.field_type = element_type
         element_field.element_type = None
-        from .fields import FieldType
         if element_type == FieldType.SERIALIZABLE_OBJECT:
             element_field.serializable_class = field_meta_or_type.element_class
         return element_field

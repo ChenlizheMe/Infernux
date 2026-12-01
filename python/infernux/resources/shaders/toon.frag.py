@@ -5,20 +5,20 @@ from infernux.shader.lib.surface import sample_normal, texture_uv
 class Toon(shader.surface):
     shader_id = "infernux/toon"
     shading_model = shader.ref("infernux/shading/toon")
-    base_color = shader.material.color()
+    albedo_map = shader.material.texture_2d(label="Base Map", inline="base_color", section="Surface Inputs")
+    base_color = shader.material.color(label="Base Color")
     diffuse_threshold = shader.material.float(default=0.45, range=(0.0, 1.0))
     band_softness = shader.material.float(default=0.04, range=(0.0, 0.25))
     smoothness = shader.material.float(default=0.65, range=(0.0, 1.0))
     specular_highlights = shader.material.float(default=0.35, range=(0.0, 1.0))
+    occlusion_map = shader.material.texture_2d(label="Occlusion Map", inline="ambient_occlusion")
     ambient_occlusion = shader.material.float(default=1.0, range=(0.0, 1.0))
-    normal_scale = shader.material.float(default=1.0, range=(0.0, 2.0))
+    normal_map = shader.material.texture_2d(default="normal", label="Normal Map", inline="normal_scale")
+    normal_scale = shader.material.float(default=1.0, range=(0.0, 2.0), slider=False, visible_if="normal_map")
     emission_color = shader.material.color(default=(0.0, 0.0, 0.0, 0.0), hdr=True)
-    albedo_map = shader.material.texture_2d()
-    albedo_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0))
-    occlusion_map = shader.material.texture_2d()
-    occlusion_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0))
-    normal_map = shader.material.texture_2d(default="normal")
-    normal_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0))
+    albedo_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0), st=True)
+    occlusion_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0), hidden=True)
+    normal_map_st = shader.material.vec4(default=(1.0, 1.0, 0.0, 0.0), hidden=True)
 
     def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
         base = shader.sample(self.albedo_map, texture_uv(ctx, 0, self.albedo_map_st))

@@ -43,7 +43,8 @@ def poll(database):
         time.sleep(0.002)
 
 
-def test_apply_snapshot_is_unpublished_until_owner_commit(model):
+@pytest.mark.parametrize("frame_driven", [False, True], ids=("explicit-poll", "frame-scheduler"))
+def test_apply_snapshot_is_unpublished_until_owner_commit(engine, model, frame_driven):
     database, source, guid = model
     original = Path(str(source) + ".meta").read_bytes()
     settings = read_mesh_import_settings(str(source))
@@ -55,7 +56,19 @@ def test_apply_snapshot_is_unpublished_until_owner_commit(model):
     assert database.get_guid_from_path(str(source)) == guid
     with pytest.raises(RuntimeError, match="already in progress"):
         database.begin_model_reimport(str(source), settings.to_dict())
-    result = poll(database)
+    if frame_driven:
+        from test_material_preview_retirement import pump_until
+
+        result = None
+
+        def observe(_):
+            nonlocal result
+            result = database.try_commit_model_reimport()
+            return result is not None
+
+        pump_until(engine, observe)
+    else:
+        result = poll(database)
     assert result and result.database_committed, result.error
     assert read_mesh_import_settings(str(source)).scale_factor == 2
     with pytest.raises(RuntimeError, match="No model Apply"):

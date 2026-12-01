@@ -108,14 +108,35 @@ class InspectorModel:
 _INLINE_ASSET_RENDERERS: dict[str, Callable[[InxGUIContext, Iterable[Any], str], None]] = {}
 _MODEL_PROVIDERS: dict[str, Callable[[Any], InspectorModel]] = {}
 _MODEL_PRESENTERS: dict[str, Callable] = {}
+_DECLARATIVE_OWNERS: dict[tuple[str, str], str] = {}
+
+
+def _resolve_contribution_owner(explicit_owner: str = "") -> str:
+    owner_id = str(explicit_owner or "").strip()
+    if owner_id:
+        return owner_id
+    try:
+        from infernux.engine.reload.contributions import current_owner
+
+        return str(current_owner.get() or "").strip()
+    except ImportError:
+        return ""
 
 
 def register_inline_asset_renderer(
     asset_type: str,
     renderer: Callable[[InxGUIContext, Iterable[Any], str], None],
+    *,
+    owner: str = "",
 ) -> None:
     """Register a resource editor used by any declarative component model."""
-    _INLINE_ASSET_RENDERERS[str(asset_type)] = renderer
+    key = str(asset_type)
+    _INLINE_ASSET_RENDERERS[key] = renderer
+    owner_id = _resolve_contribution_owner(owner)
+    if owner_id:
+        _DECLARATIVE_OWNERS[("inline_asset", key)] = owner_id
+    else:
+        _DECLARATIVE_OWNERS.pop(("inline_asset", key), None)
 
 
 def register_inspector_model_provider(
@@ -123,11 +144,43 @@ def register_inspector_model_provider(
     provider: Callable[[Any], InspectorModel],
     *,
     presenter: Callable | None = None,
+    owner: str = "",
 ) -> None:
     """Register a data-model provider without giving the component draw code."""
-    _MODEL_PROVIDERS[str(component_type)] = provider
+    key = str(component_type)
+    _MODEL_PROVIDERS[key] = provider
+    owner_id = _resolve_contribution_owner(owner)
+    if owner_id:
+        _DECLARATIVE_OWNERS[("provider", key)] = owner_id
+    else:
+        _DECLARATIVE_OWNERS.pop(("provider", key), None)
     if presenter is not None:
-        _MODEL_PRESENTERS[str(component_type)] = presenter
+        _MODEL_PRESENTERS[key] = presenter
+        if owner_id:
+            _DECLARATIVE_OWNERS[("presenter", key)] = owner_id
+        else:
+            _DECLARATIVE_OWNERS.pop(("presenter", key), None)
+
+
+def unregister_declarative_inspector_owner(owner_id: str) -> int:
+    """Remove declarative Inspector providers/presenters/asset renderers owned by *owner_id*."""
+    target = str(owner_id or "").strip()
+    if not target:
+        return 0
+    tables = {
+        "inline_asset": _INLINE_ASSET_RENDERERS,
+        "provider": _MODEL_PROVIDERS,
+        "presenter": _MODEL_PRESENTERS,
+    }
+    removed = 0
+    for (kind, key), registered_owner in list(_DECLARATIVE_OWNERS.items()):
+        if registered_owner != target:
+            continue
+        _DECLARATIVE_OWNERS.pop((kind, key), None)
+        table = tables.get(kind)
+        if table is not None and table.pop(key, None) is not None:
+            removed += 1
+    return removed
 
 
 def get_inspector_model(component) -> InspectorModel | None:
@@ -208,7 +261,9 @@ def render_inspector_model(ctx: InxGUIContext, component, model: InspectorModel)
     return structure_changed
 
 
-def _render_serialized_target(ctx: InxGUIContext, control: InspectorSerializedTarget, *, present_field=None) -> None:
+def _render_serialized_target(
+    ctx: InxGUIContext, control: InspectorSerializedTarget, *, present_field=None,
+) -> None:
     from infernux.components.fields import get_serialized_fields
 
     target = control.target()

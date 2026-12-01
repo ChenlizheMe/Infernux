@@ -224,6 +224,33 @@ def _coerce_property_value(property_type: str, value):
         return None
 
 
+_UI_SCHEMA_DEFAULTS = {
+    "section": None,
+    "tooltip": None,
+    "slider": True,
+    "step": None,
+    "choices": None,
+    "inline": None,
+    "st": False,
+    "indent": 0,
+    "visible_if": None,
+    "enabled_if": None,
+    "hidden": False,
+}
+
+
+def _extract_ui_metadata(sp: dict) -> dict:
+    """Return only non-default Inspector UI directives from a schema entry."""
+    ui = {}
+    for key, default in _UI_SCHEMA_DEFAULTS.items():
+        if key not in sp:
+            continue
+        value = sp[key]
+        if value != default and value is not None:
+            ui[key] = list(value) if isinstance(value, tuple) else value
+    return ui
+
+
 def _apply_shader_props_to_mat(mat_data: dict, all_props: list[dict],
                                 remove_unknown: bool = False):
     """Apply a merged list of imported shader property dicts to mat_data.
@@ -235,12 +262,20 @@ def _apply_shader_props_to_mat(mat_data: dict, all_props: list[dict],
 
     seen_names: set[str] = set()
     ordered_names: list[str] = []
+    ui_meta: dict[str, dict] = {}
     for sp in all_props:
         name = sp.get('name', '')
         if name and name not in seen_names:
             ordered_names.append(name)
             seen_names.add(name)
+            entry_ui = _extract_ui_metadata(sp)
+            if entry_ui:
+                ui_meta[name] = entry_ui
     mat_data["_shader_property_order"] = ordered_names
+    if ui_meta:
+        mat_data["_shader_property_ui"] = ui_meta
+    else:
+        mat_data.pop("_shader_property_ui", None)
 
     shader_prop_names: set[str] = set()
     for sp in all_props:
@@ -356,6 +391,27 @@ def get_all_shader_property_names(vert_shader_id, frag_shader_id) -> list[str]:
             seen_names.add(name)
 
     return ordered_names
+
+
+def get_material_property_ui_map(mat_data: dict) -> dict[str, dict]:
+    """Return UI presentation directives per property from the active shader schema."""
+    cached_ui = mat_data.get("_shader_property_ui")
+    if isinstance(cached_ui, dict):
+        return cached_ui
+    shaders = mat_data.get("shaders")
+    if not isinstance(shaders, dict):
+        return {}
+    merged = _merged_shader_properties(shaders.get("vertex", ""), shaders.get("fragment", ""))
+    if not merged:
+        return {}
+    ui_meta: dict[str, dict] = {}
+    for sp in merged:
+        name = sp.get("name", "")
+        if name and name not in ui_meta:
+            entry_ui = _extract_ui_metadata(sp)
+            if entry_ui:
+                ui_meta[name] = entry_ui
+    return ui_meta
 
 
 def get_material_property_display_order(mat_data: dict) -> list[str]:

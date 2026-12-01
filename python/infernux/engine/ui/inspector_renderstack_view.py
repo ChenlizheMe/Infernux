@@ -18,6 +18,9 @@ from .theme import Theme
 _SLOT_DRAG = "INX_RENDERSTACK_SLOT"
 
 _GI_PARAMETERS = frozenset({"gi_intensity", "gi_saturation", "ray_quality"})
+_SSAO_PARAMETERS = frozenset({
+    "ssao_strength", "ssao_contrast", "ssao_radius", "ssao_min_visibility", "ssao_contact_offset",
+})
 
 
 def _present_pipeline_field(pipeline, name, value):
@@ -26,7 +29,7 @@ def _present_pipeline_field(pipeline, name, value):
     if isinstance(pipeline, IndirectLightingParameters):
         if name == "ssao":
             return pipeline._ambient_visibility_enabled, not pipeline.global_illumination
-        if name in {"ssao_strength", "ssao_contrast", "ssao_radius"}:
+        if name in _SSAO_PARAMETERS:
             return value, pipeline._ambient_visibility_enabled
         if name in _GI_PARAMETERS:
             return value, pipeline.global_illumination
@@ -215,7 +218,13 @@ def _effect_cards(ctx, slot, widget_prefix):
     from .inspector_renderstack import _resolve_effect_document_controller, _resolve_effect_group_document_controller
     from .render_effect_inspector import render_render_effect_card
 
-    for index, effect in enumerate(expand_render_effect_reference(slot.effect_ref)):
+    try:
+        effects = expand_render_effect_reference(slot.effect_ref)
+    except (OSError, TypeError, ValueError) as exc:
+        ctx.text_wrapped(str(exc))
+        return
+
+    for index, effect in enumerate(effects):
         group = _resolve_effect_group_document_controller(effect)
         if group is not None:
             effect.bind_group_document_controller(group)

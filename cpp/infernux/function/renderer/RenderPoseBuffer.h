@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace infernux
 {
@@ -23,6 +24,19 @@ struct RenderPoseValue final
     uint32_t count = 0;
     uint32_t firstModel = 0;
     uint32_t firstBounds = 0;
+    rhi::SubmissionTicket producer{};
+    bool hasExplicitProducer = false;
+    std::shared_ptr<const void> sliceLease{};
+
+    [[nodiscard]] rhi::SubmissionTicket ModelsProducerTicket() const noexcept
+    {
+        return hasExplicitProducer ? producer : (models ? models->GetLastWriteSubmission() : rhi::SubmissionTicket{});
+    }
+
+    [[nodiscard]] rhi::SubmissionTicket BoundsProducerTicket() const noexcept
+    {
+        return hasExplicitProducer ? producer : (bounds ? bounds->GetLastWriteSubmission() : rhi::SubmissionTicket{});
+    }
 };
 
 /// A scene binding selects an element without tying draw order to source order.
@@ -67,8 +81,7 @@ struct RenderPoseAllocations
     if (!current.value)
         return {};
     const auto &history = previous.value ? previous : current;
-    return {current.value->models->GetBuffer(), history.value->models->GetBuffer(),
-            current.value->bounds->GetBuffer()};
+    return {current.value->models->GetBuffer(), history.value->models->GetBuffer(), current.value->bounds->GetBuffer()};
 }
 
 /// Shared publication endpoint for physics, neural animation and GPU scene work.
@@ -81,9 +94,21 @@ class RenderPoseBuffer final
                                               const std::shared_ptr<rhi::ComputeBuffer> &bounds, uint32_t count,
                                               uint32_t firstModel = 0, uint32_t firstBounds = 0);
 
+    INFERNUX_RENDER_CORE_API RenderPoseBuffer(const std::shared_ptr<rhi::ComputeBuffer> &models,
+                                              const std::shared_ptr<rhi::ComputeBuffer> &bounds, uint32_t count,
+                                              uint32_t firstModel, uint32_t firstBounds,
+                                              std::optional<rhi::SubmissionTicket> producer,
+                                              std::shared_ptr<const void> sliceLease = {});
+
     INFERNUX_RENDER_CORE_API void Publish(const std::shared_ptr<rhi::ComputeBuffer> &models,
                                           const std::shared_ptr<rhi::ComputeBuffer> &bounds, uint32_t firstModel = 0,
                                           uint32_t firstBounds = 0);
+
+    INFERNUX_RENDER_CORE_API void PublishWithProducer(const std::shared_ptr<rhi::ComputeBuffer> &models,
+                                                      const std::shared_ptr<rhi::ComputeBuffer> &bounds,
+                                                      uint32_t firstModel, uint32_t firstBounds,
+                                                      std::optional<rhi::SubmissionTicket> producer,
+                                                      std::shared_ptr<const void> sliceLease = {});
 
     [[nodiscard]] std::shared_ptr<const RenderPoseValue> Acquire() const noexcept
     {

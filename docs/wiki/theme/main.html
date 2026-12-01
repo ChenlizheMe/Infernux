@@ -666,7 +666,7 @@
 <body class="{% if page.url and '/api/' in '/' + page.url %}api-reference-page{% else %}guide-page{% endif %}">
     {% macro document_breadcrumb() %}
     <nav class="doc-breadcrumb" aria-label="{% if page.url and 'zh/' in page.url %}面包屑{% else %}Breadcrumb{% endif %}">
-        <a href="/tutorials.html">{% if page.url and 'zh/' in page.url %}教程{% else %}Tutorials{% endif %}</a>
+        <a href="/start.html">{% if page.url and 'zh/' in page.url %}教程{% else %}Tutorials{% endif %}</a>
         <span aria-hidden="true">/</span>
         {% if page.url and '/api/' in '/' + page.url %}
         <a href="/wiki/site/{% if 'zh/' in page.url %}zh{% else %}en{% endif %}/api/index.html">API</a>
@@ -712,7 +712,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/tutorials.html" class="nav-priority">{% if is_zh %}教程{% else %}Tutorials{% endif %}</a>
+                <a href="/start.html" class="nav-priority">{% if is_zh %}教程{% else %}Tutorials{% endif %}</a>
                 <a href="/wiki/site/{% if is_zh %}zh{% else %}en{% endif %}/api/index.html"{% if is_api %} class="active" aria-current="page"{% endif %}>API</a>
                 <a href="/roadmap.html">{% if page.url and 'zh/' in page.url %}路线图{% else %}Roadmap{% endif %}</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">{% if is_zh %}社区{% else %}Community{% endif %}</a>

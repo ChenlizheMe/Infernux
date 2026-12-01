@@ -27,6 +27,10 @@
 
 namespace infernux
 {
+bool SceneManager::IsPhysicsAuthoringWorld(const RuntimeWorld &world) const noexcept
+{
+    return &world == m_authoringWorld.get() && !world.simulation.isPlaying;
+}
 
 SceneManager &SceneManager::Instance()
 {
@@ -66,49 +70,98 @@ uint64_t SceneManager::GetCurrentRuntimeWorldId() const noexcept
     return world ? world->id : 0;
 }
 
-SceneManager::SceneManager() : m_authoringWorld(std::make_unique<RuntimeWorld>())
+SceneManager::SceneManager()
+    : m_ownerThread(std::this_thread::get_id()), m_authoringWorld(std::make_unique<RuntimeWorld>())
 {
     m_authoringWorld->random = Random::ToolStorage();
+    WorldStoreBundle::PublishSceneManager(this);
+    InstallTransformObserver(*m_authoringWorld);
     RefreshThreadDefaultRandomStorage();
-    TransformECSStore::Instance().SetInvalidationObserver([this](Transform *transform, const Transform *physicsSource,
-                                                                 const Transform *authoredSource,
-                                                                 bool rotationAuthored) {
-        auto *gameObject = transform ? transform->GetGameObject() : nullptr;
-        if (!gameObject)
-            return;
-        if (physicsSource || authoredSource)
-            PhysicsECSStore::Instance().MarkGameObjectDirty(gameObject, physicsSource, authoredSource,
-                                                            rotationAuthored);
-        Scene *scene = gameObject->GetScene();
-        auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
-        if (!world)
-            return;
-        const WorldExecutionScope worldScope(world);
-        world->transformPublicationPending = true;
-        if (authoredSource)
-            RequestPausedAuthorPresentation();
-        if (const auto bone = CurrentWorld().render.skeletonBoneOwners.find(transform);
-            bone != CurrentWorld().render.skeletonBoneOwners.end())
-            bone->second->MarkPoseDirty();
-        // A moving camera, light, audio source, or UI element must not force
-        // the renderer to rescan every geometry proxy. Invalidate the shared
-        // RenderWorld only for objects that actually contribute geometry.
-        // Transform invalidation walks descendants, so moving a plain parent
-        // still reaches and invalidates every child MeshRenderer correctly.
-        if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
-            ++CurrentWorld().render.renderTransformRevision;
-            if (CurrentWorld().render.renderTransformRevision == 0)
-                CurrentWorld().render.renderTransformRevision = 1;
-        }
-    });
 
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     // Create editor camera
     m_editorCameraObject = std::make_unique<GameObject>("Editor Camera");
     m_editorCameraComponent = m_editorCameraObject->AddComponent<Camera>();
     m_editorCamera.SetCamera(m_editorCameraComponent);
     m_editorCamera.Reset(); // Set default position
 #endif
+}
+
+void SceneManager::InstallTransformObserver(RuntimeWorld &targetWorld)
+{
+    targetWorld.stores.transforms->SetInvalidationObserver(
+        [this](Transform *transform, const Transform *physicsSource, const Transform *authoredSource,
+               bool rotationAuthored) {
+            auto *gameObject = transform ? transform->GetGameObject() : nullptr;
+            if (!gameObject)
+                return;
+            Scene *scene = gameObject->GetScene();
+            auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+            auto &physicsStore = world ? *world->stores.physics : PhysicsECSStore::Instance();
+            if (physicsSource || authoredSource)
+                physicsStore.MarkGameObjectDirty(gameObject, physicsSource, authoredSource, rotationAuthored);
+            if (!world)
+                return;
+            const bool onOwnerThread = IsOwnerThreadOrUnset();
+            const WorldExecutionScope worldScope(world);
+            world->transformPublicationPending = true;
+            if (authoredSource && onOwnerThread)
+                RequestPausedAuthorPresentation();
+            if (const auto bone = world->render.skeletonBoneOwners.find(transform);
+                bone != world->render.skeletonBoneOwners.end())
+                bone->second->MarkPoseDirty();
+            // A moving camera, light, audio source, or UI element must not force
+            // the renderer to rescan every geometry proxy. Invalidate the shared
+            // RenderWorld only for objects that actually contribute geometry.
+            // Transform invalidation walks descendants, so moving a plain parent
+            // still reaches and invalidates every child MeshRenderer correctly.
+            if (scene && IsRuntimeScene(scene) && gameObject->GetComponent<MeshRenderer>()) {
+                ++world->render.renderTransformRevision;
+                if (world->render.renderTransformRevision == 0)
+                    world->render.renderTransformRevision = 1;
+            }
+        });
+}
+
+Component *SceneManager::FindComponentAcrossWorlds(uint64_t componentId) const noexcept
+{
+    if (componentId == 0)
+        return nullptr;
+    const auto lookup = [componentId](const RuntimeWorld &world) -> Component * {
+        if (!world.stores.components)
+            return nullptr;
+        const auto &entries = world.stores.components->entries;
+        const auto it = entries.find(componentId);
+        return it != entries.end() ? it->second : nullptr;
+    };
+    for (const auto *worlds : {&m_runtimeWorlds, &m_preparingWorlds, &m_retiringWorlds}) {
+        for (const auto &world : *worlds) {
+            if (world) {
+                if (auto *found = lookup(*world))
+                    return found;
+            }
+        }
+    }
+    if (m_authoringWorld) {
+        if (auto *found = lookup(*m_authoringWorld))
+            return found;
+    }
+    return nullptr;
+}
+
+void SceneManager::ForEachLiveWorldStores(const std::function<void(WorldStoreBundle &)> &visitor)
+{
+    if (!visitor)
+        return;
+    if (m_authoringWorld)
+        visitor(m_authoringWorld->stores);
+    for (const auto *worlds : {&m_runtimeWorlds, &m_preparingWorlds}) {
+        for (const auto &world : *worlds) {
+            if (world)
+                visitor(world->stores);
+        }
+    }
 }
 
 void SceneManager::CompleteShutdown()
@@ -122,6 +175,7 @@ void SceneManager::CompleteShutdown()
         m_runtimeWorldRetirementCallback(m_authoringWorld->id);
     }
     ClearRuntimeLifecycleCallbacks();
+    WorldStoreBundle::PublishSceneManager(nullptr);
     m_authoringWorld.reset();
     RefreshThreadDefaultRandomStorage();
     m_runtimeFramePublication = nullptr;
@@ -172,6 +226,7 @@ Scene *SceneManager::CreateScene(const std::string &name)
 
 Scene *SceneManager::CreatePreviewScene(const std::string &name)
 {
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     auto scene = std::make_unique<Scene>(name, true);
     // Python records still need the binding bridge; execution is excluded by
     // preview membership, not by disabling authored component flags.
@@ -184,6 +239,7 @@ Scene *SceneManager::CreatePreviewScene(const std::string &name)
 void SceneManager::ClosePreviewScene(Scene *scene)
 {
     Scene::RequireNoWorldRetirement();
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     const auto it = std::find_if(m_previewScenes.begin(), m_previewScenes.end(),
                                  [scene](const auto &item) { return item.get() == scene; });
     if (it == m_previewScenes.end())
@@ -215,10 +271,8 @@ void SceneManager::SetActiveScene(Scene *scene)
         world.scenes.active->SetPlaying(world.simulation.isPlaying);
     }
 
-    // Note: We do NOT auto-assign the editor camera as mainCamera.
-    // mainCamera == nullptr means "no game camera assigned" — the Game View
-    // will show a placeholder. Scene View always uses the editor camera
-    // via SceneRenderBridge / EditorCameraController, independent of mainCamera.
+    // Scene View uses the editor camera. Game View uses mainCamera and
+    // displays a placeholder until one is assigned.
 }
 
 void SceneManager::UnloadScene(Scene *scene)
@@ -571,9 +625,11 @@ SceneManager::SimulationState SceneManager::GetSimulationState() const noexcept
 
 bool SceneManager::CanContinueRuntimeFrame() const noexcept
 {
-    return !m_runtimeFrameWork || (m_runtimeFrameWork->IsAccepting() &&
-                                   (!CurrentWorld().simulation.isPlaying || !m_runtimeFrameWork->IsActive() ||
-                                    m_runtimeFrameWork->ServiceRemaining() > 0));
+    const auto &world = CurrentWorld();
+    return !world.physics->retainingSceneTopology &&
+           (!m_runtimeFrameWork || (m_runtimeFrameWork->IsAccepting() &&
+                                    (!world.simulation.isPlaying || !m_runtimeFrameWork->IsActive() ||
+                                     m_runtimeFrameWork->ServiceRemaining() > 0)));
 }
 
 std::optional<float> SceneManager::PendingRuntimeServiceInterval() const noexcept
@@ -609,13 +665,21 @@ void SceneManager::BindRuntimeFrameWork(FrameWorkOwner &work)
     source.describe = [this] { return DescribeRuntimeFrames(); };
     source.advance = [this](bool gpu, uint64_t worldId) { return AdvanceRuntimeFrame(gpu, worldId); };
     m_runtimeFrameSource = work.AddSource(std::move(source));
+
+    FrameWorkSource retirement;
+    retirement.describe = [this] { return DescribeRuntimeWorldRetirements(); };
+    retirement.advance = [this](bool, uint64_t worldId) { return AdvanceRuntimeWorldRetirement(worldId); };
+    m_runtimeRetirementSource = work.AddSource(std::move(retirement));
 }
 
 void SceneManager::UnbindRuntimeFrameWork() noexcept
 {
     if (m_runtimeFrameWork && m_runtimeFrameSource)
         m_runtimeFrameWork->RemoveSource(m_runtimeFrameSource);
+    if (m_runtimeFrameWork && m_runtimeRetirementSource)
+        m_runtimeFrameWork->RemoveSource(m_runtimeRetirementSource);
     m_runtimeFrameSource = 0;
+    m_runtimeRetirementSource = 0;
     m_runtimeFrameWork = nullptr;
 }
 

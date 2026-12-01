@@ -40,6 +40,9 @@ from .scene_manager import (
 )
 
 
+_ATOMIC_TARGET_CHANGED = "target changed outside the editor before atomic replace"
+
+
 def is_synthetic_input_frame() -> bool:
     """Resolve the editor input probe lazily so headless imports stay UI-free."""
     from infernux.engine.ui._dialogs import is_synthetic_input_frame as _probe
@@ -88,11 +91,12 @@ class SceneSaveMixin:
         )
         return service
 
-    def save_current_scene(self) -> bool:
+    def save_current_scene(self, *, force: bool = False) -> bool:
         """Save the current scene.  If no file is associated, show a Save-As dialog.
 
         Returns True if the save happened synchronously, False if a dialog was
         opened (the actual save happens asynchronously via the dialog callback).
+        Automation can force an explicit save to capture native script edits.
         """
         if self._is_play_mode():
             Debug.log_warning("Cannot save scene while in Play mode.")
@@ -103,11 +107,15 @@ class SceneSaveMixin:
             DocumentRegistry,
         )
 
-        result = DocumentRegistry.instance().request_save(self.document_id)
+        result = DocumentRegistry.instance().request_save(self.document_id, force=force)
         return result.status in {
             DocumentActionStatus.APPLIED,
             DocumentActionStatus.NO_OP,
         }
+
+    def can_start_deferred_save(self) -> bool:
+        """Let UI saves remain queued while the catalog publishes a refresh."""
+        return not getattr(self._asset_database, "refresh_pending", False)
 
     def save(self, *, ticket, save_as: bool = False):
         from infernux.engine.interaction import (
@@ -259,6 +267,9 @@ class SceneSaveMixin:
             active_ticket_id = registry.begin_save(document.document_id).ticket_id
         try:
             from infernux.engine.prefab_manager import _read_resolved_prefab_document
+            from infernux.engine.resources_manager import ResourcesManager
+
+            ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
             if _read_resolved_prefab_document(prefab_path, self._asset_database) != self.prefab_envelope:
                 raise RuntimeError("Prefab source or base changed since opening; reopen before saving")
             scene._prepare_asset_references_for_save()
@@ -344,6 +355,7 @@ class SceneSaveMixin:
             DocumentIdentityKind, DocumentKind, DocumentRegistry, SaveTicketStatus,
             document_content_token,
         )
+        from infernux.engine.resources_manager import ResourcesManager
         from infernux.engine.ui.engine_status import EngineStatus
 
         registry = DocumentRegistry.instance()
@@ -369,6 +381,8 @@ class SceneSaveMixin:
         try:
             if not self._is_under_assets(target):
                 raise ValueError("Scenes must be saved under the project's Assets directory")
+            expected_state = registry.capture_save_target(ticket_id, target)
+            ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
             title = os.path.splitext(os.path.basename(target))[0]
             if scene is not None:
                 scene._prepare_asset_references_for_save()
@@ -378,7 +392,7 @@ class SceneSaveMixin:
                 from infernux.engine.scene_authoring import encode_scene_document
 
                 payload = encode_scene_document(dict(self._previous_scene_document, name=title))
-            serialized_token, committed_state = self._persist_scene_document(target, payload, ticket)
+            serialized_token, committed_state = self._persist_scene_document(target, payload, ticket, expected_state)
             if not ticket.is_pending:
                 return False
             if registry.get(document_id) is not document or document.controller is not self:
@@ -424,24 +438,51 @@ class SceneSaveMixin:
         EngineStatus.flash(t("editor.status.saved"), 1.0, duration=1.5)
         return True
 
-    def _persist_scene_document(self, path: str, payload: dict, ticket):
+    def _persist_scene_document(self, path: str, payload: dict, ticket, expected_state):
         """Use one conditional write/commit path for resident and suspended Scenes."""
         from infernux.core.assets import AssetManager
-        from infernux.core.document_store import capture_document_file_state, write_document_text
+        from infernux.core.document_store import capture_document_file_state, submit_document_text
         from infernux.engine.interaction import DocumentRegistry, document_content_token
+        from infernux.engine.interaction.documents import _durable_file_identity
+        from infernux.engine.resources_manager import ResourcesManager
 
         registry = DocumentRegistry.instance()
         content_token = document_content_token(payload)
         registry.capture_save_revision(ticket.ticket_id, content_token=content_token)
-        expected_state = registry.capture_save_target(ticket.ticket_id, path)
+        # A component can start a refresh during serialization. Finish that
+        # publication before the first filesystem write, using the captured revision.
+        ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
+        if not ticket.is_pending:
+            raise RuntimeError("the Scene save was cancelled before publication")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_document_text(
-            path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            expected_file_state=expected_state, commit_chain_token=ticket.commit_token,
-        )
-        committed_state = AssetManager.register_local_commit(
+        text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        for attempt in range(2):
+            write = submit_document_text(
+                path, text, expected_file_state=expected_state, commit_chain_token=ticket.commit_token,
+            )
+            try:
+                write.wait()
+                break
+            except RuntimeError as exc:
+                if attempt or expected_state is None or str(exc) != _ATOMIC_TARGET_CHANGED:
+                    raise
+                observed = capture_document_file_state(path)
+                if _durable_file_identity(observed) != _durable_file_identity(expected_state):
+                    raise
+                # An unchanged source can have a new mtime or file identity.
+                # The next write still compares against this exact revision.
+                expected_state = observed
+        committed_state = write.committed_file_state
+        document = registry.require(ticket.document_id)
+        if (path_key(path) == path_key(document.resource_path)
+                and document.external_revision == ticket.captured_external_revision):
+            # A durable self-write is the next CAS baseline even if asset
+            # publication fails. The saved document revision advances only
+            # when the entire save completes.
+            document.durable_file_state = committed_state
+        AssetManager.register_local_commit(
             path, commit_token=ticket.commit_token, content_token=content_token,
-            file_state=capture_document_file_state(path),
+            file_state=committed_state,
             edit_revision=ticket.captured_revision, document_id=ticket.document_id,
         )
         if self._asset_database is not None:

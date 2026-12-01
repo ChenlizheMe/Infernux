@@ -358,6 +358,7 @@ class _ConflictModalContext:
         self.begin_results = list(begin_results)
         self.opened = []
         self.semantic_windows = []
+        self.drawn_triangles = []
 
     def open_popup(self, popup_id):
         self.opened.append(popup_id)
@@ -409,6 +410,15 @@ class _ConflictModalContext:
 
     def button(self, *_args, **_kwargs):
         return False
+
+    def get_item_rect_max_x(self):
+        return 600.0
+
+    def get_item_rect_min_y(self):
+        return 0.0
+
+    def draw_triangle_filled(self, *args):
+        self.drawn_triangles.append(args)
 
     def record_semantic_item(self, *_args):
         return None
@@ -463,6 +473,7 @@ def test_external_conflict_popup_reopens_after_imgui_closes_it():
     modals.render(ctx)
     assert modals.is_presented(coordinator.MODAL_ID) is True
     assert modals.active_modal_id == coordinator.MODAL_ID
+    assert ctx.drawn_triangles  # The real primary-button decoration rendered.
     assert coordinator.choose_keep_local()
     assert not coordinator.is_active
 

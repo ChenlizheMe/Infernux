@@ -29,15 +29,22 @@ scripts = Path(sysconfig.get_path("scripts")).resolve()
 if not site.is_relative_to(root) or not scripts.is_relative_to(root):
     raise RuntimeError("Runtime script paths must belong to the candidate prefix")
 scripts.mkdir(parents=True, exist_ok=True)
+target_dist = sys.argv[2].replace("_", "-").lower() if len(sys.argv) > 2 and sys.argv[2] else ""
 for info in sorted(site.glob("*.dist-info")):
     distribution = importlib.metadata.Distribution.at(info)
+    dist_name = (distribution.metadata["Name"] or "").replace("_", "-").lower()
+    if target_dist and dist_name != target_dist:
+        continue
     entries = [entry for entry in distribution.entry_points
                if entry.group in {"console_scripts", "gui_scripts"}]
     if not entries:
         continue
     record = info / "RECORD"
-    with record.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.reader(stream))
+    if record.is_file():
+        with record.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+    else:
+        rows = []
     rewritten = {}
     removed = set()
     for entry in entries:

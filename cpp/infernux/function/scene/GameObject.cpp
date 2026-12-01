@@ -10,9 +10,11 @@
 #include "Rigidbody.h"
 #include "Scene.h"
 #include "SceneManager.h"
+#include "SkeletonInstance.h"
 #include "TransformECSStore.h"
 #include "function/audio/AudioSource.h"
 #include "physics/PhysicsECSStore.h"
+#include "physics/PhysicsShapeAuthoring.h"
 #include "physics/PhysicsWorld.h"
 #include <algorithm>
 #include <atomic>
@@ -89,6 +91,7 @@ void GameObject::SetLayer(int layer)
         return;
     }
 
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     m_layer = layer;
     // Layers are captured in render proxies and draw lists. Rebuild the
     // affected object's registered renderers in their owning World even when
@@ -111,12 +114,27 @@ void GameObject::SetLayer(int layer)
 
 void GameObject::SetScene(Scene *scene)
 {
-    const auto *previousWorld = m_scene ? m_scene->GetRuntimeWorld() : nullptr;
-    const auto *nextWorld = scene ? scene->GetRuntimeWorld() : nullptr;
+    auto *previousWorld = m_scene ? m_scene->GetRuntimeWorld() : nullptr;
+    auto *nextWorld = scene ? scene->GetRuntimeWorld() : nullptr;
     if (previousWorld && nextWorld && previousWorld != nextWorld)
         throw std::invalid_argument("Clone objects into another RuntimeWorld instead of transferring live ownership");
+    if (previousWorld && !nextWorld) {
+        // The pose queue and bone index belong to the old World. Retire their
+        // entries while Scene lookup still identifies it, before detaching.
+        for (const auto &component : m_components)
+            if (auto *skeleton = dynamic_cast<SkeletonInstance *>(component.get()))
+                skeleton->ReleasePoseBindings();
+        SceneManager::Instance().ForgetSkeletonBone(&m_transform);
+    }
+    if (nextWorld) {
+        // SetScene already visits each child below; migrate each object once.
+        MigrateGameObjectStores(this, nextWorld->stores);
+    } else if (scene && scene->IsPreview()) {
+        if (auto *mgr = WorldStoreBundle::PublishedSceneManager())
+            MigrateGameObjectStores(this, mgr->AuthoringWorld().stores);
+    }
     if (m_scene != scene)
-        TransformECSStore::Instance().NotifyOwnerWorldChanged(m_transform.GetECSHandle());
+        m_transform.Store().NotifyOwnerWorldChanged(m_transform.GetECSHandle());
     m_scene = scene;
     InvalidateComponentExecutionCache(); // Dispatch handles include the owning world ID.
     m_transform.SetGameObject(this);
@@ -129,6 +147,7 @@ void GameObject::SetScene(Scene *scene)
 
 GameObject::~GameObject()
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     m_isDestroying = true;
 
     // Run lifecycle callbacks while all components are still alive.
@@ -152,6 +171,7 @@ GameObject::~GameObject()
     // accidental GetComponents<>() call from a destructor returns [].
     auto dying = std::move(m_components);
     // m_components is now empty — safe for any destructor that reads it.
+    m_exactComponentCache.clear();
     m_executionOrderCache.clear();
     m_executionOrderCacheDirty = true;
     dying.clear(); // Destroy unique_ptrs; destructors see empty m_components.
@@ -185,6 +205,7 @@ void GameObject::HandleActiveStateChanged(bool wasActiveInHierarchy, bool isActi
     if (!m_scene) {
         return;
     }
+    const WorldExecutionScope worldScope(m_scene->GetRuntimeWorld());
     Scene *scene = m_scene;
     const ObjectHandle owner = GetHandle();
     const auto components = GetComponentDispatchSnapshot();
@@ -299,6 +320,7 @@ const std::vector<Component *> &GameObject::GetComponentsInExecutionOrderCached(
 
 void GameObject::InvalidateComponentExecutionCache()
 {
+    m_exactComponentCache.clear();
     m_executionOrderCacheDirty = true;
 }
 
@@ -385,7 +407,7 @@ void GameObject::RequireWritableStructure() const
 
 void GameObject::PrepareRectLayoutParent()
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = m_transform.Store();
     if (store.GetRectLayout(m_transform.GetECSHandle()))
         return;
     if (m_parent)
@@ -476,6 +498,9 @@ void GameObject::RetireExternalPrefabLinks(bool keepRoot)
 
 void GameObject::SetParentInternal(GameObject *newParent, bool worldPositionStays, bool retirePrefabLinks)
 {
+    const WorldExecutionScope worldScope(
+        m_scene ? m_scene->GetRuntimeWorld()
+                : (newParent && newParent->m_scene ? newParent->m_scene->GetRuntimeWorld() : nullptr));
     RequireWritableStructure();
     if (newParent)
         newParent->RequireWritableStructure();
@@ -512,7 +537,7 @@ void GameObject::SetParentInternal(GameObject *newParent, bool worldPositionStay
     glm::vec3 savedWorldPos;
     glm::quat savedWorldRot;
     glm::vec3 savedWorldScale;
-    const auto *rectLayout = TransformECSStore::Instance().GetRectLayout(m_transform.GetECSHandle());
+    const auto *rectLayout = m_transform.Store().GetRectLayout(m_transform.GetECSHandle());
     const bool preserveRectSize = worldPositionStays && rectLayout;
     glm::vec2 savedRectSize{};
     float savedRectPositionScale = 1.f;
@@ -579,7 +604,7 @@ void GameObject::SetParentInternal(GameObject *newParent, bool worldPositionStay
         m_transform.SetWorldScale(savedWorldScale);
     } else {
         // Parent changed without adjusting local values — world matrix is now stale
-        TransformECSStore::Instance().RecordLocalPoseWrite(m_transform.GetECSHandle(), true, true);
+        m_transform.Store().RecordLocalPoseWrite(m_transform.GetECSHandle(), true, true);
         m_transform.InvalidateWorldMatrix(true);
     }
 
@@ -744,9 +769,20 @@ std::vector<std::string> GameObject::GetComponentSetBlockers() const
 
 Component *GameObject::AttachComponent(std::unique_ptr<Component> component, bool enforceUserAddable)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     RequireWritableStructure();
     if (!component)
         return nullptr;
+    if (m_scene) {
+        if (auto *world = m_scene->GetRuntimeWorld()) {
+            if (component->GetRegistry() != world->stores.components)
+                component->MigrateToRegistry(world->stores.components);
+            if (auto *rb = dynamic_cast<Rigidbody *>(component.get()))
+                rb->MigrateToStore(*world->stores.physics);
+            else if (auto *col = dynamic_cast<Collider *>(component.get()))
+                col->MigrateToStore(*world->stores.physics);
+        }
+    }
     if (dynamic_cast<PyComponentProxy *>(component.get()) != nullptr &&
         (!m_scene || !m_scene->UsesRuntimeLifecycleScheduler())) {
         throw std::runtime_error("Python components require the RuntimeExecutionScheduler Scene bridge");
@@ -775,9 +811,11 @@ Component *GameObject::AttachComponent(std::unique_ptr<Component> component, boo
             INXLOG_ERROR("Cannot bind Python component '", ptr->GetTypeName(), "' to GameObject '", m_name,
                          "': ", error.what());
             m_components.pop_back();
+            m_exactComponentCache.clear();
             return nullptr;
         }
     }
+    m_exactComponentCache.clear();
     const ObjectHandle identity = ptr->GetHandle();
     PostAddComponent(ptr);
     auto *current = Component::FindByComponentId(identity.id);
@@ -833,6 +871,7 @@ bool GameObject::SetComponentOrder(const std::vector<uint64_t> &componentIds)
     for (const uint64_t componentId : componentIds)
         reordered.push_back(std::move(m_components[currentIndices.at(componentId)]));
     m_components = std::move(reordered);
+    m_exactComponentCache.clear();
 
     if (m_scene)
         m_scene->BumpStructureVersion();
@@ -841,6 +880,7 @@ bool GameObject::SetComponentOrder(const std::vector<uint64_t> &componentIds)
 
 nlohmann::json GameObject::GetDefaultComponentDocument(Component *component) const
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     if (!component || dynamic_cast<PyComponentProxy *>(component) != nullptr)
         throw std::invalid_argument("default component document requires a native component");
     const bool isTransform = component == &m_transform;
@@ -862,11 +902,16 @@ nlohmann::json GameObject::GetDefaultComponentDocument(Component *component) con
 
 Component *GameObject::AddPreparedPythonComponent(std::unique_ptr<Component> component, size_t componentIndex)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     RequireWritableStructure();
     if (!component || dynamic_cast<PyComponentProxy *>(component.get()) == nullptr)
         throw std::invalid_argument("prepared component must be a PyComponentProxy");
     if (!m_scene || !m_scene->UsesRuntimeLifecycleScheduler())
         throw std::runtime_error("Python components require the RuntimeExecutionScheduler Scene bridge");
+    if (auto *world = m_scene->GetRuntimeWorld()) {
+        if (component->GetRegistry() != world->stores.components)
+            component->MigrateToRegistry(world->stores.components);
+    }
 
     const auto blockers = GetAttachmentBlockers(component->GetConstraintTypeId(), component->GetTypeName(),
                                                 component->GetComponentTypeConstraints(), nullptr, false, false);
@@ -913,6 +958,7 @@ void GameObject::DeferPythonComponentActivation(Component *component)
 
 void GameObject::ActivatePreparedPythonComponent(Component *component, bool activate)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     if (!component || component->GetGameObject() != this || dynamic_cast<PyComponentProxy *>(component) == nullptr)
         throw std::invalid_argument("component is not a prepared Python proxy owned by this GameObject");
     if (m_preparedPythonComponents.find(component) == m_preparedPythonComponents.end())
@@ -955,6 +1001,7 @@ void GameObject::ActivatePreparedPythonComponent(Component *component, bool acti
 
 bool GameObject::RemovePreparedPythonComponent(Component *component)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     if (!component || dynamic_cast<PyComponentProxy *>(component) == nullptr)
         return false;
     if (m_preparedPythonComponents.erase(component) == 0)
@@ -980,6 +1027,7 @@ bool GameObject::RemovePreparedPythonComponent(Component *component)
 
 Component *GameObject::AddComponentByTypeName(const std::string &typeName)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     std::unique_ptr<Component> component = ComponentFactory::Create(typeName);
     if (!component)
         return nullptr;
@@ -1012,6 +1060,7 @@ void PrefabComponentEdit::Close()
 std::shared_ptr<PrefabComponentEdit> GameObject::StagePrefabComponentEdit(const json &additions,
                                                                           const std::vector<uint64_t> &removedIds)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     RequireWritableStructure();
     if (!m_scene || !additions.is_array())
         throw std::invalid_argument("Prefab component publication requires a live GameObject and component records");
@@ -1066,6 +1115,7 @@ void PrefabComponentEdit::Validate() const
     const auto *owner = m_owner->object;
     if (!owner)
         throw std::runtime_error("Prefab component owner retired during publication");
+    const WorldExecutionScope worldScope(owner->GetScene() ? owner->GetScene()->GetRuntimeWorld() : nullptr);
     const auto blockers = owner->GetComponentSetBlockers();
     if (!blockers.empty())
         throw std::invalid_argument("Invalid Prefab component set: " + blockers.front());
@@ -1079,6 +1129,9 @@ void PrefabComponentEdit::Validate() const
 
 void PrefabComponentEdit::Finish()
 {
+    auto *ownerObj = m_owner->object;
+    const WorldExecutionScope worldScope(ownerObj && ownerObj->GetScene() ? ownerObj->GetScene()->GetRuntimeWorld()
+                                                                          : nullptr);
     auto &registry = Component::GetInstanceRegistry();
     for (auto &retired : m_removed) {
         if (m_owner->object) {
@@ -1110,6 +1163,7 @@ void PrefabComponentEdit::Rollback()
         m_removed.clear();
         return;
     }
+    const WorldExecutionScope worldScope(owner->GetScene() ? owner->GetScene()->GetRuntimeWorld() : nullptr);
     auto &components = owner->m_components;
     const auto added = [&](const auto &component) {
         return std::find(m_added.begin(), m_added.end(), component->GetComponentID()) != m_added.end();
@@ -1145,6 +1199,7 @@ void GameObject::PostAddComponent(Component *component, bool reset)
         return;
     }
 
+    const WorldExecutionScope worldScope(m_scene->GetRuntimeWorld());
     m_scene->RegisterAuthoringComponent(component->GetComponentID());
     m_scene->BumpStructureVersion();
     InvalidateComponentExecutionCache();
@@ -1192,6 +1247,7 @@ void GameObject::PostAddComponent(Component *component, bool reset)
 
 bool GameObject::RemoveComponent(Component *component)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     if (!component || m_isDestroying || component->IsBeingDestroyed()) {
         return false;
     }
@@ -1242,10 +1298,17 @@ bool GameObject::RemoveComponent(Component *component)
 
 Component *GameObject::ReplacePythonComponent(Component *current, std::unique_ptr<Component> replacement)
 {
+    const WorldExecutionScope worldScope(m_scene ? m_scene->GetRuntimeWorld() : nullptr);
     RequireWritableStructure();
     if (!current || !replacement || dynamic_cast<PyComponentProxy *>(current) == nullptr ||
         dynamic_cast<PyComponentProxy *>(replacement.get()) == nullptr) {
         return nullptr;
+    }
+    if (m_scene) {
+        if (auto *world = m_scene->GetRuntimeWorld()) {
+            if (replacement->GetRegistry() != world->stores.components)
+                replacement->MigrateToRegistry(world->stores.components);
+        }
     }
 
     const auto blockers = GetAttachmentBlockers(replacement->GetConstraintTypeId(), replacement->GetTypeName(),
@@ -1361,6 +1424,9 @@ void GameObject::AttachChild(std::unique_ptr<GameObject> child)
     if (m_scene && child->m_scene != m_scene) {
         child->SetScene(m_scene);
     }
+    if (&child->m_transform.Store() == &m_transform.Store()) {
+        m_transform.Store().SetParentLink(child->m_transform.GetECSHandle(), m_transform.GetECSHandle());
+    }
     m_children.push_back(std::move(child));
     RectTransformLayout::RefreshSubtree(m_children.back()->GetTransform());
 }
@@ -1396,6 +1462,7 @@ std::unique_ptr<GameObject> GameObject::DetachChild(GameObject *child)
         m_children.erase(it);
         if (ret) {
             ret->m_parent = nullptr;
+            ret->m_transform.Store().SetParentLink(ret->m_transform.GetECSHandle(), {});
             RectTransformLayout::RefreshSubtree(ret->GetTransform());
         }
         return ret;
@@ -1613,6 +1680,11 @@ void GameObject::ValidateHierarchy() const
 
 bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &ids, bool preserveDocumentIds)
 {
+    const WorldExecutionScope worldScope(
+        m_scene ? (m_scene->GetRuntimeWorld() ? m_scene->GetRuntimeWorld()
+                                              : (m_scene->IsPreview() ? &SceneManager::Instance().AuthoringWorld()
+                                                                      : nullptr))
+                : nullptr);
     RequireWritableStructure();
     try {
         Scene stagingScene("GameObject document staging");
@@ -1770,105 +1842,138 @@ bool GameObject::DeserializeDocument(const nlohmann::json &j, InstantiationIds &
         }
 
         Component::ReserveRegistry(Component::GetInstanceCount() + componentAssignments.size());
+        PreparedObjectGraphPhysics preparedPhysics;
         if (targetScene) {
             targetScene->m_objectsById.reserve(targetScene->m_objectsById.size() + objectIds.size());
             targetScene->m_pendingPyComponents.reserve(targetScene->m_pendingPyComponents.size() +
                                                        stagingScene.m_pendingPyComponents.size());
+            preparedPhysics = targetScene->PrepareObjectGraphPhysics({stagedRoot.get()}, {targetParent}, currentObjects);
+            if (auto rootAllocation = preparedPhysics.allocations.extract(stagedRoot.get())) {
+                rootAllocation.key() = this;
+                preparedPhysics.allocations.insert(std::move(rootAllocation));
+            }
         }
 
-        // Commit starts here. Every document field, factory, component decoder,
-        // recursive ID and Python descriptor has already succeeded in staging.
-        if (targetScene) {
-            for (GameObject *object : currentObjects)
-                targetScene->UnregisterGameObject(object->m_id);
+        const auto assignComponentIds = [&] {
+            for (const auto &[component, componentId] : componentAssignments)
+                component->SetComponentID(componentId);
+        };
+        const auto commit = [&](bool physicsBound) {
+            // Every document field, component decoder and recursive ID has been staged.
+            if (targetScene) {
+                if (!physicsBound)
+                    for (GameObject *object : currentObjects)
+                        targetScene->UnregisterGameObject(object->m_id);
 
-            for (GameObject *object : currentObjects) {
-                targetScene->m_pendingDestroySet.erase(object->m_id);
-                for (const auto &component : object->m_components) {
-                    targetScene->m_pendingStartComponentIdSet.erase(component->GetComponentID());
+                for (GameObject *object : currentObjects) {
+                    targetScene->m_pendingDestroySet.erase(object->m_id);
+                    for (const auto &component : object->m_components) {
+                        targetScene->m_pendingStartComponentIdSet.erase(component->GetComponentID());
+                    }
+                    targetScene->m_pendingStartComponentIdSet.erase(object->m_transform.GetComponentID());
                 }
-                targetScene->m_pendingStartComponentIdSet.erase(object->m_transform.GetComponentID());
+                targetScene->m_pendingDestroy.erase(
+                    std::remove_if(targetScene->m_pendingDestroy.begin(), targetScene->m_pendingDestroy.end(),
+                                   [&](uint64_t id) {
+                                       return std::any_of(currentObjects.begin(), currentObjects.end(),
+                                                          [&](GameObject *object) { return object->m_id == id; });
+                                   }),
+                    targetScene->m_pendingDestroy.end());
+                targetScene->m_pendingStartComponentIds.erase(
+                    std::remove_if(
+                        targetScene->m_pendingStartComponentIds.begin(), targetScene->m_pendingStartComponentIds.end(),
+                        [&](uint64_t id) {
+                            return currentComponentSet.find(Component::FindByComponentId(id)) != currentComponentSet.end();
+                        }),
+                    targetScene->m_pendingStartComponentIds.end());
+                if (targetScene->m_mainCamera &&
+                    currentObjectSet.find(targetScene->m_mainCamera->GetGameObject()) != currentObjectSet.end()) {
+                    targetScene->m_mainCamera = nullptr;
+                }
             }
-            targetScene->m_pendingDestroy.erase(
-                std::remove_if(targetScene->m_pendingDestroy.begin(), targetScene->m_pendingDestroy.end(),
-                               [&](uint64_t id) {
-                                   return std::any_of(currentObjects.begin(), currentObjects.end(),
-                                                      [&](GameObject *object) { return object->m_id == id; });
-                               }),
-                targetScene->m_pendingDestroy.end());
-            targetScene->m_pendingStartComponentIds.erase(
-                std::remove_if(
-                    targetScene->m_pendingStartComponentIds.begin(), targetScene->m_pendingStartComponentIds.end(),
-                    [&](uint64_t id) {
-                        return currentComponentSet.find(Component::FindByComponentId(id)) != currentComponentSet.end();
-                    }),
-                targetScene->m_pendingStartComponentIds.end());
-            if (targetScene->m_mainCamera &&
-                currentObjectSet.find(targetScene->m_mainCamera->GetGameObject()) != currentObjectSet.end()) {
-                targetScene->m_mainCamera = nullptr;
+
+            m_isDestroying = true;
+            for (auto &component : m_components)
+                component->CallOnDestroy();
+            auto oldComponents = std::move(m_components);
+            m_exactComponentCache.clear();
+            m_executionOrderCache.clear();
+            m_executionOrderCacheDirty = true;
+            std::vector<std::unique_ptr<GameObject>> oldChildren;
+            oldChildren.swap(m_children);
+            for (auto &oldChild : oldChildren) {
+                if (oldChild)
+                    oldChild->m_transform.Store().SetParentLink(oldChild->m_transform.GetECSHandle(), {});
             }
-        }
+            if (targetScene)
+                targetScene->BumpStructureVersion();
+            oldChildren.clear();
+            oldComponents.clear();
+            if (targetScene && physicsBound)
+                targetScene->UnregisterGameObject(m_id);
+            m_isDestroying = false;
 
-        m_isDestroying = true;
-        for (auto &component : m_components)
-            component->CallOnDestroy();
-        auto oldComponents = std::move(m_components);
-        m_executionOrderCache.clear();
-        m_executionOrderCacheDirty = true;
-        std::vector<std::unique_ptr<GameObject>> oldChildren;
-        oldChildren.swap(m_children);
-        if (targetScene)
-            targetScene->BumpStructureVersion();
-        oldChildren.clear();
-        oldComponents.clear();
-        m_isDestroying = false;
+            m_name = std::move(stagedRoot->m_name);
+            m_id = rootObjectId;
+            for (const uint64_t objectId : objectIds)
+                EnsureNextID(objectId);
+            m_active = stagedRoot->m_active;
+            m_isStatic = stagedRoot->m_isStatic;
+            m_tag = std::move(stagedRoot->m_tag);
+            m_layer = stagedRoot->m_layer;
+            m_prefabGuid = std::move(stagedRoot->m_prefabGuid);
+            m_prefabRoot = stagedRoot->m_prefabRoot;
+            m_prefabSourceId = stagedRoot->m_prefabSourceId;
+            m_prefabSourceDocument = std::move(stagedRoot->m_prefabSourceDocument);
+            m_modelSourceGuid = std::move(stagedRoot->m_modelSourceGuid);
+            m_modelSourcePath = std::move(stagedRoot->m_modelSourcePath);
+            m_parent = targetParent;
+            m_scene = targetScene;
 
-        m_name = std::move(stagedRoot->m_name);
-        m_id = rootObjectId;
-        for (const uint64_t objectId : objectIds)
-            EnsureNextID(objectId);
-        m_active = stagedRoot->m_active;
-        m_isStatic = stagedRoot->m_isStatic;
-        m_tag = std::move(stagedRoot->m_tag);
-        m_layer = stagedRoot->m_layer;
-        m_prefabGuid = std::move(stagedRoot->m_prefabGuid);
-        m_prefabRoot = stagedRoot->m_prefabRoot;
-        m_prefabSourceId = stagedRoot->m_prefabSourceId;
-        m_prefabSourceDocument = std::move(stagedRoot->m_prefabSourceDocument);
-        m_modelSourceGuid = std::move(stagedRoot->m_modelSourceGuid);
-        m_modelSourcePath = std::move(stagedRoot->m_modelSourcePath);
-        m_parent = targetParent;
-        m_scene = targetScene;
+            stagedRoot->m_transform.CloneDataTo(m_transform);
+            m_transform.m_enabled = stagedRoot->m_transform.m_enabled;
+            m_transform.m_executionOrder = stagedRoot->m_transform.m_executionOrder;
+            m_transform.SetComponentID(rootTransformId);
+            m_transform.SetGameObject(this);
+            if (targetParent && &targetParent->m_transform.Store() == &m_transform.Store()) {
+                m_transform.Store().SetParentLink(m_transform.GetECSHandle(), targetParent->m_transform.GetECSHandle());
+            } else {
+                m_transform.Store().SetParentLink(m_transform.GetECSHandle(), {});
+            }
 
-        stagedRoot->m_transform.CloneDataTo(m_transform);
-        m_transform.m_enabled = stagedRoot->m_transform.m_enabled;
-        m_transform.m_executionOrder = stagedRoot->m_transform.m_executionOrder;
-        m_transform.SetComponentID(rootTransformId);
-        m_transform.SetGameObject(this);
+            m_components = std::move(stagedRoot->m_components);
+            for (auto &component : m_components)
+                component->SetGameObject(this);
+            PhysicsECSStore::Instance().AdoptActorOwner(stagedRoot.get(), this);
+            m_children = std::move(stagedRoot->m_children);
+            for (auto &child : m_children) {
+                child->m_parent = this;
+                child->SetScene(targetScene);
+                if (&child->m_transform.Store() == &m_transform.Store()) {
+                    m_transform.Store().SetParentLink(child->m_transform.GetECSHandle(), m_transform.GetECSHandle());
+                }
+            }
+            assignComponentIds();
 
-        m_components = std::move(stagedRoot->m_components);
-        for (auto &component : m_components)
-            component->SetGameObject(this);
-        PhysicsECSStore::Instance().AdoptActorOwner(stagedRoot.get(), this);
-        m_children = std::move(stagedRoot->m_children);
-        for (auto &child : m_children) {
-            child->m_parent = this;
-            child->SetScene(targetScene);
-        }
-        for (const auto &[component, componentId] : componentAssignments)
-            component->SetComponentID(componentId);
-
-        InvalidateComponentExecutionCache();
-        RefreshLifecycleDispatchFlags();
-        if (targetScene) {
-            targetScene->RegisterObjectSubtree(this);
-            for (auto &pending : stagingScene.m_pendingPyComponents)
-                targetScene->m_pendingPyComponents.push_back(std::move(pending));
-            ++targetScene->m_structureVersion;
-            targetScene->AwakeObject(this);
-            if (targetScene->IsPlaying() && targetScene->HasStarted())
-                targetScene->QueueStartObject(this);
-        }
+            InvalidateComponentExecutionCache();
+            RefreshLifecycleDispatchFlags();
+            if (targetScene) {
+                targetScene->RegisterObjectSubtree(this);
+                for (auto &pending : stagingScene.m_pendingPyComponents)
+                    targetScene->m_pendingPyComponents.push_back(std::move(pending));
+                ++targetScene->m_structureVersion;
+                if (!physicsBound) {
+                    targetScene->AwakePreparedObject(this, &preparedPhysics);
+                    if (targetScene->IsPlaying() && targetScene->HasStarted())
+                        targetScene->QueueStartObject(this);
+                }
+            }
+        };
+        if (targetScene && targetScene->TryCommitGpuObjectReplacement(
+                               *this, stagedRoot, currentObjects, currentComponentSet, rootTransformId,
+                               preparedPhysics, assignComponentIds, commit))
+            return true;
+        commit(false);
         return true;
     } catch (const std::exception &e) {
         INXLOG_ERROR("GameObject::Deserialize staging failed for '", m_name, "' (id=", m_id, "): ", e.what());
@@ -1886,6 +1991,12 @@ void GameObject::CollectAllDescendants(std::vector<GameObject *> &out) const
 
 std::unique_ptr<GameObject> GameObject::Clone(Scene *scene, InstantiationIds &ids) const
 {
+    Scene *ownerScene = scene ? scene : m_scene;
+    const WorldExecutionScope worldScope(
+        ownerScene ? (ownerScene->GetRuntimeWorld() ? ownerScene->GetRuntimeWorld()
+                                                    : (ownerScene->IsPreview() ? &SceneManager::Instance().AuthoringWorld()
+                                                                               : nullptr))
+                   : nullptr);
     std::unordered_map<uint64_t, uint64_t> componentIdRemap;
     std::vector<Component *> clonedComponents;
     auto clone = CloneGraph(scene, ids, componentIdRemap, clonedComponents);

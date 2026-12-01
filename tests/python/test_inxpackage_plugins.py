@@ -370,7 +370,7 @@ def test_startup_restores_requirements_before_single_preload_catchup(tmp_path, m
     )
     monkeypatch.setattr(
         "infernux.plugins.official.install_bundled_packages",
-        lambda _project, *, manager=None: events.append("bundled") or (),
+        lambda _project, *, manager=None, publish_installed_candidates: events.append("bundled") or (),
     )
     monkeypatch.setattr(
         PluginManager,
@@ -469,6 +469,50 @@ def test_startup_preserves_edits_until_an_explicit_builtin_update(tmp_path):
     manager.install_package(str(package), update=True, install_dependencies=False)
     assert authored.read_text(encoding="utf-8") == "VALUE = 'engine'\n"
     assert Path(str(authored) + ".meta").read_bytes() == original_meta
+
+
+@pytest.mark.parametrize("bundled_version", ["1.0.0", "2.0.0", "3.0.0"])
+@pytest.mark.parametrize("local_edit", [False, True])
+def test_editor_startup_leaves_installed_builtins_alone(tmp_path, monkeypatch, bundled_version, local_edit):
+    reference = "infernux/platform-fixture"
+    source = _source(tmp_path / "source", reference, version="2.0.0")
+    entry = source / "runtime/fixture.py"
+    entry.parent.mkdir()
+    entry.write_text("VALUE = 'installed release'\n", encoding="utf-8")
+    installed_package = _export(source, tmp_path / "installed.inxpkg")
+    project = _project(tmp_path / "project")
+    manager = PluginManager(str(project), runtime=False)
+    manager.install_package(
+        str(installed_package),
+        source={"type": "local", "location": str(installed_package), "builtin": True},
+        install_dependencies=False,
+    )
+    manager.shutdown()
+    authored = project / "Packages/infernux/platform-fixture/runtime/fixture.py"
+    if local_edit:
+        authored.write_text("VALUE = 'local edit'\n", encoding="utf-8")
+    expected_content = authored.read_bytes()
+    pins = project / "ProjectSettings/InxPackages.lock.json"
+    expected_pins = pins.read_bytes()
+
+    manifest = source / "inx_package.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    metadata["version"] = bundled_version
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    entry.write_text("VALUE = 'different bundled payload'\n", encoding="utf-8")
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    _export(source, resources / "infernux.platform-fixture.inxpkg")
+    monkeypatch.setattr("infernux.resources.get_package_resources_path", lambda: str(resources))
+
+    def reject_bundle_publication(*_args):
+        pytest.fail("Opening a project must not publish a bundled candidate for an installed plugin")
+
+    monkeypatch.setattr(PluginManager, "_cache_package", reject_bundle_publication)
+    started = PluginManager.startup(str(project), runtime=False)
+    assert started.registry.installed_record(reference)["version"] == "2.0.0"
+    assert authored.read_bytes() == expected_content
+    assert pins.read_bytes() == expected_pins
 
 
 @pytest.mark.parametrize("catalog_source", [

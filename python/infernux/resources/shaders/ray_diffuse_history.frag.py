@@ -3,7 +3,6 @@ from infernux.shader.lib.camera import world_position
 from infernux.shader.lib.probe_volume import probe_grid, probe_irradiance
 from infernux.shader.lib.ray_sh_filter import (
     sh_clip_history, sh_guide_normal, sh_guide_phase, sh_guide_pixel, sh_history_error_limit, sh_history_mismatch,
-    sh_lag_rate,
 )
 from infernux.shader.lib.ray_surface_depth import diffuse_previous_uv_delta, previous_device_depth
 from infernux.shader.lib.surface import decode_octahedral_normal
@@ -19,9 +18,6 @@ class RayDiffuseHistory(shader.fullscreen):
     old_green = shader.input("old_green", shader.Color2D)
     old_blue = shader.input("old_blue", shader.Color2D)
     old_state = shader.input("old_state", shader.History2D)
-    # Lag estimate of the DC coefficients, and the coefficients the old ones replaced.
-    old_lag = shader.input("old_lag", shader.Color2D)
-    old_previous = shader.input("old_previous", shader.Color2D)
     primary = shader.input("primary", shader.UInt2D)
     guide = shader.input("guide", shader.UInt2D)
     reprojection = shader.input("reprojection", shader.UInt2D)
@@ -44,8 +40,7 @@ class RayDiffuseHistory(shader.fullscreen):
         return probe_irradiance(self.probe_meta, self.probe_shift, self.probe_irradiance, self.probe_depth,
                                  probe_grid(self.probe_cell_size, self.probe_size), self.probe_size, position, normal)
 
-    def main(self, ctx: shader.fragment_input) -> tuple[shader.vec4, shader.vec4, shader.vec4, shader.vec4,
-                                                         shader.vec4, shader.vec4]:
+    def main(self, ctx: shader.fragment_input) -> tuple[shader.vec4, shader.vec4, shader.vec4, shader.vec4]:
         cell = shader.ivec2(ctx.position.xy)
         extent = shader.ivec2(shader.dimensions(self.old_state, 0))
         guide_extent = shader.ivec2(shader.dimensions(self.guide, 0))
@@ -55,7 +50,7 @@ class RayDiffuseHistory(shader.fullscreen):
         surface = shader.load(self.primary, source, 0)
         if surface.x == 0:
             zero = shader.vec4(0.0)
-            return (zero, zero, zero, zero, zero, zero)
+            return (zero, zero, zero, zero)
 
         guide_cell = shader.min(cell * shader.max(self.sh_divisor >> 1, 1), guide_extent - 1)
         depth = shader.as_float(shader.load(self.guide, guide_cell, 0).x)
@@ -143,30 +138,13 @@ class RayDiffuseHistory(shader.fullscreen):
                 g = (shader.vec4(dc.g, 0.0, 0.0, 0.0) * weight + g * age) * norm
                 b = (shader.vec4(dc.b, 0.0, 0.0, 0.0) * weight + b * age) * norm
                 age += weight
-            zero = shader.vec4(0.0)
-            return (sh_clip_history(r), sh_clip_history(g), sh_clip_history(b), shader.vec4(age, depth, encoded),
-                    zero, zero)
+            return (sh_clip_history(r), sh_clip_history(g), sh_clip_history(b), shader.vec4(age, depth, encoded))
         old_r /= total
         old_g /= total
         old_b /= total
         age = shader.max(1.0, shader.min(self.max_age, old.x + (1.0 if has_current else 0.0)))
         blend = 1.0 / age if has_current else 0.0
-        # Last frame's change of the stored coefficients, from two stored values at the
-        # reprojected texel itself (neither interpolated nor searched): a still surface
-        # changes by exactly zero on average.
-        stored = shader.vec3(shader.load(self.old_red, reprojected, 0).x, shader.load(self.old_green, reprojected, 0).x,
-                             shader.load(self.old_blue, reprojected, 0).x)
-        before = shader.load(self.old_previous, reprojected, 0)
-        lag = shader.vec3(0.0)
-        # Extrapolate only along stationary, coherent correspondence so camera motion
-        # cannot amplify reprojection deltas by (age - 1).
-        pixel_speed = shader.length(uv_delta * shader.vec2(full))
-        coherent = shader.all(at == reprojected) and error <= 0.03 and pixel_speed < 1.0
-        if coherent and before.a > 0.0 and age >= 8.0:
-            lag = shader.lerp(shader.load(self.old_lag, reprojected, 0).rgb,
-                              shader.min(age - 1.0, 6.0) * (stored - before.rgb), sh_lag_rate())
         r = shader.lerp(old_r, r, blend)
         g = shader.lerp(old_g, g, blend)
         b = shader.lerp(old_b, b, blend)
-        return (sh_clip_history(r), sh_clip_history(g), sh_clip_history(b), shader.vec4(age, depth, encoded),
-                shader.vec4(lag, 0.0), shader.vec4(stored, 1.0 if coherent else 0.0))
+        return (sh_clip_history(r), sh_clip_history(g), sh_clip_history(b), shader.vec4(age, depth, encoded))

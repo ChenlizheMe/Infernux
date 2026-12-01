@@ -4,6 +4,7 @@
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -34,6 +35,15 @@ class RenderSurfaceRecords final
         return m_records[surfaceId].lighting;
     }
 
+    [[nodiscard]] bool Matches(const std::vector<RenderSurfaceRecord> &records) const noexcept
+    {
+        return std::equal(m_records.begin(), m_records.end(), records.begin(), records.end(),
+                          [](const auto &a, const auto &b) {
+                              return a.lighting == b.lighting && a.identity == b.identity &&
+                                     a.revisions == b.revisions;
+                          });
+    }
+
     [[nodiscard]] std::shared_ptr<const rhi::BufferResource> Acquire(rhi::Device &device) const
     {
         std::lock_guard lock(m_mutex);
@@ -48,6 +58,7 @@ class RenderSurfaceRecords final
         desc.byteSize = bytes;
         desc.usage = rhi::BufferUsageFlags::Storage;
         desc.memory = rhi::BufferMemory::Upload;
+        desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute;
         const auto allocation = device.CreateBuffer(desc);
         const auto buffer = std::make_shared<rhi::BufferResource>(device, allocation, bytes);
         if (!allocation.IsValid() || !device.WriteBuffer(allocation, 0, m_records.data(), bytes))

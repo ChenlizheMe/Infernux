@@ -1,10 +1,9 @@
 #include "SkinnedModelImporter.h"
 #include <function/resources/InxMesh/MeshImportSettings.h>
-#include <function/resources/InxMesh/ModelSourceIO.h>
+#include <function/resources/InxMesh/ModelImportBridge.h>
 
 #include "InxSkinnedMesh.h"
 
-#include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <platform/filesystem/InxPath.h>
@@ -1326,8 +1325,8 @@ std::shared_ptr<InxSkinnedMesh> SkinnedModelImporter::ImportSource(const std::st
     const auto filePath = ToFsPath(sourcePath);
     if (!std::filesystem::is_regular_file(filePath))
         throw std::runtime_error("Skinned model source file not found: " + sourcePath);
-    Assimp::Importer importer;
-    const aiScene *scene = ReadModelSource(importer, sourcePath, BuildAssimpFlags());
+    ScopedModelImporter importer;
+    const aiScene *scene = importer.ReadFile(sourcePath, BuildAssimpFlags());
     if (!scene || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !scene->mRootNode)
         throw std::runtime_error("Skinned model Assimp import failed for '" + sourcePath +
                                  "': " + importer.GetErrorString());

@@ -225,7 +225,7 @@ def test_text_intrinsic_layout_is_derived_and_shared_with_hit_testing(scene, wor
     assert text.get_rect(1920.0, 1080.0)[2:] == pytest.approx((123.0, 29.0))
     assert text.contains_point(122.0, 20.0, 1920.0, 1080.0)
     assert not text.contains_point(124.0, 20.0, 1920.0, 1080.0)
-    assert measurements == [("New Text", 36.0, 0.0, str(engine_font_path), 1.2, 0.0)]
+    assert measurements == [("New Text", 36.0, 0.0, str(engine_font_path), pytest.approx(1.2), 0.0)]
 
     # A different preview scale produces the same logical box and never writes
     # the authored size back into the scene document.
@@ -244,7 +244,9 @@ def test_text_intrinsic_layout_is_derived_and_shared_with_hit_testing(scene, wor
         assert canvas.raycast(124.0, 20.0, layout_width=1920.0, layout_height=1080.0) is None
 
 
-def test_canvas_measures_only_text_that_drives_layout(scene):
+def test_canvas_measures_only_text_that_drives_layout(scene, monkeypatch):
+    from infernux.ui import _layout_driver
+
     owner = _screen_root(scene, "Text")
     text = UIText()
     text.width, text.height = 50, 30
@@ -267,6 +269,22 @@ def test_canvas_measures_only_text_that_drives_layout(scene):
     assert len(measured) == 1
     assert text.get_rect(960, 540)[2:] == pytest.approx((100, 30))
     assert rect._driver == text.transform
+    assert canvas.raycast(90, 20, layout_width=960, layout_height=540) is None
+
+    original_publish = _layout_driver._publish_groups
+    group_passes = []
+
+    def publish(*args):
+        group_passes.append(True)
+        return original_publish(*args)
+
+    monkeypatch.setattr(_layout_driver, "_publish_groups", publish)
+    text.text = "Wider label"
+    _layout_driver.rebuild_canvas(canvas, canvas._get_elements(), 960, 540, force=True,
+                                  measure_text=lambda *_: (320, 60), text_scale=2.0)
+    assert len(group_passes) == 1
+    assert text.get_rect(960, 540)[2:] == pytest.approx((160, 30))
+    assert canvas.raycast(90, 20, layout_width=960, layout_height=540) is text
 
     text.resize_mode = TextResizeMode.FixedSize
     canvas._prepare_native_layout(measure, 1920, 1080, 1.0)

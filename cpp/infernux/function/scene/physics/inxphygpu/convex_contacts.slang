@@ -133,7 +133,7 @@ void collide_convex(uint3 id : SV_DispatchThreadID)
         if (!planeHull && !convexPair(typeA, typeB, flags))
             continue;
 
-        const ContactMaterial material = resolveMaterial(pair, settings.x);
+        const ContactMaterial material = resolveMaterial(candidate.world, pair, settings.x, contactSettings[1].w);
         const uint geometryBase = candidate.world * settings.x;
         const float margin = material.parameters.x;
         const float gap = material.parameters.y;

@@ -18,18 +18,6 @@ namespace infernux
 {
 namespace
 {
-ShaderTextReader TrackAuthorReads(const AssetDatabase &database, std::vector<ShaderCacheInput> &inputs)
-{
-    return [&database, &inputs](const std::string &path) -> std::optional<std::string> {
-        std::vector<char> bytes;
-        if (!database.ReadFile(path, bytes))
-            return std::nullopt;
-        std::string text(bytes.begin(), bytes.end());
-        inputs.push_back(MakeShaderCacheInput(ShaderAuthorInputId(database, path), text, path));
-        return text;
-    };
-}
-
 ShaderSourceModule ReadAuthorSource(const AssetDatabase &database, const std::string &path, std::string name)
 {
     std::vector<char> bytes;
@@ -38,12 +26,9 @@ ShaderSourceModule ReadAuthorSource(const AssetDatabase &database, const std::st
     return {std::move(name), path, std::string(bytes.begin(), bytes.end())};
 }
 
-ShaderAuthorProgramRecord CompileAuthorRecord(const ShaderAuthorSource &prepared, ShaderCodeTarget target,
-                                              std::vector<std::string> dependencies)
+bool UsesStandardVertex(const ShaderAsset *vertex, const ShaderStagePair &stages)
 {
-    return {prepared.schema,
-            std::make_shared<const ShaderCompilation>(SlangCompiler::Get().CompileAuthorProgram(prepared, {target})),
-            std::move(dependencies)};
+    return stages.vertexKey == kStandardVertexShaderId || (vertex && vertex->shaderId == kStandardVertexShaderId);
 }
 } // namespace
 
@@ -92,73 +77,60 @@ void ShaderLoader::PrepareMaterial(InxMaterial &material)
 }
 
 std::shared_ptr<const ShaderMaterialPreparation>
+ShaderLoader::LinkAuthorMaterial(const ShaderAsset &fragment, const ShaderAsset *vertex, const ShaderStagePair &stages,
+                                  const ShaderAuthorProgramRecord *linked)
+{
+    if (fragment.programDomain != ShaderProgramDomain::Mesh && !stages.vertexKey.empty())
+        throw std::invalid_argument("Mesh shader vertex requires a Mesh-domain fragment: " + fragment.filePath);
+    if (!fragment.materialProgram)
+        throw std::invalid_argument("Material requires a graphics fragment author: " + fragment.filePath);
+    auto result = std::make_shared<ShaderMaterialPreparation>();
+    result->vertex = vertex ? vertex->program : nullptr;
+    if (fragment.programDomain == ShaderProgramDomain::Mesh && !UsesStandardVertex(vertex, stages)) {
+        if (!vertex || vertex->shaderType != "vertex" || !vertex->program)
+            throw std::invalid_argument("Select a Python vertex shader or infernux/standard for " + fragment.filePath);
+        if (!linked || !linked->compilation)
+            throw std::logic_error("Custom vertex requires a compiled author pair: " + fragment.filePath);
+        result->program = std::make_shared<const ShaderProgramArtifact>(
+            CreateShaderAuthorMaterial(stages.fragmentKey, linked->compilation, linked->schema, stages.vertexKey));
+    } else if (fragment.materialProgram->key.stages == stages) {
+        result->program = fragment.materialProgram;
+    } else {
+        auto program = std::make_shared<ShaderProgramArtifact>(*fragment.materialProgram);
+        program->key.stages = stages;
+        result->program = std::move(program);
+    }
+    return result;
+}
+
+std::shared_ptr<const ShaderMaterialPreparation>
 ShaderLoader::CompileMaterialProgram(const std::shared_ptr<ShaderAsset> &fragment,
                                      const std::shared_ptr<ShaderAsset> &vertex, const ShaderStagePair &stages,
                                      AssetDatabase *database)
 {
-    auto result = std::make_shared<ShaderMaterialPreparation>();
-    result->vertex = vertex ? vertex->program : nullptr;
+    const auto reject = [&](std::string error, std::vector<ShaderDiagnostic> diagnostics = {}) {
+        return std::make_shared<const ShaderMaterialPreparation>(
+            ShaderMaterialPreparation{vertex ? vertex->program : nullptr, nullptr, std::move(error),
+                                      std::move(diagnostics)});
+    };
     try {
-        if (fragment->programDomain != ShaderProgramDomain::Mesh && !stages.vertexKey.empty())
-            throw std::invalid_argument("Mesh shader vertex requires a Mesh-domain fragment: " + fragment->filePath);
-        if (!fragment->materialProgram)
-            throw std::invalid_argument("Material requires a graphics fragment author: " + fragment->filePath);
-        if (fragment->programDomain != ShaderProgramDomain::Mesh) {
-            if (fragment->materialProgram->key.stages == stages)
-                result->program = fragment->materialProgram;
-            else {
-                auto program = std::make_shared<ShaderProgramArtifact>(*fragment->materialProgram);
-                program->key.stages = stages;
-                result->program = std::move(program);
-            }
-            return result;
-        }
-        const bool standard = stages.vertexKey == infernux::kStandardVertexShaderId ||
-                              (vertex && vertex->shaderId == infernux::kStandardVertexShaderId);
-        if (standard) {
-            if (fragment->materialProgram->key.stages == stages)
-                result->program = fragment->materialProgram;
-            else {
-                auto program = std::make_shared<ShaderProgramArtifact>(*fragment->materialProgram);
-                program->key.stages = stages;
-                result->program = std::move(program);
-            }
-        } else {
-            if (!vertex || vertex->shaderType != "vertex" || !vertex->program)
-                throw std::invalid_argument("Select a Python vertex shader or infernux/standard for " +
-                                            fragment->filePath);
-            const auto fragmentId = ShaderAuthorInputId(*database, fragment->filePath);
-            const auto vertexId = ShaderAuthorInputId(*database, vertex->filePath);
-            std::vector<ShaderCacheInput> inputs{
-                MakeShaderCacheInput(fragmentId, fragment->authorSourceText, fragment->filePath),
-                MakeShaderCacheInput(vertexId, vertex->authorSourceText, vertex->filePath)};
-            const auto surfaces = ShaderProjectSurfaceReader(*database);
-            const auto selection =
-                ShaderAuthorProgramSelection(database->GetGuidFromPath(fragment->filePath),
-                                             database->GetGuidFromPath(vertex->filePath), RuntimeShaderAuthorTarget());
-            if (auto record = FindShaderAuthorProgram(*database, selection, surfaces, inputs)) {
-                result->program = std::make_shared<const ShaderProgramArtifact>(CreateShaderAuthorMaterial(
-                    stages.fragmentKey, record->compilation, record->schema, stages.vertexKey));
-                return result;
-            }
-            auto &compiler = SlangCompiler::Get();
-            const auto prepared = compiler.PrepareAuthorSource(
-                {"material_" + stages.fragmentKey, fragment->filePath, fragment->authorSourceText},
-                TrackAuthorReads(*database, inputs), ShaderAuthorPhase::Program,
-                {"vertex_" + stages.vertexKey, vertex->filePath, vertex->authorSourceText}, surfaces);
-            auto record =
-                CompileAuthorRecord(prepared, RuntimeShaderAuthorTarget(), ShaderAuthorDependencies(*database, inputs));
-            result->program = std::make_shared<const ShaderProgramArtifact>(
-                CreateShaderAuthorMaterial(stages.fragmentKey, record.compilation, record.schema, stages.vertexKey));
-            StoreShaderAuthorProgram(ProjectCacheDirectory(database->GetProjectRoot()), selection, inputs, record);
-        }
+        if (fragment->programDomain != ShaderProgramDomain::Mesh || !fragment->materialProgram ||
+            UsesStandardVertex(vertex.get(), stages) || !vertex || vertex->shaderType != "vertex" || !vertex->program)
+            return LinkAuthorMaterial(*fragment, vertex.get(), stages);
+
+        auto program = FreezeShaderAuthorProgram(
+            *database, {"material_" + stages.fragmentKey, fragment->filePath, fragment->authorSourceText},
+            {"vertex_" + stages.vertexKey, vertex->filePath, vertex->authorSourceText});
+        const bool compiled = program.Compile();
+        auto result = LinkAuthorMaterial(*fragment, vertex.get(), stages, &program.record);
+        if (compiled)
+            program.Store(ProjectCacheDirectory(database->GetProjectRoot()));
+        return result;
     } catch (const ShaderCompilationError &error) {
-        result->error = error.what();
-        result->diagnostics = error.diagnostics;
+        return reject(error.what(), error.diagnostics);
     } catch (const std::invalid_argument &error) {
-        result->error = error.what();
+        return reject(error.what());
     }
-    return result;
 }
 
 std::shared_ptr<const ShaderMaterialPreparation>
@@ -190,15 +162,6 @@ void ShaderLoader::OnRelocated(const RuntimeAssetPayload &payload, const std::st
 // =============================================================================
 // Internal helper — compile a shader file into a ShaderAsset
 // =============================================================================
-
-std::shared_ptr<ShaderAsset> ShaderLoader::CompileAuthorAsset(const ShaderSourceModule &source,
-                                                              const ShaderAuthorSource &prepared,
-                                                              const std::string &guid,
-                                                              std::vector<std::string> dependencies)
-{
-    return RestoreAuthorAsset(source, guid,
-                              CompileAuthorRecord(prepared, RuntimeShaderAuthorTarget(), std::move(dependencies)));
-}
 
 void ShaderLoader::ValidateFullscreenProgram(const ShaderCompilation &program, const std::string &path)
 {
@@ -243,6 +206,8 @@ std::shared_ptr<ShaderAsset> ShaderLoader::RestoreAuthorAsset(const ShaderSource
     else if (schema.at("domain") == "mesh" || schema.at("domain") == "vertex")
         asset->programDomain = ShaderProgramDomain::Mesh;
     asset->sourceDependencies = std::move(record.dependencies);
+    const auto rayCatalog = schema.find("ray_surface_catalog");
+    asset->usesRaySurfaceCatalog = rayCatalog != schema.end() && rayCatalog->is_array();
     asset->program = std::move(record.compilation);
     if (schema.at("domain") == "mesh" || schema.at("domain") == "particle" || schema.at("domain") == "screen_ui" ||
         schema.at("domain") == "world_ui") {
@@ -259,17 +224,11 @@ static std::shared_ptr<ShaderAsset> CompileShaderAsset(const std::string &filePa
     if (!asset_formats::FindShaderSourceKind(filePath))
         throw std::invalid_argument("Shader assets use typed Python GPU source: " + filePath);
     const auto source = ReadAuthorSource(*database, filePath, "asset_" + guid);
-    std::vector<ShaderCacheInput> inputs{
-        MakeShaderCacheInput(ShaderAuthorInputId(*database, filePath), source.source, filePath)};
-    const auto surfaces = ShaderProjectSurfaceReader(*database);
-    const auto selection = ShaderAuthorProgramSelection(guid, {}, RuntimeShaderAuthorTarget());
-    if (auto cached = FindShaderAuthorProgram(*database, selection, surfaces, inputs))
-        return ShaderLoader::RestoreAuthorAsset(source, guid, std::move(*cached));
-    const auto prepared = SlangCompiler::Get().PrepareAuthorSource(source, TrackAuthorReads(*database, inputs),
-                                                                   ShaderAuthorPhase::Program, {}, surfaces);
-    auto asset = ShaderLoader::CompileAuthorAsset(source, prepared, guid, ShaderAuthorDependencies(*database, inputs));
-    StoreShaderAuthorProgram(ProjectCacheDirectory(database->GetProjectRoot()), selection, inputs,
-                             {asset->authoringSchema, asset->program, asset->sourceDependencies});
+    auto program = FreezeShaderAuthorProgram(*database, source);
+    const bool compiled = program.Compile();
+    auto asset = ShaderLoader::RestoreAuthorAsset(source, guid, program.record);
+    if (compiled)
+        program.Store(ProjectCacheDirectory(database->GetProjectRoot()));
     return asset;
 }
 
@@ -277,33 +236,24 @@ void ShaderLoader::CookAuthorProgram(const AssetDatabase &database, const std::s
                                      const std::string &vertexGuid, ShaderCodeTarget target,
                                      const std::string &buildCache, const std::string &library)
 {
-    const auto surfaces = ShaderProjectSurfaceReader(database);
-    const auto selection = ShaderAuthorProgramSelection(authorGuid, vertexGuid, target);
-    std::vector<ShaderCacheInput> inputs;
-    auto record = FindShaderAuthorProgram(database, selection, surfaces, {}, &inputs, buildCache);
-    if (!record) {
-        const auto source = ReadAuthorSource(database, database.GetPathFromGuid(authorGuid),
-                                             (vertexGuid.empty() ? "asset_" : "material_") + authorGuid);
-        inputs.push_back(MakeShaderCacheInput(ShaderAuthorInputId(database, source.path), source.source, source.path));
-        ShaderSourceModule vertex;
-        if (!vertexGuid.empty()) {
-            vertex = ReadAuthorSource(database, database.GetPathFromGuid(vertexGuid), "vertex_" + vertexGuid);
-            inputs.push_back(
-                MakeShaderCacheInput(ShaderAuthorInputId(database, vertex.path), vertex.source, vertex.path));
-        }
-        const auto prepared = SlangCompiler::Get().PrepareAuthorSource(source, TrackAuthorReads(database, inputs),
-                                                                       ShaderAuthorPhase::Program, vertex, surfaces);
-        record = CompileAuthorRecord(prepared, target, ShaderAuthorDependencies(database, inputs));
+    const auto source = ReadAuthorSource(database, database.GetPathFromGuid(authorGuid),
+                                         (vertexGuid.empty() ? "asset_" : "material_") + authorGuid);
+    ShaderSourceModule vertex;
+    if (!vertexGuid.empty())
+        vertex = ReadAuthorSource(database, database.GetPathFromGuid(vertexGuid), "vertex_" + vertexGuid);
+    auto program = FreezeShaderAuthorProgram(database, source, vertex, target, buildCache);
+    const auto &record = program.record;
+    if (program.Compile()) {
         // Use the same publication contract as a real material before shipping a cache entry.
         if (vertexGuid.empty())
-            (void)RestoreAuthorAsset(source, authorGuid, *record);
+            (void)RestoreAuthorAsset(source, authorGuid, record);
         else
-            (void)CreateShaderAuthorMaterial(authorGuid, record->compilation, record->schema, vertexGuid);
-        StoreShaderAuthorProgram(buildCache, selection, inputs, *record);
-    } else if (nlohmann::json::parse(record->schema).at("domain") == "fullscreen") {
-        ValidateFullscreenProgram(*record->compilation, database.GetPathFromGuid(authorGuid));
+            (void)CreateShaderAuthorMaterial(authorGuid, record.compilation, record.schema, vertexGuid);
+        program.Store(buildCache);
+    } else if (nlohmann::json::parse(record.schema).at("domain") == "fullscreen") {
+        ValidateFullscreenProgram(*record.compilation, source.path);
     }
-    if (!StoreShaderAuthorProgram(library, selection, inputs, *record))
+    if (!program.Store(library))
         throw std::runtime_error("Could not package shader program for " + authorGuid + " " + vertexGuid);
 }
 

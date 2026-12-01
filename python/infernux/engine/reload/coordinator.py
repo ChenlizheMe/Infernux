@@ -78,7 +78,7 @@ class ReloadCoordinator:
         if restart_only:
             self._restart_only.add(path)
             if loaded_module is not None and is_native_module(loaded_module):
-                self._native_sources[path] = hashlib.sha256(Path(path).read_bytes()).digest()
+                self._native_sources[path] = self._capture_native_stamp(path)
                 if self._native_checks is not None:
                     self._native_checks[path] = False
         if loaded_module is None:
@@ -138,11 +138,28 @@ class ReloadCoordinator:
         )
         self.graph.record_runtime_imports((name, module.__name__) for name in sources)
 
+    @staticmethod
+    def _capture_native_stamp(path: str) -> tuple[int, int, bytes | None]:
+        file_path = Path(path)
+        st = file_path.stat()
+        raw = file_path.read_bytes() if st.st_size <= 65536 else None
+        return st.st_mtime_ns, st.st_size, raw
+
     def _native_source_changed(self, path):
         if self._native_checks is not None and path in self._native_checks:
             return self._native_checks[path]
         try:
-            changed = hashlib.sha256(Path(path).read_bytes()).digest() != self._native_sources[path]
+            old_mtime_ns, old_size, old_raw = self._native_sources[path]
+            file_path = Path(path)
+            st = file_path.stat()
+            if st.st_size != old_size:
+                changed = True
+            elif st.st_mtime_ns == old_mtime_ns:
+                changed = old_raw is not None and file_path.read_bytes() != old_raw
+            elif old_raw is not None:
+                changed = file_path.read_bytes() != old_raw
+            else:
+                changed = True
         except OSError:
             changed = True
         if self._native_checks is not None:
@@ -154,7 +171,7 @@ class ReloadCoordinator:
                       if resolved_path(path) in self._native_sources
                       and (force or self._native_source_changed(resolved_path(path))))
         if paths:
-            self.request((), removed=paths)
+            self.request((), retiring=paths)
         return bool(paths)
 
     def record_owner_dependency(self, consumer, provider):
@@ -301,7 +318,7 @@ class ReloadCoordinator:
         failures = dict(self._initialization_failures)
         # Existing retirement owns every module/type/domain cleanup. Files still
         # present on disk remain graph inputs, and are never recompiled here.
-        affected = self.request((), removed=tuple(failures))
+        affected = self.request((), retiring=tuple(failures))
         from infernux.components.script_loader import set_script_error
         for path in affected:
             exception = failures.get(path, next(iter(failures.values())))
@@ -311,14 +328,20 @@ class ReloadCoordinator:
             self.adapter.fail((path,), message)
         return len(affected)
 
-    def request(self, paths, *, snapshots=None, removed=()):
+    def request(self, paths, *, snapshots=None, removed=(), retiring=()):
         """Owner safe point: invalidate once, then queue exact current bytes."""
         from infernux.engine.runtime_dispatch import assert_runtime_dispatch_safe_point
         from infernux.components.registry import unregister_component_script
-        from infernux.components.script_loader import set_script_error
+        from infernux.components.script_loader import _clear_script_error, set_script_error
 
         assert_runtime_dispatch_safe_point()
-        paths = set(resolved_path(path) for path in paths)
+        retiring = {resolved_path(path) for path in retiring}
+        removed = {resolved_path(path) for path in removed} - retiring
+        present = {path for path in removed if Path(path).is_file()}
+        removed -= present
+        restored = {path for path in present
+                    if (state := self.states.get(path)) is None or state.status != "retired"}
+        paths = ({resolved_path(path) for path in paths} | restored) - removed - retiring
         # Package initializers are real dependencies, not fabricated namespaces.
         for path in tuple(paths):
             folder = Path(path).parent
@@ -336,17 +359,18 @@ class ReloadCoordinator:
                     if state is None or state.status != "active" or changed_parent:
                         paths.add(parent_path)
                 folder = folder.parent
-        paths = tuple(sorted(paths))
-        removed = tuple(resolved_path(path) for path in removed)
+        paths = tuple(sorted(paths - retiring - removed))
+        inactive = removed | retiring
         affected = {
             item.path_key: self.graph.module_for_path(item.path_key).source_path
-            for item in self.graph.affected_closure((*paths, *removed))
+            for item in self.graph.affected_closure((*paths, *inactive))
         }
         sources = {}
         for path in paths:
             try:
                 source = (b"" if path in self._restart_only else
-                          snapshots[path] if snapshots is not None and path in snapshots else Path(path).read_bytes())
+                          snapshots[path] if path not in restored and snapshots is not None and path in snapshots
+                          else Path(path).read_bytes())
                 if isinstance(source, Exception):
                     raise source
                 if isinstance(source, str):
@@ -357,24 +381,25 @@ class ReloadCoordinator:
                 self.states[path] = ReloadState(path, "failed", str(exc))
                 set_script_error(path, str(exc))
             affected[path_key(path)] = path
-        for path in removed:
+        for path in inactive:
             affected[path_key(path)] = path
-        for path in (*paths, *removed):
+        for path in (*paths, *inactive):
             name = self.graph.module_name_for_path(path)
             existing = self.graph.module_for_name(name) if name else None
             if existing is not None and path_key(existing.source_path) != path_key(path):
                 affected[path_key(existing.source_path)] = existing.source_path
         for owner in self._owners:
-            if any(is_path_within(path, root) for path in (*paths, *removed) for root in owner.library_roots):
+            if any(is_path_within(path, root) for path in (*paths, *inactive) for root in owner.library_roots):
                 for path in owner.paths:
                     affected[path_key(path)] = path
-                self._source_inputs.update(path for path in (*paths, *removed)
+                self._source_inputs.update(path for path in (*paths, *inactive)
                                            if self.graph.module_for_path(path) is None)
         upserts = {path: source for path, source in sources.items() if isinstance(source, bytes)}
         graph_error = None
-        if upserts or removed:
+        graph_removed = removed | {path for path in retiring if not Path(path).is_file()}
+        if upserts or graph_removed:
             try:
-                self.graph.commit_transaction(self.graph.stage_transaction(upserts, removals=tuple(path for path in removed if not Path(path).is_file())))
+                self.graph.commit_transaction(self.graph.stage_transaction(upserts, removals=tuple(graph_removed)))
                 self.adapter.record_dependencies(self.graph)
             except Exception as exc:
                 graph_error = "".join(traceback.format_exception(exc))
@@ -430,13 +455,21 @@ class ReloadCoordinator:
 
             _publish_effect_features((), source_key=path_key(path))
             self._ready.pop(path, None)
-            if retirement_error is not None or path in removed or path in self._restart_only:
+            if retirement_error is not None or path in inactive or path in self._restart_only:
                 self.frontend.cancel(path)
                 self._pending.pop(path, None)
                 restart = path in self._restart_only
+                if path in retiring and not restart and retirement_error is None:
+                    self.states[path] = ReloadState(path, "retired")
+                    _clear_script_error(path)
+                    continue
                 message = retirement_error or ("Loaded core/native source changed; restart the editor" if restart else "Script source was deleted")
                 self.states[path] = ReloadState(path, "restart_required" if restart else "failed", message)
                 set_script_error(path, message)
+                if restart:
+                    from infernux.engine.ui.editor_restart_dialog import notify_editor_restart_required
+
+                    notify_editor_restart_required(self.graph.project_root, (path,))
             else:
                 self.states[path] = ReloadState(path, "pending")
                 source = sources.get(path, snapshots.get(path) if snapshots is not None else None)
@@ -527,6 +560,19 @@ class ReloadCoordinator:
                             _clear_script_error(result.path)
                         # One owner/import scope and reconciliation per known
                         # source group, even when the group has many files.
+                        from .epoch_transaction import IR_CACHE_REGISTRY
+
+                        ir_sources = {
+                            result.path: result.source
+                            for _name, result in sources
+                            if result.path and result.source is not None
+                        }
+                        if ir_sources:
+                            ir_deps = {
+                                src_path: self.graph.dependency_paths((src_path,))
+                                for src_path in ir_sources
+                            }
+                            IR_CACHE_REGISTRY.update_and_invalidate(ir_sources, ir_deps)
                         for _name, result in sources:
                             notified.add((c, result.path))
                             if self.on_publish is not None:

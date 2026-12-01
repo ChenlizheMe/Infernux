@@ -49,23 +49,193 @@ class RigidbodyStateSelection:
         self._native = native
 
 
+_GPU_FIELD_LANES = {
+    "position": 3,
+    "center_of_mass": 3,
+    "linear_velocity": 3,
+    "angular_velocity": 3,
+    "inverse_mass": 3,
+    "rotation": 4,
+    "inverse_inertia": 1,
+    "body_index": 1,
+    "center": 3,
+    "half_extents": 3,
+    "friction": 1,
+    "bounciness": 1,
+    "point": 3,
+    "normal": 3,
+    "distance": 1,
+    "hit": 1,
+}
+
+_GPU_FIELD_SCALAR_DTYPES = {
+    "body_index": "int32",
+    "hit": "uint32",
+}
+
+
+def _unwrap_tensor_or_tb(value):
+    from infernux.lib import _Infernux
+    from infernux.nn._tensor import as_tensor
+
+    tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+    if tb_cls is not None and isinstance(value, tb_cls):
+        return as_tensor(value)
+    return value
+
+
+def _is_gpu_physics_container(value) -> bool:
+    from infernux.compute import Buffer
+    from infernux.nn._tensor import Tensor
+
+    value = _unwrap_tensor_or_tb(value)
+    return isinstance(value, (Buffer, Tensor)) and value.device == "gpu"
+
+
+def _extract_gpu_physics_view(value, name: str, expected_lanes: int, *, writable: bool = True):
+    from infernux.compute import Buffer
+    from infernux.nn._tensor import Tensor
+
+    value = _unwrap_tensor_or_tb(value)
+    expected_dt = _GPU_FIELD_SCALAR_DTYPES.get(name, "float32")
+    stride = expected_lanes * 4
+
+    if isinstance(value, Tensor):
+        if value.device != "gpu":
+            return None
+        if writable and (
+            value._shared_input
+            or getattr(value._data, "_readonly", False)
+            or value.requires_grad
+            or value._owner is not None
+        ):
+            raise ValueError(f"GPU physics output '{name}' must be a writable detached GPU Tensor")
+        if not value.is_contiguous():
+            raise ValueError(f"GPU physics tensor '{name}' must be contiguous")
+        if value._dtype_desc.name != expected_dt:
+            raise ValueError(f"GPU physics tensor '{name}' has dtype {value.dtype}, expected {expected_dt}")
+        if name == "inverse_inertia":
+            if not (
+                (value.ndim == 3 and value.shape[1:] == (3, 3))
+                or (value.ndim == 2 and value.shape[1] == 9)
+                or (value.ndim == 1 and value.numel() % 9 == 0)
+            ):
+                raise ValueError("GPU physics tensor 'inverse_inertia' must have shape (N, 3, 3), (N, 9), or (9*N,)")
+        elif expected_lanes > 1:
+            if value.ndim < 2 or value.shape[-1] != expected_lanes:
+                raise ValueError(f"GPU physics tensor '{name}' must have trailing dimension {expected_lanes}")
+        byte_offset = int(value._data._byte_offset) + int(value._storage_offset) * 4
+        nbytes = int(value.numel()) * 4
+        if byte_offset % stride != 0 or nbytes % stride != 0:
+            raise ValueError(f"GPU physics tensor '{name}' has misaligned byte offset or size")
+        return value._data._native, byte_offset, nbytes // stride, value._data._host
+
+    if isinstance(value, Buffer):
+        if value.device != "gpu":
+            return None
+        if writable:
+            value._require_writable()
+        else:
+            value._require_open()
+        if value._dtype.lanes == expected_lanes:
+            return value._native, value._byte_offset, value.element_count, value._host
+        if value._dtype.lanes == 1:
+            if name == "inverse_inertia":
+                if not (
+                    (len(value.shape) == 3 and value.shape[1:] == (3, 3))
+                    or (len(value.shape) == 2 and value.shape[1] == 9)
+                    or (len(value.shape) == 1 and value.element_count % 9 == 0)
+                ):
+                    raise ValueError("GPU physics buffer 'inverse_inertia' must have shape (N, 3, 3), (N, 9), or (9*N,)")
+            elif expected_lanes > 1:
+                if len(value.shape) < 2 or value.shape[-1] != expected_lanes:
+                    raise ValueError(f"GPU physics buffer '{name}' must have trailing dimension {expected_lanes}")
+            if value._byte_offset % stride != 0 or value.nbytes % stride != 0:
+                raise ValueError(f"GPU physics buffer '{name}' has misaligned byte offset or size")
+            return value._native, value._byte_offset, value.nbytes // stride, value._host
+        return value._native, value._byte_offset, value.element_count, value._host
+
+    return None
+
+
+def _cpu_physics_array(value, *, writable: bool, gpu_error: str):
+    from infernux.compute import Buffer
+    from infernux.nn._tensor import Tensor
+
+    value = _unwrap_tensor_or_tb(value)
+    if isinstance(value, Tensor):
+        if value.device != "cpu":
+            raise TypeError(gpu_error)
+        return value._writable_cpu_numpy() if writable else value.detach().numpy()
+    if isinstance(value, Buffer):
+        if value.device != "cpu":
+            raise TypeError(gpu_error)
+        if writable:
+            value._require_writable()
+        return value.numpy(copy=False)
+    return value
+
+
+_SLANG_PACK_IMPULSE_6F = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<float> lin_src;
+[[vk::binding(1, 0)]] StructuredBuffer<float> ang_src;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> meta;
+[[vk::binding(3, 0)]] RWStructuredBuffer<float> dst;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint idx = tid.x;
+    uint count = meta[0];
+    if (idx >= count * 6u) return;
+    uint row = idx / 6u;
+    uint lane = idx % 6u;
+    if (lane < 3u)
+        dst[idx] = lin_src[meta[1] + row * 3u + lane];
+    else
+        dst[idx] = ang_src[meta[2] + row * 3u + (lane - 3u)];
+}
+"""
+_PACK_IMPULSE_KERNEL = None
+
+
+def _get_pack_impulse_kernel():
+    global _PACK_IMPULSE_KERNEL
+    if _PACK_IMPULSE_KERNEL is None:
+        from infernux.compute import Kernel
+
+        _PACK_IMPULSE_KERNEL = Kernel._from_inline_slang(
+            "physics_pack_impulse_6f",
+            _SLANG_PACK_IMPULSE_6F,
+            "main",
+            "dst",
+            complete_writes=("dst",),
+        )
+    return _PACK_IMPULSE_KERNEL
+
+
 def _gpu_state_output(out, names, *, flush: bool = True):
-    from infernux.compute import Buffer, _flush_commands
+    from infernux.compute import _flush_commands
 
     values = [out.get(name) for name in names]
-    if not any(isinstance(value, Buffer) and value.device == "gpu" for value in values):
+    if not any(_is_gpu_physics_container(value) for value in values):
         return None
-    if not all(isinstance(value, Buffer) and value.device == "gpu" for value in values):
-        raise TypeError("GPU physics state outputs must all be resident GPU inx.buffer values")
-    for value in values:
-        value._require_writable()
-    host = values[0]._host
-    if any(int(value._host.identity) != int(host.identity) for value in values[1:]):
+    if not all(_is_gpu_physics_container(value) for value in values):
+        raise TypeError("GPU physics state outputs must all be resident GPU Buffer or Tensor values")
+    extracted = {}
+    hosts = []
+    for name, value in zip(names, values):
+        lanes = _GPU_FIELD_LANES.get(name, 1)
+        native_buf, byte_offset, capacity, host = _extract_gpu_physics_view(value, name, lanes, writable=True)
+        extracted[name] = (native_buf, byte_offset, capacity)
+        hosts.append(host)
+    first_host = hosts[0]
+    if any(int(h.identity) != int(first_host.identity) for h in hosts[1:]):
         raise ValueError("GPU physics state outputs must use the same compute host")
     if flush:
-        _flush_commands(host)
-    return {name: (value._native, value._byte_offset, value.element_count)
-            for name, value in zip(names, values)}
+        _flush_commands(first_host)
+    return extracted
 
 
 class _PhysicsMeta(type):
@@ -150,8 +320,8 @@ class Physics(metaclass=_PhysicsMeta):
 
         Returns owned, C-contiguous float32 NumPy arrays in input order by
         default. ``out`` may provide reusable CPU/GPU ``inx.buffer`` values or
-        matching NumPy arrays under the returned keys. In a GPU scene a
-        complete GPU output set receives the state directly on the device.
+        matching NumPy arrays under the returned keys. In a GPU scene, GPU
+        Buffer destinations receive the requested motion fields on the device.
         position, center_of_mass, linear_velocity, angular_velocity and
         inverse_mass have shape (N, 3); rotation is (N, 4), xyzw;
         inverse_inertia is (N, 3, 3), row-major and world-space about the COM.
@@ -160,11 +330,10 @@ class Physics(metaclass=_PhysicsMeta):
         do not require new arrays.
         Field overlap checks cover only these written prefixes. Capacity tails
         are untouched and may share an arena with another field's written rows.
-        ``fields`` selects CPU fields instead of allocating/copying all seven.
+        ``fields`` selects a subset instead of allocating/copying all seven.
         Names follow the keys above; ``body_id`` adds uint32 (N,) Jolt index+
         sequence, and ``shape_revision`` adds uint64 (N,) shared actor shape
-        identity. Selected CPU outputs contain exactly those keys. Selection
-        skips unrequested solver values, including inertia calculations.
+        identity. These two identity fields require CPU destinations.
         A prepared selection supplies its own fields and accepts CPU outputs.
 
         inverse_mass contains the three diagonal entries after translation
@@ -183,36 +352,41 @@ class Physics(metaclass=_PhysicsMeta):
                 return rigidbodies._native.read()
             if not isinstance(out, dict):
                 raise TypeError("Rigidbody state output must be a dictionary")
-            from infernux.compute import Buffer
-            if any(isinstance(value, Buffer) and value.device != "cpu" for value in out.values()):
-                raise TypeError("Prepared Rigidbody state selections require CPU outputs")
             native_output = {
-                name: value.numpy(copy=False) if isinstance(value, Buffer) else value
+                name: _cpu_physics_array(
+                    value,
+                    writable=True,
+                    gpu_error="Prepared Rigidbody state selections require CPU outputs",
+                )
                 for name, value in out.items()
             }
             rigidbodies._native.read(native_output)
             return out
-        sources = _rigidbody_state_sources(rigidbodies)
-        if out is None:
-            return _CppPhysics.get_rigidbody_states(sources, fields=fields)
-        if not isinstance(out, dict):
-            raise TypeError("Rigidbody state output must be a dictionary")
-        from infernux.compute import Buffer
-        names = ("position", "center_of_mass", "linear_velocity", "angular_velocity",
-                 "inverse_mass", "rotation", "inverse_inertia")
-        if fields is None:
-            gpu_output = _gpu_state_output(out, names)
-            if gpu_output is not None:
-                _CppPhysics._write_rigidbody_state_buffers(sources, gpu_output)
+        output = None
+        if out is not None:
+            if not isinstance(out, dict):
+                raise TypeError("Rigidbody state output must be a dictionary")
+            if any(_is_gpu_physics_container(value) for value in out.values()):
+                if isinstance(fields, str):
+                    raise TypeError("Rigidbody state fields must be a sequence of field names")
+                names = ("position", "center_of_mass", "linear_velocity", "angular_velocity",
+                         "inverse_mass", "rotation", "inverse_inertia") if fields is None else tuple(fields)
+                if not names or set(out) != set(names):
+                    raise ValueError("GPU Rigidbody outputs must match the requested fields")
+                gpu_output = _gpu_state_output(out, names)
+                _CppPhysics._write_rigidbody_state_buffers(
+                    _rigidbody_state_sources(rigidbodies), gpu_output, fields=None if fields is None else names,
+                )
                 return out
-        elif any(isinstance(value, Buffer) and value.device != "cpu" for value in out.values()):
-            raise TypeError("Selected Rigidbody state fields require CPU outputs")
-        native_output = {
-            name: value.numpy(copy=False) if isinstance(value, Buffer) else value
-            for name, value in out.items()
-        }
-        _CppPhysics.get_rigidbody_states(sources, native_output, fields=fields)
-        return out
+            output = {
+                name: _cpu_physics_array(value, writable=True, gpu_error="CPU Rigidbody state outputs cannot mix with GPU storage")
+                for name, value in out.items()
+            }
+        if isinstance(rigidbodies, (list, tuple)):
+            result = _CppPhysics._get_rigidbody_states_seq(rigidbodies, output, fields=fields)
+        else:
+            result = _CppPhysics.get_rigidbody_states(_rigidbody_state_sources(rigidbodies), output, fields=fields)
+        return result if out is None else out
 
     @staticmethod
     def reset_rigidbodies(rigidbodies, state):
@@ -220,7 +394,7 @@ class Physics(metaclass=_PhysicsMeta):
 
         ``state`` has exactly position[N,3], rotation[N,4] (xyzw),
         linear_velocity[N,3] and angular_velocity[N,3], contiguous float32 CPU
-        arrays or CPU Buffers. Read them with ``get_rigidbody_states(fields=...)``
+        arrays, CPU Tensors, or CPU Buffers. Read them with ``get_rigidbody_states(fields=...)``
         or author them directly. Input is validated before any body changes.
 
         Keeps body/shape/joint identities and collision rules; clears forces,
@@ -229,28 +403,19 @@ class Physics(metaclass=_PhysicsMeta):
         Pending ``apply_result`` bindings to these bodies retire. The caller
         controls the lifetime of the producing request and its policy state.
         """
-        from infernux.compute import Buffer
-        arrays = {}
-        for name, value in state.items():
-            if isinstance(value, Buffer):
-                if value.device != 'cpu':
-                    raise TypeError('body reset requires CPU state; transfer GPU results explicitly')
-                value = value.numpy(copy=False)
-            arrays[name] = value
+        arrays = {
+            name: _cpu_physics_array(
+                value,
+                writable=False,
+                gpu_error="body reset requires CPU state; transfer GPU results explicitly",
+            )
+            for name, value in state.items()
+        }
         _CppPhysics.reset_rigidbodies([body._require_cpp_component() for body in rigidbodies], arrays)
 
     @staticmethod
     def get_rigidbody_states_and_box_states(rigidbodies, state_out, box_out, *, query_triggers: bool = False):
-        """Gather solver state and BoxCollider descriptors in one GPU submission.
-
-        This is the combined hot-path contract for GPU physics consumers.  The
-        two output dictionaries use the same fields as
-        :meth:`get_rigidbody_states` and :meth:`get_rigidbody_box_states`; all
-        fields must be resident ``inx.buffer(device="gpu")`` values on the same
-        host.  The call does not step physics or perform a Python per-body
-        rewalk.  It is useful when a solver needs authoritative rigidbody
-        motion and shape/material data in the same fixed-step snapshot.
-        """
+        """Gather solver state and BoxCollider descriptors in one GPU submission."""
         if not isinstance(state_out, dict) or not isinstance(box_out, dict):
             raise TypeError("Rigidbody and BoxCollider state outputs must be dictionaries")
         state_names = ("position", "center_of_mass", "linear_velocity", "angular_velocity",
@@ -259,9 +424,9 @@ class Physics(metaclass=_PhysicsMeta):
         state_gpu = _gpu_state_output(state_out, state_names)
         box_gpu = _gpu_state_output(box_out, box_names, flush=False)
         if state_gpu is None or box_gpu is None:
-            raise TypeError("Combined rigidbody state upload requires resident GPU inx.buffer outputs")
-        state_host = next(iter(state_out[name]._host for name in state_names))
-        box_host = next(iter(box_out[name]._host for name in box_names))
+            raise TypeError("Combined rigidbody state upload requires resident GPU Buffer or Tensor outputs")
+        state_host = _extract_gpu_physics_view(state_out[state_names[0]], state_names[0], 3, writable=True)[3]
+        box_host = _extract_gpu_physics_view(box_out[box_names[0]], box_names[0], 1, writable=True)[3]
         if int(state_host.identity) != int(box_host.identity):
             raise ValueError("Combined rigidbody state outputs must use the same compute host")
         box_count = _CppPhysics._write_rigidbody_state_and_box_state_buffers(
@@ -322,7 +487,7 @@ class Physics(metaclass=_PhysicsMeta):
             ))
             return out
         native_output = {
-            name: value.numpy(copy=False) if isinstance(value, Buffer) else value
+            name: _cpu_physics_array(value, writable=True, gpu_error="BoxCollider CPU state outputs cannot mix with GPU storage")
             for name, value in out.items() if name != "count"
         }
         result = _CppPhysics.get_rigidbody_box_states(
@@ -334,21 +499,13 @@ class Physics(metaclass=_PhysicsMeta):
     @staticmethod
     def query_rigidbody_box_states_in_bounds(minimum, maximum, out, layer_mask: Optional[int] = None,
                                              *, query_triggers: bool = False):
-        """Query nearby rigidbodies and write BoxCollider descriptors in one native pass.
-
-        This is the resident-buffer path for custom GPU solvers.  Jolt's broad
-        phase, collider filtering, transform projection, and SoA upload happen
-        inside one engine call; Python receives only the candidate wrappers and
-        the valid prefix count.  ``out`` must contain the six reusable
-        ``inx.buffer`` fields accepted by :meth:`get_rigidbody_box_states`.
-        """
-        from infernux.compute import Buffer
+        """Query nearby rigidbodies and write BoxCollider descriptors in one native pass."""
         if not isinstance(out, dict):
             raise TypeError("Box collider state output must be a dictionary")
         names = ("body_index", "center", "rotation", "half_extents", "friction", "bounciness")
         gpu_output = _gpu_state_output(out, names)
         if gpu_output is None:
-            raise TypeError("query_rigidbody_box_states_in_bounds requires inx.buffer outputs")
+            raise TypeError("query_rigidbody_box_states_in_bounds requires GPU Buffer or Tensor outputs")
         native_bodies, count = _CppPhysics._query_rigidbody_box_state_buffers(
             coerce_vec3(minimum), coerce_vec3(maximum), _query_layer_mask(layer_mask), bool(query_triggers), gpu_output
         )
@@ -362,14 +519,7 @@ class Physics(metaclass=_PhysicsMeta):
         minimum, maximum, state_out, box_out,
         layer_mask: Optional[int] = None, *, query_triggers: bool = False,
     ):
-        """Query Jolt broad-phase candidates and upload both GPU state sets.
-
-        This is the single-call fixed-step path for custom GPU physics.  The
-        broad-phase query, authoritative solver snapshot, flattened BoxCollider
-        projection, and one compute transfer submission all remain inside the
-        engine; Python receives only the candidate wrappers and valid Box
-        prefix after the native call.
-        """
+        """Query Jolt broad-phase candidates and upload both GPU state sets."""
         if not isinstance(state_out, dict) or not isinstance(box_out, dict):
             raise TypeError("Rigidbody and BoxCollider state outputs must be dictionaries")
         state_names = ("position", "center_of_mass", "linear_velocity", "angular_velocity",
@@ -378,9 +528,9 @@ class Physics(metaclass=_PhysicsMeta):
         state_gpu = _gpu_state_output(state_out, state_names)
         box_gpu = _gpu_state_output(box_out, box_names, flush=False)
         if state_gpu is None or box_gpu is None:
-            raise TypeError("Combined rigidbody query requires resident GPU inx.buffer outputs")
-        state_host = state_out[state_names[0]]._host
-        box_host = box_out[box_names[0]]._host
+            raise TypeError("Combined rigidbody query requires resident GPU Buffer or Tensor outputs")
+        state_host = _extract_gpu_physics_view(state_out[state_names[0]], state_names[0], 3, writable=True)[3]
+        box_host = _extract_gpu_physics_view(box_out[box_names[0]], box_names[0], 1, writable=True)[3]
         if int(state_host.identity) != int(box_host.identity):
             raise ValueError("Combined rigidbody query outputs must use the same compute host")
         native_bodies, count = _CppPhysics._query_rigidbody_state_and_box_state_buffers(
@@ -395,62 +545,95 @@ class Physics(metaclass=_PhysicsMeta):
     @staticmethod
     def apply_rigidbody_impulses(rigidbodies, linear_impulses, angular_impulses, *,
                                   expected_body_ids=None, expected_shape_revisions=None):
-        """Submit aggregated feedback using CPU arrays or resident GPU buffers.
-
-        Rows follow the input body order. Linear impulse is in world-space
-        kg*m/s; angular impulse is about the body's COM in kg*m^2/s. For a
-        contact impulse J at point p, aggregate J and cross(p - COM, J).
-        CPU arrays must be C-contiguous. Two GPU ``inx.buffer`` values are read
-        together as float32 vector3 valid prefixes in the pending compute
-        submission, with one ordered queue wait. Input validation finishes
-        before mutation. Optional ``expected_body_ids`` must be exact uint32
-        (N,) snapshots; ``expected_shape_revisions`` is uint64 (N,) and requires
-        body IDs. All identities are checked before any impulse is applied.
-        Callers retaining components must also resolve their original strict
-        ObjectHandles and simulation epoch before submitting on the owner.
-
-        Uses the existing Impulse path: feedback is immediate, does not step
-        physics, and is not multiplied by delta time. Submit on the engine
-        thread at the intended fixed-step boundary. Jolt applies motion locks
-        and velocity limits; static/kinematic bodies do not gain velocity.
-        Zero feedback does not wake sleeping bodies.
-        """
+        """Submit aggregated feedback using CPU arrays, Tensors, or resident GPU buffers."""
         import numpy as np
 
         from infernux.compute import Buffer
+        from infernux.nn._tensor import Tensor
+
         native_bodies = [body._require_cpp_component() for body in rigidbodies]
-        buffers = isinstance(linear_impulses, Buffer), isinstance(angular_impulses, Buffer)
-        if any(buffers):
-            if not all(buffers) or linear_impulses.device != angular_impulses.device:
+        linear_impulses = _unwrap_tensor_or_tb(linear_impulses)
+        angular_impulses = _unwrap_tensor_or_tb(angular_impulses)
+        containers = isinstance(linear_impulses, (Buffer, Tensor)), isinstance(angular_impulses, (Buffer, Tensor))
+        if any(containers):
+            if not all(containers) or linear_impulses.device != angular_impulses.device:
                 raise TypeError("Rigidbody impulse inputs must use the same CPU or GPU storage kind")
             count = len(native_bodies)
-            for value in (linear_impulses, angular_impulses):
-                value._require_open()
-                if value.dtype != "vector3" or value.element_count < count:
-                    raise ValueError(
-                        "Rigidbody impulse buffers must be vector3 with body-count capacity"
-                    )
-            if count == 0:
-                # Keep exact identity validation, without a zero-byte GPU read.
-                linear_impulses = angular_impulses = np.empty((0, 3), np.float32)
-            elif linear_impulses.device == "gpu":
-                from infernux.compute import _submit_and_read
+            if linear_impulses.device == "gpu":
+                from infernux import compute
 
-                if int(linear_impulses._host.identity) != int(angular_impulses._host.identity):
+                lin_view = _extract_gpu_physics_view(linear_impulses, "linear_impulses", 3, writable=False)
+                ang_view = _extract_gpu_physics_view(angular_impulses, "angular_impulses", 3, writable=False)
+                if lin_view[2] < count or ang_view[2] < count:
+                    raise ValueError("Rigidbody impulse buffers must have body-count capacity")
+                host = lin_view[3]
+                if int(host.identity) != int(ang_view[3].identity):
                     raise ValueError("Rigidbody impulse GPU buffers must use the same compute host")
-                byte_size = count * 3 * np.dtype(np.float32).itemsize
-                linear_bytes, angular_bytes = _submit_and_read(
-                    linear_impulses._host,
-                    (
-                        (linear_impulses, linear_impulses._byte_offset, byte_size),
-                        (angular_impulses, angular_impulses._byte_offset, byte_size),
-                    ),
+                if count == 0:
+                    _CppPhysics.apply_rigidbody_impulses(
+                        native_bodies,
+                        np.empty((0, 3), np.float32),
+                        np.empty((0, 3), np.float32),
+                        expected_body_ids=expected_body_ids,
+                        expected_shape_revisions=expected_shape_revisions,
+                    )
+                    return
+                lin_full = Buffer._wrap_native(
+                    lin_view[0],
+                    shape=(max(1, int(lin_view[0].byte_size) // 4),),
+                    dtype=np.float32,
+                    device="gpu",
+                    byte_offset=0,
+                    readonly=True,
+                    host=host,
                 )
-                linear_impulses = np.frombuffer(linear_bytes, dtype=np.float32).reshape(count, 3)
-                angular_impulses = np.frombuffer(angular_bytes, dtype=np.float32).reshape(count, 3)
+                ang_full = Buffer._wrap_native(
+                    ang_view[0],
+                    shape=(max(1, int(ang_view[0].byte_size) // 4),),
+                    dtype=np.float32,
+                    device="gpu",
+                    byte_offset=0,
+                    readonly=True,
+                    host=host,
+                )
+                packed = Buffer._empty(shape=(count * 6,), dtype=np.float32, device="gpu", host=host)
+                meta = Buffer._empty(shape=(3,), dtype=np.uint32, device="gpu", host=host)
+                try:
+                    with compute._record_commands():
+                        meta.set_data(np.array([count, lin_view[1] // 4, ang_view[1] // 4], dtype=np.uint32))
+                        compute.launch(_get_pack_impulse_kernel(), params=(lin_full, ang_full, meta, packed))
+                    compute._flush_commands(host)
+                    _CppPhysics._apply_rigidbody_packed_impulse_buffer(
+                        native_bodies,
+                        packed._native,
+                        0,
+                        expected_body_ids=expected_body_ids,
+                        expected_shape_revisions=expected_shape_revisions,
+                    )
+                finally:
+                    lin_full._close(flush=False)
+                    ang_full._close(flush=False)
+                    meta._close(flush=False)
+                    packed._close(flush=False)
+                return
             else:
-                linear_impulses = linear_impulses.numpy(copy=False)[:count]
-                angular_impulses = angular_impulses.numpy(copy=False)[:count]
+                def _validate_cpu_impulse(val):
+                    if isinstance(val, Buffer):
+                        val._require_open()
+                        if val.dtype == "vector3":
+                            if val.element_count < count:
+                                raise ValueError("Rigidbody impulse buffers must be vector3 with body-count capacity")
+                            return val.numpy(copy=False)[:count]
+                        if val.dtype == "float32" and len(val.shape) == 2 and val.shape[1] == 3 and val.shape[0] >= count:
+                            return val.numpy(copy=False)[:count]
+                        raise ValueError("Rigidbody impulse buffers must be vector3 or (N, 3) float32 with body-count capacity")
+                    arr = val.detach().numpy()
+                    if arr.dtype != np.float32 or arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] < count:
+                        raise ValueError("Rigidbody impulse Tensors must be float32 (N, 3) with body-count capacity")
+                    return np.ascontiguousarray(arr[:count])
+
+                linear_impulses = _validate_cpu_impulse(linear_impulses)
+                angular_impulses = _validate_cpu_impulse(angular_impulses)
         _CppPhysics.apply_rigidbody_impulses(
             native_bodies, linear_impulses, angular_impulses,
             expected_body_ids=expected_body_ids, expected_shape_revisions=expected_shape_revisions,
@@ -603,6 +786,7 @@ class Physics(metaclass=_PhysicsMeta):
         and ``collider_id``/``game_object_id`` (uint64). Capacity may exceed N;
         only the first N rows are written. ``triangle_index`` is UINT32_MAX
         unless the ray hit a non-convex MeshCollider triangle.
+        Written prefixes of the result fields must not overlap in memory.
 
         Call on the engine owner thread. Native execution publishes pending
         authored collider state and runs the batch on the current World's
@@ -616,54 +800,58 @@ class Physics(metaclass=_PhysicsMeta):
         the returned dictionary also contains that scalar under
         ``query_generation``.
 
-        ``profile=True`` adds the native profile dictionary. Fields without a
-        GPU measurement remain zero; they must not be interpreted as summed
-        CPU worker timings.
+        ``profile=True`` adds the native profile dictionary. A later unprofiled
+        call removes it from the reused output. Fields without a GPU
+        measurement remain zero.
         """
-        return _CppPhysics.raycast_batch(
-            origins, directions, out, float(max_distance), _query_layer_mask(layer_mask), bool(query_triggers), bool(profile)
+        origins_arr = _cpu_physics_array(origins, writable=False, gpu_error="raycast_batch requires CPU inputs; use raycast_into for GPU")
+        directions_arr = _cpu_physics_array(directions, writable=False, gpu_error="raycast_batch requires CPU inputs; use raycast_into for GPU")
+        native_out = (
+            {
+                k: _cpu_physics_array(v, writable=True, gpu_error="raycast_batch requires CPU outputs; use raycast_into for GPU")
+                for k, v in out.items()
+                if k not in ("query_generation", "profile")
+            }
+            if isinstance(out, dict)
+            else out
         )
+        result = _CppPhysics.raycast_batch(
+            origins_arr, directions_arr, native_out, float(max_distance), _query_layer_mask(layer_mask), bool(query_triggers), bool(profile)
+        )
+        if isinstance(out, dict) and isinstance(result, dict):
+            out["query_generation"] = result["query_generation"]
+            if "profile" in result:
+                out["profile"] = result["profile"]
+            else:
+                out.pop("profile", None)
+            return out
+        return result
 
     @staticmethod
     def raycast_into(origins, directions, out, max_distance: float = 1000.0,
                      layer_mask: Optional[int] = None, query_triggers: bool = True):
-        """Cast closest-hit rays directly into resident GPU compute buffers.
-
-        The current runtime World must use GPU physics. Selecting GPU on an
-        authoring Scene takes effect when Play creates its runtime World.
-        Supply origins and directions as two GPU ``inx.vector3`` buffers
-        (or views), or two C-contiguous float32 NumPy arrays of shape
-        ``(N, 3)``. GPU inputs stay resident, including results of an earlier
-        compute dispatch. Both paths normalize finite, nonzero directions.
-        ``out`` contains GPU
-        ``infernux.compute.Buffer`` values: ``hit`` (uint32 scalar), ``point``
-        and ``normal`` (float32, 3 lanes), and ``distance`` (float32 scalar).
-        All buffers use one compute host and capacity at least N. Only the
-        first N rows of each writable buffer or view are written, preserving
-        storage outside the view. Misses have hit=0, zero point/normal and
-        positive infinite distance.
-
-        Call on the engine owner thread. This completes against one published
-        GPU world and returns the same dictionary, adding ``count``,
-        ``world_id``, ``simulation_epoch``, ``fixed_step_index`` and
-        ``query_generation``. Output writer dependencies are tracked by the
-        compute runtime, so subsequent GPU programs can consume these buffers
-        directly. Query status and range metadata are checked on the host;
-        hit values and world numerical state are never read back by this call.
-        """
+        """Cast closest-hit rays directly into resident GPU compute buffers or Tensors."""
         from infernux.compute import Buffer
+        from infernux.nn._tensor import Tensor
 
-        if isinstance(origins, Buffer) or isinstance(directions, Buffer):
+        origins = _unwrap_tensor_or_tb(origins)
+        directions = _unwrap_tensor_or_tb(directions)
+        if isinstance(origins, (Buffer, Tensor)) or isinstance(directions, (Buffer, Tensor)):
             inputs = (origins, directions)
-            if not all(isinstance(value, Buffer) and value.device == "gpu" for value in inputs):
-                raise TypeError("pass two GPU vector3 buffers or two float32 NumPy arrays")
-            for value in inputs:
-                value._require_open()
-            origins, directions = ((value._native, value._byte_offset, value.element_count) for value in inputs)
+            if all(isinstance(v, (Buffer, Tensor)) and v.device == "cpu" for v in inputs):
+                origins = _cpu_physics_array(origins, writable=False, gpu_error="")
+                directions = _cpu_physics_array(directions, writable=False, gpu_error="")
+            else:
+                if not all(isinstance(value, (Buffer, Tensor)) and value.device == "gpu" for value in inputs):
+                    raise TypeError("pass two GPU vector3/(N, 3) buffers/tensors or two float32 CPU arrays")
+                ov = _extract_gpu_physics_view(origins, "origins", 3, writable=False)
+                dv = _extract_gpu_physics_view(directions, "directions", 3, writable=False)
+                origins = (ov[0], ov[1], ov[2])
+                directions = (dv[0], dv[1], dv[2])
         names = ("hit", "point", "normal", "distance")
         gpu_output = _gpu_state_output(out, names)
         if gpu_output is None:
-            raise TypeError("raycast_into requires resident GPU compute buffers")
+            raise TypeError("raycast_into requires resident GPU compute buffers or Tensors")
         result = _CppPhysics.raycast_into(
             origins, directions, gpu_output, float(max_distance),
             _query_layer_mask(layer_mask), bool(query_triggers),
@@ -835,8 +1023,118 @@ class Physics(metaclass=_PhysicsMeta):
         second = collider2._require_cpp_component() if hasattr(collider2, "_require_cpp_component") else collider2
         return bool(_CppPhysics.get_ignore_collision(first, second))
 
+    @staticmethod
+    def get_articulation_states(links, output=None):
+        """Read generalized joint positions ``qpos`` and velocities ``qvel`` for ``ArticulationBody`` links.
 
-from .joint_batch import HingeJointBatch
-from .participant import Participant, PhysicsBuildPlan
+        With ``output="gpu"``, returns GPU float32 tensors backed by a device copy.
+        A dict of writable GPU Buffers can supply the destination allocations.
+        With ``output=None``, returns host float32 NumPy arrays.
+        """
+        from infernux import compute
+        from infernux.nn._tensor import Tensor, zeros
+        from infernux.nn.dtypes import float32 as _f32
 
-__all__ = ["Physics", "PhysicsBackend", "HingeJointBatch", "Participant", "PhysicsBuildPlan"]
+        handles = []
+        for link in links:
+            h = link._require_cpp_component() if hasattr(link, "_require_cpp_component") else link
+            handles.append(h)
+
+        if output is None:
+            qpos_np, qvel_np = _CppPhysics._read_articulation_states(handles)
+            return {"qpos": qpos_np, "qvel": qvel_np}
+
+        if output == "gpu":
+            counts = dict(zip(("qpos", "qvel"), _CppPhysics._get_articulation_counts(handles)))
+            storage = {}
+            try:
+                for name, count in counts.items():
+                    if count:
+                        storage[name] = compute.Buffer._empty(shape=int(count), dtype=float, device="gpu")
+                qp = storage.get("qpos")
+                qv = storage.get("qvel")
+                _CppPhysics._write_articulation_state_buffers(
+                    handles, qp._native if qp is not None else None, 0, qv._native if qv is not None else None, 0,
+                )
+                return {name: Tensor._from_buffer(storage[name], (int(count),), dtype_desc=_f32) if count
+                        else zeros((0,), dtype=_f32, device="gpu") for name, count in counts.items()}
+            finally:
+                for value in storage.values():
+                    value.close()
+        if not isinstance(output, dict):
+            raise TypeError("output must be None, 'gpu', or a dict mapping 'qpos'/'qvel' to GPU storage")
+        out_dict = output
+
+        qp_view = _extract_gpu_physics_view(out_dict.get("qpos"), "qpos", 1, writable=True) if out_dict.get("qpos") is not None else None
+        qv_view = _extract_gpu_physics_view(out_dict.get("qvel"), "qvel", 1, writable=True) if out_dict.get("qvel") is not None else None
+        if (out_dict.get("qpos") is not None and isinstance(out_dict.get("qpos"), Tensor) and qp_view is None) or (
+            out_dict.get("qvel") is not None and isinstance(out_dict.get("qvel"), Tensor) and qv_view is None
+        ):
+            raise ValueError("Articulation output tensors must reside on GPU when passing Tensor outputs")
+
+        compute.flush()
+        _CppPhysics._write_articulation_state_buffers(
+            handles,
+            qp_view[0] if qp_view is not None else None,
+            int(qp_view[1]) if qp_view is not None else 0,
+            qv_view[0] if qv_view is not None else None,
+            int(qv_view[1]) if qv_view is not None else 0,
+        )
+        return out_dict
+
+    @staticmethod
+    def apply_articulation_forces(links, forces) -> None:
+        """Apply generalized joint torques/forces ``qfrc`` to ``ArticulationBody`` links.
+
+        GPU ``Tensor`` / ``Buffer`` inputs copy directly into ``InxPhyGpuStep::AppliedForces()``
+        on device with zero GPU->CPU synchronization.
+        """
+        import numpy as np
+
+        handles = []
+        for link in links:
+            h = link._require_cpp_component() if hasattr(link, "_require_cpp_component") else link
+            handles.append(h)
+        if not handles:
+            return
+
+        forces = _unwrap_tensor_or_tb(forces)
+        if _is_gpu_physics_container(forces):
+            from infernux import compute
+            if hasattr(forces, "is_contiguous") and not forces.is_contiguous():
+                forces = forces.contiguous()
+            view = _extract_gpu_physics_view(forces, "qfrc", 1, writable=False)
+            if view is None:
+                raise ValueError("Expected float32 GPU Tensor or Buffer for articulation forces")
+            compute.flush()
+            _CppPhysics._apply_articulation_force_buffer(handles, view[0], int(view[1]))
+            return
+
+        arr = np.ascontiguousarray(forces, dtype=np.float32).reshape(-1)
+        _CppPhysics._apply_articulation_forces_host(handles, arr)
+
+
+_NUMERICAL_EXPORTS = {
+    "Participant": ".participant",
+    "PhysicsBuildPlan": ".participant",
+    "DifferentiablePhysicsStep": ".diff",
+    "diff_step": ".diff",
+    "RecordedConstraintStep": "._rigid_adjoint",
+    "ConstraintGradients": "._rigid_adjoint",
+    "differentiable_rigid_step": "._rigid_adjoint",
+    "differentiable_contact_force": "._rigid_adjoint",
+}
+
+
+def __getattr__(name):
+    module = _NUMERICAL_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
+
+
+__all__ = ["Physics", "PhysicsBackend", *_NUMERICAL_EXPORTS]

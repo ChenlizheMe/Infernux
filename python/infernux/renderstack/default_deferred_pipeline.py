@@ -249,8 +249,11 @@ class DefaultDeferredPipeline(IndirectLightingParameters, RenderPipeline):
                 p.read(sun_shadow)
                 p.write_color(COLOR_TEXTURE)
                 p.set_clear(color=DEFERRED_LIGHTING_CLEAR_COLOR)
-                draw_deferred_lighting(p, current.snapshot, visibility=visibility,
-                                       strength=self.ssao_strength, contrast=self.ssao_contrast)
+                draw_deferred_lighting(
+                    p, current.snapshot, visibility=visibility, strength=self.ssao_strength,
+                    contrast=self.ssao_contrast, min_visibility=self.ssao_min_visibility,
+                    contact_offset=self.ssao_contact_offset,
+                )
         whole_scene = frame is not None and frame.scene_color is not None
         if not whole_scene:
             with graph.add_pass("DeferredForwardFallbackPass") as p:

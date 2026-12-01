@@ -26,6 +26,7 @@ def create_skybox_asset(directory, database, kind='procedural'):
         material.set_color('tint', 1, 1, 1)
         material.set_float('rotation', 90)
     if kind == 'procedural':
+        material.set_int('season', 4)
         for key in ('sky_top_color','sky_horizon_color','ground_color'):
             material.set_color(key,.8,.02,.01)
     material.set_float('exposure',1.)

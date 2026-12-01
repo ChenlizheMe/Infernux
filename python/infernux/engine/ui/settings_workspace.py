@@ -52,7 +52,7 @@ def render_settings_workspace(ctx, panel, render_page):
                     ctx.push_style_var_vec2(ImGuiStyleVar.ItemSpacing, 4 * dpi, 0)
                     try:
                         terms = query.casefold().split()
-                        for key, title, description, keywords in pages:
+                        for key, title, _description, keywords in pages:
                             label = t(title)
                             if not all(term in f"{label} {keywords}".casefold() for term in terms):
                                 continue

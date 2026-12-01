@@ -9,10 +9,6 @@ class RayProbeShade(shader.fullscreen):
     hidden = True
     witness = shader.input("witness", shader.UInt2D)
     hit_distance = shader.input("hit_distance", shader.UInt2D)
-    probe_meta = shader.input("probe_meta", shader.Color2D)
-    probe_shift = shader.input("probe_shift", shader.Color2D)
-    probe_irradiance = shader.input("probe_irradiance", shader.Color2D)
-    probe_depth = shader.input("probe_depth", shader.Color2D)
     surface_records = shader.input("surface_records", shader.Buffer[shader.uvec4])
     cell_size = shader.parameter.float(default=1.0)
     size = shader.parameter.vec4(default=(24.0, 12.0, 24.0, 1.0))
@@ -28,6 +24,5 @@ class RayProbeShade(shader.fullscreen):
         seed = key ^ (index * shader.uint(9781)) ^ shader.uint(address.z * 6271)
         return shader.ray._probe_radiance(
             direction, shader.load(self.witness, pixel, 0), shader.load(self.hit_distance, pixel, 0).x,
-            self.probe_meta, self.probe_shift, self.probe_irradiance, self.probe_depth, grid, self.size,
             self.surface_records, seed,
         )

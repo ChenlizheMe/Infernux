@@ -23,10 +23,29 @@ inline double GameFrameClockSeconds() noexcept
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+inline uint64_t GameFrameClockNanoseconds() noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 inline double ProfileMsSince(ProfileClock::time_point start) noexcept
 {
     return std::chrono::duration<double, std::milli>(ProfileClock::now() - start).count();
 }
+
+struct ScenePhaseTimer
+{
+    double *milliseconds;
+    const ProfileClock::time_point start = milliseconds ? ProfileClock::now() : ProfileClock::time_point{};
+
+    ~ScenePhaseTimer()
+    {
+        if (milliseconds)
+            *milliseconds += ProfileMsSince(start);
+    }
+};
 
 struct FixedSimulationExecutionScope
 {
@@ -53,7 +72,7 @@ struct RuntimeLifecycleScopeEnd
     void Close()
     {
         if (TransformECSStore::Instance().IsFrameCacheActive())
-            TransformECSStore::Instance().EndFrameCache();
+            (void)TransformECSStore::Instance().EndFrameCache();
         if (world.lifecycle.runtimeLifecycleFrameOpen) {
             world.lifecycle.runtimeLifecycleFrameOpen = false;
             if (callback)

@@ -45,6 +45,17 @@ def _is_uicanvas_component(component, canvas_type) -> bool:
     )
 
 
+def _find_nearest_canvas(owner):
+    from .ui_canvas import UICanvas
+
+    while owner is not None:
+        for component in owner.get_py_components():
+            if isinstance(component, UICanvas):
+                return component
+        owner = owner.get_parent()
+    return None
+
+
 def _registered_canvas_entries(*scenes) -> list[tuple]:
     """Return live Canvas owners from the component lifecycle registry.
 

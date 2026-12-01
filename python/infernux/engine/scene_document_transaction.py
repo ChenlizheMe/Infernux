@@ -18,8 +18,10 @@ from .runtime_scene_transaction import (
 class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
     """Complete an editor scene transaction and refresh editor Gizmos."""
 
-    def __init__(self, scene, *, prepare_content=None, after_publish=None, **kwargs):
+    def __init__(self, scene, *, prepare_content=None, after_publish=None, publish_disk_scripts=True, **kwargs):
         self.content_reconciliation_count = 0
+        self._publish_disk_scripts = publish_disk_scripts
+        self._pending_catalog_guids: set[str] | None = None
 
         def finish_content():
             if after_publish is not None:
@@ -29,27 +31,56 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
 
         super().__init__(scene, after_publish=finish_content, **kwargs)
 
-    def poll(self, *, admit_assets: bool = False) -> bool:
+    def _waiting_for_scene_catalog(self) -> bool:
+        database = self._asset_database
+        if not (database.refresh_pending or database._watcher_import_pending or database.model_reimport_pending):
+            return False
+        if self._pending_catalog_guids is None:
+            from infernux.components.registry import get_type_by_identity
+
+            from .component_restore import (
+                _collect_scene_document_python_descriptors,
+                _decode_python_component_record,
+            )
+
+            _, _, scripts = _collect_scene_document_python_descriptors(self._document)
+            self._pending_catalog_guids = {guid for guid, _ in self._collect_document_dependencies()}
+            identities = {_decode_python_component_record(record, location) for _, location, record in scripts}
+            for script_guid, type_guid, _, _, type_name in identities:
+                component_type = get_type_by_identity(type_name, script_guid, type_guid)
+                if component_type is None or component_type._asset_script_guid_:
+                    self._pending_catalog_guids.add(script_guid)
+        self._pending_catalog_guids = {
+            guid for guid in self._pending_catalog_guids if not database.get_path_from_guid(guid)
+        }
+        return bool(self._pending_catalog_guids)
+
+    def poll(self, *, admit_assets: bool = False, wait_for_physics: bool = False) -> bool:
         if (
             self.state is SceneDocumentTransactionState.DOCUMENT_READY
             and self._native_engine is not None
             and self._native_engine.has_renderer
             and self._asset_database is not None
         ):
+            self._require_owner_thread()
             try:
-                self._asset_database._complete_runtime_artifact_publication()
+                if admit_assets:
+                    self._asset_database._complete_runtime_artifact_publication()
+                elif self._waiting_for_scene_catalog():
+                    return False
             except Exception as exc:
                 self._fail(exc)
                 return True
-        if self._path is None or self.state is not SceneDocumentTransactionState.RESOURCES_READY:
-            return super().poll(admit_assets=admit_assets)
+        if (not self._publish_disk_scripts or self._path is None
+                or self.state is not SceneDocumentTransactionState.RESOURCES_READY):
+            return super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
 
         self._require_owner_thread()
         from infernux.engine.resources_manager import ResourcesManager
 
         resources = ResourcesManager.instance()
         if resources is None:
-            return super().poll(admit_assets=admit_assets)
+            return super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
         try:
             scripts = resources.prepare_disk_scene_scripts(self._scene, self._document)
         except Exception as exc:
@@ -57,14 +88,14 @@ class SceneDocumentTransaction(_RuntimeSceneDocumentTransaction):
             self._error = f"script preflight: {self._error}"
             return True
         if scripts is None:
-            return super().poll(admit_assets=admit_assets)
+            return super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
 
         # Keep the temporarily published schema and the world swap in the
         # same editor safe point. A failed scene restores the old script state.
         try:
-            complete = super().poll(admit_assets=admit_assets)
+            complete = super().poll(admit_assets=admit_assets, wait_for_physics=wait_for_physics)
             if self.state is SceneDocumentTransactionState.READY_TO_COMMIT:
-                complete = super().poll(admit_assets=admit_assets)
+                complete = super().poll(admit_assets=admit_assets, wait_for_physics=True)
             return complete
         finally:
             resources.finish_disk_scene_scripts(scripts, published=self.succeeded)

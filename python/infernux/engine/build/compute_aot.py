@@ -71,6 +71,207 @@ def _engine_specializations():
     )
 
 
+def _builtin_work_item_specializations():
+    from infernux import compute
+
+    f32_buf = _gpu_buffer_descriptor((1,), np.float32)
+    i32_buf = _gpu_buffer_descriptor((1,), np.int32)
+    u32_buf = _gpu_buffer_descriptor((1,), np.uint32)
+    return (
+        (compute._gpu_fill_scalar, (f32_buf, 0.0)),
+        (compute._gpu_fill_scalar, (i32_buf, 0)),
+        (compute._gpu_fill_scalar, (u32_buf, 0)),
+    )
+
+
+def _builtin_slang_spec(name, source, domain, params, writes):
+    descriptors = tuple(value if isinstance(value, (int, float)) else _gpu_buffer_descriptor((1,), value)
+                        for value in params)
+    return (f"infernux/nn/slang/{name}.slang", "main", domain, (), descriptors, writes, source)
+
+
+def _inline_kernel_spec(kernel, params):
+    path, entry, domain, _, constants, _ = kernel._slang_source
+    options = kernel._inline_slang_options
+    return (path, entry, domain, constants, params, tuple(options["complete_writes"]), options["inline_source"])
+
+
+def _collect_builtin_slang_specs(*, include_backward: bool = True):
+    """Collect NN, codec, scan/sort, and physics inline Slang AOT specializations."""
+    from infernux import compute
+    from infernux.nn import _gpu_ops, _gpu_tensor_kernels
+
+    f32_buf = _gpu_buffer_descriptor((1,), np.float32)
+    u32_buf = _gpu_buffer_descriptor((1,), np.uint32)
+    i32_buf = _gpu_buffer_descriptor((1,), np.int32)
+
+    specs = [
+        _builtin_slang_spec(*item)
+        for item in _gpu_ops.iter_nn_aot_slang_specs(include_backward=include_backward)
+    ]
+
+    # Built-in compute.py prefix_sum and radix_sort_pairs Slang kernels
+    for slang_t, t_buf in (("float", np.float32), ("int", np.int32), ("uint", np.uint32)):
+        specs.append(_builtin_slang_spec(
+            f"inx_block_scan_{slang_t}",
+            f"typealias T = {slang_t};\n" + compute._SLANG_BLOCK_SCAN,
+            None,
+            (t_buf, np.int32, t_buf, t_buf, 1, 1, 1),
+            ("dst", "block_sums"),
+        ))
+        specs.append(_builtin_slang_spec(
+            f"inx_block_add_{slang_t}",
+            f"typealias T = {slang_t};\n" + compute._SLANG_BLOCK_ADD,
+            None,
+            (t_buf, np.int32, t_buf, 1, 1, 1),
+            (),
+        ))
+
+    specs.append(_builtin_slang_spec(
+        "inx_radix_key_prep",
+        compute._SLANG_RADIX_KEY_PREP,
+        None,
+        (np.uint32, np.int32, np.uint32, 1, 1, 1),
+        ("dst",),
+    ))
+    specs.append(_builtin_slang_spec(
+        "inx_radix_hist",
+        compute._SLANG_RADIX_HIST,
+        None,
+        (np.uint32, np.int32, np.uint32, 1, 1, 1),
+        ("hist",),
+    ))
+    specs.append(_builtin_slang_spec(
+        "inx_radix_scatter",
+        compute._SLANG_RADIX_SCATTER,
+        None,
+        (np.uint32, np.uint32, np.uint32, np.int32, np.uint32, np.uint32, 1, 1, 1),
+        ("keys_out", "vals_out"),
+    ))
+
+    # Built-in _gpu_tensor_kernels.py strided, dtype codec, quantization, and complex kernels
+    codec_factories = (
+        (_gpu_tensor_kernels._get_strided_kernel, (u32_buf, u32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_strided_kernel_large, (u32_buf, i32_buf, u32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_decode_to_f32_kernel, (u32_buf, f32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_encode_from_f32_kernel, (f32_buf, u32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_int_exact_cast_kernel, (u32_buf, u32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_quant_scale_apply_kernel, (f32_buf, f32_buf, f32_buf, f32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_asym_params_kernel, (f32_buf, f32_buf, f32_buf, f32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_scale_div_kernel, (f32_buf, f32_buf, 1, 1, 1)),
+        (_gpu_tensor_kernels._get_complex_kernel, (f32_buf, f32_buf, 1, 1, 1)),
+    )
+    specs.extend(_inline_kernel_spec(factory(), params) for factory, params in codec_factories)
+
+    # Deduplicate by (virtual_path, entry_point, constants, param_key)
+    deduped = []
+    seen = set()
+    from infernux._compiler.gpu_artifact import parameter_key
+
+    for spec in specs:
+        vpath, entry_point, domain, consts, params, writes, _src = spec
+        sig = (vpath, entry_point, domain, consts, parameter_key(params), writes)
+        if sig not in seen:
+            seen.add(sig)
+            deduped.append(spec)
+    return tuple(deduped)
+
+
+def _closure_uses_nn_or_builtin_compute(
+    root: Path,
+    data: Path,
+    snapshots: dict[Path, str],
+) -> bool:
+    """Detect whether the frozen Player closure uses ``infernux.nn``, neural assets, or built-in GPU compute ops."""
+    # 1. Check staged RuntimeAssetRecords.json and project/data directories for .inm / .neural assets
+    catalog = data / "Library" / "RuntimeAssetRecords.json"
+    if catalog.is_file():
+        try:
+            text = catalog.read_text(encoding="utf-8")
+            if ".inm" in text or ".neural" in text:
+                return True
+        except OSError:
+            pass
+    for base_dir in (root / "Assets", data / "Assets"):
+        if base_dir.is_dir():
+            if any(base_dir.rglob("*.inm")) or any(base_dir.rglob("*.neural")):
+                return True
+
+    # 2. Inspect script ASTs for infernux.nn / infernux.physics / built-in GPU compute primitives
+    trigger_calls = {"prefix_sum", "radix_sort_pairs", "diff_step", "differentiable_pass", "CustomOp"}
+    for path, source in snapshots.items():
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in ("infernux.nn", "infernux.physics") or alias.name.startswith(
+                        ("infernux.nn.", "infernux.physics.")
+                    ):
+                        return True
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod in ("infernux.nn", "infernux.physics") or mod.startswith(
+                    ("infernux.nn.", "infernux.physics.")
+                ):
+                    return True
+                if mod in ("infernux", "infernux.compute", "infernux.rendergraph"):
+                    for alias in node.names:
+                        if alias.name in ("nn", "physics", "prefix_sum", "radix_sort_pairs", "differentiable_pass", "DifferentiablePass"):
+                            return True
+            elif isinstance(node, ast.Attribute):
+                full = _attribute_name(node)
+                if (
+                    full in ("inx.nn", "infernux.nn", "inx.physics", "infernux.physics")
+                    or full.startswith(("inx.nn.", "infernux.nn.", "inx.physics.", "infernux.physics."))
+                    or node.attr in ("prefix_sum", "radix_sort_pairs", "differentiable_pass")
+                ):
+                    return True
+            elif isinstance(node, ast.Name) and node.id in trigger_calls:
+                return True
+    return False
+
+
+def ensure_nn_compute_artifacts(
+    project_root: str | Path,
+    *,
+    target: str | None = None,
+    include_backward: bool = True,
+) -> float:
+    """Compile built-in ``infernux.nn``, codec, and ``compute`` GPU kernels into the shader cache."""
+    from infernux._compiler.slang import compile_kernel, compile_slang_kernel
+    from infernux.engine.project_context import using_project_root
+
+    started = time.perf_counter()
+    targets = (target,) if target else ("spirv", "wgsl")
+    slang_specs = _collect_builtin_slang_specs(include_backward=include_backward)
+    work_item_specs = _builtin_work_item_specializations()
+    try:
+        with using_project_root(project_root):
+            for vpath, entry_point, domain, constants_tup, params, writes, src in slang_specs:
+                for tgt in targets:
+                    compile_slang_kernel(
+                        vpath,
+                        entry_point,
+                        domain,
+                        (),
+                        constants_tup,
+                        (),
+                        params,
+                        target=tgt,
+                        inline_source=src,
+                        complete_writes=writes,
+                    )
+            for declaration, params in work_item_specs:
+                for tgt in targets:
+                    compile_kernel(declaration.function, params, target=tgt)
+    except Exception as error:
+        raise ComputeAotBuildError(f"NN GPU AOT prewarm failed: {error}") from error
+    return (time.perf_counter() - started) * 1000.0
+
+
 def ensure_engine_compute_artifacts(project_root: str | Path, *, target: str | None = None) -> float:
     """Compile every engine-owned Player compute specialization into Library."""
     from infernux._compiler.slang import compile_kernel
@@ -322,7 +523,17 @@ def _specialization_parameters(specialization: str) -> tuple:
     from infernux.math import vector2, vector3, vector4
     from infernux._compiler.gpu_artifact import _compilation_request
 
-    dtypes = {"int": int, "float": float, "vector2": vector2, "vector3": vector3, "vector4": vector4}
+    dtypes = {
+        "int": int,
+        "int32": np.int32,
+        "uint32": np.uint32,
+        "int64": np.int64,
+        "float": float,
+        "float32": np.float32,
+        "vector2": vector2,
+        "vector3": vector3,
+        "vector4": vector4,
+    }
     identity = json.loads(specialization)
     if not isinstance(identity, dict) or set(identity) != {"parameters", "autodiff_mode", "gradient_parameters", "fast_math", "target"}:
         raise ValueError("invalid GPU specialization identity")
@@ -333,7 +544,7 @@ def _specialization_parameters(specialization: str) -> tuple:
         raise ValueError("invalid GPU specialization")
     for record in records:
         if record == ["int32"]:
-            result.append(0)
+            result.append(1)
         elif record == ["float32"]:
             result.append(0.0)
         elif (isinstance(record, list) and len(record) == 3 and record[0] == "buffer"
@@ -346,7 +557,36 @@ def _specialization_parameters(specialization: str) -> tuple:
     return params, {"target": identity["target"], "autodiff_mode": identity["autodiff_mode"], "gradient_parameters": gradients}
 
 
-def _select_current_artifacts(root, data, snapshots, expected, native_names, *, shader_target):
+def _native_layout_matches_params(artifact, params, parameter_key_fn) -> bool:
+    pkeys = parameter_key_fn(params)
+    expected_params = artifact.argument_layout["parameters"]
+    if len(pkeys) != len(expected_params):
+        return False
+    for pk, entry in zip(pkeys, expected_params):
+        kind = entry["kind"]
+        if kind == "external_buffer":
+            if pk[0] != "buffer":
+                return False
+            dt = entry.get("dtype", "any")
+            if dt != "any" and pk[1] != dt:
+                if not (dt in ("int3", "uint3") and pk[1] in ("int32", "uint32")):
+                    return False
+        else:
+            if pk != (kind,):
+                return False
+    return True
+
+
+def _select_current_artifacts(
+    root,
+    data,
+    snapshots,
+    expected,
+    native_names,
+    *,
+    shader_target,
+    include_nn_builtins: bool = False,
+):
     """Select only artifacts prepared from this build's current source closure.
 
     Candidate imports are private and never borrow the editor's published
@@ -397,8 +637,10 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
     declarations = set(expected)
 
     def publish(name, specialization, filename, payload):
+        is_new = filename not in selected
         selected[filename] = payload
-        manifest.append({"function": name, "specialization": specialization, "artifact": filename})
+        if is_new or not any(m["artifact"] == filename and m["function"] == name for m in manifest):
+            manifest.append({"function": name, "specialization": specialization, "artifact": filename})
 
     def select(function, params, *, target="spirv", bindings=None, autodiff_mode="none", gradient_parameters=()):
         name = f"{function.__module__}.{function.__qualname__}"
@@ -434,14 +676,16 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
             return False
         target = shader_target or "spirv"
         published = set()
+        extra_opts = dict(declaration._inline_slang_options or {})
 
         def read_source(asset):
             return (data / asset).read_text(encoding="utf-8-sig")
 
         try:
-            source = frontend._read_slang_kernel_source(*source_args, read_source=read_source)
+            source = frontend._read_slang_kernel_source(*source_args, read_source=read_source, **extra_opts)
             for specialization in sorted(candidates, key=lambda value: (json.loads(value)["target"] != target, value)):
-                key = source.artifact_key(specialization)
+                spec_target = json.loads(specialization)["target"]
+                key = source.artifact_key(specialization, target=spec_target)
                 warmed = cache / f"{key}.inxgpu"
                 record = _artifact_record(warmed)
                 if record is None:
@@ -450,14 +694,18 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
                 _, recorded, artifact, warmed_payload = record
                 if recorded != specialization or artifact.identity != key or not artifact.native_dispatch:
                     raise ValueError(f"cached Slang artifact identity disagrees with its source: {warmed}")
-                layout = tuple(("buffer", entry["dtype"]) for entry in artifact.argument_layout["parameters"])
-                if (tuple(key[:2] for key in parameter_key(params)) != layout
+                if (not _native_layout_matches_params(artifact, params, parameter_key)
                         or (artifact.domain_parameter is not None
                             and len(params[artifact.domain_parameter].shape) > 3)):
                     continue  # A failed editor binding may have compiled a cache entry before validation.
 
-                target_specialization = _specialization_identity(params, target=target)
-                target_key = source.artifact_key(target_specialization)
+                target_specialization = _specialization_identity(
+                    params,
+                    target=target,
+                    autodiff_mode=request["autodiff_mode"],
+                    gradient_parameters=request["gradient_parameters"],
+                )
+                target_key = source.artifact_key(target_specialization, target=target)
                 filename = f"{target_key}.inxgpu"
                 if filename in published:
                     continue
@@ -466,7 +714,12 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
                     if request["target"] == target:
                         payload = warmed_payload
                     else:
-                        target_artifact = source.compile(target, target_key)
+                        target_artifact = source.compile(
+                            target,
+                            target_key,
+                            autodiff_mode=request["autodiff_mode"],
+                            gradient_parameters=request["gradient_parameters"],
+                        )
                         if target_artifact.argument_layout != artifact.argument_layout:
                             raise ValueError(f"{target} bindings disagree with the prepared Slang buffer signature")
                         payload = _encode_artifact(target_artifact, target_specialization)
@@ -476,6 +729,30 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
             raise ComputeAotBuildError(f"GPU AOT cannot prepare Slang declaration {name}: {error}",
                                        diagnostics=getattr(error, "diagnostics", ())) from error
         return bool(published)
+
+    def select_builtin_slang(vpath, entry_point, domain, constants_tup, params, writes, inline_src):
+        targets = (shader_target,) if shader_target else ("spirv",)
+        fn_label = f"{vpath}::{entry_point}"
+        for tgt in targets:
+            warmed = frontend._prepare_slang_artifact(
+                vpath,
+                entry_point,
+                domain,
+                (),
+                constants_tup,
+                (),
+                params,
+                target=tgt,
+                inline_source=inline_src,
+                complete_writes=writes,
+            )
+            record = _artifact_record(warmed.path)
+            if record is not None:
+                _, specialization, _art, payload = record
+                publish(fn_label, specialization, warmed.path.name, payload)
+            else:
+                compiled_art = warmed.compile()
+                publish(fn_label, warmed.specialization, warmed.path.name, _encode_artifact(compiled_art, warmed.specialization))
 
     with using_project_root(root), candidate_component_registration_scope():
         broker = BuildSourceImports()
@@ -548,6 +825,11 @@ def _select_current_artifacts(root, data, snapshots, expected, native_names, *, 
             for declaration, params in _engine_specializations():
                 if not select(declaration.function, params, target=shader_target or "spirv"):
                     missing.add(f"{declaration.function.__module__}.{declaration.function.__qualname__}")
+            if include_nn_builtins:
+                for declaration, params in _builtin_work_item_specializations():
+                    select(declaration.function, params, target=shader_target or "spirv")
+                for spec in _collect_builtin_slang_specs(include_backward=True):
+                    select_builtin_slang(*spec)
         finally:
             broker.rollback()
     return selected, manifest, tuple(sorted(missing)), len(declarations)
@@ -562,7 +844,7 @@ def stage_compute_artifacts(
     source_snapshots: dict[str, str] | None = None,
     resource_root: str | Path | None = None,
 ) -> ComputeAotResult:
-    """Stage matching prewarmed kernels plus engine compute primitives.
+    """Stage matching prewarmed kernels plus engine and NN compute primitives.
 
     Both Python WorkItems and native Slang declarations take their signatures
     from editor preparation and compile the current frozen source closure for
@@ -581,7 +863,8 @@ def stage_compute_artifacts(
     expected, native_names = _inspect_kernels(source_paths, root, target, snapshots)
     data = Path(resolved_path(Path(data_directory).expanduser()))
     destination = data / "Library" / "Artifacts" / "Compute"
-    if not expected and not native_names:
+    uses_nn_or_builtins = _closure_uses_nn_or_builtin_compute(root, data, snapshots)
+    if not expected and not native_names and not uses_nn_or_builtins:
         _clear_staged_gpu_artifacts(destination)
         return ComputeAotResult(0, 0)
 
@@ -592,6 +875,8 @@ def stage_compute_artifacts(
         "Player/Windows": "spirv",
     }.get(target)
     engine_elapsed_ms = ensure_engine_compute_artifacts(root, target=shader_target)
+    if uses_nn_or_builtins:
+        engine_elapsed_ms += ensure_nn_compute_artifacts(root, target=shader_target)
     from infernux._compiler.shader_library import using_cooked_shader_sources
     from infernux.lib import _Infernux
     from infernux.resources import resources_path
@@ -613,7 +898,13 @@ def stage_compute_artifacts(
             resources, shader_paths, project_libraries=project_libraries,
             ray_surfaces=lambda: _Infernux._shader_project_surface_sources(str(data), str(resources), str(catalog))):
         selected, manifest_records, runtime_kernels, kernel_count = _select_current_artifacts(
-            root, data, snapshots, expected, native_names, shader_target=shader_target,
+            root,
+            data,
+            snapshots,
+            expected,
+            native_names,
+            shader_target=shader_target,
+            include_nn_builtins=uses_nn_or_builtins,
         )
 
     _clear_staged_gpu_artifacts(destination)
@@ -650,5 +941,6 @@ __all__ = [
     "ComputeAotResult",
     "declared_kernel_names",
     "ensure_engine_compute_artifacts",
+    "ensure_nn_compute_artifacts",
     "stage_compute_artifacts",
 ]

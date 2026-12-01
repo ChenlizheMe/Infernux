@@ -133,7 +133,7 @@ void BindInfernuxParticleMethods(py::class_<Infernux> &cls)
                 graphProgram.graphInstanceId = graphInstanceId;
                 graphProgram.emitters = std::move(programs);
                 graphProgram.removeEmitterIds = removeIds;
-                const auto status = manager->ApplyGraph(graphProgram, &error);
+                const auto status = manager->ApplyGraph(graphProgram, &error, !self.HasActiveFrameDriver());
                 return {status, std::move(error)};
             },
             py::arg("graph_instance_id"), py::arg("programs"), py::arg("remove_ids") = std::vector<uint64_t>{},
@@ -156,7 +156,7 @@ void BindInfernuxParticleMethods(py::class_<Infernux> &cls)
                         return {particle::GpuParticlePublicationStatus::Failed, resolveError};
                 }
                 std::string error;
-                const auto status = manager->ApplyGraphs(graphPrograms, &error);
+                const auto status = manager->ApplyGraphs(graphPrograms, &error, !self.HasActiveFrameDriver());
                 return {status, std::move(error)};
             },
             py::arg("graphs"), "Internal atomic publication for several saved ParticleGraph instances")

@@ -1,5 +1,7 @@
 #include "CanonicalLightGpuBuffer.h"
 
+#include <function/renderer/rhi/RhiBuffer.h>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -51,10 +53,6 @@ bool CanonicalLightGpuBuffer::Initialize(rhi::Device &device, uint32_t framesInF
 
 void CanonicalLightGpuBuffer::Shutdown() noexcept
 {
-    if (m_device) {
-        for (auto &frame : m_frames)
-            m_device->Release(frame.buffer);
-    }
     m_frames.clear();
     m_device = nullptr;
 }
@@ -69,23 +67,25 @@ bool CanonicalLightGpuBuffer::Update(uint32_t frameIndex, const CanonicalLightSn
         frame.directionalCount == snapshot.directionalLights.size() && frame.localCount == snapshot.localLights.size())
         return true;
     CanonicalLightUpload upload = BuildCanonicalLightUpload(snapshot);
+    auto buffer = frame.owner;
     if (!frame.buffer.IsValid() || frame.capacityBytes < upload.bytes.size()) {
         const uint64_t capacity = BufferCapacity(upload.bytes.size());
         rhi::BufferDesc desc;
         desc.byteSize = capacity;
         desc.usage = rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferSource;
         desc.memory = rhi::BufferMemory::Upload;
-        rhi::BufferHandle replacement = m_device->CreateBuffer(desc);
-        if (!replacement.IsValid())
+        desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute;
+        buffer = rhi::BufferResource::Allocate(*m_device, desc);
+        if (!buffer)
             return false;
-        m_device->Release(frame.buffer);
-        frame.buffer = replacement;
-        frame.capacityBytes = capacity;
     }
 
-    if (!m_device->WriteBuffer(frame.buffer, 0, upload.bytes.data(), upload.bytes.size()))
+    if (!m_device->WriteBuffer(buffer->GetBuffer(), 0, upload.bytes.data(), upload.bytes.size()))
         return false;
 
+    frame.buffer = buffer->GetBuffer();
+    frame.capacityBytes = buffer->GetByteSize();
+    frame.owner = std::move(buffer);
     frame.dataBytes = upload.bytes.size();
     frame.directionalCount = static_cast<uint32_t>(snapshot.directionalLights.size());
     frame.localCount = static_cast<uint32_t>(snapshot.localLights.size());

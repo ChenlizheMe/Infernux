@@ -401,6 +401,9 @@ class RenderPipeline(SerializedFieldCollectorMixin):
         cameras inside one context. For view filtering, override
         ``should_render_view()``.
         """
+        self._render_standalone(context, view)
+
+    def _render_standalone(self, context, view, *, prepare_screen_ui=None):
         from infernux.rendergraph.graph import RenderGraph, _rejected_render_texture_inputs
 
         samples = context.output_samples
@@ -411,6 +414,8 @@ class RenderPipeline(SerializedFieldCollectorMixin):
             del self._standalone_rejected_textures[samples]
         self._standalone_desc = self._standalone_graphs.get(samples)
         if self._standalone_desc is None or not self._standalone_desc._render_texture_layouts_current():
+            if prepare_screen_ui is not None and not prepare_screen_ui(context, view):
+                return
             g = RenderGraph(self.name, output_samples=samples)
             self._defining_graph = g
             try:
@@ -427,6 +432,13 @@ class RenderPipeline(SerializedFieldCollectorMixin):
                 return
             finally:
                 self._defining_graph = None
+        elif prepare_screen_ui is not None:
+            # The native plan can also retain a previous graph during a shader transition.
+            if self._apply_standalone_graph(context) and (
+                context._try_omit_screen_ui() or prepare_screen_ui(context, view)
+            ):
+                context._submit_prepared_graph()
+            return
         culling = context.cull()
         self.render_view(context, view, culling)
 
@@ -451,6 +463,10 @@ class RenderPipeline(SerializedFieldCollectorMixin):
         """
         return True
 
+    def get_view_pipeline(self, view) -> "RenderPipeline | None":
+        """Return a standalone pipeline for an auxiliary view, or use the RenderStack graph."""
+        return None
+
     def render_view(self, context, view, culling):
         """Per-view render hook.
 
@@ -463,10 +479,13 @@ class RenderPipeline(SerializedFieldCollectorMixin):
             view: The current view being rendered.
             culling: Culling results from ``context.cull()``.
         """
-        if not context.is_graph_revision_current(self._standalone_desc.source_revision):
-            if not context.apply_graph(self._standalone_desc):
-                return
-        context.submit_culling(culling)
+        if self._apply_standalone_graph(context):
+            context.submit_culling(culling)
+
+    def _apply_standalone_graph(self, context) -> bool:
+        return context.is_graph_revision_current(self._standalone_desc.source_revision) or context.apply_graph(
+            self._standalone_desc
+        )
 
     def dispose(self):
         """Override to release resources when the pipeline is replaced."""

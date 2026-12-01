@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Optional
 
-from infernux.engine.path_utils import lexical_path
+from infernux.engine.path_utils import lexical_path, same_path
 from infernux.engine.interaction import (
     ActionOrigin,
     BoundPanelCommand,
     CommandSource,
     CommandContext,
+    EditorCommandRegistry,
     ExternalDropKind,
     KeyChord,
     PanelCommandAdapter,
@@ -440,27 +442,43 @@ def project_panel_interaction(
             or ""
         ).strip()
 
-    def create_asset(context: CommandContext, panel: object) -> bool:
+    def create_asset(context: CommandContext, panel: object, command_id: str = "asset.create") -> bool:
         payload = context.payload
+        directory = destination(context, panel)
+        from infernux.engine.resources_manager import ResourcesManager
+
+        resources = ResourcesManager.instance()
+        if resources is not None:
+            request = replace(context, payload={**payload, "directory": directory})
+
+            def create_after_refresh():
+                result = EditorCommandRegistry.instance().execute_context(command_id, request)
+                if not result.accepted:
+                    from infernux.debug import Debug
+
+                    Debug.log_error(f"Project asset creation failed: {result.message or result.status.value}")
+
+            if resources.defer_project_asset_creation(create_after_refresh):
+                return True
         path = interactions.create(
             str(payload.get("kind", "") or ""),
-            destination(context, panel),
+            directory,
             str(payload.get("base_name", "") or ""),
             str(payload.get("extension", "") or ""),
             str(payload.get("variant", "") or ""),
             origin=origin(context),
         )
-        return bool(path and panel.begin_rename_selected_asset(path))
+        if path and same_path(panel.get_current_path(), directory):
+            panel.begin_rename_selected_asset(path)
+        return bool(path)
 
     def create_folder(context: CommandContext, panel: object) -> bool:
-        path = interactions.create(
-            "folder",
-            destination(context, panel),
-            "NewFolder",
-            "",
-            origin=origin(context),
+        payload = {**context.payload, "kind": "folder", "base_name": "NewFolder", "extension": "", "variant": ""}
+        return create_asset(
+            replace(context, payload=payload),
+            panel,
+            "project.create_folder",
         )
-        return bool(path and panel.begin_rename_selected_asset(path))
 
     def can_create_asset(context: CommandContext, panel: object) -> bool:
         return bool(

@@ -79,8 +79,8 @@ struct EngineConfig
     /// Maximum number of physics barriers.
     uint32_t physicsMaxBarriers = 16;
 
-    /// Maximum physics bodies in the simulation.
-    uint32_t physicsMaxBodies = 65536;
+    /// Optional CPU body limit. Zero uses the backend's index limit and grows storage on demand.
+    uint32_t physicsMaxBodies = 0;
 
     /// Maximum body pairs for contact tracking.
     uint32_t physicsMaxBodyPairs = 65536;
@@ -98,13 +98,15 @@ struct EngineConfig
     /// interchangeable with PhysX/Unity iteration counts: one Jolt velocity
     /// step does not provide a usable friction solve for stacked contacts.
     int physicsVelocitySteps = 10;
-    int physicsPositionSteps = 3;
+    int physicsPositionSteps = 4;
     float physicsPenetrationSlop = 0.002f;
-    float physicsSpeculativeContactDistance = 0.01f;
+    float physicsSpeculativeContactDistance = 0.02f;
     float physicsLinearCastMaxPenetration = 0.1f;
-    float physicsBaumgarte = 0.15f;
+    float physicsBaumgarte = 0.2f;
     float physicsMaxPenetrationDistance = 0.05f;
+    float physicsMaxDepenetrationVelocity = 10.0f;
     float physicsLinearCastThreshold = 0.5f;
+    bool physicsDeterministic = true;
 
     /// Relative normal speed below which restitution is suppressed (m/s).
     float physicsMinVelocityForRestitution = 2.0f;
@@ -141,7 +143,7 @@ struct EngineConfig
     float defaultRigidbodyMass = 1.0f;
     float defaultRigidbodyDrag = 0.0f;
     float defaultRigidbodyAngularDrag = 0.05f;
-    float defaultMaxAngularVelocity = 7.0f;  // rad/s
+    float defaultMaxAngularVelocity = 50.0f; // rad/s (Unity 6.7 defaultMaxAngularSpeed)
     float defaultMaxLinearVelocity = 500.0f; // m/s
 
     // ========================================================================

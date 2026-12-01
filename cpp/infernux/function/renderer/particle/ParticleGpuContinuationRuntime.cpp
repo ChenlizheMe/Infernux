@@ -141,8 +141,7 @@ bool ParticleGpuContinuationRuntime::CreateCompatible(rhi::Device &device, const
 bool ParticleGpuContinuationRuntime::CreateInternal(rhi::Device &device, const GpuParticleContinuationDesc &desc,
                                                     std::shared_ptr<ResidentStorage> storage,
                                                     uint32_t programGeneration)
-try
-{
+try {
     Destroy();
     if (desc.capacity == 0 || desc.capacity > MaximumCapacity || desc.particleCapacity == 0 ||
         desc.particleCapacity > MaximumCapacity || desc.recordStride < sizeof(GpuParticleContinuationRecord) ||
@@ -223,7 +222,7 @@ try
     revision->programCache =
         desc.programCache ? desc.programCache : std::make_shared<ParticleComputeProgramCache>(device);
     auto &programs = *revision->programCache;
-    revision->layout = programs.AcquireStorageLayout(10);
+    revision->layout = programs.AcquireStorageLayout(ParticleContinuationBindingCount);
     if (!revision->layout.IsValid()) {
         Destroy();
         return false;
@@ -254,8 +253,8 @@ try
 
     ParticleStageInputs schedulerInputs{};
     schedulerInputs[0] = {groupDesc.buffers.data(), groupDesc.bufferCount};
-    const std::vector<rhi::BindingLayoutHandle> dispatchLayouts{
-        {}, {}, {}, desc.graphSpawnLayout, {}, revision->layout, desc.collisionSceneLayout, desc.contactLayout};
+    const auto dispatchLayouts = ParticleSimulationLayouts(desc.graphSpawnLayout, revision->layout,
+                                                           desc.collisionSceneLayout, desc.contactLayout);
     revision->publishedGroups[5] = revision->group;
     revision->publishedGroups[6] = desc.collisionSceneGroup;
     revision->publishedGroups[7] = desc.contactGroup;
@@ -263,11 +262,11 @@ try
     constexpr uint32_t constantCapacity = sizeof(GpuParticleContinuationConstants);
     const std::vector<rhi::BindingLayoutHandle> schedulerLayouts;
     revision->prepare = std::make_unique<ReflectedParticleStage>(programs, *desc.program.prepare, schedulerInputs,
-                                                                schedulerLayouts, constantCapacity);
-    revision->classify = std::make_unique<ReflectedParticleStage>(programs, *desc.program.classify, schedulerInputs,
                                                                  schedulerLayouts, constantCapacity);
+    revision->classify = std::make_unique<ReflectedParticleStage>(programs, *desc.program.classify, schedulerInputs,
+                                                                  schedulerLayouts, constantCapacity);
     revision->dispatch = std::make_unique<ReflectedParticleStage>(programs, *desc.program.dispatch, desc.dispatchInputs,
-                                                                 dispatchLayouts, constantCapacity);
+                                                                  dispatchLayouts, constantCapacity);
     m_revision = std::move(revision);
     return true;
 } catch (...) {
@@ -429,8 +428,7 @@ bool ParticleGpuContinuationRuntime::RecordDispatch(const rhi::ComputeCommandEnc
                                                     rhi::BindGroupHandle graphSpawnGroup) const
 {
     if (!IsValid() || !encoder.IsValid() || (m_revision->borrowsGraphSpawn && !graphSpawnGroup.IsValid()) ||
-        m_classifiedEpoch != m_recordEpoch ||
-        m_dispatchedEpoch == m_recordEpoch)
+        m_classifiedEpoch != m_recordEpoch || m_dispatchedEpoch == m_recordEpoch)
         return false;
     const auto constants = Constants(simulationStep, elapsedTimeTicks, systemSeed, deltaTime);
     auto groups = m_revision->publishedGroups;

@@ -40,6 +40,13 @@ class BusyProgress:
                 process.stdin.close()
         except OSError:
             pass
+        try:
+            process.wait(timeout=0.05)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
         # EOF dismisses the helper. Reap it away from the editor's frame loop.
         Thread(target=process.wait, name="Editor progress cleanup", daemon=True).start()
 

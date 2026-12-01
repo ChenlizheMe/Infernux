@@ -246,11 +246,9 @@ ShaderPreviewMapping GetShaderPreviewMapping(const ShaderAssetReference &fragmen
     if (shaderPath.empty())
         return {};
 
-    std::ifstream file(ToFsPath(shaderPath));
-    if (!file.is_open())
+    std::string source;
+    if (!ReadFileText(shaderPath, source))
         return {};
-    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    file.close();
 
     return ParseShaderPreviewMapping(source);
 }
@@ -416,8 +414,16 @@ void MaterialPreviewRenderer::RenderPreview(const InxMaterial &material, int siz
         };
         readChannels("metallic_channels", params.metallicChannels);
         readChannels("smoothness_channels", params.smoothnessChannels);
-        if (auto value = TryGetFloat(material, "smoothness_from_roughness"))
+        int smoothnessSource = -1;
+        if (const auto *src = material.GetProperty("smoothness_source");
+            src && src->type == MaterialPropertyType::Int) {
+            smoothnessSource = std::get<int>(src->value);
+            params.smoothnessFromRoughness = (smoothnessSource == 3) ? 1.0f : 0.0f;
+            if (smoothnessSource == 0 || smoothnessSource == 1)
+                params.smoothnessChannels = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        } else if (auto value = TryGetFloat(material, "smoothness_from_roughness")) {
             params.smoothnessFromRoughness = *value;
+        }
         if (auto value = TryGetFloat(material, "occlusion_strength"))
             params.occlusionStrength = *value;
         if (auto value = TryGetFloat(material, "metallic"))
@@ -425,9 +431,19 @@ void MaterialPreviewRenderer::RenderPreview(const InxMaterial &material, int siz
         if (auto value = TryGetFloat(material, "smoothness"))
             params.roughness = 1.0f - *value;
         metallicTex = TryResolveTexture(material, "metallic_map", resolver);
-        smoothnessTex = TryResolveTexture(material, "smoothness_map", resolver);
+        if (smoothnessSource == 0)
+            smoothnessTex = metallicTex;
+        else if (smoothnessSource == 1)
+            smoothnessTex = albedoTex;
+        else
+            smoothnessTex = TryResolveTexture(material, "smoothness_map", resolver);
         aoTex = TryResolveTexture(material, "occlusion_map", resolver);
         emissionTex = TryResolveTexture(material, "emission_map", resolver);
+        if (const auto *emEnabled = material.GetProperty("emission_enabled");
+            emEnabled && emEnabled->type == MaterialPropertyType::Bool && !std::get<bool>(emEnabled->value)) {
+            params.emissionColor = glm::vec3(0.0f);
+            emissionTex = {};
+        }
     }
     params.albedoTex = albedoTex.IsValid() ? &albedoTex : nullptr;
     params.metallicTex = metallicTex.IsValid() ? &metallicTex : nullptr;

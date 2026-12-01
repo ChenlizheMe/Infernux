@@ -32,10 +32,17 @@
 
 namespace infernux
 {
+namespace rhi
+{
+class ComputeBuffer;
+}
 struct RenderViewData;
+struct RenderViewPlan;
+struct EditorGizmosContext;
 class RenderWorldFrame;
 struct RenderWorldPublication;
 class RuntimeWorld;
+class AssetLoadTicket;
 struct TextureCpuData;
 class FrameWorkOwner;
 enum class FrameGpuAvailability : uint8_t;
@@ -64,16 +71,14 @@ class InxGUI;
 class InxGUIRenderable;
 class InxMaterial;
 class InxMesh;
-class InxVkCoreModular;
-namespace vk
-{
-class VulkanBackendContext;
-}
 namespace rhi
 {
+class BackendContext;
 class ComputeHost;
+class RendererBackendHost;
 class RenderTexture;
 struct RenderTextureDesc;
+class TextureReadbackTicket;
 } // namespace rhi
 class InxView;
 class OutlineRenderer;
@@ -90,10 +95,6 @@ class GameScreenOutputs;
 struct ShaderProgramArtifact;
 struct ShaderStagePair;
 struct ShaderProgramKey;
-namespace vk
-{
-class ImageReadbackTicket;
-}
 
 struct RendererFrameTelemetrySnapshot
 {
@@ -309,7 +310,7 @@ struct RenderFrameResult
 class InxRenderer
 {
   public:
-    explicit InxRenderer(vk::VulkanBackendContext &backend);
+    explicit InxRenderer(rhi::BackendContext &backend);
     ~InxRenderer();
     [[nodiscard]] std::shared_ptr<rhi::RenderTexture> CreateRenderTexture(const rhi::RenderTextureDesc &description,
                                                                           const std::string &assetGuid = {});
@@ -349,8 +350,10 @@ class InxRenderer
 
     /// @brief Drain GPU work before destructive scene/resource replacement.
     void WaitForGpuIdle();
+    void RetireActiveSceneViews();
     void WaitForPresentation();
-    void PrepareSceneAssets();
+    void PrepareSceneAssets(bool waitForMeshUploads);
+    void QueueSceneMaterialAssets(const std::vector<std::string> &materialGuids);
     void SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs);
     void SetAuthoringScreenMaterials(std::vector<UIShaderMaterialBinding> materials);
     [[nodiscard]] bool PrepareSceneMaterialTextures(const std::vector<std::string> &guids, bool wait);
@@ -391,7 +394,7 @@ class InxRenderer
     void PollGpuCompletions();
     bool AdvanceRequiredRenderResources(const std::function<FrameGpuAvailability()> &gpuAvailability);
     [[nodiscard]] uint64_t RegisterFrameWork(FrameWorkOwner &owner);
-    [[nodiscard]] bool HasPendingBackgroundGpuWork() const;
+    [[nodiscard]] bool HasPendingBackgroundGpuWork(bool includeScreenOutputs = true) const;
     [[nodiscard]] RendererFrameTelemetrySnapshot GetFrameTelemetrySnapshot();
     [[nodiscard]] uint64_t BeginFramePerformanceWindow(size_t sampleCount = 240);
     [[nodiscard]] RendererFramePerformanceSnapshot GetFramePerformanceWindow() const;
@@ -479,6 +482,15 @@ class InxRenderer
     uint64_t SubmitTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
                                    rhi::FilterMode filter, bool pinned, std::function<bool()> canPublish,
                                    std::shared_ptr<FrameCpuStorageClaim> storage = {});
+    uint64_t PublishImmediateRgba8TextureForImGui(const std::string &name, const unsigned char *pixels,
+                                                  size_t byteCount, int width, int height,
+                                                  rhi::FilterMode filter = rhi::FilterMode::Linear,
+                                                  bool pinned = false);
+    uint64_t PublishComputeBufferTextureForImGui(const std::string &name,
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer,
+                                                 uint64_t byteOffset, int width, int height,
+                                                 rhi::FilterMode filter = rhi::FilterMode::Linear,
+                                                 bool pinned = false);
     uint64_t QueryImportedTextureForImGui(const std::string &name, const std::string &textureGuid, bool &progressed,
                                           bool &pending);
     uint64_t SubmitDocumentTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
@@ -518,13 +530,14 @@ class InxRenderer
     // Scene render target for offscreen rendering. Replacements publish all
     // resources at one device completion epoch shared with their framebuffers.
     uint64_t GetSceneTextureId() const;
+    [[nodiscard]] std::string GetSceneViewError() const;
     void BeginEditorPlayPresentation();
     void EndEditorPlayPresentation();
     /// Texture, pixel World, input enabled, and the newly rendered World (or zero).
     std::array<uint64_t, 4> GetEditorScenePresentation();
     void ResizeSceneRenderTarget(uint32_t width, uint32_t height);
-    [[nodiscard]] std::shared_ptr<vk::ImageReadbackTicket> RequestRenderTargetReadback(bool gameView);
-    [[nodiscard]] std::shared_ptr<vk::ImageReadbackTicket> RequestImGuiTextureReadback(const std::string &name);
+    [[nodiscard]] std::shared_ptr<rhi::TextureReadbackTicket> RequestRenderTargetReadback(bool gameView);
+    [[nodiscard]] std::shared_ptr<rhi::TextureReadbackTicket> RequestImGuiTextureReadback(const std::string &name);
     [[nodiscard]] uint64_t RequestCapture(CaptureSource source, const std::string &outputPath,
                                           uint64_t cameraComponentId = 0);
     [[nodiscard]] CaptureSnapshot QueryCapture(uint64_t captureId) const;
@@ -619,6 +632,8 @@ class InxRenderer
 
     /// @brief Get Game View texture ID for ImGui display
     uint64_t GetGameTextureId();
+    /// @brief Get zero-lag same-submission live Game View texture ID for ImGui display
+    uint64_t GetGameLiveTextureId();
     /// Same native output registry used by the primary convenience accessor.
     /// Consumers keep this lease through GUI/capture/sensor use.
     void RequestGameScreenOutput(const std::string &consumerId, uint64_t worldId, const GameScreenOutputConfig &config,
@@ -665,8 +680,7 @@ class InxRenderer
         return m_gameCameraEnabled;
     }
 
-    /// @brief Get last frame's game view render time (CPU-side command recording) in ms.
-    /// This measures ONLY the game camera render pipeline, excluding editor panels, scene view, etc.
+    /// @brief Get the previous Game camera CPU command-recording time in milliseconds.
     [[nodiscard]] double GetLastGameRenderMs() const
     {
         return m_lastGameRenderMs;
@@ -749,7 +763,7 @@ class InxRenderer
         m_editorViewWorldProvider = std::move(provider);
     }
 
-    /// @brief Set a callback invoked each frame AFTER VkCore::DrawFrame() + EndFrame().
+    /// @brief Set the callback that runs after frame submission.
     /// Heavy scene-loading work runs here so that it occurs between frames.
     /// The Python callback calls engine.pump_events() internally when needed.
     void SetPostDrawCallback(std::function<void()> callback)
@@ -760,7 +774,10 @@ class InxRenderer
     /// @brief Get current present mode (0=IMMEDIATE, 1=MAILBOX, 2=FIFO, 3=FIFO_RELAXED)
     int GetPresentMode() const;
     void SetVSyncCount(int count);
-    [[nodiscard]] int GetVSyncCount() const noexcept { return m_vSyncCount; }
+    [[nodiscard]] int GetVSyncCount() const noexcept
+    {
+        return m_vSyncCount;
+    }
 
     // ========================================================================
     // Editor Power-Save / Idle Mode
@@ -829,9 +846,17 @@ class InxRenderer
     // Delta time tracking
     std::chrono::steady_clock::time_point m_lastFrameTime;
     std::chrono::steady_clock::time_point m_nextPlayerScreenFrame;
+    std::chrono::steady_clock::time_point m_nextPacedPresentDeadline;
     float m_playFpsCap = 0.0f;
     int m_vSyncCount = 0;
     uint64_t m_pendingDesktopPresentationRevision = 0;
+    struct DesktopGameImage
+    {
+        uint64_t worldId;
+        rhi::RenderViewId outputId;
+        uint64_t sequence;
+    };
+    std::vector<DesktopGameImage> m_recordedDesktopGameImages;
     uint64_t m_desktopSurfaceRevision = 0;
     float m_deltaTime = 0.016f;
     /// Negative = no override. Consumed by the next DrawFrame().
@@ -841,7 +866,7 @@ class InxRenderer
     float m_smoothDeltaTime = 0.016f;
     uint64_t m_frameCount = 0;
 
-    std::unique_ptr<InxVkCoreModular> m_vkCore;
+    std::unique_ptr<rhi::RendererBackendHost> m_vkCore;
     std::function<void(const std::shared_ptr<InxMaterial> &, std::optional<ShaderProgramDomain>)>
         m_shaderProgramArtifactResolver;
     std::function<std::optional<ShaderProgramDomain>(const std::shared_ptr<InxMaterial> &)>
@@ -918,6 +943,7 @@ class InxRenderer
     uint64_t m_gpuResidencyBudgetBytes = 0;
     uint32_t m_gpuResidencyCheckFrames = 0;
     double m_gpuResidencyCheckAccumulatorMs = 0.0;
+    bool m_pendingEmptyWorldDrain = false;
 
     // One registry owns all real World screen outputs. These primary aliases
     // are convenience metadata only; no second target or rendering path exists.
@@ -929,11 +955,19 @@ class InxRenderer
     [[nodiscard]] uint64_t PrimaryScreenWorldId() const;
     void SyncPrimaryScreenRequest();
     void RetireGameCameraGraph(uint64_t cameraId);
+    void RetireDetachedGameGraph(std::unique_ptr<SceneRenderGraph> graph);
+    void DetachScheduledView(SceneRenderGraph *graph);
     void RetireUnrequestedScreenGraphs(uint64_t worldId);
     void RefreshPrimaryScreenAliases();
     rhi::RenderTextureRegistry m_renderTextures;
     void ResizeRelativeRenderTextures(uint64_t worldId, uint32_t width, uint32_t height);
     std::unordered_map<uint64_t, std::unique_ptr<SceneRenderGraph>> m_gameRenderGraphs;
+    struct GameLightingTransition
+    {
+        uint64_t sourceRevision = 0;
+        std::unique_ptr<SceneRenderGraph> graph;
+    };
+    std::unordered_map<uint64_t, GameLightingTransition> m_gameLightingTransitions;
     uint64_t m_gameStatisticsWorld = 0;
     SceneRenderGraph *m_gameRenderGraph = nullptr; ///< Representative graph for legacy single-view queries.
     struct ScheduledView
@@ -999,6 +1033,8 @@ class InxRenderer
     std::vector<std::shared_ptr<const RenderWorldFrame>> m_cachedGameFrames;
     std::unordered_map<uint64_t, std::shared_ptr<const RenderWorldFrame>> m_gameSources;
     std::unordered_map<uint64_t, std::shared_ptr<const RenderWorldPublication>> m_gamePublications;
+    using FullscreenShaderLoads = std::unordered_map<std::string, std::shared_ptr<AssetLoadTicket>>;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, FullscreenShaderLoads>> m_initialFullscreenShaderLoads;
     void SyncRequiredScreenWork();
     std::unordered_map<uint64_t, uint64_t> m_gameGraphWorlds;
     std::vector<std::shared_ptr<SceneRenderGraph>> m_retiringGameGraphs;
@@ -1045,15 +1081,18 @@ class InxRenderer
     /// @brief Per-frame camera stack and per-camera RenderGraph ownership.
     const std::vector<const RenderViewData *> &FindGameCamerasCached();
     SceneRenderGraph *EnsureGameRenderGraph(const RenderViewData *camera);
+    void SubmitGameViewPlan(SceneRenderGraph &active, const RenderViewData &view,
+                            const EditorGizmosContext &content, const std::shared_ptr<const RenderViewPlan> &plan);
+    [[nodiscard]] bool HasPendingGameLightingTransition(uint64_t cameraId) const;
     bool HasActiveGameViews(bool allowScreen = true);
     void PrepareWorldRenderInputs();
     bool PublishRuntimeRenderFrame(RuntimeWorld &world, bool pausedAuthor = false);
     bool IsStepScreenComplete(RuntimeWorld &world);
     std::unordered_map<uint64_t, std::shared_ptr<const GameScreenSample>> m_stepScreenSamples;
-    void RetireRuntimeRenderFrame(uint64_t worldId);
+    void RetireRuntimeRenderFrame(uint64_t worldId, bool keepScreenConsumers = false);
     bool ShouldRenderGameCamera(const RenderViewData *camera, bool allowScreen = true) const;
 
-    /// Callback invoked once per frame BEFORE GUI::BuildFrame().
+    /// Callback invoked once per frame before GUI::BuildFrame().
     /// Used by Python to tick DeferredTaskRunner so that scene-mutating
     /// operations (deserialize, scene load) complete before any ImGui
     /// panel renders — preventing stale-reference hangs.
@@ -1065,7 +1104,7 @@ class InxRenderer
     bool m_drawingFrame = false;
     // A render input can wait across host services without replaying gameplay.
 
-    /// Callback invoked once per frame AFTER VkCore::DrawFrame() + EndFrame().
+    /// Callback invoked once per frame after frame submission.
     /// Used by Python to run heavy scene loads between frames, avoiding
     /// Windows "Not Responding" by running between SDL_PumpEvents() calls.
     std::function<void()> m_postDrawCallback;
@@ -1079,6 +1118,8 @@ class InxRenderer
     [[nodiscard]] uint32_t GetSupportedMsaaSampleMask() const;
     [[nodiscard]] bool ApplyMsaaSamples(int samples, const char *source);
     void SetEffectiveGraphMsaaSamples(int samples);
+    bool PrepareInitialFullscreenShaders(uint64_t worldId, uint64_t cameraId,
+                                         const RenderGraphDescription &description);
     bool CaptureRuntimeViewPlans(RenderWorldPublication &publication, const RenderWorldPublication *previous);
     void RefreshRuntimeViewPlans();
     bool m_runtimeViewPlansDirty = false;

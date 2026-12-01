@@ -142,7 +142,7 @@ class SceneRenderBridge final
     SceneRenderExtractor m_extractor;
     SceneRenderExtractor m_previewExtractor;
     RenderWorldSnapshot m_previewPublication;
-    RenderWorldSnapshot m_editorPublication;
+    RenderWorldSnapshot m_authoringPublication;
     std::unordered_map<uint64_t, std::shared_ptr<RuntimePublication>> m_runtimePublications;
     std::shared_ptr<const RenderWorldFrame> m_preparedEditor;
     std::shared_ptr<const RenderWorldFrame> m_preparedRuntime;

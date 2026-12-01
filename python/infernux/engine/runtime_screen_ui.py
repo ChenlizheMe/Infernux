@@ -31,7 +31,6 @@ from infernux.ui.ui_render_dispatch import (
     resolve_text_layout as _resolve_text_layout,
     runtime_ui_revision as _runtime_ui_revision,
     canvas_elements,
-    _runtime_command_epoch,
 )
 from infernux.ui.ui_command_packets import UICommandPackets, UIFrameViewCache
 from infernux.ui.ui_render_revision import _get_shared_visual_revision
@@ -359,11 +358,9 @@ def _map_runtime_ui_pointer_geometry(
     *,
     check_screen_block: bool = False,
 ):
-    # Screen-space UI always sorts in front of Canvas-free world UI. Resolve
-    # its coordinates and authoritative hit first: when it blocks this point,
-    # neither world projection nor the physical broad phase can affect the
-    # event result. This is also materially cheaper than projecting every
-    # world target only to discard those positions afterwards.
+    # Screen-space UI takes precedence over world UI without a Canvas.
+    # Resolve the screen-space hit first. A blocking hit ends the query
+    # before world projection or physics queries.
     from infernux.ui.enums import RenderMode
     raster = camera._raster_viewport_rect(int(viewport_width), int(viewport_height)) if camera is not None else None
     in_camera = raster is not None and (
@@ -849,6 +846,8 @@ class RuntimeScreenUISubmission:
             # An empty command list has no layout, texture or material dependencies.
             # Each capture still seals it against its actual completed World.
             self._submitted_packets = None
+            if completed_view is None and capture_key is None and self._command_packets.groups:
+                self._command_packets = UICommandPackets(_get_tex_cache())
             if completed_view is not None:
                 self._completed_view_packets.retire_world(source_world)
             if capture_key is not None:
@@ -866,10 +865,14 @@ class RuntimeScreenUISubmission:
         if capture_key is not None:
             view_key = capture_key[0], capture_key[-1]
             entry = self._presentation_packets.get(view_key)
+            if entry is None or entry[0][1] != capture_key[1]:
+                packets = UICommandPackets(_get_tex_cache(), freeze_custom=True)
+            else:
+                packets = entry[1]
             if entry is None or entry[0] != capture_key:
-                entry = capture_key, UICommandPackets(_get_tex_cache(), freeze_custom=True)
+                packets.begin_capture()
+                entry = capture_key, packets
                 self._presentation_packets[view_key] = entry
-            packets = entry[1]
         elif completed_view is not None:
             packets = self._packets_for_completed_view(source_world, completed_view)
         else:
@@ -879,10 +882,14 @@ class RuntimeScreenUISubmission:
             None, canvases, width, height, texture_cache.generation,
             world_elements, None, scenes, dependencies=packets.dependencies,
         )
+        texture_cache.prepare_imported(engine, packets.dependencies.imported_textures)
         revision = hash((revision, camera_size)) & ((1 << 63) - 1) or 1
         font_epoch = renderer.command_packet_epoch()
-        packets.prepare((renderer, source_world, width, height, camera_size, font_epoch,
-                         _runtime_command_epoch(packets.dependencies)), font_epoch=font_epoch,
+        # Each sealed packet retains its exact atlas allocation and UVs.
+        # Atlas growth alone does not change font content or the default face.
+        packet_font_epoch = (font_epoch[0], font_epoch[2]) if isinstance(font_epoch, (list, tuple)) else font_epoch
+        packets.prepare((renderer, source_world, width, height, camera_size, packet_font_epoch,
+                         _get_shared_visual_revision()), font_epoch=font_epoch,
                         texture_engine=engine if force else None,
                         prepared_pose_reads=prepared_pose_reads)
         self._submitted_packets = packets
@@ -897,6 +904,8 @@ class RuntimeScreenUISubmission:
         get_texture_id = texture_cache.get_bound(engine)
         self._submit_prepared_elements(world_elements, prepared_canvases, renderer, get_texture_id, packets,
                                        output_size, camera_size, canvas_revision, prepared_pose_reads)
+        if capture_key is not None:
+            packets.seal_capture()
         if not force:
             self._last_submission_frame = frame_token
         return True
@@ -1008,7 +1017,7 @@ class RuntimeScreenUISubmission:
                     _resolve_text_layout(element, renderer.measure_text, text_scale)
 
     @staticmethod
-    def _submit_world_element(element, renderer, get_texture_id, screen_ui_list, prepared_pose_reads=False, *, defer_group_alpha=False) -> None:
+    def _submit_world_element(element, renderer, get_texture_id, screen_ui_list, prepared_pose_reads=False, *, retained_packet=False) -> None:
         game_object = element.game_object
         if game_object is None or not game_object.active_in_hierarchy or not element.enabled:
             return
@@ -1056,7 +1065,7 @@ class RuntimeScreenUISubmission:
                 text_scale=1.0,
                 get_tex_id=get_texture_id,
                 world_transform_owned=True,
-                defer_group_alpha=defer_group_alpha,
+                retained_packet=retained_packet,
             )
         finally:
             end_element()
@@ -1104,7 +1113,7 @@ class RuntimeScreenUISubmission:
         if packets is not None:
             packets.submit_elements(
                 elements, renderer, RuntimeScreenUISubmission._submit_screen_element,
-                *args, scope=id(canvas), scale=text_scale,
+                *args, scope=id(canvas), scale=text_scale, layout_canvas=canvas if type(canvas) is UICanvas else None,
             )
             return
         # Reduced Player profiles submit their platform's immediate UI API.
@@ -1116,7 +1125,7 @@ class RuntimeScreenUISubmission:
 
     @staticmethod
     def _submit_screen_element(element, renderer, canvas, ui_list, logical_width, logical_height,
-                               scale_x, scale_y, text_scale, get_texture_id, prepared_pose_reads=False, *, defer_group_alpha=False):
+                               scale_x, scale_y, text_scale, get_texture_id, prepared_pose_reads=False, *, retained_packet=False):
         element_object = getattr(element, "game_object", None)
         if element_object is not None and not element_object.active_in_hierarchy:
             return
@@ -1150,7 +1159,7 @@ class RuntimeScreenUISubmission:
                 sx=x, sy=y, sw=width, sh=height,
                 ref_w=logical_width, ref_h=logical_height, scale_x=scale_x,
                 scale_y=scale_y, text_scale=text_scale, get_tex_id=get_texture_id,
-                defer_group_alpha=defer_group_alpha,
+                retained_packet=retained_packet,
             )
         finally:
             if clip is not None:

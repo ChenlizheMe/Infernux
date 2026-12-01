@@ -16,6 +16,17 @@ BudgetGpuTiming::BudgetGpuTiming(const VkDeviceContext &context)
         throw std::runtime_error("Could not create budgeted GPU timestamp queries");
 }
 
+std::shared_ptr<BudgetGpuTiming> GpuTimestampQueries::CreateBudgetTiming(const VkDeviceContext &context) noexcept
+{
+    if (!context.GetCapabilities().timestampQueries.supported)
+        return {};
+    try {
+        return std::make_shared<BudgetGpuTiming>(context);
+    } catch (const std::exception &) {
+        return {};
+    }
+}
+
 void BudgetGpuTiming::Reset() noexcept
 {
     m_region = {};
@@ -156,6 +167,8 @@ void GpuTimestampQueries::BeginFrame(VkCommandBuffer commandBuffer, uint32_t fra
     auto &frame = m_frames[frameIndex];
     frame.queryCount = 0;
     frame.regionCount = 0;
+    frame.openRegions = 0;
+    frame.supplementalRegions = 0;
     frame.serial = m_nextSerial++;
     frame.recorded = false;
     frame.pending = false;
@@ -173,7 +186,9 @@ rhi::TimestampRegionHandle GpuTimestampQueries::BeginRegion(VkCommandBuffer comm
                                                             VkPipelineStageFlagBits stage)
 {
     auto *frame = CurrentRecordingFrame();
-    if (!frame || commandBuffer == VK_NULL_HANDLE || frame->queryCount + 2 > m_maxQueriesPerFrame ||
+    // Leave a query for each enclosing region's end.
+    if (!frame || commandBuffer == VK_NULL_HANDLE ||
+        frame->queryCount + frame->openRegions + 2 > m_maxQueriesPerFrame ||
         frame->regionCount >= frame->regions.size()) {
         return {};
     }
@@ -186,8 +201,21 @@ rhi::TimestampRegionHandle GpuTimestampQueries::BeginRegion(VkCommandBuffer comm
     region.beginQuery = frame->queryCount++;
     region.endQuery = 0;
     region.ended = false;
+    ++frame->openRegions;
     vkCmdWriteTimestamp(commandBuffer, stage, frame->pool, region.beginQuery);
     return {static_cast<uint16_t>(regionIndex)};
+}
+
+rhi::TimestampRegionHandle GpuTimestampQueries::BeginSupplementalRegion(VkCommandBuffer commandBuffer,
+                                                                        std::string_view name,
+                                                                        VkPipelineStageFlagBits stage)
+{
+    auto *frame = CurrentRecordingFrame();
+    if (!frame || frame->supplementalRegions >= frame->regions.size() / 2)
+        return {};
+    const auto region = BeginRegion(commandBuffer, name, stage);
+    frame->supplementalRegions += region.IsValid();
+    return region;
 }
 
 void GpuTimestampQueries::EndRegion(VkCommandBuffer commandBuffer, rhi::TimestampRegionHandle regionHandle,
@@ -205,6 +233,7 @@ void GpuTimestampQueries::EndRegion(VkCommandBuffer commandBuffer, rhi::Timestam
     }
     region.endQuery = frame->queryCount++;
     region.ended = true;
+    --frame->openRegions;
     vkCmdWriteTimestamp(commandBuffer, stage, frame->pool, region.endQuery);
 }
 

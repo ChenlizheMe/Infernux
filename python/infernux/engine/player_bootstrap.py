@@ -79,7 +79,7 @@ class PlayerBootstrap:
 
     # ── Public entry point ─────────────────────────────────────────────
 
-    def run(self):
+    def run(self, *, prepare_runtime_modules=None):
         """Execute all bootstrap phases and start the main loop."""
         startup_started = time.perf_counter()
         phase_started = startup_started
@@ -96,6 +96,8 @@ class PlayerBootstrap:
         phase("initialize engine", self._init_engine)
         phase("load runtime asset catalog", self._load_runtime_asset_catalog)
         self._pump_startup_events()
+        if prepare_runtime_modules is not None:
+            phase("activate native runtime modules", prepare_runtime_modules)
         phase("create runtime managers", self._create_managers)
         self._pump_startup_events()
         # Preloads may resolve cooked assets before any scene is loaded.
@@ -248,9 +250,10 @@ class PlayerBootstrap:
         records_path = os.path.join(
             self.project_path, "Library", "RuntimeAssetRecords.json"
         )
+        from infernux.engine.platform_player_bootstrap import read_project_json
+
         try:
-            with open(records_path, "r", encoding="utf-8") as records_stream:
-                asset_records = json.load(records_stream)
+            asset_records = read_project_json(records_path)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Player runtime asset records are unreadable") from exc
         if (

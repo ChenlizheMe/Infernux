@@ -1,4 +1,6 @@
 #include <SDL3/SDL.h>
+#include <core/threading/JobSystem.h>
+#include <core/types/ShaderBuildStatistics.h>
 #include <function/renderer/Frustum.h>
 #include <function/renderer/SceneMaterialPass.h>
 #include <function/renderer/SceneMeshVisibility.h>
@@ -9,9 +11,14 @@
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
+#include <vector>
 
 using namespace infernux;
 
@@ -104,6 +111,8 @@ struct Parameters { float4 signal; };
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     poolInfo.queueFamilyIndex = context.GetQueueIndices().graphicsFamily.value();
     Require(vkCreateCommandPool(native, &poolInfo, nullptr, &pool) == VK_SUCCESS, "Command pool failed");
+    const auto destroyPool = [native](VkCommandPool allocation) { vkDestroyCommandPool(native, allocation, nullptr); };
+    std::unique_ptr<std::remove_pointer_t<VkCommandPool>, decltype(destroyPool)> commandPool(pool, destroyPool);
     std::array<VkCommandBuffer, count> commandBuffers;
     VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     allocation.commandPool = pool;
@@ -111,13 +120,38 @@ struct Parameters { float4 signal; };
     allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     Require(vkAllocateCommandBuffers(native, &allocation, commandBuffers.data()) == VK_SUCCESS, "Commands failed");
     {
-        SceneMaterialPass pass(device, artifact, state, contract);
-        SceneMaterialPass indirectPass(device, artifact, state, contract, true);
+        const auto before = GetShaderBuildStatistics().graphicsPipelineCreationAttempts;
+        const auto passPipeline = std::make_shared<SceneMaterialPipeline>(device, artifact, state, contract, false);
+        const auto indirectPipeline = std::make_shared<SceneMaterialPipeline>(device, artifact, state, contract, true);
+        SceneMaterialPass pass(device, passPipeline);
+        SceneMaterialPass indirectPass(device, indirectPipeline);
+        Require(!passPipeline->Handle().IsValid() && !indirectPipeline->Handle().IsValid(),
+                "Pipeline was exposed before publication");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            const bool directReady = pass.TryPublishPipeline();
+            const bool indirectReady = indirectPass.TryPublishPipeline();
+            if (directReady && indirectReady)
+                break;
+            Require(std::chrono::steady_clock::now() < deadline, "Worker-built pipelines did not publish");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        SceneMaterialPass sharedPass(device, passPipeline);
+        Require(sharedPass.TryPublishPipeline() && passPipeline->Handle().IsValid(),
+                "Another material could not use the published pipeline");
+        Require(GetShaderBuildStatistics().graphicsPipelineCreationAttempts == before + 2,
+                "Each vertex entry must compile exactly once");
         const auto visibility = std::make_shared<SceneMeshVisibilityProgram>(
             device, LoadBuiltinSceneProgram(BuiltinSceneProgram::MeshVisibility));
+        const auto visibilityDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!visibility->TryPublish()) {
+            Require(std::chrono::steady_clock::now() < visibilityDeadline, "Visibility pipelines did not publish");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::array<SceneMeshVisibilityFrame, 2> meshViews{SceneMeshVisibilityFrame(visibility),
                                                           SceneMeshVisibilityFrame(visibility)};
         const std::array<uint32_t, 3> indices{0, 1, 2};
+        const std::vector<SceneMeshInstanceSeed> seeds(indices.size());
         const auto indexStream = device.CreateBuffer(
             {sizeof(indices), rhi::BufferUsageFlags::Index | rhi::BufferUsageFlags::Vertex, rhi::BufferMemory::Upload});
         Require(device.WriteBuffer(indexStream, 0, indices.data(), sizeof(indices)), "Index upload failed");
@@ -154,10 +188,11 @@ struct Parameters { float4 signal; };
                 Frustum frustum;
                 frustum.ExtractFromMatrix(glm::mat4(1));
                 const uint32_t visibleLayer = 1u << frame;
-                visibilityFrame.Prepare({{{2, 0, .25f, 0}, {3, 1, .75f, 0}, 19, visibleLayer, 1},
+                visibilityFrame.Prepare({{{2, 0, .25f, 0}, {3, 1, .75f, 0}, 0, visibleLayer, 1},
                                          {{0, 0, .25f, 0}, {1, 1, .75f, 0}, 1, visibleLayer, 1},
-                                         {{0, 0, .25f, 0}, {1, 1, .75f, 0}, 27, 1, 1}},
-                                        {{3, 3, 0, 0}}, frustum, visibleLayer, (1u << Frustum::Count) - 1u);
+                                         {{0, 0, .25f, 0}, {1, 1, .75f, 0}, 2, 1, 1}},
+                                        {{3, 3, 0, 0}}, frustum, visibleLayer, (1u << Frustum::Count) - 1u,
+                                        {nullptr}, seeds);
                 vk::VulkanComputeCommandContext compute;
                 const auto encoder = device.MakeComputeCommandEncoder(compute, commands);
                 VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -239,20 +274,23 @@ struct Parameters { float4 signal; };
     }
     device.CollectDescriptorRetirements(serial);
     device.CollectResourceRetirements(serial);
-    vkDestroyCommandPool(native, pool, nullptr);
+    commandPool.reset();
     context.Destroy();
     SDL_DestroyWindow(window);
     SDL_Quit();
-    std::cout << "Shared scene material: three queued Vulkan frames preserve their exact values\n";
+    std::cout << "Shared scene material: two worker-built PSOs, three queued Vulkan frames preserve their exact values\n";
 }
 } // namespace
 
 int main()
 {
+    JobSystem::Initialize(2);
     try {
         Run();
+        JobSystem::Shutdown();
         return 0;
     } catch (const std::exception &error) {
+        JobSystem::Shutdown();
         std::cerr << error.what() << '\n';
         return 1;
     }

@@ -175,6 +175,16 @@ class SkinnedMeshRenderer : public MeshRenderer
     [[nodiscard]] std::vector<glm::mat4> GetSkeletonNodeWorldMatrices(const std::vector<std::string> &nodeNames) const;
     void CommitRuntimeSkinPoseHistory();
 
+    /// Runtime blendshape / morph target weights and GPU skinning eligibility.
+    void SetMorphTargetWeight(size_t index, float weight);
+    [[nodiscard]] float GetMorphTargetWeight(size_t index) const noexcept;
+    void SetMorphTargetWeights(const std::vector<float> &weights);
+    [[nodiscard]] const std::vector<float> &GetMorphTargetWeights() const noexcept
+    {
+        return m_morphTargetWeights;
+    }
+    [[nodiscard]] bool IsGpuSkinningEligible() const noexcept;
+
     /// Animated geometry can leave the imported bind-pose AABB even when the
     /// GameObject Transform is unchanged. Culling therefore uses the current
     /// skin palette rather than MeshRenderer's static mesh bounds.
@@ -231,6 +241,7 @@ class SkinnedMeshRenderer : public MeshRenderer
     mutable std::shared_ptr<const InxSkinnedMesh> m_animationSourceModel;
     mutable std::shared_ptr<const InxSkinnedMesh> m_blendAnimationSourceModel;
     mutable std::unordered_set<std::string> m_reportedRetargetWarnings;
+    std::vector<float> m_morphTargetWeights;
 };
 
 } // namespace infernux

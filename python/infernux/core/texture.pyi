@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from infernux.lib._Infernux import TextureData
+
+if TYPE_CHECKING:
+    import numpy
 
 
 class Texture:

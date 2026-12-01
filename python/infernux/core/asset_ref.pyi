@@ -12,6 +12,7 @@ from infernux.core.animation_clip3d import AnimationClip3D
 from infernux.core.animation_timeline import AnimationTimeline
 from infernux.core.anim_state_machine import AnimStateMachine
 from infernux.particle.asset import ParticleGraphAsset
+from infernux.particle.artifact import ParticleArtifact
 from infernux.lib import InxMaterial
 
 
@@ -120,7 +121,8 @@ class TimelineFSMRef(AssetRefBase):
 
 
 class ParticleGraphRef(AssetRefBase):
-    def resolve(self) -> ParticleGraphAsset | None: ...
+    """Resolve an Editor authoring graph or a cooked Player particle artifact."""
+    def resolve(self) -> ParticleGraphAsset | ParticleArtifact | None: ...
 
 
 class RenderEffectRef(AssetRefBase):

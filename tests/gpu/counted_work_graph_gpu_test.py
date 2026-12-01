@@ -7,7 +7,7 @@ import numpy as np
 
 from infernux import Engine, RenderTexture, buffer, compute
 from infernux.core.assets import AssetManager
-from infernux.lib import ConsolePanel, SceneManager
+from infernux.lib import ConsolePanel, LightType, SceneManager
 from infernux.rendergraph import Format
 from infernux.renderstack import RenderPipeline
 
@@ -40,6 +40,8 @@ READ_GRAPH_BUFFER = f'''
 [__AttributeUsage(_AttributeTargets.Var)]
 struct InxUnfilterableTextureAttribute {{}};
 [vk::binding(4, 0)] [InxUnfilterableTexture] Texture2D<float> graph_color;
+[vk::binding(5, 0)] StructuredBuffer<uint> view_lights;
+[vk::binding(6, 0)] StructuredBuffer<uint> world_surfaces;
 
 [shader("compute")]
 [numthreads(8, 1, 1)]
@@ -57,7 +59,14 @@ void addBias(uint3 thread : SV_DispatchThreadID)
         float red = frame_color.SampleLevel(frame_sampler, uv, 0).r;
         int2 graph_pixel = int2(thread.x % graph_width, (thread.x / graph_width) % graph_height);
         red *= graph_color.Load(int3(graph_pixel, 0));
-        output_rows[thread.x] = frame_rows[thread.x] + uint(round(red * {GRAPH_READ_BIAS})) + width + graph_width;
+        uint words, word_stride;
+        world_surfaces.GetDimensions(words, word_stride);
+        uint light_words;
+        view_lights.GetDimensions(light_words, word_stride);
+        uint light_count = view_lights[0] + view_lights[1];
+        uint frame_input = words >= 12 && world_surfaces[0] == 0 && light_words == 4 + 32 * light_count
+            ? light_count : 0xff;
+        output_rows[thread.x] = frame_rows[thread.x] + uint(round(red * {GRAPH_READ_BIAS})) + width + graph_width + frame_input;
     }}
 }}
 '''
@@ -152,6 +161,8 @@ class CountedWorkPipeline(RenderPipeline):
 
     def define_topology(self, graph):
         source = graph.import_buffer("request", self.request)
+        lights = graph.create_view_light_list()
+        surfaces = graph._create_world_surface_records()
         texture = graph.import_texture("source_color", self.texture, require_current_write=True)
         color_writer = graph.bind_work("PersistentStorage", self.color_writer)
         graph.add_compute_pass("PersistentStorage").set_texture("persistent_image", texture).compute_work(color_writer)
@@ -166,7 +177,9 @@ class CountedWorkPipeline(RenderPipeline):
                 "seed_image": graph_texture, "update_image": graph_texture,
             }).compute_work(writer)
             reader = graph.bind_work(label, self.reader)
-            graph.add_compute_pass(label).set_buffer("frame_rows", binding.output("result")).set_textures({
+            graph_pass = graph.add_compute_pass(label)
+            graph_pass.set_buffer("frame_rows", binding.output("result"))
+            graph_pass.set_buffer("view_lights", lights).set_buffer("world_surfaces", surfaces).set_textures({
                 "frame_color": texture, "frame_sampler": texture,
                 "graph_color": graph_texture,
             }).compute_work(reader)
@@ -248,11 +261,11 @@ def prepare(request, count, payload, result):
                                 outputs=dense)
 
 
-def expected_image(request, texture_width):
+def expected_image(request, texture_width, light_count):
     expected = np.full(CAPACITY + 1, SENTINEL, dtype=np.uint32)
     active = min(CAPACITY, request)
     expected[:active] = 6 * np.arange(active, dtype=np.uint32) + 14
-    expected += GRAPH_READ_BIAS + texture_width + TRANSIENT_WIDTH
+    expected += GRAPH_READ_BIAS + texture_width + TRANSIENT_WIDTH + light_count
     linear = np.stack((expected % 32, expected // 32, np.zeros_like(expected)), axis=-1) / 31.0
     return np.broadcast_to(linear, (HEIGHT, CAPACITY + 1, 3))
 
@@ -288,6 +301,7 @@ def main():
             for node in scene.get_root_objects():
                 scene.destroy_game_object(node)
             scene.create_game_object("Counted work camera").add_component("Camera")
+            scene.create_game_object("First direction").add_component("Light").light_type = LightType.Directional
 
             request = buffer(shape=1, dtype=np.uint32, device="gpu", data=[REQUESTS[0]])
             count = buffer(shape=3, dtype=np.uint32, device="gpu").view(offset=1, count=1)
@@ -296,7 +310,8 @@ def main():
             work = prepare(request, count, payload, result)
             output = buffer(shape=CAPACITY + 1, dtype=np.uint32, device="gpu")
             read_rows = compute.kernel("Assets/read_rows.slang", entry_point="addBias", domain="output_rows",
-                                       graph_inputs=("frame_rows", "frame_color", "frame_sampler", "graph_color"))
+                                       graph_inputs=("frame_rows", "frame_color", "frame_sampler", "graph_color",
+                                                     "view_lights", "world_surfaces"))
             reader = compute.prepare_work(((reset_result, (output,)), (read_rows, (output,))),
                                           private_buffers=(output,), inputs={}, outputs={"result": output})
             seed = compute.kernel("Assets/write_image.slang", entry_point="seed", domain="seed_image",
@@ -362,7 +377,9 @@ def main():
                             ticket, request_frame = None, frame
                             return
                         width = 5 if phase < 2 else 11
-                        np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width), atol=.0005, rtol=0)
+                        light_count = 1 if phase < 2 else 2
+                        np.testing.assert_allclose(pixels, expected_image(REQUESTS[phase], width, light_count),
+                                                   atol=.0005, rtol=0)
                         names = native.renderer_frame_snapshot["game_render_graph_pass_names"]
                         producer_steps = [names.index(f"NativeGraphReadSource/{i}") for i in (0, 1)]
                         assert producer_steps[0] < producer_steps[1] < names.index("NativeGraphRead/1"), names
@@ -378,6 +395,9 @@ def main():
                             return
                         if phase == 2:
                             assert texture.resize(11, 5)
+                            scene.create_game_object("Second direction").add_component("Light").light_type = (
+                                LightType.Directional
+                            )
                         request.set_data(np.array([REQUESTS[phase]], dtype=np.uint32))
                     if monotonic() >= deadline:
                         raise AssertionError(f"Counted work graph timed out in phase {phase}")

@@ -52,6 +52,8 @@ class ModelSaveRequest(CpuRequest):
                 if optimizer._root is not root:
                     raise ValueError("checkpoint optimizer belongs to another model")
                 optimizer._check_domain()
+                if getattr(optimizer, "_uses_general_step", False):
+                    raise ValueError("fixed graph checkpoints require a static SGD/Adam/AdamW update; use save_neural_asset for general optimizer state")
             path = os.path.normcase(_model_path(path, writing=True))
             if any(isinstance(request, cls) and request.path == path for request in owner.requests):
                 raise RuntimeError("a model save already owns this output path")
@@ -67,6 +69,11 @@ class ModelSaveRequest(CpuRequest):
                     specs.append((f"gradients/{index}.f32", value.nbytes, False))
             if optimizer is not None:
                 specs.extend(optimizer._checkpoint_specs())
+            for category, values in (("buffers", root._buffer_state), ("constants", plan.inline_constants)):
+                for index, value in enumerate(values):
+                    if np.dtype(value.dtype).itemsize != 4:
+                        raise ValueError("fixed INM capture requires 32-bit buffer and constant storage")
+                    specs.append((f"{category}/{index}.f32", value.nbytes, False))
             largest = max((size for _, size, _ in specs), default=0)
             chunk = min(max(64 * 1024, largest), 1024 * 1024)
             if plan.device == "gpu":
@@ -187,6 +194,8 @@ class ModelSaveRequest(CpuRequest):
         retained = list(self.values.values())
         if self.model is not None:
             retained.extend(_plan_storage(self.plan))
+            retained.extend(self.model._buffer_state)
+            retained.extend(self.plan.inline_constants)
         private, peak, reserve = [], 0, self.metadata_reservation if self.model is not None else 0
         # This is one total native reservation, before and after construction.
         # It already contains the live context/input/output memory.
@@ -198,6 +207,8 @@ class ModelSaveRequest(CpuRequest):
                if isinstance(value, compute.Buffer) and value.device == "gpu"]
         if self.model is not None and self.plan.device == "gpu":
             gpu.extend(self.model._state)
+            gpu.extend(self.model._buffer_state)
+            gpu.extend(self.plan.inline_constants)
         if gpu:
             transfer = min(self.chunk_bytes, max(value.nbytes for value in gpu))
             reserve += transfer
@@ -619,7 +630,7 @@ class ModelLoadRequest(CpuRequest):
         definition, flags = _read_facts(record, self.kind)
         if self.program_definition is not None and self.program_definition != definition:
             raise ValueError("checkpoint programs require a built model with the same fixed definition")
-        entries = _model_entries(definition, flags, record.get("optimizer"))
+        entries = _model_entries(definition, flags, record.get("optimizer"), record)
         source, program_files = None, ()
         if "programs" in record:
             from infernux.nn._programs import select_source
@@ -635,6 +646,9 @@ class ModelLoadRequest(CpuRequest):
         self.read_recipes = tuple(self.file.describe_read_work(name, windowed=self.device == "gpu")
                                   for name, _, _, _ in entries)
         self.record = {"kind": self.kind}
+        for category in ("buffers", "constants"):
+            if category in record:
+                self.record[category] = record[category]
         if self.kind == "checkpoint":
             self.record["optimizer"] = record["optimizer"]
         self.tensor_bytes = sum(math.prod(shape) * 4 for _, _, _, shape in entries)
@@ -715,7 +729,11 @@ class ModelLoadRequest(CpuRequest):
                                         batch="directory" if state == "opening" else None)
 
     def _take_read_value(self):
-        array = np.frombuffer(self.file.take_read_buffer(), dtype=np.float32)
+        from infernux.nn.dtypes import resolve_dtype
+
+        _, index, kind, _ = self.entries[self.index]
+        dtype = resolve_dtype(self.record[kind][index]["dtype"]).carrier_np_dtype if kind in ("buffers", "constants") else np.float32
+        array = np.frombuffer(self.file.take_read_buffer(), dtype=dtype)
         if not np.little_endian:
             array.byteswap(inplace=True)
             self.metrics["pack_traffic_bytes"] += 2 * array.nbytes
@@ -778,7 +796,10 @@ class ModelLoadRequest(CpuRequest):
             return None, True
         name, slot, gradient, shape = self.entries[self.index]
         if self.gpu_value is None:
-            self.gpu_value = compute._managed_empty(shape=shape, dtype=np.float32, device="gpu")
+            from infernux.nn.dtypes import resolve_dtype
+
+            dtype = resolve_dtype(self.record[gradient][slot]["dtype"]).carrier_np_dtype if gradient in ("buffers", "constants") else np.float32
+            self.gpu_value = compute._managed_empty(shape=shape, dtype=dtype, device="gpu")
             self.file.begin_read_stream(name)
         elif self.cursor is not None:
             if not self.cursor.done:

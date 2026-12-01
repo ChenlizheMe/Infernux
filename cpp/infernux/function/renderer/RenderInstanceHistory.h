@@ -86,13 +86,28 @@ class RenderInstanceHistory
         return m_acceptedRevision;
     }
 
+    [[nodiscard]] uint64_t RecordingFrame() const noexcept
+    {
+        return m_recordingFrame;
+    }
+
+    [[nodiscard]] size_t AcceptedCount() const noexcept
+    {
+        return m_acceptedCount;
+    }
+
+    [[nodiscard]] uint64_t RehashGeneration() const noexcept
+    {
+        return m_rehashGeneration;
+    }
+
     [[nodiscard]] const Pose *Previous(const RenderDrawIdentity &identity, uint64_t skinContinuity,
                                        const RenderPoseBinding &devicePose = {}) const
     {
         if (m_acceptedFrame == 0 || m_table.empty() || !identity.IsValid())
             return nullptr;
         const size_t mask = m_table.size() - 1;
-        size_t slot = RenderDrawIdentityHash{}(identity) & mask;
+        size_t slot = RenderDrawIdentityHash{}(identity)&mask;
         for (;;) {
             const Slot &item = m_table[slot];
             if (item.state == SlotEmpty)
@@ -108,29 +123,32 @@ class RenderInstanceHistory
         }
     }
 
+    size_t RecordReturningSlot(const RenderDrawIdentity &identity, const glm::mat4 &model,
+                               const std::shared_ptr<const std::vector<glm::mat4>> &skin, uint64_t skinContinuity,
+                               const RenderPoseBinding &devicePose = {})
+    {
+        if (!identity.IsValid())
+            return SIZE_MAX;
+        if ((m_size + m_tombstones + 1) * 4 >= m_table.size() * 3)
+            Rehash(std::max<size_t>(256, m_size * 2 < m_table.size() ? m_table.size() : m_table.size() * 2));
+        const size_t slot = FindOrInsertSlot(identity);
+        RecordEntry(m_table[slot].entry, model, skin, skinContinuity, devicePose);
+        return slot;
+    }
+
+    void RecordKnownSlot(size_t slot, const glm::mat4 &model,
+                         const std::shared_ptr<const std::vector<glm::mat4>> &skin, uint64_t skinContinuity,
+                         const RenderPoseBinding &devicePose = {})
+    {
+        if (slot < m_table.size())
+            RecordEntry(m_table[slot].entry, model, skin, skinContinuity, devicePose);
+    }
+
     void Record(const RenderDrawIdentity &identity, const glm::mat4 &model,
                 const std::shared_ptr<const std::vector<glm::mat4>> &skin, uint64_t skinContinuity,
                 const RenderPoseBinding &devicePose = {})
     {
-        if (!identity.IsValid())
-            return;
-        if ((m_size + m_tombstones + 1) * 4 >= m_table.size() * 3)
-            Rehash(std::max<size_t>(256, m_size * 2 < m_table.size() ? m_table.size() : m_table.size() * 2));
-        auto &entry = FindOrInsert(identity);
-        auto &current = entry.frames[m_recordingSlot];
-        if (current.serial != m_recordingFrame) {
-            const auto &previous = entry.frames[m_recordingSlot ^ 1u];
-            const auto &pose = previous.pose;
-            m_recordingChanged = m_recordingChanged || previous.serial != m_acceptedFrame ||
-                                 m_acceptedFrame == 0 ||
-                                 std::memcmp(&pose.model, &model, sizeof(model)) != 0 || pose.skin != skin ||
-                                 pose.skinContinuity != skinContinuity || pose.devicePose.value != devicePose.value ||
-                                 pose.devicePose.element != devicePose.element ||
-                                 pose.devicePose.continuity != devicePose.continuity;
-            ++m_recordedCount;
-            current.pose = {model, skin, skinContinuity, devicePose};
-            current.serial = m_recordingFrame;
-        }
+        (void)RecordReturningSlot(identity, model, skin, skinContinuity, devicePose);
     }
 
     void CommitFrame()
@@ -168,6 +186,7 @@ class RenderInstanceHistory
         m_acceptedCount = 0;
         m_recordingChanged = false;
         ++m_acceptedRevision;
+        ++m_rehashGeneration;
     }
 
   private:
@@ -196,10 +215,35 @@ class RenderInstanceHistory
         uint8_t state = SlotEmpty;
     };
 
-    Entry &FindOrInsert(const RenderDrawIdentity &key)
+    void RecordEntry(Entry &entry, const glm::mat4 &model, const std::shared_ptr<const std::vector<glm::mat4>> &skin,
+                     uint64_t skinContinuity, const RenderPoseBinding &devicePose)
+    {
+        auto &current = entry.frames[m_recordingSlot];
+        if (current.serial != m_recordingFrame) {
+            const auto &previous = entry.frames[m_recordingSlot ^ 1u];
+            const auto &pose = previous.pose;
+            m_recordingChanged = m_recordingChanged || previous.serial != m_acceptedFrame || m_acceptedFrame == 0 ||
+                                 std::memcmp(&pose.model, &model, sizeof(model)) != 0 || pose.skin != skin ||
+                                 pose.skinContinuity != skinContinuity || pose.devicePose.value != devicePose.value ||
+                                 pose.devicePose.element != devicePose.element ||
+                                 pose.devicePose.continuity != devicePose.continuity;
+            ++m_recordedCount;
+            current.pose.model = model;
+            if (current.pose.skin.get() != skin.get())
+                current.pose.skin = skin;
+            current.pose.skinContinuity = skinContinuity;
+            if (current.pose.devicePose.value.get() != devicePose.value.get())
+                current.pose.devicePose.value = devicePose.value;
+            current.pose.devicePose.element = devicePose.element;
+            current.pose.devicePose.continuity = devicePose.continuity;
+            current.serial = m_recordingFrame;
+        }
+    }
+
+    size_t FindOrInsertSlot(const RenderDrawIdentity &key)
     {
         const size_t mask = m_table.size() - 1;
-        size_t slot = RenderDrawIdentityHash{}(key) & mask;
+        size_t slot = RenderDrawIdentityHash{}(key)&mask;
         size_t firstDeleted = SIZE_MAX;
         for (;;) {
             Slot &item = m_table[slot];
@@ -210,18 +254,18 @@ class RenderInstanceHistory
                     reused.state = SlotOccupied;
                     --m_tombstones;
                     ++m_size;
-                    return reused.entry;
+                    return firstDeleted;
                 }
                 item.key = key;
                 item.state = SlotOccupied;
                 ++m_size;
-                return item.entry;
+                return slot;
             }
             if (item.state == SlotDeleted) {
                 if (firstDeleted == SIZE_MAX)
                     firstDeleted = slot;
             } else if (item.key == key) {
-                return item.entry;
+                return slot;
             }
             slot = (slot + 1) & mask;
         }
@@ -248,6 +292,7 @@ class RenderInstanceHistory
             m_table[slot].state = SlotOccupied;
             ++m_size;
         }
+        ++m_rehashGeneration;
     }
 
     static constexpr uint64_t kRetentionFrames = 120;
@@ -261,6 +306,7 @@ class RenderInstanceHistory
     uint64_t m_lastPruneFrame = 0;
     unsigned m_recordingSlot = 0;
     uint64_t m_acceptedRevision = 1;
+    uint64_t m_rehashGeneration = 1;
     size_t m_recordedCount = 0;
     size_t m_acceptedCount = 0;
     bool m_recordingChanged = false;

@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Current status:** SignPath approval is pending. Infernux 0.4.1 is being
+**Current status:** SignPath approval is pending. Infernux 0.4.8 is being
 published without Windows code signing. The policy below describes the signing
 process once the service is approved; it is not a claim that this release is signed.
 
@@ -75,4 +75,4 @@ reports may use the repository's
 Reports concerning a SignPath Foundation certificate may also be sent to
 [`support@signpath.io`](mailto:support@signpath.io).
 
-Last updated: 2026-09-30.
+Last updated: 2026-11-28.

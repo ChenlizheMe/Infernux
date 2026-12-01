@@ -382,7 +382,7 @@ def _render_serializable_asset_reference(
         _get_reference_display_name,
         _resolve_asset_disk_path,
     )
-    from .inspector_utils import field_label, pretty_field_name
+    from .inspector_utils import field_label
 
     field_type = metadata.field_type
     if field_type == FieldType.ASSET:

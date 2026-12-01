@@ -267,6 +267,9 @@ bool PlayerHost::LoadPython(const Layout &layout)
         !SetEnvironmentPath("_INFERNUX_PLAYER_RUNTIME_ROOT", layout.runtimeRoot) ||
         !SetEnvironmentPath("INFERNUX_NATIVE_MODULE_DIR", NativeFilePath(layout.runtimeRoot / "infernux" / "lib")))
         return Fail(ErrorText(L"Unable to configure the Player runtime environment"));
+    const auto contentPack = layout.dataRoot / "Content.inxpkg";
+    if (std::filesystem::is_regular_file(contentPack))
+        SetEnvironmentPath("_INFERNUX_PLAYER_CONTENT_PACK", contentPack);
     // The isolated PyConfig below owns all import paths. Remove inherited
     // Python environment variables before loading any extension module.
     ClearPythonEnvironment();

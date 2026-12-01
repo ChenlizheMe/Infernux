@@ -4,6 +4,7 @@ from numpy import ndarray
 from .engine.cpu_continuation import TransferRequest
 from ._work import Continuation as _Continuation
 from .compute_source import BufferSource as BufferSource
+from .execution import ClockStamp
 from .shader import f32 as f32, i32 as i32, u32 as u32, vec2 as vec2, vec3 as vec3, vec4 as vec4
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -68,6 +69,16 @@ class Statistics:
     gpu_elapsed_total_ms: float
 
 class Buffer:
+    @property
+    def ready(self) -> bool: ...
+    @property
+    def done(self) -> bool: ...
+    @property
+    def error(self) -> str: ...
+    @property
+    def deferred(self) -> bool: ...
+    @property
+    def stamp(self) -> ClockStamp | None: ...
     def __init__(self, *, shape: int | tuple[int, ...], dtype: Any = ..., device: Literal["cpu", "gpu"], data: Any = ...) -> None: ...
     @property
     def shape(self) -> tuple[int, ...]: ...

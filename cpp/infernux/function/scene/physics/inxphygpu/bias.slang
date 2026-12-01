@@ -39,7 +39,7 @@ void prepare_independent_smooth_force(uint3 id : SV_DispatchThreadID)
     if (id.x >= size.state.z || id.y == NoIndex)
         return;
     const uint row = id.y * size.state.z + id.x;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     const SpatialMotion zero = spatial(float3(0.0), float3(0.0));
     if (body.dofs.y == 0u)
     {
@@ -81,13 +81,13 @@ void prepare_independent_smooth_force(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void comvel_branch(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
-    if (id.x >= branchCount)
+    if (id.x >= branchCount || id.y == NoIndex)
         return;
     const uint bodyBase = id.y * size.state.z;
     const uint dofBase = id.y * size.state.y;
@@ -99,7 +99,7 @@ void comvel_branch(uint3 id : SV_DispatchThreadID)
     for (uint index = branches[id.x]; index < branches[id.x + 1]; ++index)
     {
         const uint bodyIndex = branches[branchCount + 1 + index];
-        const BodyModel body = bodies[bodyIndex];
+        const BodyModel body = worldBody(bodies, id.y, bodyIndex);
         const bool publish = body.subtree.z == id.x;
         for (uint local = 0; local < body.hierarchy.z; ++local)
         {
@@ -134,13 +134,13 @@ void comvel_branch(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void bias_acceleration_branch(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
     const uint branchCount = size.layout.z;
-    if (id.x >= branchCount)
+    if (id.x >= branchCount || id.y == NoIndex)
         return;
     const uint bodyBase = id.y * size.state.z;
     const uint dofBase = id.y * size.state.y;
@@ -150,7 +150,7 @@ void bias_acceleration_branch(uint3 id : SV_DispatchThreadID)
     for (uint index = branches[id.x]; index < branches[id.x + 1]; ++index)
     {
         const uint bodyIndex = branches[branchCount + 1 + index];
-        const BodyModel body = bodies[bodyIndex];
+        const BodyModel body = worldBody(bodies, id.y, bodyIndex);
         for (uint offset = 0; offset < body.dofs.y; ++offset)
         {
             const uint dof = dofBase + body.dofs.x + offset;
@@ -162,12 +162,12 @@ void bias_acceleration_branch(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void bias_force_body(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const uint count = model[0].state.z;
-    if (id.x >= count)
+    if (id.x >= count || id.y == NoIndex)
         return;
     const uint index = id.y * count + id.x;
     if (id.x == 0)

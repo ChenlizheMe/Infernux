@@ -2,6 +2,7 @@
 
 #include "BuiltinParticleProgram.h"
 #include "ParticleComputePipeline.h"
+#include "ParticleComputePreflight.h"
 #include "ParticleGpuBounds.h"
 #include "ParticleGpuCuller.h"
 #include "ParticleGpuGraphicsProgram.h"
@@ -195,6 +196,17 @@ struct RhiParticleSystemManager::Impl
     bool isWebBackend = false;
     std::string lastError;
 
+    [[nodiscard]] bool UsesGraphSpawnLayout() const
+    {
+        return device->GetShaderSourceLanguage() != rhi::ShaderSourceLanguage::Wgsl;
+    }
+
+    [[nodiscard]] bool SupportsFusedUpdate() const
+    {
+        return UsesGraphSpawnLayout() &&
+               device->GetCapabilities().limits.maxStorageBuffersPerStage >= kFusedUpdateStorageBuffersThreshold;
+    }
+
     [[nodiscard]] uint64_t FindEmitterGraph(uint64_t id) const noexcept
     {
         if (const auto found = emitters.find(id); found != emitters.end())
@@ -239,9 +251,15 @@ struct RhiParticleSystemManager::Impl
             SetError(error, "GPU particle collision requires the full-scene collision backend");
             return false;
         }
-        if (program.continuationCapacity > 0 && maxBindingLayouts < 6) {
-            SetError(error, "GPU particle continuations exceed the device's maxBindingLayouts limit");
-            return false;
+        if (program.continuationCapacity > 0) {
+            if (!program.continuationProgram.IsValid()) {
+                SetError(error, "GPU particle continuations require Prepare/Classify/Dispatch Slang artifacts");
+                return false;
+            }
+            if (maxBindingLayouts < 6) {
+                SetError(error, "GPU particle continuations exceed the device's maxBindingLayouts limit");
+                return false;
+            }
         }
         if (program.outputs.empty()) {
             SetError(error, "GPU particle program requires at least one rendering output");
@@ -283,13 +301,10 @@ struct RhiParticleSystemManager::Impl
         runtimeDesc.stateStride = program.stateStride;
         runtimeDesc.eventTypeCount = program.eventTypeCount;
         runtimeDesc.collisionEnabled = false;
-        const bool canFuse =
-            device->GetCapabilities().limits.maxStorageBuffersPerStage >= kFusedUpdateStorageBuffersThreshold &&
-            device->GetShaderSourceLanguage() != rhi::ShaderSourceLanguage::Wgsl;
-        runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering && canFuse;
+        runtimeDesc.supportsFusedUpdateRendering = program.supportsFusedUpdateRendering && SupportsFusedUpdate();
         runtimeDesc.shaderTargets = program.shaderTargets.get();
         runtimeDesc.programCache = computePrograms;
-        if (device->GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::Wgsl)
+        if (!UsesGraphSpawnLayout())
             runtimeDesc.reflectedSpawnBindings = domain.ReflectedEmitterBindings(program.graphEmitterIndex);
 
         runtimeDesc.continuation.capacity = program.continuationCapacity;
@@ -394,6 +409,32 @@ struct RhiParticleSystemManager::Impl
             runtimeParameter.sampler = lease.sampler;
             runtimeParameter.keepAlive = std::move(lease.gpuView);
             runtimeDesc.vectorFields.textureParameters.push_back(std::move(runtimeParameter));
+        }
+        runtimeDesc.externalTensors.reserve(program.externalTensors.size());
+        for (const auto &ext : program.externalTensors) {
+            if (!ext.buffer) {
+                SetError(error, "GPU particle ExternalTensorInterface buffer is missing");
+                return false;
+            }
+            const auto allocation = ext.buffer->GetAllocation();
+            if (!allocation || !allocation->GetBuffer().IsValid() || ext.byteOffset > allocation->GetByteSize()) {
+                SetError(error, "GPU particle ExternalTensorInterface buffer allocation is invalid");
+                return false;
+            }
+            const uint64_t avail = allocation->GetByteSize() - ext.byteOffset;
+            const uint64_t bytes = ext.byteSize != 0 ? ext.byteSize : avail;
+            if (bytes == 0 || bytes > avail) {
+                SetError(error, "GPU particle ExternalTensorInterface byte range exceeds buffer allocation");
+                return false;
+            }
+            GpuExternalTensorDesc runtimeExt;
+            runtimeExt.stableId = ext.stableId;
+            runtimeExt.bindingSlot = ext.bindingSlot;
+            runtimeExt.buffer = allocation->GetBuffer();
+            runtimeExt.byteOffset = ext.byteOffset;
+            runtimeExt.byteSize = bytes;
+            runtimeExt.keepAlive = allocation;
+            runtimeDesc.externalTensors.push_back(std::move(runtimeExt));
         }
         return true;
     }
@@ -774,6 +815,12 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
     auto candidateCapGraphs = m_impl->capacityLimitedGraphs;
     auto candidateCapEmitterGraphs = m_impl->capacityLimitedEmitterGraphs;
     auto candidateCapEmitterRevisions = m_impl->capacityLimitedEmitterRevisions;
+    struct CandidateGraph
+    {
+        const GpuParticleGraphProgram &source;
+        std::vector<GpuParticleEmitterProgram> emitters;
+    };
+    std::vector<CandidateGraph> candidateGraphs;
     size_t newlyPublishedEmitters = 0;
 
     try {
@@ -869,9 +916,29 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
                 return GpuParticlePublicationStatus::Failed;
             }
 
+            candidateGraphs.push_back({graph, std::move(mergedPrograms)});
+        }
+
+        if (!candidateGraphs.empty()) {
+            const ParticleBuiltinComputePrograms builtins{*m_impl->spawnProgram, *m_impl->boundsProgram,
+                                                           *m_impl->migrationProgram, m_impl->cullProgram.get(),
+                                                           m_impl->sortProgram.get(), m_impl->ribbonProgram.get()};
+            const bool graphSpawn = m_impl->UsesGraphSpawnLayout();
+            const bool canFuse = m_impl->SupportsFusedUpdate();
+            bool ready = true;
+            for (const auto &candidate : candidateGraphs)
+                for (const auto &emitter : candidate.emitters)
+                    ready &= PrepareParticleEmitterCompute(*m_impl->computePrograms, emitter, builtins, graphSpawn,
+                                                           canFuse && emitter.supportsFusedUpdateRendering);
+            if (!ready)
+                return GpuParticlePublicationStatus::Pending;
+        }
+
+        for (auto &[graph, mergedPrograms] : candidateGraphs) {
             auto domain = std::make_shared<ParticleGpuGraphSpawnDomain>();
             if (!domain->Create(*m_impl->device, graph.graphInstanceId, static_cast<uint32_t>(mergedPrograms.size()),
-                                m_impl->spawnProgram->View(), parameterWords, m_impl->computePrograms.get())) {
+                                m_impl->spawnProgram->View(), mergedPrograms.front().parameterWords,
+                                m_impl->computePrograms.get())) {
                 SetError(error, "Failed to create the GPU particle graph spawn domain");
                 return GpuParticlePublicationStatus::Failed;
             }
@@ -897,6 +964,8 @@ GpuParticlePublicationStatus RhiParticleSystemManager::ApplyGraphs(const std::ve
             }
             candidateDomains[graph.graphInstanceId] = std::move(domain);
         }
+        if (m_impl->computePrograms)
+            m_impl->computePrograms->Prune();
     } catch (const std::exception &exception) {
         SetError(error, exception.what());
         return GpuParticlePublicationStatus::Failed;

@@ -2,8 +2,10 @@
 
 #include "Component.h"
 #include "physics/PhysicsConstraintOwner.h"
+#include "physics/PhysicsJointReaction.h"
 #include <glm/glm.hpp>
 #include <initializer_list>
+#include <optional>
 
 namespace infernux
 {
@@ -13,7 +15,7 @@ class Rigidbody;
 class RuntimeWorld;
 struct SemanticTypeDescriptor;
 
-/// Shared body participation and lifetime for Jolt two-body constraints.
+/// Shared body participation and lifetime for two-body constraints.
 /// Limits, axes and motors belong to the concrete constraint type.
 class Joint : public Component, protected PhysicsConstraintOwner
 {
@@ -51,12 +53,24 @@ class Joint : public Component, protected PhysicsConstraintOwner
         return m_enableCollision;
     }
     void SetEnableCollision(bool value);
+    [[nodiscard]] float GetBreakForce() const noexcept { return m_reactionSettings.breakForce; }
+    [[nodiscard]] float GetBreakTorque() const noexcept { return m_reactionSettings.breakTorque; }
+    [[nodiscard]] bool GetReportReaction() const noexcept { return m_reactionSettings.reportReaction; }
+    void SetBreakForce(float force);
+    void SetBreakTorque(float torque);
+    void SetReportReaction(bool report);
+    [[nodiscard]] bool IsBroken() const noexcept { return m_broken; }
+    [[nodiscard]] bool QueryIsBroken() const;
+    [[nodiscard]] std::optional<glm::vec3> GetReactionForce() const;
+    [[nodiscard]] std::optional<glm::vec3> GetReactionTorque() const;
     uint64_t GetPhysicsConstraintId() const
     {
         return m_constraintId;
     }
     nlohmann::json SerializeDocument() const override;
     void RemapComponentReferences(const std::unordered_map<uint64_t, uint64_t> &remap) override;
+
+    static void DescribeReactionFields(SemanticTypeDescriptor &type);
 
   protected:
     void RebuildConstraint();
@@ -83,6 +97,7 @@ class Joint : public Component, protected PhysicsConstraintOwner
   private:
     friend class PhysicsECSStore;
     friend class PhysicsWorld;
+    friend struct PhysicsDomain;
     // Intrusive membership is removed before this Joint leaves its live lifetime.
     // Retirement callbacks may enqueue without allocating or invoking scripts.
     Joint *m_pendingPrevious = nullptr;
@@ -92,6 +107,11 @@ class Joint : public Component, protected PhysicsConstraintOwner
     bool m_pendingConstraint = false;
     bool m_retryOnRetire = false;
     void OnPhysicsConstraintDestroyed() noexcept final;
+    Joint &OwningJoint() noexcept final { return *this; }
+    void SetReactionSettings(const PhysicsJointReactionSettings &settings);
+    void SetBroken(bool broken);
+    PhysicsJointReactionSettings m_reactionSettings;
+    bool m_broken = false;
     static uint32_t ResolveBodyId(const Rigidbody *body);
     uint32_t m_boundBodyId = 0xFFFFFFFF;
     uint32_t m_boundConnectedBodyId = 0xFFFFFFFF;

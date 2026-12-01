@@ -309,6 +309,10 @@ class EditorActionJournal:
             raise RuntimeError("cannot replace an operation while redo entries exist")
         start = self._cursor - len(entries)
         del self._entries[start : self._cursor]
+        resolved_world_id = next(
+            (int(item.runtime_world_id) for item in entries if int(item.runtime_world_id or 0) != 0),
+            0,
+        )
         entry = JournalEntry(
             action=action,
             before_context=before_context,
@@ -319,7 +323,7 @@ class EditorActionJournal:
             command_id=str(command_id or ""),
             timestamp=entries[-1].timestamp,
             revision=max(entry.revision for entry in entries),
-            runtime_world_id=entries[0].runtime_world_id,
+            runtime_world_id=resolved_world_id,
         )
         self._entries.append(entry)
         self._cursor = len(self._entries)

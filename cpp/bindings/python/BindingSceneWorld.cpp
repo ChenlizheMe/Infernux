@@ -14,11 +14,13 @@
 #include "function/scene/SceneManager.h"
 #include "function/scene/SkeletonInstance.h"
 #include "function/scene/Transform.h"
+#include "function/scene/WorldSnapshot.h"
 #include "function/scene/physics/PhysicsWorld.h"
 #include <algorithm>
 #include <memory>
 #include <optional>
 #include <pybind11/functional.h>
+#include <pybind11/numpy.h>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -395,24 +397,28 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
             py::arg("game_object"), "Remove one transaction-owned object without draining the Scene destroy queue")
         .def(
             "_clone_game_object",
-            [](Scene &scene, GameObject *source, GameObject *parent, bool worldSpace) {
+            [](Scene &scene, GameObject *source, GameObject *parent, bool worldSpace,
+               const std::optional<glm::vec3> &position, const std::optional<glm::quat> &rotation) {
                 InstantiationIds ids;
-                auto *root = scene.InstantiateGameObject(source, ids, parent, worldSpace);
+                auto *root = scene.InstantiateGameObject(source, ids, parent, worldSpace,
+                                                         {position, rotation, {}, {}});
                 return py::make_tuple(py::cast(root, py::return_value_policy::reference),
                                       ToPythonInstantiationIds(ids));
             },
             py::arg("source"), py::arg("parent") = nullptr, py::arg("instantiate_in_world_space") = false,
+            py::arg("position") = py::none(), py::arg("rotation") = py::none(),
             "Internal native clone and source-to-published object/component identities")
         .def(
             "_clone_game_objects",
             [](Scene &scene, GameObject *source, const FloatArray &positions,
                const std::optional<FloatArray> &rotations, const std::optional<FloatArray> &scales, GameObject *parent,
-               bool instantiateInWorldSpace, bool returnObjects) {
+               bool instantiateInWorldSpace, bool returnObjects, bool returnIds) {
                 return InstantiateGameObjectsBatch(scene, source, positions, rotations, scales, parent,
-                                                   instantiateInWorldSpace, returnObjects);
+                                                   instantiateInWorldSpace, returnObjects, returnIds);
             },
             py::arg("source"), py::arg("positions"), py::arg("rotations") = py::none(), py::arg("scales") = py::none(),
             py::arg("parent") = nullptr, py::arg("instantiate_in_world_space") = true, py::arg("return_objects") = true,
+            py::arg("return_ids") = false,
             "Internal native bulk subtree clone used by the public Instantiate overload")
         .def(
             "_instantiate_document",
@@ -424,6 +430,23 @@ static void BindSceneObjects(NativeClass<Scene> &cls)
             },
             py::return_value_policy::reference, py::arg("document"), py::arg("parent") = nullptr,
             "Internal native ObjectGraph instantiate; Python callers must preflight first")
+        .def(
+            "_instantiate_documents",
+            [](Scene &scene, const std::vector<PythonDocument> &documents, const std::vector<GameObject *> &parents) {
+                std::vector<nlohmann::json> nativeDocuments;
+                nativeDocuments.reserve(documents.size());
+                for (const auto &document : documents)
+                    nativeDocuments.push_back(document.value);
+                std::vector<InstantiationIds> ids;
+                const auto roots = scene.InstantiateFromDocuments(nativeDocuments, parents, ids);
+                py::list result;
+                for (size_t index = 0; index < roots.size(); ++index)
+                    result.append(py::make_tuple(py::cast(roots[index], py::return_value_policy::reference),
+                                                 ToPythonInstantiationIds(ids[index])));
+                return result;
+            },
+            py::arg("documents"), py::arg("parents"),
+            "Internal preflighted ObjectGraph batch; all native roots attach before Awake")
         .def("process_pending_destroys", &Scene::ProcessPendingDestroys, "Process pending GameObject destroys")
         .def("is_playing", &Scene::IsPlaying, "Check if the scene is in play mode")
         .def("start", &Scene::Start, "Trigger Awake+Start on all components (idempotent — skipped if already started)")
@@ -519,6 +542,34 @@ void BindSceneManager(py::module_ &m)
         .value("Completed", SceneManager::RuntimeStepStatus::Completed)
         .value("Cancelled", SceneManager::RuntimeStepStatus::Cancelled);
 
+    py::class_<WorldSnapshot, std::shared_ptr<WorldSnapshot>>(m, "_WorldSnapshot")
+        .def_readonly("source_world_id", &WorldSnapshot::sourceWorldId)
+        .def_property_readonly("uses_gpu_physics", [](const WorldSnapshot &s) { return s.usesGpuPhysics != 0; })
+        .def_property_readonly("transform_count", [](const WorldSnapshot &s) { return s.transforms.size(); })
+        .def_property_readonly("rigidbody_count", [](const WorldSnapshot &s) { return s.rigidbodies.size(); })
+        .def_property_readonly("jolt_byte_size", [](const WorldSnapshot &s) { return s.joltStateBytes.size(); })
+        .def_property(
+            "_python_state_bytes",
+            [](const WorldSnapshot &s) {
+                return py::bytes(reinterpret_cast<const char *>(s.pythonStateBytes.data()),
+                                 static_cast<py::ssize_t>(s.pythonStateBytes.size()));
+            },
+            [](WorldSnapshot &s, py::bytes raw) {
+                const std::string buf = raw;
+                s.pythonStateBytes.assign(reinterpret_cast<const uint8_t *>(buf.data()),
+                                          reinterpret_cast<const uint8_t *>(buf.data()) + buf.size());
+            })
+        .def("to_bytes",
+             [](const WorldSnapshot &s) {
+                 const auto bytes = s.ToBytes();
+                 return py::bytes(reinterpret_cast<const char *>(bytes.data()), static_cast<py::ssize_t>(bytes.size()));
+             })
+        .def_static("from_bytes", [](py::bytes raw) {
+            const std::string buf = raw;
+            return std::make_shared<WorldSnapshot>(
+                WorldSnapshot::FromBytes(reinterpret_cast<const uint8_t *>(buf.data()), buf.size()));
+        });
+
     py::class_<SceneManager, std::unique_ptr<SceneManager, py::nodelete>>(m, "SceneManager")
         .def_static("instance", &SceneManager::Instance, py::return_value_policy::reference,
                     "Get the singleton SceneManager instance")
@@ -612,6 +663,148 @@ void BindSceneManager(py::module_ &m)
             },
             py::arg("callback"))
         .def("_can_continue_runtime_frame", &SceneManager::CanContinueRuntimeFrame)
+        .def("_simulation_state",
+             [](const SceneManager &manager) {
+                 const auto [epoch, playing, paused, generation, hasWorld] = manager.GetSimulationState();
+                 (void)hasWorld;
+                 return py::make_tuple(epoch, playing, paused, generation, manager.GetCurrentRuntimeWorldId());
+             })
+        .def("_check_runtime_phase_guard",
+             [](const SceneManager &manager, uint64_t expectedEpoch, bool expectedPlaying, bool expectedPaused,
+                uint64_t expectedGeneration, uint64_t expectedWorldId) -> int {
+                 const auto [epoch, playing, paused, generation, hasWorld] = manager.GetSimulationState();
+                 (void)hasWorld;
+                 if (epoch != expectedEpoch || playing != expectedPlaying || paused != expectedPaused ||
+                     generation != expectedGeneration || manager.GetCurrentRuntimeWorldId() != expectedWorldId) {
+                     return 1;
+                 }
+                 return manager.CanContinueRuntimeFrame() ? 0 : 2;
+             })
+        .def("_make_fast_phase_guard",
+             [](const SceneManager &manager, uint64_t expectedEpoch, bool expectedPlaying, bool expectedPaused,
+                uint64_t expectedGeneration, uint64_t expectedWorldId) -> py::object {
+                 struct FastGuardState
+                 {
+                     const SceneManager *mgr;
+                     uint64_t epoch;
+                     uint64_t gen;
+                     uint64_t worldId;
+                     bool playing;
+                     bool paused;
+                 };
+                 auto *state = new FastGuardState{&manager, expectedEpoch, expectedGeneration, expectedWorldId,
+                                                  expectedPlaying, expectedPaused};
+                 py::capsule cap(state, "inx_fast_phase_guard",
+                                 [](void *p) { delete static_cast<FastGuardState *>(p); });
+                 static PyMethodDef s_methodDef = {
+                     "_fast_phase_guard_call",
+                     [](PyObject *self, PyObject *) -> PyObject * {
+                         const auto *st = static_cast<const FastGuardState *>(PyCapsule_GetPointer(self, "inx_fast_phase_guard"));
+                         if (!st)
+                             return nullptr;
+                         const auto [ep, pl, pa, gn, hw] = st->mgr->GetSimulationState();
+                         (void)hw;
+                         if (ep != st->epoch || pl != st->playing || pa != st->paused || gn != st->gen ||
+                             st->mgr->GetCurrentRuntimeWorldId() != st->worldId) {
+                             return PyLong_FromLong(1);
+                         }
+                         return PyLong_FromLong(st->mgr->CanContinueRuntimeFrame() ? 0 : 2);
+                     },
+                     METH_NOARGS,
+                     "Zero-arg C-API phase guard check",
+                 };
+                 return py::reinterpret_steal<py::object>(PyCFunction_NewEx(&s_methodDef, cap.ptr(), nullptr));
+             })
+        .def("_make_loop_phase_guard",
+             [](const SceneManager &manager, uint64_t expectedEpoch, bool expectedPlaying, bool expectedPaused,
+                uint64_t expectedGeneration, uint64_t expectedWorldId) -> py::object {
+                 struct LoopGuardState
+                 {
+                     const SceneManager *mgr;
+                     uint64_t epoch;
+                     uint64_t gen;
+                     uint64_t worldId;
+                     bool playing;
+                     bool paused;
+                 };
+                 auto *state = new LoopGuardState{&manager, expectedEpoch, expectedGeneration, expectedWorldId,
+                                                  expectedPlaying, expectedPaused};
+                 py::capsule cap(state, "inx_loop_phase_guard",
+                                 [](void *p) { delete static_cast<LoopGuardState *>(p); });
+                 static PyMethodDef s_loopDef = {
+                     "_loop_phase_guard_call",
+                     [](PyObject *self, PyObject *) -> PyObject * {
+                         const auto *st =
+                             static_cast<const LoopGuardState *>(PyCapsule_GetPointer(self, "inx_loop_phase_guard"));
+                         if (!st)
+                             return nullptr;
+                         const auto [ep, pl, pa, gn, hw] = st->mgr->GetSimulationState();
+                         (void)hw;
+                         if (ep != st->epoch || pl != st->playing || pa != st->paused || gn != st->gen ||
+                             st->mgr->GetCurrentRuntimeWorldId() != st->worldId ||
+                             !st->mgr->CanContinueRuntimeFrame()) {
+                             Py_INCREF(Py_True);
+                             return Py_True;
+                         }
+                         Py_INCREF(Py_None);
+                         return Py_None;
+                     },
+                     METH_NOARGS,
+                     "Zero-alloc C-API loop guard returning None while valid, True on stop",
+                 };
+                 return py::reinterpret_steal<py::object>(PyCFunction_NewEx(&s_loopDef, cap.ptr(), nullptr));
+             })
+        .def(
+            "_save_world_snapshot",
+            [](SceneManager &manager, uint64_t worldId) {
+                py::gil_scoped_release release;
+                return std::make_shared<WorldSnapshot>(manager.SaveWorldSnapshot(worldId));
+            },
+            py::arg("world_id") = 0u)
+        .def(
+            "_restore_world_snapshot",
+            [](SceneManager &manager, uint64_t worldId, const WorldSnapshot &snapshot) {
+                py::gil_scoped_release release;
+                manager.RestoreWorldSnapshot(worldId, snapshot);
+            },
+            py::arg("world_id"), py::arg("snapshot"))
+        .def(
+            "_reset_worlds_masked",
+            [](SceneManager &manager, const std::vector<uint64_t> &worldIds,
+               const py::array_t<uint8_t, py::array::c_style | py::array::forcecast> &mask,
+               const std::vector<std::shared_ptr<WorldSnapshot>> &snapshots) {
+                std::vector<uint8_t> maskVec(static_cast<size_t>(mask.size()));
+                if (!maskVec.empty())
+                    std::memcpy(maskVec.data(), mask.data(), maskVec.size());
+                std::vector<const WorldSnapshot *> snapPtrs;
+                snapPtrs.reserve(snapshots.size());
+                for (const auto &sp : snapshots)
+                    snapPtrs.push_back(sp.get());
+                py::gil_scoped_release release;
+                return manager.ResetWorldsMasked(worldIds, maskVec, snapPtrs);
+            },
+            py::arg("world_ids"), py::arg("mask"), py::arg("snapshots"))
+        .def(
+            "_reset_worlds_gpu_masked",
+            [](SceneManager &manager, const std::vector<uint64_t> &worldIds,
+               const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer, uint64_t maskByteOffset, uint32_t maskMode,
+               const std::vector<std::shared_ptr<WorldSnapshot>> &snapshots) {
+                std::vector<const WorldSnapshot *> snapPtrs;
+                snapPtrs.reserve(snapshots.size());
+                for (const auto &sp : snapshots)
+                    snapPtrs.push_back(sp.get());
+                py::gil_scoped_release release;
+                return manager.ResetWorldsGpuPhysicsMasked(worldIds, maskBuffer, maskByteOffset, maskMode, snapPtrs);
+            },
+            py::arg("world_ids"), py::arg("mask_buffer"), py::arg("mask_byte_offset"), py::arg("mask_mode"),
+            py::arg("snapshots"))
+        .def(
+            "_step_worlds_parallel",
+            [](SceneManager &manager, const std::vector<uint64_t> &worldIds, float deltaTime, bool runFixedUpdate) {
+                py::gil_scoped_release release;
+                return manager.StepWorldsParallel(worldIds, deltaTime, runFixedUpdate);
+            },
+            py::arg("world_ids"), py::arg("delta_time"), py::arg("run_fixed_update") = true)
         .def("_report_runtime_frame_progress", &SceneManager::ReportRuntimeFrameProgress)
         .def_property_readonly("_runtime_frame_generation",
                                [](const SceneManager &manager) { return std::get<3>(manager.GetSimulationState()); })
@@ -736,6 +929,11 @@ void BindSceneManager(py::module_ &m)
                 result["late_update_ms"] = profile.lateUpdateMs;
                 result["audio_ms"] = profile.audioMs;
                 result["end_frame_ms"] = profile.endFrameMs;
+                result["finalize_transforms_ms"] = profile.finalizeTransformsMs;
+                result["render_publication_ms"] = profile.renderPublicationMs;
+                result["render_world_extraction_ms"] = profile.renderWorldExtractionMs;
+                result["render_view_capture_ms"] = profile.renderViewCaptureMs;
+                result["gpu_fixed_wait_ms"] = profile.gpuFixedWaitMs;
                 result["fixed_steps"] = profile.fixedSteps;
                 result["collider_sync_candidates"] = profile.colliderSyncCandidates;
                 result["rigidbody_sync_candidates"] = profile.rigidbodySyncCandidates;
@@ -746,6 +944,43 @@ void BindSceneManager(py::module_ &m)
                 return result;
             },
             "Return normalized timing and candidate counters for the most recent frame")
+        .def(
+            "get_fixed_step_timings",
+            [](const SceneManager &manager) {
+                const auto samples = manager.GetFixedStepTimings();
+                py::list result;
+                for (const auto &s : samples) {
+                    py::dict row;
+                    row["step_index"] = s.stepIndex;
+                    row["simulation_epoch"] = s.simulationEpoch;
+                    row["logical_frame"] = s.logicalFrame;
+                    row["batched_ticks"] = s.batchedTicks;
+                    row["admitted_ns"] = s.admittedNs;
+                    row["fixed_update_start_ns"] = s.fixedUpdateStartNs;
+                    row["fixed_update_end_ns"] = s.fixedUpdateEndNs;
+                    row["physics_submit_ns"] = s.physicsSubmitNs;
+                    row["physics_complete_ns"] = s.physicsCompleteNs;
+                    row["physics_device_ns"] = s.physicsDeviceNs;
+                    row["published_ns"] = s.publishedNs;
+                    row["snapshot_published_ns"] = s.snapshotPublishedNs;
+                    row["present_accepted_ns"] = s.presentAcceptedNs;
+                    const auto deltaMs = [](uint64_t a, uint64_t b) {
+                        return a != 0 && b >= a ? static_cast<double>(b - a) * 1e-6 : 0.0;
+                    };
+                    row["fixed_update_ms"] = deltaMs(s.fixedUpdateStartNs, s.fixedUpdateEndNs);
+                    row["submit_queue_ms"] = deltaMs(s.fixedUpdateEndNs, s.physicsSubmitNs);
+                    row["device_compute_ms"] = static_cast<double>(s.physicsDeviceNs) * 1e-6;
+                    row["solver_wall_ms"] = deltaMs(s.physicsSubmitNs, s.physicsCompleteNs);
+                    row["publish_delay_ms"] = deltaMs(s.physicsCompleteNs, s.publishedNs);
+                    row["snapshot_delay_ms"] = deltaMs(s.publishedNs, s.snapshotPublishedNs);
+                    row["present_delay_ms"] = deltaMs(s.snapshotPublishedNs, s.presentAcceptedNs);
+                    row["step_wall_ms"] = deltaMs(s.admittedNs, s.publishedNs);
+                    row["total_step_to_present_ms"] = deltaMs(s.admittedNs, s.presentAcceptedNs);
+                    result.append(std::move(row));
+                }
+                return result;
+            },
+            "Return recent per-fixed-step lifecycle timestamps linking FixedUpdate, GPU/CPU physics, publication, snapshot, and presentation")
         .def("dont_destroy_on_load", &SceneManager::DontDestroyOnLoad, py::arg("game_object"),
              "Mark a root GameObject so it survives scene switches. Unity: DontDestroyOnLoad()");
 

@@ -2,7 +2,7 @@ import infernux.shader as shader
 from infernux.shader.lib.ray_sh_filter import sh_guide_normal
 
 
-def diffuse_shading_normal(depth: shader._UInt2DGather, site: shader.ivec2,
+def diffuse_shading_normal(depth: shader.UInt2D, site: shader.ivec2,
                            camera: shader.CameraContext) -> shader.vec3:
     view_normal = sh_guide_normal(shader.load(depth, site >> 1, 0).y)
     return shader.normalize((shader.transpose(camera.view_matrix) @ shader.vec4(view_normal, 0.0)).xyz)

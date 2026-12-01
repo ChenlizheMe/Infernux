@@ -2,12 +2,13 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
-#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyID.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/SimShapeFilter.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/PhysicsStepListener.h>
+#include "InfernuxJoltJobSystemAdapter.h"
 #include "JoltCpuActor.h"
 #include "JoltCpuConstraints.h"
 #include "JoltCpuTempAllocator.h"
@@ -17,6 +18,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,8 +37,7 @@ struct EngineConfig;
 struct JoltCpuShapeLeaves;
 enum class ForceMode;
 
-/// One execution pool and scratch allocator for all CPU worlds.
-/// The owner advances CPU worlds serially; Jolt owns parallel work within a step.
+/// Jolt execution service backed by the shared infernux::JobSystem.
 class JoltCpuExecution final
 {
   public:
@@ -44,10 +45,26 @@ class JoltCpuExecution final
     JPH::EPhysicsUpdateError Step(JPH::PhysicsSystem &system, float deltaTime, int collisionSteps);
 
   private:
-    JoltCpuTempAllocator m_scratch;
-    JPH::JobSystemSingleThreaded m_inlineJobs;
-    std::unique_ptr<JPH::JobSystemThreadPool> m_workerJobs;
-    uint32_t m_maxJobs, m_maxBarriers, m_configuredConcurrency;
+    struct ExecutionSlot
+    {
+        JoltCpuTempAllocator scratch;
+        JPH::JobSystemSingleThreaded inlineJobs;
+        std::unique_ptr<InfernuxJoltJobSystemAdapter> sharedAdapter;
+
+        ExecutionSlot(size_t tempBytes, uint32_t maxJobs) : scratch(tempBytes), inlineJobs(maxJobs)
+        {
+        }
+    };
+
+    std::unique_ptr<ExecutionSlot> AcquireSlot();
+    void ReleaseSlot(std::unique_ptr<ExecutionSlot> slot) noexcept;
+
+    size_t m_tempAllocatorSize = 0;
+    uint32_t m_maxJobs = 0;
+    uint32_t m_maxBarriers = 0;
+    uint32_t m_configuredConcurrency = 0;
+    std::mutex m_slotMutex;
+    std::vector<std::unique_ptr<ExecutionSlot>> m_freeSlots;
 };
 
 /// Native state owned by one logical World. Public identities are supplied by
@@ -63,10 +80,11 @@ class JoltCpuScene final : private JPH::ContactListener,
                  const JPH::ObjectLayerPairFilter &pairFilter);
     ~JoltCpuScene() override;
     [[nodiscard]] static JPH::PhysicsSettings CaptureSettings(const EngineConfig &config);
+    [[nodiscard]] static uint32_t ResolveBodyLimit(const EngineConfig &config) noexcept;
+    [[nodiscard]] uint32_t BodyLimit() const noexcept { return m_bodyLimit; }
+    [[nodiscard]] static std::shared_ptr<JoltCpuBodyReservation> ReserveBodyCreation(
+        const std::shared_ptr<JoltCpuScene> &scene, const PreparedCpuActor &actor);
 
-    /// Creation does not enter broadphase. The common actor lifecycle publishes
-    /// the body through Jolt's normal single/batch add operations.
-    JPH::BodyID CreateBody(uint32_t bodyId, const PreparedCpuActor &actor);
     void AddBodiesBatch(const std::vector<uint32_t> &bodyIds);
     /// The owner cancels any kinematic target and clears its drive-owned velocity before suspension.
     void RemoveBodyFromBroadphase(uint32_t bodyId, bool preserveVelocity);
@@ -74,7 +92,8 @@ class JoltCpuScene final : private JPH::ContactListener,
     [[nodiscard]] bool NeedsBodyReplacement(uint32_t bodyId, const PreparedCpuActor &actor) const;
     /// Upgrade a collider-only allocation after the owner has explicitly retired the body's constraints.
     /// The owner publishes the accepted geometry and consumes the captured initial velocities.
-    JPH::BodyID ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor);
+    JPH::BodyID ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor,
+                            const std::function<void()> &prepareCommit);
     /// Install a complete author update between steps without resetting pose,
     /// velocity or pending dynamic forces. Connected constraints receive the
     /// local COM delta. Adding motion storage to an original static allocation
@@ -90,6 +109,33 @@ class JoltCpuScene final : private JPH::ContactListener,
     [[nodiscard]] PhysicsBodyMotionState ReadMotionState(uint32_t bodyId,
                                                          PhysicsStateFields fields = PhysicsStateFields::All,
                                                          bool *sleeping = nullptr) const;
+
+    /// One listener for the duration of one Update. Jolt owns the body locks and
+    /// grants velocity writes/activation while invoking the callback. Retain
+    /// failures until all native jobs finish instead of unwinding through Jolt.
+    class StepListenerScope final : private JPH::PhysicsStepListener
+    {
+      public:
+        StepListenerScope(JoltCpuScene &scene, std::function<void(uint32_t, float)> beforeSubstep);
+        ~StepListenerScope() override;
+        StepListenerScope(const StepListenerScope &) = delete;
+        StepListenerScope &operator=(const StepListenerScope &) = delete;
+        void RetainFailure(std::exception_ptr failure) noexcept;
+        void RethrowIfFailed() const;
+
+      private:
+        void OnStep(const JPH::PhysicsStepListenerContext &context) noexcept override;
+        JoltCpuScene &m_scene;
+        std::function<void(uint32_t, float)> m_beforeSubstep;
+        std::exception_ptr m_failure;
+        uint32_t m_substep = 0;
+    };
+
+    /// Called only under StepListenerScope's native no-lock access rights.
+    /// Validate the entire binding before copying or applying any response.
+    void CaptureParticipantMotion(const std::vector<uint32_t> &bodyIds, float *motion) const;
+    void ValidateParticipantImpulses(const std::vector<uint32_t> &bodyIds, const float *impulses) const;
+    void ApplyParticipantImpulses(const std::vector<uint32_t> &bodyIds, const float *impulses);
 
     /// The owner applies accepted author mutations and commands in order between native updates.
     enum class ForceKind : uint8_t
@@ -178,6 +224,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     friend class JoltCpuConstraints;
     friend class JoltCpuControl;
     friend class JoltCpuQueries;
+    friend class JoltCpuBodyReservation;
     struct BodyRecord
     {
         JPH::BodyID native;
@@ -200,11 +247,30 @@ class JoltCpuScene final : private JPH::ContactListener,
         const JoltCpuShapeLeaves &QueryLeaves() const;
         void ReuseQueryGeometry(const BodyRecord &previous);
     };
+    using BodyDirectory = std::unordered_map<uint32_t, BodyRecord>;
     static BodyRecord CaptureBodyRecord(const PreparedCpuActor &actor);
+    struct BodyAllocationDeleter
+    {
+        JPH::BodyInterface *bodies;
+        void operator()(JPH::Body *body) const noexcept;
+    };
+    using BodyAllocation = std::unique_ptr<JPH::Body, BodyAllocationDeleter>;
+    /// Allocate without consuming an ID.
+    [[nodiscard]] BodyAllocation PrepareBodyAllocation(uint32_t bodyId,
+                                                       const JPH::BodyCreationSettings &settings);
+    /// Assign an available native slot and transfer ownership to Jolt.
+    [[nodiscard]] JPH::BodyID InstallBodyAllocation(BodyAllocation &body);
+    void ReserveBodyDirectory(size_t peakBodies);
+    [[nodiscard]] BodyAllocation PrepareBodyCreation(uint32_t bodyId, const PreparedCpuActor &actor,
+                                                     BodyDirectory &records);
+    void InstallBodyCreation(BodyDirectory::node_type record, BodyAllocation &body);
+    void InstallPreparedCreation(BodyDirectory::node_type record, BodyAllocation &allocation,
+                                 const PreparedCpuActor &actor);
     static PhysicsBodyMotionState SampleMotionState(uint32_t bodyId, const BodyRecord &record, const JPH::Body &body,
                                                     PhysicsStateFields fields, bool *sleeping = nullptr);
     static bool AcceptedAwake(const BodyRecord &record, const JPH::Body &body);
-    JPH::BodyID ClearBodyMotion(uint32_t bodyId);
+    [[nodiscard]] JPH::Body &ParticipantBody(uint32_t bodyId) const;
+    JPH::BodyID ClearBodyMotion(uint32_t bodyId, bool wakeDetached = true);
     void WakeBody(BodyRecord &record, JPH::Body &body);
     void WakeBodiesInBounds(JPH::AABox bounds, JPH::BodyID exclude = {});
     void WakeBodiesAtMovedBounds(JPH::BodyID source, const JPH::AABox &before);
@@ -235,7 +301,6 @@ class JoltCpuScene final : private JPH::ContactListener,
     void OnBodyDeactivated(const JPH::BodyID &native, JPH::uint64 userData) noexcept override;
     bool SurfacesCollide(const Surface &a, const Surface &b) const;
     static float CombineSurface(float a, float b, PhysicsMaterialCombine modeA, PhysicsMaterialCombine modeB);
-    JPH::BodyID CreateBody(uint32_t bodyId, const JPH::BodyCreationSettings &settings, BodyRecord record);
     JPH::ValidateResult OnContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg,
                                           const JPH::CollideShapeResult &hit) override;
     JPH::ValidateResult OnCCDContactValidate(const JPH::Body &a, const JPH::Body &b, JPH::RVec3Arg origin,
@@ -244,11 +309,14 @@ class JoltCpuScene final : private JPH::ContactListener,
                         JPH::ContactSettings &settings) override;
     void OnContactPersisted(const JPH::Body &a, const JPH::Body &b, const JPH::ContactManifold &manifold,
                             JPH::ContactSettings &settings) override;
+    bool OnCachedContactSettings(const JPH::Body &a, const JPH::SubShapeID &subshapeA, const JPH::Body &b,
+                                 const JPH::SubShapeID &subshapeB, JPH::ContactSettings &settings) override;
     bool ShouldCollide(const JPH::Body &a, const JPH::Shape *shapeA, const JPH::SubShapeID &subshapeA,
                        const JPH::Body &b, const JPH::Shape *shapeB, const JPH::SubShapeID &subshapeB) const override;
+    const uint32_t m_bodyLimit;
     JPH::PhysicsSystem m_system;
     mutable std::shared_mutex m_queryMutex;
-    std::unordered_map<uint32_t, BodyRecord> m_bodies;
+    BodyDirectory m_bodies;
     // Native indices are local to this scene and recycled by Jolt. The owner
     // changes the directory only between steps. Records keep their addresses
     // across authoring-ID table growth and native-body replacement.
@@ -272,5 +340,19 @@ class JoltCpuScene final : private JPH::ContactListener,
     std::exception_ptr m_deactivatedPoseError;
     std::shared_ptr<const PhysicsColliderPairs> m_ignoredPairs;
     JoltCpuConstraints m_constraints{*this};
+};
+
+/// Storage for an unpublished body. The scene lease keeps the allocator's
+/// BodyInterface alive until the ordered creation installs or discards it.
+class JoltCpuBodyReservation final
+{
+    friend class JoltCpuScene;
+    JoltCpuBodyReservation(std::shared_ptr<JoltCpuScene> scene, JoltCpuScene::BodyAllocation body)
+        : m_scene(std::move(scene)), m_body(std::move(body))
+    {
+    }
+
+    std::shared_ptr<JoltCpuScene> m_scene;
+    JoltCpuScene::BodyAllocation m_body;
 };
 } // namespace infernux

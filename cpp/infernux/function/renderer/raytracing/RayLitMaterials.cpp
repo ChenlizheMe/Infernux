@@ -11,6 +11,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 
@@ -171,9 +172,21 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
     // Header: family, byte address, actual compiled author entry, alpha threshold bits.
     constexpr uint64_t headerStride = 16;
     input.materials = Rows(headerStride, uint64_t{maxSurface} + 1);
+    using Header = std::array<uint32_t, 4>;
+    std::map<std::pair<uintptr_t, uintptr_t>, Header> records;
+    bool texturesPending = false;
     for (const auto &draw : world.drawCalls) {
         if (!draw.indexCount || !draw.surfaceId || !draw.material)
             continue;
+        const auto [record, inserted] = records.try_emplace(
+            std::pair{reinterpret_cast<uintptr_t>(draw.material.get()),
+                      reinterpret_cast<uintptr_t>(draw.parameterBlock.get())});
+        auto &header = record->second;
+        const auto headerOffset = draw.surfaceId * headerStride;
+        if (!inserted) {
+            std::memcpy(input.materials.data() + headerOffset, header.data(), headerStride);
+            continue;
+        }
         const auto &material = *draw.material;
         auto participation = ClassifyRayMaterial(material);
         const auto custom = layout.authored.find(material.GetShaderStages().fragmentKey);
@@ -184,7 +197,7 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
         const auto *payload = authored ? &custom->second : &layout.builtin;
         const float alpha =
             material.GetRenderState().alphaClipEnabled ? material.GetRenderState().alphaClipThreshold : 0.0f;
-        std::array<uint32_t, 4> header{
+        header = {
             static_cast<uint32_t>(participation), 0,
             authored ? payload->entry : uint32_t(participation == RayMaterialParticipation::Unlit), 0};
         std::memcpy(&header[3], &alpha, sizeof(alpha));
@@ -201,8 +214,10 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
                 if (participation == RayMaterialParticipation::Unlit && !material.HasProperty(name))
                     continue;
                 auto texture = resolve(material, draw.parameterBlock.get(), name);
-                if (!texture)
-                    return std::nullopt;
+                if (!texture) {
+                    texturesPending = true;
+                    continue;
+                }
                 if (auto *source = std::get_if<RayTexturePageSource>(&*texture)) {
                     input.textureOffsets.push_back(offset + field);
                     input.sources.push_back(std::move(*source));
@@ -212,8 +227,10 @@ std::optional<RayLitMaterialInput> RayLitMaterialLayout::Capture(const DrawCallR
                 }
             }
         }
-        std::memcpy(input.materials.data() + draw.surfaceId * headerStride, header.data(), headerStride);
+        std::memcpy(input.materials.data() + headerOffset, header.data(), headerStride);
     }
+    if (texturesPending)
+        return std::nullopt;
     return input;
 }
 

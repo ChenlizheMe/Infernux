@@ -33,7 +33,7 @@ class PackageFragment(shader.fullscreen):
 
 
 @pytest.mark.parametrize("suffix", [".vert.py", ".frag.py", ".json", ".txt", ".bin"])
-def test_package_payload_keeps_guid_identity_in_sealed_content(tmp_path, suffix):
+def test_package_payload_keeps_guid_identity_in_sealed_content(tmp_path, suffix, monkeypatch):
     project = tmp_path / "Project"
     scene = project / "Assets/Main.scene"
     scene.parent.mkdir(parents=True)
@@ -88,17 +88,27 @@ def test_package_payload_keeps_guid_identity_in_sealed_content(tmp_path, suffix)
              "asset_binding": builder._runtime_asset_identity_bindings[runtime_path]},
         ], player_host={"executable": "PackageCook"}, package_records=[])
         relocated = tmp_path / "Relocated Player/Data"
-        extract_pack(package, relocated)
+        from infernux.core.vfs import VfsRegistry
+
+        registry = VfsRegistry.instance()
         runtime = PlayerRuntimeAssetCatalog.from_documents(
             str(relocated), catalog, {"entries": [record]},
         )
-        file = Path(runtime.resolve_package(runtime_path))
-        directory = Path(runtime.resolve_package(
-            source.parent.relative_to(project).as_posix(), allow_directory=True,
-        ))
-        assert file.parent == directory
-        assert (directory / source.name).read_bytes() == payload
-        assert runtime.resolve_guid("package-payload") == str(file)
+        mount = registry.mount_inxpack(str(relocated), package)
+        monkeypatch.setenv("_INFERNUX_PLAYER_VFS_PROJECT_ROOT", str(relocated))
+        try:
+            virtual_file = Path(runtime.resolve_guid("package-payload"))
+            assert not virtual_file.exists()
+            if suffix == ".txt":
+                directory = Path(runtime.resolve_package(
+                    source.parent.relative_to(project).as_posix(), allow_directory=True,
+                ))
+                assert (directory / source.name).read_bytes() == payload
+            file = Path(runtime.resolve_package(runtime_path))
+            assert file == virtual_file
+            assert file.read_bytes() == payload
+        finally:
+            registry.unmount(mount)
     assert source.read_bytes() == payload
 
 

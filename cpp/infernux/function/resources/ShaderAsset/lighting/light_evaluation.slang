@@ -7,7 +7,12 @@ if (tiled_lighting) {
         bool affects_surface = (dl.metadata.w & light_domain) != 0u && (dl.metadata.y & layer_mask) != 0u;
         l.color = affects_surface ? dl.color_intensity.rgb * dl.color_intensity.w : float3(0.0);
         l.attenuation = affects_surface ? 1.0 : 0.0;
-        l.shadow = affects_surface ? calculate_shadow(world_pos, normal, frag_view_depth_val) : 1.0;
+        l.shadow = affects_surface
+                       ? sample_directional_shadow(
+                             0u, dl.identity_and_shadow.z, dl.identity_and_shadow.w,
+                             float4(dl.shadow_and_inner_cos.xyz, float(dl.metadata.z)), world_pos, normal,
+                             frag_view_depth_val)
+                       : 1.0;
     } else {
         l.direction = float3(0.0, 1.0, 0.0);
         l.color = float3(0.0);
@@ -21,7 +26,10 @@ if (tiled_lighting) {
         bool affects_surface = (dl.metadata.y & light_domain) != 0u && (dl.metadata.x & layer_mask) != 0u;
         l.color = affects_surface ? dl.color.rgb * dl.color.w : float3(0.0);
         l.attenuation = affects_surface ? 1.0 : 0.0;
-        l.shadow = affects_surface ? calculate_shadow(world_pos, normal, frag_view_depth_val) : 1.0;
+        l.shadow = affects_surface
+                       ? sample_directional_shadow(0u, dl.metadata.z, dl.metadata.w, dl.shadow_params,
+                                                    world_pos, normal, frag_view_depth_val)
+                       : 1.0;
     } else {
         l.direction = float3(0.0, 1.0, 0.0);
         l.color = float3(0.0);
@@ -56,7 +64,8 @@ float3 evaluate_rectangle_area_light<T : IInxLightResponse>(float3 light_positio
     }
     return result;
 }
-float3 calculate_all_lighting<T : IInxLightResponse>(float3 world_pos, float3 N, float view_depth, float shadow, T response) {
+float3 calculate_all_lighting<let reject_backfaces : bool, T : IInxLightResponse>(
+    float3 world_pos, float3 N, float view_depth, T response, float3 shading_normal) {
     float3 lo = float3(0.0);
 if (tiled_lighting) {
     uint directional_count = light_counts().x;
@@ -65,12 +74,11 @@ if (tiled_lighting) {
         if ((light.metadata.w & light_domain) == 0u) continue;
         if ((light.metadata.y & layer_mask) == 0u) continue;
         float3 L = normalize(-light.direction_outer_cos.xyz);
+        if (reject_backfaces && dot(shading_normal, L) <= 0.0) continue;
         float3 radiance = light.color_intensity.rgb * light.color_intensity.w;
-        float light_shadow =
-            i == 0u ? shadow
-                    : sample_directional_views(
-                          light.identity_and_shadow.z, light.identity_and_shadow.w,
-                          float4(light.shadow_and_inner_cos.xyz, float(light.metadata.z)), world_pos, N, view_depth);
+        float4 shadow_params = float4(light.shadow_and_inner_cos.xyz, float(light.metadata.z));
+        float light_shadow = sample_directional_shadow(i, light.identity_and_shadow.z, light.identity_and_shadow.w,
+                                                       shadow_params, world_pos, N, view_depth);
         lo += response.evaluate(inx_light_sample(L, radiance, 1.0, light_shadow));
     }
     uint4 tile_header = inx_forward_plus_tile_header();
@@ -98,6 +106,7 @@ if (tiled_lighting) {
             float range = max(light.position_range.w, 0.0001);
             if (distance_to_light <= 0.00001 || distance_to_light >= range) continue;
             float3 L = light_vec / distance_to_light;
+            if (reject_backfaces && dot(shading_normal, L) <= 0.0) continue;
             float attenuation = calculate_attenuation(float3(range, 0.0, 0.0), distance_to_light);
             if (light.metadata.x == 2u) {
                 float cone = dot(L, -normalize(light.direction_outer_cos.xyz));
@@ -118,11 +127,10 @@ if (tiled_lighting) {
         if ((light.metadata.y & light_domain) == 0u) continue;
         if ((light.metadata.x & layer_mask) == 0u) continue;
         float3 L        = normalize(-light.direction.xyz);
+        if (reject_backfaces && dot(shading_normal, L) <= 0.0) continue;
         float3 radiance = light.color.rgb * light.color.w;
-        float light_shadow =
-            i == 0 ? shadow
-                   : sample_directional_views(light.metadata.z, light.metadata.w, light.shadow_params, world_pos, N,
-                                            view_depth);
+        float light_shadow = sample_directional_shadow(uint(i), light.metadata.z, light.metadata.w,
+                                                       light.shadow_params, world_pos, N, view_depth);
         lo += response.evaluate(inx_light_sample(L, radiance, 1.0, light_shadow));
     }
     for (int i = 0; i < lighting.light_counts.y && i < MAX_POINT_LIGHTS; ++i) {
@@ -133,6 +141,7 @@ if (tiled_lighting) {
         float distance = length(light_vec);
         if (distance > 1e-5) {
             float3  L = light_vec / distance;
+            if (reject_backfaces && dot(shading_normal, L) <= 0.0) continue;
             float attenuation = calculate_attenuation(light.attenuation.xyz, distance);
             if (attenuation > 0.001) {
                 float local_shadow = sample_local_shadow(light.metadata.z, light.metadata.w, 1u, light.shadow_params,
@@ -150,6 +159,7 @@ if (tiled_lighting) {
         float distance = length(light_vec);
         if (distance > 1e-5) {
             float3 L = light_vec / distance;
+            if (reject_backfaces && dot(shading_normal, L) <= 0.0) continue;
             float spot_falloff = calculate_spot_falloff(L, light.direction.xyz,
                                                       light.spot_params.x, light.spot_params.y);
             if (spot_falloff > 0.0) {
@@ -176,7 +186,7 @@ if (tiled_lighting) {
     return lo;
 }
 float3 shade<let indirect_only : bool>(InxSurfaceData s, InxShadingContext ctx,
-                                      float4 ray_diffuse = float4(0.0)) {
+                                       float4 ray_diffuse = float4(0.0)) {
     let scattering = inx_prepare_lit_scattering(s.albedo, s.metallic, s.smoothness, ctx.normal_variance);
     float3 albedo = scattering.albedo;
     float metallic = scattering.metallic;
@@ -191,10 +201,10 @@ float3 shade<let indirect_only : bool>(InxSurfaceData s, InxShadingContext ctx,
     float3 energy_compensation = inx_pbr_energy_compensation(F0, env_brdf);
     float3 lo = float3(0.0);
     if (!indirect_only) {
-        InxLight main_light = get_main_light(ctx.position_ws, ctx.shadow_plane_ws, ctx.view_depth);
         InxPbrLightResponse response = inx_pbr_light_response(scattering, N, V, energy_compensation,
                                                              s.specular_highlights);
-        lo = calculate_all_lighting(ctx.position_ws, ctx.shadow_plane_ws, ctx.view_depth, main_light.shadow, response);
+        lo = calculate_all_lighting<true>(
+            ctx.position_ws, ctx.shadow_plane_ws, ctx.view_depth, response, N);
     }
     float3 k_s_env = f_schlick_roughness(F0, f90, ndot_v, perceptual_roughness);
     float3 k_d_env = (1.0 - k_s_env) * (1.0 - metallic);
@@ -372,7 +382,7 @@ public float2 inx_secondary_directional_shadow(uint index, float3 world_pos, flo
     if (depth < lighting.shadow_views[first_view].split_data.x || depth >= split.y)
         return float2(0.0);
 
-    // Ray hits only need the occlusion itself; one bilinear tap keeps the trace cheap.
+    // Use one bilinear sample for ray-hit occlusion.
     float4 parameters = float4(light.shadow_and_inner_cos.xyz, float(light.metadata.z));
     float visibility = context.try_sample_shadow_view_visibility(
         first_view + selected, world_pos, geometric_normal, parameters, false, 1);
@@ -390,11 +400,12 @@ public float2 inx_secondary_directional_shadow(uint index, float3 world_pos, flo
     }
     return float2(visibility, blend);
 }
-public float3 inx_sun_shadow_moments_tier(float3 position, float3 normal, float view_depth, float2 pixel, int tier)
+float4 inx_sun_shadow_moments_tier(float3 position, float3 normal, float view_depth, float2 pixel, int tier)
 {
-    if (light_counts().x == 0u)
-        return float3(1.0, 1.0, 0.0);
-    InxCanonicalLight light = load_light(0);
+    uint index = tier == 0 ? screen_shadow_directional_index() : 0u;
+    if (index >= light_counts().x)
+        return float4(1.0, 1.0, 0.0, 0.0);
+    InxCanonicalLight light = load_light(index);
     float4 parameters = float4(light.shadow_and_inner_cos.xyz, float(light.metadata.z));
     uint first_view = light.identity_and_shadow.z;
     uint view_count = light.identity_and_shadow.w;
@@ -402,21 +413,25 @@ public float3 inx_sun_shadow_moments_tier(float3 position, float3 normal, float 
                     first_view < lighting.shadow_view_header.x;
     InxLighting<false> context = (InxLighting<false>)0;
     context.pixel_position = pixel;
-    float2 moments = context.directional_view_moments(first_view, view_count, parameters,
-                                                      position, normal, view_depth, temporal, tier);
-    return float3(moments, temporal ? 1.0 : 0.0);
+    if (temporal) {
+        float2 moments = context.directional_view_moments<true>(first_view, view_count, parameters,
+                                                               position, normal, view_depth, tier);
+        return float4(moments, 1.0, index == 0u ? 1.0 : 0.0);
+    }
+    float2 moments = context.directional_view_moments(first_view, view_count, parameters, position, normal, view_depth);
+    return float4(moments, 0.0, 0.0);
 }
-// The third channel requests temporal accumulation for active soft shadows.
-// Hard shadows keep their single PCF footprint and deterministic cascade blend.
-public float3 inx_sun_shadow_moments(float3 position, float3 normal, float view_depth, float2 pixel)
+// The third channel requests temporal accumulation. The fourth allows the
+// primary Sun to add its contact shadow.
+public float4 inx_sun_shadow_moments(float3 position, float3 normal, float view_depth, float2 pixel)
 {
     return inx_sun_shadow_moments_tier(position, normal, view_depth, pixel, 0);
 }
-public float3 inx_sun_shadow_moments_fast(float3 position, float3 normal, float view_depth, float2 pixel)
+public float4 inx_sun_shadow_moments_fast(float3 position, float3 normal, float view_depth, float2 pixel)
 {
     return inx_sun_shadow_moments_tier(position, normal, view_depth, pixel, 1);
 }
-public float3 inx_sun_shadow_moments_low(float3 position, float3 normal, float view_depth, float2 pixel)
+public float4 inx_sun_shadow_moments_low(float3 position, float3 normal, float view_depth, float2 pixel)
 {
     return inx_sun_shadow_moments_tier(position, normal, view_depth, pixel, 2);
 }
@@ -512,7 +527,7 @@ public float3 inx_environment_radiance(float3 direction, uint coarse_levels = 0u
                             environment_panorama_image.Load(int3(x.y, y.x, mip)).rgb, blend.x);
         float3 south = lerp(environment_panorama_image.Load(int3(x.x, y.y, mip)).rgb,
                             environment_panorama_image.Load(int3(x.y, y.y, mip)).rgb, blend.x);
-        return lerp(north, south, blend.y) * panorama.rgb;
+        return inx_sky_tint(lerp(north, south, blend.y) * panorama.rgb);
     }
     return InxLighting<false>().sample_ambient_probe(direction);
 }
@@ -533,8 +548,8 @@ public float3 inx_direct_lighting<let tiled_lighting : bool, T : IInxLightRespon
     InxShadingContext input, float3 normal_ws, T response)
 {
     InxLighting<tiled_lighting> context = inx_lighting_context<tiled_lighting>(input);
-    InxLight main_light = context.get_main_light(input.position_ws, normal_ws, input.view_depth);
-    return context.calculate_all_lighting(input.position_ws, normal_ws, input.view_depth, main_light.shadow, response);
+    return context.calculate_all_lighting<false>(
+        input.position_ws, normal_ws, input.view_depth, response, normal_ws);
 }
 public float3 inx_ambient_irradiance(InxShadingContext input, float3 normal_ws)
 {

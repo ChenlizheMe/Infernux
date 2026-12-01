@@ -14,6 +14,7 @@ struct ParticleInstance
     float4 scale_custom;
     uint4 ribbon_data;
     float4 custom_data;
+    float4 custom_data1;
     float4 previous_position_history;
 };
 

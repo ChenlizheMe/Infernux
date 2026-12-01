@@ -51,7 +51,7 @@ if(INFERNUX_BUILD_TESTS)
         FAIL_REGULAR_EXPRESSION "Validation Error:;SYNC-HAZARD")
 
     infernux_add_native_test(infernux_render_graph_schedule_tests tests/native/RenderGraphScheduleTests.cpp)
-    target_link_libraries(infernux_render_graph_schedule_tests PRIVATE InfernuxRenderCore)
+    target_link_libraries(infernux_render_graph_schedule_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.render_graph_schedule COMMAND infernux_render_graph_schedule_tests)
 
     infernux_add_native_test(infernux_ray_geometry_tests
@@ -501,7 +501,7 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_vulkan_startup_lifecycle_tests tests/native/VulkanStartupLifecycleTests.cpp)
     target_link_libraries(infernux_vulkan_startup_lifecycle_tests PRIVATE infernux_runtime_test_support)
     foreach(_stage IN ITEMS default rejected_init instance_failure instance_only missing_surface
-            surface_only surface_suspend device_ready destroy_twice presentation_resize)
+            surface_only surface_suspend device_ready destroy_twice presentation_resize presentation_graph)
         add_test(NAME infernux.vulkan_startup.${_stage}
             COMMAND infernux_vulkan_startup_lifecycle_tests ${_stage})
         set_tests_properties(infernux.vulkan_startup.${_stage} PROPERTIES
@@ -597,7 +597,11 @@ if(INFERNUX_BUILD_TESTS)
     infernux_add_native_test(infernux_blend_model_import_tests
         tests/native/BlendModelImportTests.cpp
     )
-    target_link_libraries(infernux_blend_model_import_tests PRIVATE infernux_runtime_test_support)
+    target_link_libraries(infernux_blend_model_import_tests PRIVATE
+        infernux_runtime_test_support
+        assimp::assimp
+    )
+    add_dependencies(infernux_blend_model_import_tests InfernuxModelImport)
     target_compile_definitions(infernux_blend_model_import_tests PRIVATE
         INFERNUX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
@@ -732,9 +736,6 @@ if(INFERNUX_BUILD_TESTS)
         tests/native/MaterialRenderStateVulkanTests.cpp
     )
     target_link_libraries(infernux_material_render_state_vulkan_tests PRIVATE Vulkan::Vulkan glm::glm)
-    target_compile_definitions(infernux_material_render_state_vulkan_tests PRIVATE
-        INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME=1
-    )
     add_test(NAME infernux.material_render_state_vulkan COMMAND infernux_material_render_state_vulkan_tests)
 
     infernux_add_native_test(infernux_mesh_artifact_tests
@@ -758,6 +759,7 @@ if(INFERNUX_BUILD_TESTS)
         tests/native/TextureArtifactTests.cpp
         cpp/infernux/function/resources/InxTexture/TextureArtifact.cpp
     )
+    target_link_libraries(infernux_texture_artifact_tests PRIVATE InfernuxFoundation)
     add_test(NAME infernux.texture_artifact COMMAND infernux_texture_artifact_tests)
 
     infernux_add_native_test(infernux_texture_processor_tests

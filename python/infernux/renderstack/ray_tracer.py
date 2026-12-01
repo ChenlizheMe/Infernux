@@ -105,6 +105,8 @@ class RayTracingContext:
     gi_saturation: float = 1.0
     ssao_contrast: float = 1.0
     use_ambient_visibility: bool = True
+    ssao_min_visibility: float = 0.4
+    ssao_contact_offset: float = 0.1
 
     @cached_property
     def world(self) -> RayTracingWorld:
@@ -171,7 +173,9 @@ class RayTracingContext:
             p.set_param("diffuse_intensity", self.gi_intensity)
             p.set_param("diffuse_saturation", self.gi_saturation)
             p.set_param("ssao_strength", self.ssao_strength if visibility is not None else 0.0)
-            p.set_param("ssao_contrast", max(0.25, self.ssao_contrast))
+            p.set_param("ssao_contrast", self.ssao_contrast)
+            p.set_param("ssao_min_visibility", self.ssao_min_visibility)
+            p.set_param("ssao_contact_offset", self.ssao_contact_offset)
             if mobile_bundle is not None:
                 filtered_sh, sh_state, _, _ = mobile_bundle
                 p.set_textures({

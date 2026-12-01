@@ -834,7 +834,12 @@ class ParticleGraphCompiler:
                 ),
             )
             for operation in rendering.flow.iter_operations()
-            if operation.opcode in {"render.sprite", "render.mesh", "render.ribbon"}
+            if operation.opcode
+            in {
+                "render.sprite",
+                "render.mesh",
+                "render.ribbon",
+            }
         )
         if not outputs:
             raise ParticleCompileError(
@@ -1014,6 +1019,24 @@ class ParticleGraphCompiler:
             "collision.sphere",
             "collision.sdf",
         }
+        from .data_interface import ExternalTensorInterface
+
+        for stage_hir in all_lifecycles:
+            for instruction in stage_hir.expressions.instructions:
+                if instruction.opcode == "load_external_buffer":
+                    interface_id = str(instruction.immediate_dict().get("interface", ""))
+                    interface = next(
+                        (
+                            value
+                            for value in emitter.data_interfaces
+                            if value.stable_id == interface_id
+                        ),
+                        None,
+                    )
+                    if not isinstance(interface, ExternalTensorInterface):
+                        raise ParticleCompileError(
+                            f"Sample External Buffer references unknown ExternalTensorInterface {interface_id!r}"
+                        )
         for operation in lifecycle_operations:
             if operation.opcode != "motion.target_position":
                 continue
@@ -1092,13 +1115,27 @@ class ParticleGraphCompiler:
                         f"Trigger Event {operation.source_node_uid!r} requires event "
                         f"{event_id!r} to be dragged into emitter {emitter.name!r} first"
                     )
-        needs_orientation = any(output.output_type == "mesh" for output in outputs) or any(
+        needs_orientation = any(
+            output.output_type == "mesh" for output in outputs
+        ) or any(
             operation.opcode in orientation_opcodes
             for stage in all_lifecycles
             for operation in stage.flow.iter_operations()
         )
-        needs_scale = any(output.output_type == "mesh" for output in outputs) or any(
+        needs_scale = any(
+            output.output_type == "mesh" for output in outputs
+        ) or any(
             operation.opcode in scale_opcodes
+            for stage in all_lifecycles
+            for operation in stage.flow.iter_operations()
+        )
+        needs_custom0 = any(
+            operation.opcode == "attribute.modify_custom0"
+            for stage in all_lifecycles
+            for operation in stage.flow.iter_operations()
+        )
+        needs_custom1 = any(
+            operation.opcode == "attribute.modify_custom1"
             for stage in all_lifecycles
             for operation in stage.flow.iter_operations()
         )
@@ -1161,7 +1198,7 @@ class ParticleGraphCompiler:
 
         for stage_hir in all_lifecycles:
             for operation in stage_hir.flow.iter_operations():
-                if operation.opcode == "attribute.modify_cache":
+                if operation.opcode in {"attribute.modify_cache", "attribute.modify_named"}:
                     allocate(str(operation.parameter_dict()["attribute"]))
                 if operation.opcode == "attribute.capture":
                     allocate(str(operation.parameter_dict()["snapshot"]))
@@ -1172,6 +1209,10 @@ class ParticleGraphCompiler:
             allocate("builtin.orientation")
         if needs_scale:
             allocate("builtin.scale")
+        if needs_custom0:
+            allocate("builtin.custom0")
+        if needs_custom1:
+            allocate("builtin.custom1")
         if needs_flipbook_frame:
             allocate("builtin.flipbook_frame")
         if emitter.settings.collision_enabled or any(
@@ -1342,12 +1383,12 @@ class ParticleGraphCompiler:
             ),
             str(parameters["shader"]),
             tuple(shader_properties),
-            bool(parameters["receive_scene_lighting"]),
-            bool(parameters["receive_shadows"]),
-            bool(parameters["cast_shadows"]) if output_type == "mesh" else False,
+            bool(parameters.get("receive_scene_lighting", False)),
+            bool(parameters.get("receive_shadows", False)),
+            bool(parameters.get("cast_shadows", False)) if output_type == "mesh" else False,
             bool(parameters.get("soft_particles", False)),
             float(parameters.get("soft_distance", 1.0)),
-            str(parameters["sort"]),
+            str(parameters.get("sort", "back_to_front")),
             str(parameters.get("uv_mode", "stretch")),
             float(parameters.get("uv_scale", 1.0)),
             int(parameters.get("flipbook_columns", 1)),
@@ -1735,7 +1776,7 @@ class ParticleGraphCompiler:
             node = by_uid.get(node_uid)
             definition = registry.get(node.type_id) if node else None
             opcode = definition.target_opcodes.get("particle_hir", "") if definition else ""
-            if opcode != "control.join_all":
+            if opcode not in {"control.join_all", "control.merge"}:
                 raise ParticleCompileError(
                     f"particle Exec node {node_uid!r} has multiple inputs; use an explicit Join All node"
                 )
@@ -1812,6 +1853,12 @@ class ParticleGraphCompiler:
             if opcode == "attribute.modify_cache":
                 properties["attribute"] = particle_attribute_cache_id(
                     stage.value, node.uid
+                )
+            if opcode == "attribute.modify_named":
+                from .asset import particle_named_attribute_id
+
+                properties["attribute"] = particle_named_attribute_id(
+                    str(properties.get("name", "custom_attr")).strip()
                 )
             if opcode == "attribute.capture":
                 properties["snapshot"] = particle_attribute_capture_id(stage.value, node.uid)
@@ -1921,6 +1968,46 @@ class ParticleGraphCompiler:
                     raise ParticleCompileError(
                         f"Join All node {uid!r} cannot join mutually exclusive or differently predicated branches"
                     )
+                input_link = None
+            elif operation.opcode == "control.merge":
+                if len(input_link_ids) < 1:
+                    raise ParticleCompileError(
+                        f"Merge node {uid!r} requires at least one execution input"
+                    )
+                branch_predicates = []
+                for link_id in sorted(input_link_ids):
+                    edge_link = link_by_uid[link_id]
+                    base_preds = predicates_by_uid.get(edge_link.source_node)
+                    if base_preds is None:
+                        raise ParticleCompileError(
+                            f"Merge node {uid!r} has an input from unreachable "
+                            f"Exec node {edge_link.source_node!r}"
+                        )
+                    src_op = operation_by_uid.get(edge_link.source_node)
+                    if src_op is not None and src_op.opcode == "control.if":
+                        if edge_link.source_port not in {"true", "false"}:
+                            raise ParticleCompileError(
+                                f"If node {edge_link.source_node!r} has invalid Exec output "
+                                f"{edge_link.source_port!r}"
+                            )
+                        src_bindings = dict(src_op.value_bindings)
+                        base_preds = base_preds + (
+                            ParticleExecutionPredicate(
+                                src_op.source_node_uid,
+                                src_bindings.get("condition", ""),
+                                bool(src_op.parameter_dict().get("condition", False)),
+                                edge_link.source_port == "true",
+                            ),
+                        )
+                    branch_predicates.append(base_preds)
+                common = branch_predicates[0]
+                for other in branch_predicates[1:]:
+                    limit = min(len(common), len(other))
+                    idx = 0
+                    while idx < limit and common[idx] == other[idx]:
+                        idx += 1
+                    common = common[:idx]
+                predicates = common
                 input_link = None
             elif len(input_link_ids) != 1:
                 raise ParticleCompileError(
@@ -2237,6 +2324,12 @@ class ParticleGraphCompiler:
                 lane_index = add_lane(parent, uid, "out", uid)
                 block_lanes[uid] = lane_index
                 joins.append(ParticleJoinDescriptor(uid, input_lanes, lane_index))
+            elif operation is not None and operation.opcode == "control.merge":
+                input_lanes = tuple(
+                    edge_lanes[edge.link_uid]
+                    for edge in incoming.get(uid, ())
+                )
+                block_lanes[uid] = min(input_lanes) if input_lanes else 0
             lane_index = block_lanes[uid]
             outgoing_edges = outgoing.get(uid, ())
             fork = len(outgoing_edges) > 1
@@ -2253,7 +2346,10 @@ class ParticleGraphCompiler:
                 )
                 edge_lanes[edge.link_uid] = edge_lane
                 target_operation = operation_by_uid.get(edge.target_node_uid)
-                if target_operation is None or target_operation.opcode != "control.join_all":
+                if target_operation is None or target_operation.opcode not in {
+                    "control.join_all",
+                    "control.merge",
+                }:
                     block_lanes[edge.target_node_uid] = edge_lane
 
         return tuple(lanes), tuple(joins), edge_lanes, block_lanes
@@ -2264,6 +2360,7 @@ class ParticleGraphCompiler:
         writes = {
             "emitter.sample_shape": {"builtin.position"},
             "motion.target_position": {"builtin.velocity"},
+            "motion.force_stack": {"builtin.velocity"},
             "collision.plane": {
                 "builtin.position",
                 "builtin.velocity",
@@ -2285,7 +2382,7 @@ class ParticleGraphCompiler:
         }
         if opcode in ATTRIBUTE_OPERATION_SPECS:
             return frozenset({ATTRIBUTE_OPERATION_SPECS[opcode][0]})
-        if opcode == "attribute.modify_cache":
+        if opcode in {"attribute.modify_cache", "attribute.modify_named"}:
             return frozenset({str(operation.parameter_dict()["attribute"])})
         if opcode == "attribute.capture":
             return frozenset({str(operation.parameter_dict()["snapshot"])})
@@ -2311,6 +2408,7 @@ class ParticleGraphCompiler:
     ) -> frozenset[str]:
         reads = {
             "motion.target_position": {"builtin.position", "builtin.velocity"},
+            "motion.force_stack": {"builtin.position", "builtin.velocity"},
             "collision.plane": {"builtin.position", "builtin.velocity"},
             "collision.sphere": {"builtin.position", "builtin.velocity"},
             "collision.sdf": {"builtin.position", "builtin.velocity"},
@@ -2322,7 +2420,7 @@ class ParticleGraphCompiler:
         ):
             result.add(ATTRIBUTE_OPERATION_SPECS[operation.opcode][0])
         if (
-            operation.opcode == "attribute.modify_cache"
+            operation.opcode in {"attribute.modify_cache", "attribute.modify_named"}
             and operation.parameter_dict().get("composition", "set") != "set"
         ):
             result.add(str(operation.parameter_dict()["attribute"]))

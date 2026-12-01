@@ -33,6 +33,7 @@ class SceneDocumentTransactionState(Enum):
     PREFLIGHTING = "preflighting"
     READY_TO_COMMIT = "ready_to_commit"
     COMMITTING = "committing"
+    GPU_PREPARING = "gpu_preparing"
     ROLLING_BACK = "rolling_back"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -106,10 +107,12 @@ class SceneDocumentTransaction:
         self._linked_shader_preload_started = False
         self._resource_dependencies: tuple[tuple[str, str], ...] = ()
         self._document_dependencies: tuple[tuple[str, str], ...] = ()
-        self._model_source_document: dict[str, Any] | None = None
+        self._model_source_document: Any = None
         self._model_meshes: list[tuple[str, int, Any]] = []
         self._resource_preflight_started: Optional[float] = None
         self._prepared_graph = None
+        self._python_preflight = None
+        self._python_preflight_revision = None
         self._commit_token = None
         self._native_committed = False
         self._rolled_back = False
@@ -184,9 +187,7 @@ class SceneDocumentTransaction:
             self._error = str(error) or type(error).__name__
         else:
             self._error = error
-        if self._prepared_graph is not None:
-            self._prepared_graph.discard()
-        self._prepared_graph = None
+        self._discard_python_preflight()
         self._state = SceneDocumentTransactionState.FAILED
         self._release_preloads()
 
@@ -248,6 +249,7 @@ class SceneDocumentTransaction:
     def _start_asset_preloads(self, *, prefer_published: bool = False) -> None:
         from infernux.lib import AssetRegistry
 
+        self._reset_linked_shader_preload()
         registry = AssetRegistry.instance()
         asset_database = registry.get_asset_database()
         begin_load = {
@@ -260,7 +262,10 @@ class SceneDocumentTransaction:
             "Shader": getattr(registry, "begin_load_shader_by_guid", None),
         }
         tickets: list[Any] = []
-        for guid, resource_type in self._resource_dependencies:
+        # Material publication consumes shader defaults. Publish the already
+        # prepared shader tickets before Material asks the registry for them.
+        dependencies = sorted(self._resource_dependencies, key=lambda dep: dep[1] != "Shader")
+        for guid, resource_type in dependencies:
             schedule = begin_load.get(resource_type)
             if schedule is not None and asset_database.get_path_from_guid(guid):
                 if prefer_published and resource_type == "Mesh":
@@ -270,6 +275,7 @@ class SceneDocumentTransaction:
         self._asset_load_tickets = tickets
 
     def _release_preloads(self) -> None:
+        self._close_python_preflight()
         self._asset_load_tickets.clear()
         self._particle_texture_guids = ()
         if self._particle_preload is not None:
@@ -278,6 +284,60 @@ class SceneDocumentTransaction:
         self._model_meshes.clear()
         self._model_source_document = None
         self._reset_linked_shader_preload()
+
+    def _close_python_preflight(self) -> None:
+        iterator, self._python_preflight = self._python_preflight, None
+        if iterator is not None:
+            from infernux.components.value_ownership import value_world, scene_owner
+
+            with value_world(scene_owner(self._scene)):
+                iterator.close()
+
+    def _discard_python_preflight(self) -> None:
+        self._close_python_preflight()
+        prepared, self._prepared_graph = self._prepared_graph, None
+        if prepared is not None:
+            from infernux.components.value_ownership import value_world, scene_owner
+
+            with value_world(scene_owner(self._scene)):
+                prepared.discard()
+
+    def _poll_python_preflight(self, *, bounded: bool) -> None:
+        from infernux.components.registry import get_component_registration_revision
+        from infernux.components.value_ownership import value_world, scene_owner
+        from infernux.engine.component_restore import _iter_preflight_scene_python_components
+
+        started = time.perf_counter()
+        try:
+            # The generator suspends only detached records. Its native World
+            # and value-decoding contexts always end before returning to host.
+            with value_world(scene_owner(self._scene)):
+                if self._python_preflight is None:
+                    self._python_preflight = _iter_preflight_scene_python_components(
+                        self._document, asset_database=self._asset_database,
+                        prefer_loaded_types=self._prefer_loaded_types,
+                        allow_missing_scripts=self._allow_missing_scripts,
+                    )
+                steps = 0
+                while True:
+                    try:
+                        next(self._python_preflight)
+                    except StopIteration as completed:
+                        self._prepared_graph = completed.value
+                        self._python_preflight = None
+                        self._state = SceneDocumentTransactionState.READY_TO_COMMIT
+                        break
+                    steps += 1
+                    if bounded and (steps >= 16 or time.perf_counter() - started >= 0.001):
+                        break
+        finally:
+            # Imports performed by this slice may legitimately publish types.
+            # A change between slices instead restarts the detached graph.
+            self._python_preflight_revision = get_component_registration_revision()
+            elapsed = (time.perf_counter() - started) * 1000.0
+            timings = self._phase_timings_ms
+            timings["python_preflight"] = timings.get("python_preflight", 0.0) + elapsed
+            timings["python_preflight_max_poll"] = max(timings.get("python_preflight_max_poll", 0.0), elapsed)
 
     def _reset_linked_shader_preload(self) -> None:
         ticket = self._linked_shader_ticket
@@ -313,11 +373,14 @@ class SceneDocumentTransaction:
         ]
         # Keep the original input for a new plan if a later import publishes
         # before the scene commits. The pins keep the selected data resident.
-        self._document = copy.deepcopy(self._model_source_document)
+        source = self._model_source_document
+        to_dict = getattr(source, "_to_dict", None)
+        document = to_dict() if callable(to_dict) else copy.deepcopy(source)
         self._document_reconciliation_count = (
-            reconcile_scene_document_model_instances(self._document, self._asset_database)
-            + reconcile_scene_document_model_source_graphs(self._document, self._asset_database)
+            reconcile_scene_document_model_instances(document, self._asset_database)
+            + reconcile_scene_document_model_source_graphs(document, self._asset_database)
         )
+        self._document = source if callable(to_dict) and not self._document_reconciliation_count else document
 
     def _start_resource_preflight(self, *, admit: bool) -> None:
         self._state = SceneDocumentTransactionState.RESOURCE_PREFLIGHTING
@@ -388,7 +451,7 @@ class SceneDocumentTransaction:
         self._resource_preflight_started = None
         self._state = SceneDocumentTransactionState.RESOURCES_READY
 
-    def _poll_asset_preloads(self, *, admit: bool = False) -> bool:
+    def _poll_asset_preloads(self, *, admit: bool = False, publish_materials: bool = True) -> bool:
         """Publish completed worker payloads; return true once all are resident."""
         if self._asset_load_tickets:
             from infernux.lib import AssetLoadSuperseded, AssetRegistry, ResourceType
@@ -404,15 +467,26 @@ class SceneDocumentTransaction:
                     return False
             if any(not ticket.complete for ticket in self._asset_load_tickets):
                 return False
+            deadline = None
+            if not admit and self._native_engine is not None and self._native_engine.has_renderer:
+                deadline = time.perf_counter() + 0.001
+            published = False
             for ticket in self._asset_load_tickets:
+                if not publish_materials and ticket.resource_type == ResourceType.Material:
+                    continue
                 if ticket.committed:
                     if not registry.is_loaded(ticket.guid):
                         self._start_asset_preloads(prefer_published=admit)
                         return False
                     continue
+                # An asset publishes atomically. Committed tickets preserve
+                # progress when another publication needs the next frame.
+                if published and deadline is not None and time.perf_counter() >= deadline:
+                    return False
                 try:
                     if not registry.try_commit_asset_load(ticket):
                         return False
+                    published = True
                 except AssetLoadSuperseded:
                     self._start_asset_preloads(prefer_published=admit)
                     return False
@@ -436,17 +510,28 @@ class SceneDocumentTransaction:
                 self._native_engine, "begin_prepare_linked_shader_programs", None
             )
             if callable(begin):
+                from infernux.lib import AssetLoadSuperseded, ResourceType
+
                 material_guids = [
                     guid
                     for guid, resource_type in self._resource_dependencies
                     if resource_type == "Material"
                 ]
-                self._linked_shader_ticket = begin(material_guids)
+                material_tickets = [
+                    ticket for ticket in self._asset_load_tickets
+                    if ticket.resource_type == ResourceType.Material and not ticket.committed
+                ]
+                try:
+                    self._linked_shader_ticket = (
+                        begin(material_guids, material_tickets=material_tickets)
+                        if material_tickets else begin(material_guids)
+                    )
+                except AssetLoadSuperseded:
+                    self._start_asset_preloads(prefer_published=self._native_engine.has_renderer)
+                    return False
 
         ticket = self._linked_shader_ticket
         if ticket is not None:
-            if not ticket.complete:
-                return False
             if not ticket.committed:
                 commit = getattr(
                     self._native_engine, "try_commit_linked_shader_programs", None
@@ -456,7 +541,7 @@ class SceneDocumentTransaction:
                         # A source/import/reference changed during preparation.
                         # Discard that immutable result and prepare the current
                         # revision on the next poll, through the same main path.
-                        self._reset_linked_shader_preload()
+                        self._start_asset_preloads(prefer_published=self._native_engine.has_renderer)
                     return False
             self._linked_shader_ticket = None
         return True
@@ -496,7 +581,15 @@ class SceneDocumentTransaction:
             self._state = SceneDocumentTransactionState.READING
         return self
 
-    def poll(self, *, admit_assets: bool = False) -> bool:
+    def _collect_document_dependencies(self) -> tuple[tuple[str, str], ...]:
+        native_dependencies = getattr(self._document, "_resource_dependencies", None)
+        dependencies = (
+            native_dependencies() if callable(native_dependencies)
+            else _collect_scene_resource_dependencies(self._document)
+        )
+        return tuple((str(guid), str(resource_type)) for guid, resource_type in dependencies)
+
+    def poll(self, *, admit_assets: bool = False, wait_for_physics: bool = False) -> bool:
         """Advance at most one transaction phase; return whether it is terminal."""
         self._require_owner_thread()
         if self._state is SceneDocumentTransactionState.CREATED:
@@ -505,7 +598,7 @@ class SceneDocumentTransaction:
             return True
 
         try:
-            if self._model_meshes:
+            if self._model_meshes and not self._native_committed:
                 from infernux.lib import AssetRegistry
 
                 registry = AssetRegistry.instance()
@@ -513,12 +606,20 @@ class SceneDocumentTransaction:
                     registry.get_asset_version(guid) != version or not registry.is_loaded(guid)
                     for guid, version, _ in self._model_meshes
                 ):
-                    if self._prepared_graph is not None:
-                        self._prepared_graph.discard()
-                        self._prepared_graph = None
+                    self._discard_python_preflight()
                     self._document = self._model_source_document
                     self._resource_preflight_started = time.perf_counter()
                     self._start_model_preflight(admit=admit_assets)
+                    return False
+
+            if (self._state in (SceneDocumentTransactionState.PREFLIGHTING,
+                                SceneDocumentTransactionState.READY_TO_COMMIT)
+                    and self._python_preflight_revision is not None):
+                from infernux.components.registry import get_component_registration_revision
+
+                if self._python_preflight_revision != get_component_registration_revision():
+                    self._discard_python_preflight()
+                    self._state = SceneDocumentTransactionState.RESOURCES_READY
                     return False
 
             if self._state is SceneDocumentTransactionState.READING:
@@ -552,22 +653,25 @@ class SceneDocumentTransaction:
 
             if self._state is SceneDocumentTransactionState.DOCUMENT_READY:
                 assert self._document is not None
-                self._resource_preflight_started = time.perf_counter()
-                native_dependencies = getattr(self._document, "_resource_dependencies", None)
-                dependencies = native_dependencies() if callable(native_dependencies) else (
-                    _collect_scene_resource_dependencies(self._document)
-                )
-                self._document_dependencies = tuple(
-                    (str(guid), str(resource_type)) for guid, resource_type in dependencies
-                )
+                if self._resource_preflight_started is None:
+                    self._resource_preflight_started = time.perf_counter()
+                    self._document_dependencies = self._collect_document_dependencies()
+                database = self._asset_database
+                if getattr(database, "refresh_pending", False) and any(
+                    not database.get_path_from_guid(guid) for guid, _ in self._document_dependencies
+                ):
+                    # An unpublished catalog revision has no mapping yet. Do
+                    # not filter its references out of the scene's load plan.
+                    if not admit_assets:
+                        return False
+                    database.complete_pending_refresh()
                 has_mesh_deps = any(kind == "Mesh" for _, kind in self._document_dependencies)
                 has_model_candidates = False
                 if has_mesh_deps:
                     model_check = getattr(self._document, "_has_model_reconciliation_candidates", None)
                     has_model_candidates = bool(model_check()) if callable(model_check) else isinstance(self._document, dict)
                 if has_model_candidates:
-                    to_dict = getattr(self._document, "_to_dict", None)
-                    self._model_source_document = to_dict() if callable(to_dict) else self._document
+                    self._model_source_document = self._document
                     self._start_model_preflight(admit=admit_assets)
                 else:
                     self._resource_dependencies = self._document_dependencies
@@ -589,7 +693,9 @@ class SceneDocumentTransaction:
                 return False
 
             if self._state is SceneDocumentTransactionState.RESOURCE_PREFLIGHTING:
-                if not self._poll_asset_preloads(admit=admit_assets) or not self._poll_linked_shader_preload():
+                if (not self._poll_asset_preloads(admit=admit_assets, publish_materials=False)
+                        or not self._poll_linked_shader_preload()
+                        or not self._poll_asset_preloads(admit=admit_assets)):
                     return False
                 particles_ready = self._poll_particle_preload(admit=admit_assets)
                 textures_ready = (
@@ -598,27 +704,24 @@ class SceneDocumentTransaction:
                 )
                 if not particles_ready or not textures_ready:
                     return False
+                queue_material_assets = getattr(self._native_engine, "_queue_scene_material_assets", None)
+                if queue_material_assets is not None and self._native_engine.has_renderer:
+                    queue_material_assets([
+                        guid for guid, kind in self._resource_dependencies if kind == "Material"
+                    ])
                 self._finish_resource_preflight()
                 return False
 
             if self._state is SceneDocumentTransactionState.RESOURCES_READY:
-                from infernux.engine.component_restore import preflight_scene_python_components
-
                 assert self._document is not None
                 self._state = SceneDocumentTransactionState.PREFLIGHTING
-                phase_started = time.perf_counter()
-                from infernux.components.value_ownership import value_world, scene_owner
-                with value_world(scene_owner(self._scene)):
-                    self._prepared_graph = preflight_scene_python_components(
-                        self._document,
-                        asset_database=self._asset_database,
-                        prefer_loaded_types=self._prefer_loaded_types,
-                        allow_missing_scripts=self._allow_missing_scripts,
-                    )
-                self._phase_timings_ms["python_preflight"] = (
-                    time.perf_counter() - phase_started
-                ) * 1000.0
-                self._state = SceneDocumentTransactionState.READY_TO_COMMIT
+
+            if self._state is SceneDocumentTransactionState.PREFLIGHTING:
+                # The editor disk-script wrapper temporarily publishes schema
+                # and commits it within one safe point. Keep that path atomic.
+                bounded = (not admit_assets and bool(getattr(self._native_engine, "has_renderer", False))
+                           and not (getattr(self, "_publish_disk_scripts", False) and self._path is not None))
+                self._poll_python_preflight(bounded=bounded)
                 return False
 
             if self._state is SceneDocumentTransactionState.READY_TO_COMMIT:
@@ -628,7 +731,9 @@ class SceneDocumentTransaction:
                 assert self._prepared_graph is not None
                 self._state = SceneDocumentTransactionState.COMMITTING
                 if self._before_commit is not None:
+                    phase_started = time.perf_counter()
                     self._before_commit()
+                    self._phase_timings_ms["before_commit"] = (time.perf_counter() - phase_started) * 1000.0
                 native_commit = getattr(
                     self._scene, "_commit_play_mode_snapshot_retaining_world", None
                 )
@@ -673,6 +778,12 @@ class SceneDocumentTransaction:
                     self._phase_timings_ms["after_publish"] = (
                         time.perf_counter() - phase_started
                     ) * 1000.0
+
+            if self._state in (SceneDocumentTransactionState.COMMITTING,
+                               SceneDocumentTransactionState.GPU_PREPARING):
+                if not wait_for_physics and not self._commit_token.try_prepare_physics():
+                    self._state = SceneDocumentTransactionState.GPU_PREPARING
+                    return False
                 phase_started = time.perf_counter()
                 from infernux.components.particle_system import ParticleSystem
                 from infernux.components.ref_wrappers import retiring_scene_references
@@ -705,15 +816,21 @@ class SceneDocumentTransaction:
             return True
 
     def cancel(self) -> bool:
-        """Cancel before commit begins; live scene state is left untouched."""
+        """Cancel an uncommitted scene or roll back retained physics preparation."""
         self._require_owner_thread()
         if self.is_complete or self._state is SceneDocumentTransactionState.COMMITTING:
             return False
+        if self._state is SceneDocumentTransactionState.GPU_PREPARING:
+            self._rollback_after_commit(SceneDocumentTransactionError("scene physics preparation cancelled"))
+            if not self._rolled_back:
+                return False
+            self._failure_exception = None
+            self._error = ""
+            self._state = SceneDocumentTransactionState.CANCELLED
+            return True
         if self._ticket is not None:
             self._ticket.cancel()
-        if self._prepared_graph is not None:
-            self._prepared_graph.discard()
-        self._prepared_graph = None
+        self._discard_python_preflight()
         self._state = SceneDocumentTransactionState.CANCELLED
         self._release_preloads()
         return True
@@ -731,7 +848,7 @@ class SceneDocumentTransaction:
                 self._start_asset_preloads(prefer_published=True)
             except Exception as exc:
                 self._fail(exc)
-        while not self.poll(admit_assets=True):
+        while not self.poll(admit_assets=True, wait_for_physics=True):
             inline_jobs = _pump_inline_jobs(64)
             if on_tick is not None:
                 on_tick()

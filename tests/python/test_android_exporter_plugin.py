@@ -174,9 +174,12 @@ def test_android_native_payload_stages_without_build_tools(monkeypatch, tmp_path
     (native / "libInfernuxOld.so").write_bytes(b"stale")
     (native / "libpython3.13.so").write_bytes(b"Hub-owned")
     (source / "x86_64/jniLibs/libInfernuxOld.so").write_bytes(b"stale source")
+    for name in ("libInfernuxModelImport.so", "libassimp.so"):
+        (source / "x86_64/jniLibs" / name).write_bytes(b"editor-only")
     (source / "x86_64/jniLibs/libmain.so.meta").write_bytes(b"editor-only")
     module.stage_native_payload(source, staging, abi="x86_64")
     assert {p.name for p in native.iterdir()} == set(module.NATIVE_LIBRARIES) | {"libpython3.13.so"}
+    assert not {"libInfernuxModelImport.so", "libassimp.so"} & {p.name for p in native.iterdir()}
     assert (native / "libpython3.13.so").read_bytes() == b"Hub-owned"
     assert (staging / "app/src/main/java/org/libsdl/app/SDLActivity.java").is_file()
     input_connection = staging / "app/src/main/java/org/libsdl/app/SDLInputConnection.java"

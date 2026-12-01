@@ -9,8 +9,11 @@ from tests.gpu.additive_shadow_case import AdditiveShadowCase
 
 
 @pytest.mark.parametrize('path', ('forward', 'forward_plus', 'deferred'))
-def test_resident_light_shadow_pixels(engine, scene, tmp_path, path):
+@pytest.mark.parametrize('static_casters', (False, True))
+def test_resident_light_shadow_pixels(engine, scene, tmp_path, path, static_casters):
     case = AdditiveShadowCase(scene, path)
+    for obj in case.objects:
+        obj.is_static = static_casters
     engine.resize_game_render_target(240, 180)
     engine.set_render_pipeline(case.pipeline)
     engine.set_game_camera_enabled(True)

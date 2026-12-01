@@ -120,6 +120,13 @@ def _list_to_vec2(v):
     return v
 
 
+def _as_culling_mask(value) -> int:
+    mask = int(value)
+    if not 0 <= mask <= 0xFFFFFFFF:
+        raise ValueError("Light.culling_mask must be an unsigned 32-bit integer")
+    return mask
+
+
 class Light(BuiltinComponent):
     """Python wrapper for the C++ Light component.
 
@@ -234,17 +241,19 @@ class Light(BuiltinComponent):
         tooltip="light.tooltip.affect_particles",
     )
 
-    @property
-    def culling_mask(self) -> int:
-        """Layer bitmask selecting which GameObjects this light affects."""
-        return int(self._require_cpp_component().culling_mask)
+    culling_mask = CppProperty.from_native("Light", "culling_mask", set_converter=_as_culling_mask)
 
-    @culling_mask.setter
-    def culling_mask(self, value: int) -> None:
-        mask = int(value)
-        if not 0 <= mask <= 0xFFFFFFFF:
-            raise ValueError("Light.culling_mask must be an unsigned 32-bit integer")
-        self._require_cpp_component().culling_mask = mask
+    def render_inspector(self, ctx) -> None:
+        from infernux.engine.ui.inspector_components import (
+            render_builtin_culling_mask, render_builtin_light_intensity, render_builtin_via_setters,
+        )
+
+        render_builtin_via_setters(
+            ctx, self, type(self), custom_fields={
+                "intensity": render_builtin_light_intensity,
+                "culling_mask": render_builtin_culling_mask,
+            },
+        )
 
     def serialize(self) -> str:
         """Serialize Light to JSON string (delegates to C++)."""

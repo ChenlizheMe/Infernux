@@ -10,8 +10,21 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import traceback
 import uuid
+
+
+_BORROWED_ENV_VARS = (
+    "_MEIPASS",
+    "_MEIPASS2",
+    "PYINSTALLER_RESET_ENVIRONMENT",
+    "PYTHONSTARTUP",
+)
+
+_restart_lock = threading.Lock()
+_scheduled_restarts: dict[str, str] = {}
 
 
 def pending_path(project: str) -> Path:
@@ -62,20 +75,81 @@ def resolved_arguments(install: list[dict]) -> list[str]:
     return arguments
 
 
+def sanitize_subprocess_env(environment: dict[str, str] | None = None, *, keep_pythonhome: bool = False) -> dict[str, str]:
+    """Remove borrowed frozen/host Python environment variables before spawning helpers."""
+    sanitized = dict(os.environ if environment is None else environment)
+    for key in _BORROWED_ENV_VARS:
+        sanitized.pop(key, None)
+    if not keep_pythonhome:
+        sanitized.pop("PYTHONHOME", None)
+    return sanitized
+
+
+def write_ready_heartbeat(
+    stage: str,
+    progress: int,
+    message: str,
+    *,
+    active_pip: bool = False,
+    ready_file: str | None = None,
+) -> None:
+    """Publish structured startup progress/heartbeat to Hub's ready-file."""
+    target = (ready_file if ready_file is not None else os.environ.get("_INFERNUX_READY_FILE", "")).strip()
+    if not target:
+        return
+    parent = os.path.dirname(os.path.abspath(target))
+    if not parent or not os.path.isdir(parent):
+        return
+    payload = {
+        "type": "heartbeat",
+        "stage": str(stage),
+        "progress": max(0, min(99, int(progress))),
+        "message": str(message),
+        "active_pip": bool(active_pip),
+        "pid": os.getpid(),
+        "timestamp": time.time(),
+    }
+    descriptor = -1
+    temporary = ""
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=".infernux_ready_", suffix=".tmp", dir=parent)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            json.dump(payload, stream, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+        os.replace(temporary, target)
+    except OSError:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if temporary and os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
 def _python_process() -> tuple[str, dict[str, str]]:
-    environment = os.environ.copy()
-    runtime = environment.get("_INFERNUX_EDITOR_RUNTIME")
+    runtime = os.environ.get("_INFERNUX_EDITOR_RUNTIME")
     if runtime is None:
-        return sys.executable, environment
+        return sys.executable, sanitize_subprocess_env(keep_pythonhome=False)
     contract = json.loads(runtime)
+    environment = sanitize_subprocess_env(keep_pythonhome=True)
     environment["PYTHONHOME"] = contract["home"]
     return contract["executable"], environment
 
 
 def _module_command(project: str, arguments: list[str]):
     executable, environment = _python_process()
+    # After the child interpreter initializes, clear inherited
+    # PYTHONHOME and _MEIPASS before loading the editor module.
     bootstrap = (
         "import os,runpy,sys\n"
+        "for _k in ('PYTHONHOME','_MEIPASS','_MEIPASS2','PYINSTALLER_RESET_ENVIRONMENT'):\n"
+        "    os.environ.pop(_k, None)\n"
         "os.chdir(sys.argv[1])\n"
         "del sys.argv[:2]\n"
         "runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)\n"
@@ -83,17 +157,72 @@ def _module_command(project: str, arguments: list[str]):
     return [executable, "-c", bootstrap, project, *arguments], environment
 
 
-def _run(project: str, arguments: list[str]) -> str:
+def _run(
+    project: str,
+    arguments: list[str],
+    *,
+    stage: str = "prepare",
+    progress: int = 12,
+    message: str = "",
+    active_pip: bool = False,
+) -> str:
     command, environment = _module_command(project, arguments[1:])
-    result = subprocess.run(
-        command, cwd=os.path.dirname(command[0]), env=environment,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", timeout=1800,
+    if message:
+        write_ready_heartbeat(stage, progress, message, active_pip=active_pip)
+
+    output_lines: list[str] = []
+    latest_detail = [message]
+    lock = threading.Lock()
+
+    process = subprocess.Popen(
+        command,
+        cwd=os.path.dirname(command[0]) or None,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
-    if result.returncode:
-        raise RuntimeError(result.stdout or f"Dependency installation exited with {result.returncode}")
-    return result.stdout
+
+    def _drain_stdout() -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            for raw_line in process.stdout:
+                output_lines.append(raw_line)
+                cleaned = raw_line.strip()
+                if cleaned:
+                    with lock:
+                        latest_detail[0] = cleaned[:160]
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    deadline = time.monotonic() + 1800.0
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                reader.join(timeout=5.0)
+                raise RuntimeError(f"Dependency installation timed out after 1800s: {' '.join(arguments)}")
+            try:
+                returncode = process.wait(timeout=min(1.0, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                if message or active_pip:
+                    with lock:
+                        status_msg = latest_detail[0] or message or "Preparing Python dependencies..."
+                    write_ready_heartbeat(stage, progress, status_msg, active_pip=active_pip)
+    finally:
+        reader.join(timeout=5.0)
+
+    combined = "".join(output_lines)
+    if returncode:
+        raise RuntimeError(combined or f"Dependency installation exited with {returncode}")
+    return combined
 
 
 def prepare(project: str) -> bool:
@@ -125,10 +254,18 @@ def prepare(project: str) -> bool:
         descriptor, report = tempfile.mkstemp(dir=directory, suffix=".json")
         os.close(descriptor)
         try:
-            _run(project, ["-m", "infernux_editor", "--plan-startup", report, project])
+            _run(
+                project,
+                ["-m", "infernux_editor", "--plan-startup", report, project],
+                stage="plan_dependencies",
+                progress=11,
+                message="Planning project Python dependencies...",
+                active_pip=False,
+            )
             operation = json.loads(Path(report).read_text(encoding="utf-8"))
         finally:
-            os.unlink(report)
+            if os.path.exists(report):
+                os.unlink(report)
         if operation is None:
             return False
         save_pending(project, operation)
@@ -140,12 +277,33 @@ def prepare(project: str) -> bool:
                 "-m", "pip", "install", "--no-deps", "--force-reinstall", *arguments,
             ]
             operation["command"] = [_python_process()[0], *command]
-            operation["output"] = _run(project, command)
+            operation["output"] = _run(
+                project,
+                command,
+                stage="pip_install",
+                progress=13,
+                message="Installing project Python dependencies...",
+                active_pip=True,
+            )
         if operation.get("uninstall"):
-            _run(project, ["-m", "pip", "uninstall", "-y", *operation["uninstall"]])
+            _run(
+                project,
+                ["-m", "pip", "uninstall", "-y", *operation["uninstall"]],
+                stage="pip_uninstall",
+                progress=14,
+                message="Removing retired Python dependencies...",
+                active_pip=True,
+            )
         operation["prepared"] = True
         _write_pending(project, operation)
-    _run(project, ["-m", "infernux_editor", "--publish", project])
+    _run(
+        project,
+        ["-m", "infernux_editor", "--publish", project],
+        stage="publish_dependencies",
+        progress=15,
+        message="Publishing project Python environment...",
+        active_pip=False,
+    )
     pending_path(project).unlink()
     return True
 
@@ -154,6 +312,12 @@ def launch_clean(project: str) -> int:
     """Hand the lease to an interpreter whose site hooks see the installed files."""
     from infernux_project_lock import claim, lock_path, read_lock, reserve
 
+    write_ready_heartbeat(
+        "handoff",
+        16,
+        "Starting editor interpreter...",
+        active_pip=False,
+    )
     token = os.environ.get("_INFERNUX_PROJECT_LOCK_TOKEN") or uuid.uuid4().hex
     owner = read_lock(project)
     if owner is not None and owner["pid"] == os.getppid():
@@ -162,11 +326,18 @@ def launch_clean(project: str) -> int:
     command, environment = _module_command(project, ["infernux_editor", "--handoff", project])
     environment.update(_INFERNUX_PROJECT_LOCK_TOKEN=token, _INFERNUX_PROJECT_LOCK_PATH=lock_path(project))
     with subprocess.Popen(
-        command, cwd=os.path.dirname(command[0]), env=environment,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
-        text=True, encoding="utf-8", errors="replace",
+        command,
+        cwd=os.path.dirname(command[0]) or None,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     ) as child:
+        assert child.stdout is not None and child.stdin is not None
         for line in child.stdout:
             if line.startswith("INFERNUX_EDITOR_PID="):
                 pid = int(line.split("=", 1)[1])
@@ -185,29 +356,59 @@ def launch_clean(project: str) -> int:
     return code
 
 
-def restart_after_exit(project: str) -> None:
-    """Start the replacement only after this process releases its runtime."""
+def restart_after_exit(project: str) -> str:
+    """Schedule one atomic lock-preserving replacement after this process exits."""
+    from infernux_project_lock import begin_restart_handoff, lock_path, remove_lock, reserve
+
+    canonical = os.path.realpath(project)
+    key = os.path.normcase(canonical)
+    with _restart_lock:
+        existing_token = _scheduled_restarts.get(key)
+        if existing_token is not None:
+            return existing_token
+        restart_token = uuid.uuid4().hex
+        begin_restart_handoff(canonical, restart_token, "editor")
+        _scheduled_restarts[key] = restart_token
+
+    parent_pid = os.getpid()
+
     def launch() -> None:
-        log_path = Path(project) / "Logs" / "editor-restart.log"
+        log_path = Path(canonical) / "Logs" / "editor-restart.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        command, environment = _module_command(project, ["infernux_editor", "--wait-for", str(os.getpid()), project])
+        command, environment = _module_command(
+            canonical,
+            ["infernux_editor", "--wait-for", str(parent_pid), canonical],
+        )
         environment.pop("_INFERNUX_READY_FILE", None)
+        environment["_INFERNUX_PROJECT_LOCK_TOKEN"] = restart_token
+        environment["_INFERNUX_PROJECT_LOCK_PATH"] = lock_path(canonical)
         with log_path.open("w", encoding="utf-8") as log:
             try:
-                subprocess.Popen(
-                    command, cwd=os.path.dirname(command[0]), env=environment,
-                    stdout=log, stderr=subprocess.STDOUT,
+                child = subprocess.Popen(
+                    command,
+                    cwd=os.path.dirname(command[0]) or None,
+                    env=environment,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 )
-            except OSError:
+                reserve(canonical, child.pid, restart_token, "editor", "launching")
+            except BaseException:
                 detail = traceback.format_exc()
                 log.write(detail)
+                try:
+                    remove_lock(lock_path(canonical), restart_token)
+                except BaseException:
+                    pass
                 show_system_error_dialog("Editor restart failed", detail + "\n" + str(log_path))
 
     atexit.register(launch)
+    return restart_token
 
 
 def _wait_for_process(pid: int) -> None:
+    if pid <= 0:
+        return
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -219,9 +420,16 @@ def _wait_for_process(pid: int) -> None:
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         handle = kernel.OpenProcess(0x00100000, False, pid)
         if not handle:
-            if ctypes.get_last_error() == 87:
+            err = ctypes.get_last_error()
+            if err == 87:
                 return
-            raise ctypes.WinError(ctypes.get_last_error())
+            if err == 5:
+                from infernux_project_lock import is_pid_running
+
+                while is_pid_running(pid):
+                    time.sleep(0.05)
+                return
+            raise ctypes.WinError(err)
         try:
             if kernel.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -234,12 +442,22 @@ def _wait_for_process(pid: int) -> None:
 
         # Linux x86-64 and arm64 use 434. Conda can omit os.pidfd_open
         # when CPython was built with older headers than the host kernel.
-        kernel = ctypes.CDLL(None, use_errno=True)
-        kernel.syscall.restype = ctypes.c_long
-        descriptor = kernel.syscall(ctypes.c_long(434), ctypes.c_int(pid), ctypes.c_uint(0))
+        try:
+            kernel = ctypes.CDLL(None, use_errno=True)
+            kernel.syscall.restype = ctypes.c_long
+            descriptor = kernel.syscall(ctypes.c_long(434), ctypes.c_int(pid), ctypes.c_uint(0))
+        except (AttributeError, OSError):
+            descriptor = -1
+            ctypes.set_errno(errno.ENOSYS)
         if descriptor < 0:
             error = ctypes.get_errno()
             if error == errno.ESRCH:
+                return
+            if error in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                from infernux_project_lock import is_pid_running
+
+                while is_pid_running(pid):
+                    time.sleep(0.05)
                 return
             raise OSError(error, os.strerror(error))
         try:
@@ -276,7 +494,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("The editor launcher did not complete project handoff.")
         token = os.environ["_INFERNUX_PROJECT_LOCK_TOKEN"]
     else:
-        token = uuid.uuid4().hex
+        inherited_token = os.environ.get("_INFERNUX_PROJECT_LOCK_TOKEN", "").strip()
+        token = inherited_token if (args.wait_for is not None and inherited_token) else uuid.uuid4().hex
         reserve(project, os.getpid(), token, "editor", "preparing")
     try:
         os.environ["_INFERNUX_PROJECT_LOCK_TOKEN"] = token
@@ -286,11 +505,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.handoff:
             reserve(project, os.getpid(), token, "editor", "launching")
         os.chdir(project)
+        for borrowed in _BORROWED_ENV_VARS:
+            os.environ.pop(borrowed, None)
         runtime = os.environ.get("_INFERNUX_EDITOR_RUNTIME")
         if runtime is not None:
             sys.executable = json.loads(runtime)["project_executable"]
             sys._base_executable = sys.executable
-            os.environ.pop("PYTHONHOME", None)
+        os.environ.pop("PYTHONHOME", None)
         from infernux.engine import release_engine
 
         release_engine(project)

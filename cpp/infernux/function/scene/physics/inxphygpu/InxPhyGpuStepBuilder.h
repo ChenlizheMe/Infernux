@@ -25,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 
 namespace infernux::physics::inxphygpu::detail
@@ -59,6 +60,7 @@ enum ControlMotion : uint8_t
     DynamicControl,
     KinematicControl,
     StaticControl,
+    ArticulatedControl,
 };
 
 struct Use
@@ -97,7 +99,7 @@ class StepBuilder
 {
   public:
     StepBuilder(ComputeHost &host, ShaderCodeTarget target, uint32_t worlds,
-                const std::vector<const InxPhyGpuWorldInitialState *> *initialWorlds = nullptr)
+                const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds = nullptr)
         : worlds(worlds), host(host), target(target), initialWorlds(initialWorlds)
     {
     }
@@ -114,7 +116,7 @@ class StepBuilder
 
     const InxPhyGpuWorldInitialState *ReferenceInitial() const noexcept
     {
-        return initialWorlds ? initialWorlds->front() : nullptr;
+        return initialWorlds ? initialWorlds->front().state : nullptr;
     }
 
     ComputeWorkRange Range(uint32_t slot) const
@@ -150,7 +152,7 @@ class StepBuilder
         auto &upload = initial.back().data;
         const auto rowBytes = rowCount * sizeof(T);
         for (uint32_t world = 0; world < worlds; ++world) {
-            const auto &values = (*initialWorlds)[world]->*field;
+            const auto &values = (*initialWorlds)[world].state->*field;
             if (!values.empty())
                 std::memcpy(upload.data() + world * rowBytes, values.data(), rowBytes);
         }
@@ -162,6 +164,104 @@ class StepBuilder
         static_assert(sizeof(T) % sizeof(uint32_t) == 0);
         const auto words = std::max(size_t{1}, table.size()) * (sizeof(T) / sizeof(uint32_t));
         return Seed(std::move(name), words, table.empty() ? nullptr : table.data());
+    }
+
+    const InxPhyGpuModel &WorldParameters(uint32_t world) const
+    {
+        return *(*initialWorlds)[world].model;
+    }
+
+    template <class T, class Read>
+    uint32_t BindWorldTable(std::string name, const std::vector<T> &reference, Read read, bool *varies = nullptr)
+    {
+        static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint32_t) == 0);
+        constexpr uint64_t elementWords = sizeof(T) / sizeof(uint32_t);
+        const uint64_t rowBytes = uint64_t{reference.size()} * sizeof(T);
+        bool varying = false;
+        for (uint32_t world = 0; initialWorlds && world < worlds; ++world) {
+            const auto &rows = read(world);
+            if (rows.size() != reference.size())
+                throw std::invalid_argument("inxphygpu world parameter rows do not match their shared topology");
+            if (rowBytes != 0 && rows.data() != reference.data())
+                varying |= std::memcmp(rows.data(), reference.data(), rowBytes) != 0;
+        }
+        if (varies)
+            *varies = varying;
+        const uint64_t wordCount = uint64_t{reference.size()} * elementWords * (varying ? worlds : 1u);
+        const uint64_t byteCount = wordCount * sizeof(uint32_t);
+        const auto &limits = host.device.GetCapabilities().portable;
+        if (wordCount > UINT32_MAX ||
+            (limits.maxStorageBufferBinding != 0u && byteCount > limits.maxStorageBufferBinding) ||
+            (limits.maxBufferSize != 0u && byteCount > limits.maxBufferSize))
+            throw std::length_error("inxphygpu world parameters exceed the storage binding limit");
+        if (!varying)
+            return Shared(std::move(name), reference);
+        const auto slot = Seed(std::move(name), rowBytes / sizeof(uint32_t), nullptr, worlds);
+        auto &upload = initial.back().data;
+        for (uint32_t world = 0; world < worlds; ++world) {
+            const auto &rows = read(world);
+            std::memcpy(upload.data() + world * rowBytes, rows.data(), rowBytes);
+        }
+        return slot;
+    }
+
+    template <class T>
+    uint32_t BindWorldTable(std::string name, const InxPhyGpuModel &model, std::vector<T> InxPhyGpuModel::*member,
+                            bool *varies = nullptr)
+    {
+        return BindWorldTable(std::move(name), model.*member,
+                              [&](uint32_t world) -> const auto & { return WorldParameters(world).*member; },
+                              varies);
+    }
+
+    uint32_t BindCollisionMaterials(const InxPhyGpuCollisionModel &collision)
+    {
+        const auto count = collision.materials.size();
+        if (count > UINT32_MAX / 24u)
+            throw std::length_error("inxphygpu material table exceeds the shader address space");
+        bool varying = false;
+        for (uint32_t world = 0; initialWorlds && world < worlds; ++world) {
+            const auto *state = (*initialWorlds)[world].state;
+            if (!state || state->sceneSurfaceParameters.empty())
+                continue;
+            const auto &values = state->sceneSurfaceParameters;
+            if (values.size() != count)
+                throw std::invalid_argument("inxphygpu world material rows must match the cooked collision topology");
+            for (size_t row = 0; row < count; ++row) {
+                const auto &value = values[row];
+                if (!std::isfinite(value[0]) || value[0] < 0.0f || !std::isfinite(value[1]) ||
+                    value[1] < 0.0f || value[1] > 1.0f)
+                    throw std::invalid_argument("inxphygpu world surface coefficients must be finite and in range");
+                varying |= value[0] != collision.materials[row].friction[0] ||
+                           value[1] != collision.materials[row].extra[2];
+            }
+        }
+        sceneMaterialStride = varying ? static_cast<uint32_t>(count) : 0u;
+        const uint64_t rows = uint64_t{count} * (varying ? worlds : 1u);
+        const uint64_t words = 24u * rows;
+        const uint64_t bytes = words * sizeof(uint32_t);
+        const auto &limits = host.device.GetCapabilities().portable;
+        if (words > UINT32_MAX ||
+            (limits.maxStorageBufferBinding != 0u && bytes > limits.maxStorageBufferBinding) ||
+            (limits.maxBufferSize != 0u && bytes > limits.maxBufferSize))
+            throw std::length_error("inxphygpu world materials exceed the device storage binding limit");
+        if (!varying)
+            return Shared("collisionMaterials", collision.materials);
+        const auto slot = Seed("collisionMaterials", 24u * uint64_t{count}, collision.materials.data(), worlds);
+        auto &upload = initial.back().data;
+        for (uint32_t world = 0; world < worlds; ++world) {
+            const auto *state = (*initialWorlds)[world].state;
+            if (!state || state->sceneSurfaceParameters.empty())
+                continue;
+            for (size_t row = 0; row < count; ++row) {
+                auto material = collision.materials[row];
+                material.friction[0] = state->sceneSurfaceParameters[row][0];
+                material.extra[2] = state->sceneSurfaceParameters[row][1];
+                std::memcpy(upload.data() + (uint64_t{world} * count + row) * sizeof(material),
+                            &material, sizeof(material));
+            }
+        }
+        return slot;
     }
 
     ComputeWorkDispatch Dispatch(std::string_view module, std::string_view name, uint32_t x,
@@ -334,7 +434,11 @@ class StepBuilder
 
     const uint32_t worlds;
     uint32_t worldSelection = NoModelIndex;
+    uint32_t sceneMaterialStride = 0;
+    bool worldBodiesVary = false;
     uint32_t admittedRows = NoModelIndex;
+    uint32_t sceneJointState = NoModelIndex, sceneJointCount = 0;
+    uint32_t sceneJointWatch = NoModelIndex, sceneJointReaction = NoModelIndex;
     std::vector<ComputeWorkSlot> slots;
     std::vector<ComputeWorkPort> ports;
     std::vector<ComputeWorkDispatch> dispatches;
@@ -344,7 +448,7 @@ class StepBuilder
   private:
     ComputeHost &host;
     ShaderCodeTarget target;
-    const std::vector<const InxPhyGpuWorldInitialState *> *initialWorlds;
+    const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds;
     std::array<std::unordered_map<std::string_view, ShaderTargetCode>, 2> programs;
     std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
 };
@@ -453,7 +557,6 @@ struct ContactResponse
     uint32_t topology;
     uint32_t reportRecords = NoModelIndex;
     std::vector<ComputeWorkDispatch> capture;
-    uint32_t jointParameters = NoModelIndex;
     uint32_t settings;
     ModelWords worldDefaults;
     std::vector<ComputeWorkDispatch> appendSweptReports;
@@ -461,6 +564,10 @@ struct ContactResponse
     std::optional<SceneIslandCompletion> islands;
     bool integrated = false;
     ContactWorkSlots contactWork{};
+    ComputeWorkDispatch captureJointReactions{};
+    std::array<uint32_t, static_cast<size_t>(ConstraintTapeBuffer::TransposeOffsets)> constraintSources{};
+    uint32_t constraintRows = 0;
+    uint32_t constraintColumns = 0;
 };
 
 struct SweptContactReports
@@ -531,12 +638,25 @@ BodyBoundsSlots AddPublishedBodyBounds(StepBuilder &b, const GeometrySlots &geom
 
 // Wake graph, constraint assembly, 3-tier island CG solver, and CCD builders (InxPhyGpuStepSolver.cpp)
 BodyControlSlots BindBodyControls(StepBuilder &b, const InxPhyGpuModel &model, uint32_t capacity, bool multiple);
+struct SceneCcdSlots
+{
+    uint32_t table = NoModelIndex;
+    uint32_t work = NoModelIndex;
+    uint32_t rayNodeCount = 0;
+    uint32_t refitSubtrees = 0;
+    bool refitRoot = false;
+    uint32_t impactCapacity = 0;
+    bool angular = false;
+};
+SceneCcdSlots PrepareSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model,
+                                             const InxPhyGpuCollisionModel &collision,
+                                             const InxPhyGpuContactSolver &solver, uint32_t impactCapacity,
+                                             uint32_t positions);
 void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, const InxPhyGpuCollisionModel &collision,
-                                 const GeometrySlots &geometry, const ContactSlots &contacts,
-                                 const InxPhyGpuContactSolver &solver, uint32_t impactCapacity, uint32_t stepSizes,
-                                 uint32_t dimensions, uint32_t bodies, uint32_t start, uint32_t positions,
+                                 const GeometrySlots &geometry, const ContactSlots &contacts, uint32_t stepSizes,
+                                 const SceneCcdSlots &ccd, uint32_t bodies, uint32_t start, uint32_t positions,
                                  uint32_t velocities, uint32_t status, const BodyControlSlots &controls,
-                                 uint32_t reportSlot);
+                                 uint32_t reportSlot, uint32_t factors, uint32_t inverse);
 void InitializeWeights(StepBuilder &b, const InxPhyGpuModel &model, const ReferenceWeights &ref);
 void AddSceneWakeWork(StepBuilder &b, const InxPhyGpuModel &model, const ContactDynamics &dyn,
                       const SceneWakeWork &wake, const ContactSlots *contacts = nullptr, ContactWorkSlots work = {},
@@ -548,7 +668,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                    uint32_t factors, bool contactReports, uint32_t substeps,
                                    const rhi::DeviceLimits &deviceLimits,
                                    const SceneWakeWork &wake, uint32_t sceneJoints,
-                                   const std::vector<InxPhyGpuStateHandoff::PoseTarget> &poseTargets,
+                                    uint32_t jointParameters,
                                    SweptContactReports swept, bool independentScene);
 
 } // namespace infernux::physics::inxphygpu::detail

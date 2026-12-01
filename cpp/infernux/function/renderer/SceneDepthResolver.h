@@ -28,8 +28,9 @@ class SceneDepthResolver
     SceneDepthResolver(const SceneDepthResolver &) = delete;
     SceneDepthResolver &operator=(const SceneDepthResolver &) = delete;
 
-    [[nodiscard]] INFERNUX_RENDER_CORE_API static std::shared_ptr<const SceneDepthResolveProgram>
+    [[nodiscard]] INFERNUX_RENDER_CORE_API static std::shared_ptr<SceneDepthResolveProgram>
     CreateProgram(rhi::Device &device, const ShaderTargetCode &code);
+    [[nodiscard]] INFERNUX_RENDER_CORE_API static bool TryPublishProgram(SceneDepthResolveProgram &program);
     INFERNUX_RENDER_CORE_API void Initialize(std::shared_ptr<const SceneDepthResolveProgram> program);
     INFERNUX_RENDER_CORE_API void Destroy() noexcept;
 
@@ -60,6 +61,19 @@ class SceneDepthResolver
     rhi::Device *m_device = nullptr;
     std::shared_ptr<const SceneDepthResolveProgram> m_program;
     std::vector<BindingEntry> m_bindings;
+};
+
+/// One asynchronous publication, shared by every graph on the device.
+class SceneDepthResolveCache
+{
+  public:
+    [[nodiscard]] INFERNUX_RENDER_CORE_API std::shared_ptr<const SceneDepthResolveProgram>
+    TryAcquire(rhi::Device &device, ShaderTargetCode (*load)());
+
+    void Reset() noexcept { m_program.reset(); }
+
+  private:
+    std::shared_ptr<SceneDepthResolveProgram> m_program;
 };
 
 } // namespace infernux

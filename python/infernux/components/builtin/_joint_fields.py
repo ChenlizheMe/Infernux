@@ -21,4 +21,6 @@ def joint_fields(native_type):
     connected = CppProperty.from_native(native_type, "connected_body",
         get_converter=_from_native_rigidbody, set_converter=_to_native_rigidbody)
     connected.metadata.component_type = "Rigidbody"
-    return anchor, connected, CppProperty.from_native(native_type, "enable_collision")
+    return (anchor, connected, *(CppProperty.from_native(native_type, name) for name in (
+        "enable_collision", "break_force", "break_torque", "report_reaction",
+    )))

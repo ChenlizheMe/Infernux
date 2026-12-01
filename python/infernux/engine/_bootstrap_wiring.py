@@ -1333,7 +1333,7 @@ class BootstrapWiringMixin:
         # focuses its page rather than closing it or opening another window.
         for panel_id, display_name in (
             ("project_settings", "Project Settings"),
-            ("build_settings", "Player Settings"),
+            ("build_settings", "Build Settings"),
             ("preferences", "Preferences"),
         ):
             command_registry.register(
@@ -1393,7 +1393,7 @@ class BootstrapWiringMixin:
         from infernux.engine.ui.asset_load_errors import AssetLoadErrors
 
         _asset_load_errors = AssetLoadErrors(
-            engine.get_asset_database(), self.interaction_core.project_assets
+            engine.get_asset_database(), self.interaction_core.project_asset_interactions
         )
         # The plugin manager may start before this presenter exists. Let it
         # observe asset-failure repairs now instead of silently losing the
@@ -1493,7 +1493,6 @@ class BootstrapWiringMixin:
         self._wire_native_transient_interactions(self.inspector_panel, "inspector")
 
     def _wire_ui_editor(self):
-        ui_editor = self.ui_editor
 
         from infernux.engine.interaction import SelectionService
 

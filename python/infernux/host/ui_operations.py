@@ -25,6 +25,7 @@ def build_ui_operations() -> tuple[Operation, ...]:
             OperationKind.QUERY,
             "Request and read one semantic snapshot of rendered Editor controls.",
             _snapshot,
+            thread="mixed",
             capability="ui.read",
             input_properties=filters,
             tags=("ui", "semantic", "snapshot", "editor", "validation"),
@@ -42,6 +43,7 @@ def build_ui_operations() -> tuple[Operation, ...]:
             OperationKind.QUERY,
             "Wait for a matching control to appear in a freshly rendered semantic frame.",
             _wait_for_target,
+            thread="mixed",
             capability="ui.read",
             input_properties={
                 **filters,

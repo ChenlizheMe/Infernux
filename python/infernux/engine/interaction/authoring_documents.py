@@ -219,6 +219,17 @@ class AuthoringDocumentController:
                 )
             else:
                 io_ticket = snapshot.submit_write(expected_file_state=expected_file_state)
+            try:
+                from infernux.core.assets import AssetManager
+
+                AssetManager.register_external_controller_write(
+                    snapshot.target_path,
+                    io_ticket,
+                    document_id=ticket.document_id,
+                    content_token=snapshot.content_token,
+                )
+            except (ImportError, AttributeError, RuntimeError):
+                pass
         except Exception as exc:
             registry.complete_save(
                 ticket.ticket_id,
@@ -343,6 +354,17 @@ class AuthoringDocumentController:
                 )
                 return
             key_update = DocumentKey.asset(document.kind, asset_guid)
+        committed_state = getattr(io_ticket, "committed_file_state", None)
+        if committed_state is not None:
+            try:
+                from infernux.core.document_store import DocumentStore
+
+                DocumentStore.record_self_write_state(
+                    pending.snapshot.target_path,
+                    committed_state,
+                )
+            except (ImportError, AttributeError, RuntimeError):
+                pass
         registry.complete_save(
             ticket.ticket_id,
             success=True,
@@ -350,11 +372,7 @@ class AuthoringDocumentController:
             resource_path=pending.snapshot.target_path,
             title=pending.snapshot.title,
             content_token=current_token,
-            committed_file_state=getattr(
-                io_ticket,
-                "committed_file_state",
-                None,
-            ),
+            committed_file_state=committed_state,
             message=self._publication_error,
         )
 
@@ -370,7 +388,7 @@ class AuthoringDocumentController:
 
     def reload_from_resource(self, *, document_id: str, resource_path: str):
         del document_id
-        return self.open_resource_immediate(resource_path)
+        return self._open_resource(resource_path)
 
     def resource_moved(
         self,
@@ -396,12 +414,12 @@ class AuthoringDocumentController:
 
     def open_resource_immediate(self, resource_path: str) -> bool:
         """Load one resource after DocumentOpenService approved replacement."""
-        return bool(
-            self._call(
-                "open_document_resource_immediate",
-                str(resource_path or ""),
-            )
-        )
+        result = self._open_resource(resource_path)
+        return result.accepted if isinstance(result, DocumentActionResult) else result
+
+    def _open_resource(self, resource_path: str) -> bool | DocumentActionResult:
+        result = self._call("open_document_resource_immediate", str(resource_path or ""))
+        return result if isinstance(result, DocumentActionResult) else bool(result)
 
     def capture_authoring_snapshot(self):
         return self._call("capture_authoring_snapshot")

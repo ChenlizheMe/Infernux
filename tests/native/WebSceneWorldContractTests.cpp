@@ -66,6 +66,47 @@ void RequireIds(const std::vector<uint64_t> &actual, std::initializer_list<uint6
     std::sort(sorted.begin(), sorted.end());
     assert(actual == sorted);
 }
+
+void CheckRecycledGeometryRevisions(RuntimeWorld &runtimeWorld, GameObject &object)
+{
+    SceneRenderExtractor extractor;
+    RenderWorldSnapshot world;
+    const auto capture = [&] {
+        (void)extractor.ExtractRuntimeFrame(world, runtimeWorld);
+        return world.Acquire();
+    };
+    const auto modelX = [&](const RenderWorldFrame &frame) {
+        const auto &draws = frame.DrawCalls().drawCalls;
+        const auto draw = std::find_if(draws.begin(), draws.end(),
+                                       [&](const auto &item) { return item.objectId == object.GetID(); });
+        assert(draw != draws.end());
+        return draw->worldMatrix[3].x;
+    };
+
+    auto *transform = object.GetTransform();
+    transform->SetPosition({-1.0f, 0.0f, 0.0f});
+    auto original = capture();
+    assert(modelX(*original) == -1.0f);
+    const auto *recycledSlot = original.get();
+
+    transform->SetPosition({1.0f, 0.0f, 0.0f});
+    const auto moved = capture();
+    assert(modelX(*moved) == 1.0f && modelX(*original) == -1.0f);
+    original.reset();
+    {
+        // This slot still holds its old draw calls behind the borrowed view.
+        const auto borrowed = capture();
+        assert(borrowed.get() == recycledSlot && &borrowed->DrawCalls() == &moved->DrawCalls());
+    }
+    const auto beforeReset = capture();
+    ++runtimeWorld.simulation.simulationEpoch;
+    const auto afterReset = capture();
+    assert(afterReset.get() == recycledSlot);
+    assert(afterReset->TransformRevision() == beforeReset->TransformRevision());
+    assert(modelX(*afterReset) == 1.0f && modelX(*beforeReset) == 1.0f);
+
+    transform->SetPosition({0.0f, 0.0f, 0.0f});
+}
 } // namespace
 
 int main()
@@ -86,6 +127,7 @@ int main()
     manager.SetActiveScene(sceneA);
     const bool published = manager.PublishRuntimeWorld(runtimeWorld.id);
     assert(published);
+    CheckRecycledGeometryRevisions(runtimeWorld, *objectsA.rendered);
 
     SceneRenderExtractor extractor;
     RenderWorldSnapshot world;

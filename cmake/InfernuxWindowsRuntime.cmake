@@ -27,7 +27,10 @@ file(GENERATE OUTPUT "${_infernux_dll_catalog}" CONTENT "$<JOIN:${_infernux_dll_
 set(_infernux_dll_resolver "${Python3_EXECUTABLE}" -I -X utf8
     "${CMAKE_CURRENT_LIST_DIR}/windows_runtime_dlls.py" "${INFERNUX_PE_INSPECTOR}"
     --targets "${_infernux_dll_catalog}" "$<$<CONFIG:Debug>:--developer-crt>")
-set(_infernux_wheel_pe_roots "$<TARGET_FILE:_Infernux>" "$<TARGET_FILE:_InfernuxBootstrap>")
+set(_infernux_wheel_pe_roots
+    "$<TARGET_FILE:_Infernux>"
+    "$<TARGET_FILE:_InfernuxBootstrap>"
+    "$<TARGET_FILE:InfernuxModelImport>")
 if(NOT INFERNUX_USE_TARGET_PYTHON)
     list(APPEND _infernux_wheel_pe_roots "$<TARGET_FILE:InfernuxEditorProgress>")
 endif()

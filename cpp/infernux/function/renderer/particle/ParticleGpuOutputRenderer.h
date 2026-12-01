@@ -2,7 +2,7 @@
 
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/rhi/RhiCommand.h>
-#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/shader/ShaderViewBindings.h>
 
 #include <array>
@@ -32,8 +32,8 @@ enum class GpuParticleOutputType : uint8_t
     return type == GpuParticleOutputType::Mesh ? rhi::CullMode::Back : rhi::CullMode::None;
 }
 
-[[nodiscard]] inline MaterialPassPipelineDescriptor
-ParticleOutputPass(MaterialPassPipelineDescriptor pass, bool receiveSceneLighting)
+[[nodiscard]] inline MaterialPassPipelineDescriptor ParticleOutputPass(MaterialPassPipelineDescriptor pass,
+                                                                       bool receiveSceneLighting)
 {
     if (pass.target == ShaderCompileTarget::ForwardPlus && !receiveSceneLighting)
         pass.target = ShaderCompileTarget::Forward;
@@ -86,7 +86,7 @@ class ParticleGpuOutputRenderer
     [[nodiscard]] virtual int32_t RenderQueue() const noexcept = 0;
     [[nodiscard]] virtual bool RequiresSceneDepth() const noexcept = 0;
     [[nodiscard]] virtual bool PrepareDrawPipeline(const MaterialPassPipelineDescriptor &, rhi::BindingLayoutHandle,
-                                                    bool, const rhi::GraphicsPipelinePreparer &)
+                                                   bool)
     {
         return true;
     }

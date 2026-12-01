@@ -104,6 +104,12 @@ class Rigidbody : public PhysicsBody
         return m_ecsHandle;
     }
 
+    [[nodiscard]] PhysicsECSStore &Store() const noexcept
+    {
+        return *m_store;
+    }
+    void MigrateToStore(PhysicsECSStore &targetStore);
+
     // ====================================================================
     // Lifecycle
     // ====================================================================
@@ -339,6 +345,9 @@ class Rigidbody : public PhysicsBody
     bool DeserializeDocument(const nlohmann::json &document) override;
     [[nodiscard]] std::unique_ptr<Component> Clone() const override;
 
+  protected:
+    void CopyRigidbodyAuthoringTo(Rigidbody &clone) const;
+
   private:
     friend class Ragdoll;
     enum class BodyCommandKind : uint8_t
@@ -402,14 +411,15 @@ class Rigidbody : public PhysicsBody
     /// Pool-backed data — read access
     [[nodiscard]] const RigidbodyECSData &Data() const
     {
-        return PhysicsECSStore::Instance().GetRigidbody(m_ecsHandle);
+        return m_store->GetRigidbody(m_ecsHandle);
     }
     /// Pool-backed data — write access
     [[nodiscard]] RigidbodyECSData &DataMut() const
     {
-        return PhysicsECSStore::Instance().GetRigidbody(m_ecsHandle);
+        return m_store->GetRigidbody(m_ecsHandle);
     }
 
+    PhysicsECSStore *m_store = nullptr;
     ECSHandle m_ecsHandle;
     std::optional<RigidbodyMassProperties> PrepareMass(float mass) const;
     std::optional<RigidbodyMassProperties> m_massProperties;

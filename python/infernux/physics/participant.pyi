@@ -24,4 +24,5 @@ class PhysicsBuildPlan:
     def participant(self, *, initialize: Work, predict: Work | None = ..., prepare: Work | None = ...,
                     exchange: Work | None = ..., accept: Work | None = ...,
                     controls: Mapping[str, tuple[Buffer, Any]] | None = ..., count: int,
-                    rigidbodies: Sequence[Rigidbody] = ...) -> Participant: ...
+                    rigidbodies: Sequence[Rigidbody] = ...,
+                    exchange_states: Mapping[str, tuple[Participant, str]] | None = ...) -> Participant: ...

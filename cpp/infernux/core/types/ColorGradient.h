@@ -74,9 +74,9 @@ inline glm::vec4 Evaluate(const std::vector<ColorGradientKey> &keys, float time,
         return a.color;
     const float t = (time - a.time) / (b.time - a.time);
     if (mode == ColorGradientMode::PerceptualBlend)
-        return glm::vec4(OklabToLinearRgb(glm::mix(LinearRgbToOklab(glm::vec3(a.color)),
-                                                   LinearRgbToOklab(glm::vec3(b.color)), t)),
-                         glm::mix(a.color.a, b.color.a, t));
+        return glm::vec4(
+            OklabToLinearRgb(glm::mix(LinearRgbToOklab(glm::vec3(a.color)), LinearRgbToOklab(glm::vec3(b.color)), t)),
+            glm::mix(a.color.a, b.color.a, t));
     return glm::mix(a.color, b.color, t);
 }
 
@@ -85,7 +85,8 @@ inline nlohmann::json ToJson(const std::vector<ColorGradientKey> &keys, ColorGra
 {
     nlohmann::json document = {{"keys", nlohmann::json::array()}, {"mode", ModeNames[static_cast<size_t>(mode)]}};
     for (const auto &key : keys)
-        document["keys"].push_back({{"time", key.time}, {"color", {key.color.r, key.color.g, key.color.b, key.color.a}}});
+        document["keys"].push_back(
+            {{"time", key.time}, {"color", {key.color.r, key.color.g, key.color.b, key.color.a}}});
     return document;
 }
 

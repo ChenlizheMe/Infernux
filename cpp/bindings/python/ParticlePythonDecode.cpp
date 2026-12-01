@@ -367,6 +367,30 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
             }
             program.vectorFields.textureParameters.push_back(std::move(decoded));
         }
+        if (layout.contains("external_tensor_interfaces") && !layout["external_tensor_interfaces"].is_none()) {
+            const py::sequence externalTensors = py::cast<py::sequence>(layout["external_tensor_interfaces"]);
+            program.externalTensors.reserve(externalTensors.size());
+            for (const py::handle item : externalTensors) {
+                if (!py::isinstance<py::dict>(item))
+                    throw std::invalid_argument("GPU ExternalTensorInterface layout must contain dictionaries");
+                const py::dict ext = py::reinterpret_borrow<py::dict>(item);
+                for (const char *name : {"stable_id", "binding_slot", "native_buffer"}) {
+                    if (!ext.contains(name))
+                        throw std::invalid_argument(std::string("GPU ExternalTensorInterface is missing ") + name);
+                }
+                if (ext["native_buffer"].is_none())
+                    throw std::invalid_argument("GPU ExternalTensorInterface native_buffer is None");
+                particle::GpuParticleExternalTensorProgram decoded;
+                decoded.stableId = py::cast<std::string>(ext["stable_id"]);
+                decoded.bindingSlot = py::cast<uint32_t>(ext["binding_slot"]);
+                decoded.buffer = py::cast<std::shared_ptr<rhi::ComputeBuffer>>(ext["native_buffer"]);
+                if (ext.contains("byte_offset") && !ext["byte_offset"].is_none())
+                    decoded.byteOffset = py::cast<uint64_t>(ext["byte_offset"]);
+                if (ext.contains("byte_size") && !ext["byte_size"].is_none())
+                    decoded.byteSize = py::cast<uint64_t>(ext["byte_size"]);
+                program.externalTensors.push_back(std::move(decoded));
+            }
+        }
     }
 
     if (!py::isinstance<py::dict>(value["update_render_fusion"]))
@@ -375,14 +399,16 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
     if (!fusion.contains("eligible") || !fusion.contains("fused_stage") ||
         !py::isinstance<py::bool_>(fusion["eligible"]) || !py::isinstance<py::str>(fusion["fused_stage"]))
         throw std::invalid_argument("GPU particle update_render_fusion is missing eligibility metadata");
-    program.supportsFusedUpdateRendering = py::cast<bool>(fusion["eligible"]);
+    const bool fusionEligible = py::cast<bool>(fusion["eligible"]);
     const std::string fusedStage = py::cast<std::string>(fusion["fused_stage"]);
-    if (program.supportsFusedUpdateRendering) {
+    if (fusionEligible) {
         if (fusedStage != "update_rendering_fused")
             throw std::invalid_argument("GPU particle fused stage metadata is invalid");
     } else if (!fusedStage.empty()) {
         throw std::invalid_argument("GPU particle ineligible fusion metadata must not name a fused stage");
     }
+    // WGSL artifacts keep graph eligibility but use the separate update and export stages.
+    program.supportsFusedUpdateRendering = fusionEligible && shaderTarget == ShaderCodeTarget::SpirV;
 
     if (!py::isinstance<py::dict>(value["stages"]))
         throw std::invalid_argument("GPU particle stages must be a dictionary");
@@ -431,7 +457,8 @@ particle::GpuParticleEmitterProgram DecodeGpuParticleEmitterProgram(const py::di
         } else if (outputType == "ribbon") {
             decoded.type = particle::GpuParticleOutputType::Ribbon;
         } else {
-            throw std::invalid_argument("GPU particle output_type must be 'sprite', 'mesh', or 'ribbon'");
+            throw std::invalid_argument(
+                "GPU particle output_type must be 'sprite', 'mesh', or 'ribbon'");
         }
         decoded.semantics.receiveSceneLighting = py::cast<bool>(output["receive_scene_lighting"]);
         decoded.semantics.receiveShadows = py::cast<bool>(output["receive_shadows"]);

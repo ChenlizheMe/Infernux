@@ -20,6 +20,7 @@ struct ParticleRenderInstance {
     float4 scale_custom;
     uint4 ribbon_data;
     float4 custom_data;
+    float4 custom_data1;
     float4 previous_position_history;
 };
 [[vk::binding(0, 0)]] StructuredBuffer<ParticleVisibilityInstance> visibility;
@@ -96,7 +97,8 @@ struct GpuParticleCullShaderSources
 
 inline std::string_view GpuParticleCullShaderSources::Reset() noexcept
 {
-    static const std::string Source = shader_sources::cull::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
+    static const std::string Source =
+        shader_sources::cull::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     bool ribbon_segments = pc.mode == 1u;
     draw_indirect_arguments[0].draw_vertex_count = ribbon_segments ? 6u : pc.vertex_count;
@@ -223,13 +225,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     }
 }
 )slang",
-                                                  false);
+                                                                        false);
     return Source;
 }
 
 inline std::string_view GpuParticleCullShaderSources::Finalize() noexcept
 {
-    static const std::string Source = shader_sources::cull::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
+    static const std::string Source =
+        shader_sources::cull::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     // A skipped (empty or coarse-rejected) Cull retains Reset's zero count.
     uint visible_count = min(draw_indirect_arguments[0].draw_instance_count.load(), pc.capacity);

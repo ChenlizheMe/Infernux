@@ -219,7 +219,7 @@ static void CheckResizablePopup()
     ImGui::DestroyContext();
 }
 
-static void CheckRangedSliderEditReporting(bool integer)
+static void CheckRangedSliderEditReporting(bool integer, bool numeric)
 {
     CreateImGuiTestContext();
     auto &io = ImGui::GetIO();
@@ -232,13 +232,17 @@ static void CheckRangedSliderEditReporting(bool integer)
     infernux::InxGUIContext::s_monoFont = io.Fonts->Fonts[0];
     infernux::InxGUIContext context;
     ImVec2 clickPoint;
-    float value = 0;
-    int integerValue = 0;
-    for (int frame = 0; frame < 5; ++frame) {
+    float value = numeric ? 0.5f : 0.0f;
+    int integerValue = numeric ? 50 : 0;
+    for (int frame = 0; frame < 7; ++frame) {
         if (frame == 2) {
             io.AddMousePosEvent(clickPoint.x, clickPoint.y);
             io.AddMouseButtonEvent(0, true);
         } else if (frame == 3) {
+            io.AddMousePosEvent(clickPoint.x + (numeric ? 100 : 250), clickPoint.y);
+        } else if (frame == 4) {
+            io.AddMousePosEvent(clickPoint.x - 220, clickPoint.y);
+        } else if (frame == 5) {
             io.AddMouseButtonEvent(0, false);
         }
         ImGui::NewFrame();
@@ -254,13 +258,19 @@ static void CheckRangedSliderEditReporting(bool integer)
         const ImVec2 hi = ImGui::GetItemRectMax();
         assert(hi.x - lo.x >= 299);
         if (frame < 2) {
-            clickPoint = ImVec2(lo.x + 100, (lo.y + hi.y) * 0.5f);
+            clickPoint = ImVec2(numeric ? hi.x - 28 : lo.x + 100, (lo.y + hi.y) * 0.5f);
             assert(!context.IsItemEdited());
         } else if (frame == 2) {
             assert(integer ? integerValue > 20 : value > 0.2f);
-            assert(context.IsItemEdited());
+            assert(context.IsItemEdited() != numeric);
             assert(ImGui::IsItemActive());
         } else if (frame == 3) {
+            assert(integer ? integerValue == 100 : value == 1.0f);
+            assert(context.IsItemEdited());
+        } else if (frame == 4) {
+            assert(integer ? integerValue == 0 : value == 0.0f);
+            assert(context.IsItemEdited());
+        } else if (frame == 5) {
             assert(ImGui::IsItemDeactivatedAfterEdit());
         }
         ImGui::End();
@@ -272,8 +282,9 @@ static void CheckRangedSliderEditReporting(bool integer)
 
 int main()
 {
-    CheckRangedSliderEditReporting(false);
-    CheckRangedSliderEditReporting(true);
+    for (bool integer : {false, true})
+        for (bool numeric : {false, true})
+            CheckRangedSliderEditReporting(integer, numeric);
     CheckAutoHeightIconButton();
     CheckResizablePopup();
     for (float scale : {1.0f, 2.0f})

@@ -1,4 +1,5 @@
 #include "ScriptableRenderContext.h"
+#include <algorithm>
 #include <chrono>
 #include <core/log/InxLog.h>
 #include <core/types/ShaderTypes.h>
@@ -47,6 +48,8 @@ void ScriptableRenderContext::BeginViewCapture(std::shared_ptr<const RenderWorld
     m_gizmoCtx.activeScene = source->scenes.active;
     m_renderWorldOwner = std::move(world);
     m_cachedCameraView = std::make_shared<const RenderViewData>(view);
+    if (m_captureServices.retainedPlan)
+        m_retainedPlan = m_captureServices.retainedPlan(view.cameraId);
     m_recordedPlan = std::make_shared<RenderViewPlan>();
     m_recordedPlan->world = m_renderWorldOwner;
     m_recordedPlan->view = m_cachedCameraView;
@@ -76,6 +79,23 @@ bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
     try {
         if (!m_recordedPlan)
             return m_execution->apply(*this, desc);
+        if (m_prepareInitialFullscreen && !m_captureServices.prepareFullscreenShaders(desc)) {
+            m_waitingForFullscreenShaders = true;
+            m_recordedPlan->graph.reset();
+            m_recordedPlan->state = RenderViewPlanState::Pending;
+            m_submitted = false;
+            return true;
+        }
+        m_waitingForFullscreenShaders =
+            !m_prepareInitialFullscreen && m_retainedPlan && m_retainedPlan->graph && m_retainedPlan->draws.empty() &&
+            m_retainedPlan->commands.empty() && m_captureServices.prepareFullscreenShaders &&
+            IsLightingGraphTransition(*m_retainedPlan->graph, desc) &&
+            !m_captureServices.prepareFullscreenShaders(desc);
+        if (m_waitingForFullscreenShaders) {
+            m_recordedPlan->graph = m_retainedPlan->graph;
+            m_recordedPlan->parameters = m_retainedPlan->parameters;
+            return true;
+        }
         m_recordedPlan->graph =
             AcquireRenderGraphPublication(desc, m_captureServices.prepareMaterial, m_captureServices.acquireProgram);
         return true;
@@ -89,6 +109,8 @@ bool ScriptableRenderContext::ApplyGraph(const RenderGraphDescription &desc)
 void ScriptableRenderContext::UpdateParameterBlocks(const std::vector<GraphParameterBlockUpdate> &updates)
 {
     if (m_recordedPlan) {
+        if (m_waitingForFullscreenShaders)
+            return;
         auto &parameters = m_recordedPlan->parameters;
         parameters.insert(parameters.end(), updates.begin(), updates.end());
     } else {
@@ -102,7 +124,37 @@ void ScriptableRenderContext::SubmitCulling(CullingResults &culling)
         m_execution->submit(*this, culling);
         return;
     }
-    m_recordedPlan->culling = culling;
+    RecordViewSubmission(&culling);
+}
+
+void ScriptableRenderContext::RecordViewSubmission(const CullingResults *culling)
+{
+    if (m_waitingForFullscreenShaders && !m_recordedPlan->graph)
+        return;
+    if (!m_recordedPlan->graph && m_retainedPlan && m_retainedPlan->graph)
+        m_recordedPlan->graph = m_retainedPlan->graph;
+    if (m_retainedPlan && !m_retainedPlan->parameters.empty() && m_recordedPlan->graph && m_retainedPlan->graph &&
+        m_recordedPlan->graph->sourceRevision != 0 &&
+        m_recordedPlan->graph->sourceRevision == m_retainedPlan->graph->sourceRevision && m_retainUnappliedParameters &&
+        !m_waitingForFullscreenShaders) {
+        std::vector<GraphParameterBlockUpdate> merged;
+        merged.reserve(m_retainedPlan->parameters.size() + m_recordedPlan->parameters.size());
+        for (const auto &prior : m_retainedPlan->parameters) {
+            const bool overridden =
+                std::any_of(m_recordedPlan->parameters.begin(), m_recordedPlan->parameters.end(),
+                            [&prior](const auto &current) { return current.id == prior.id; });
+            if (!overridden)
+                merged.push_back(prior);
+        }
+        merged.insert(merged.end(), m_recordedPlan->parameters.begin(), m_recordedPlan->parameters.end());
+        m_recordedPlan->parameters = std::move(merged);
+    }
+    if (culling) {
+        m_recordedPlan->culling = *culling;
+        m_recordedPlan->deferredShadowCasters.reset();
+    } else {
+        m_recordedPlan->deferredShadowCasters = m_captureServices.includeShadowCasters;
+    }
     m_recordedPlan->draws = std::move(m_orderedDrawCalls);
     m_recordedPlan->commands = std::move(m_pendingCommands);
     m_recordedPlan->state = RenderViewPlanState::Submitted;
@@ -111,7 +163,19 @@ void ScriptableRenderContext::SubmitCulling(CullingResults &culling)
 
 bool ScriptableRenderContext::IsGraphRevisionCurrent(uint64_t revision) const
 {
-    return !m_recordedPlan && m_execution->isCurrent(*this, revision);
+    if (!m_recordedPlan)
+        return m_execution && m_execution->isCurrent(*this, revision);
+    if (revision == 0)
+        return false;
+    if (m_recordedPlan->graph)
+        return m_recordedPlan->graph->sourceRevision == revision;
+    if (m_prepareInitialFullscreen)
+        return false;
+    if (m_execution && !m_execution->isCurrent(*this, revision))
+        return false;
+    return m_retainedPlan && m_retainedPlan->graph &&
+           IsRenderGraphPublicationCurrent(*m_retainedPlan->graph, revision, m_captureServices.prepareMaterial,
+                                           m_captureServices.acquireProgram);
 }
 
 int ScriptableRenderContext::GetOutputSamples() const noexcept
@@ -220,9 +284,21 @@ bool ScriptableRenderContext::RenderWithGraph(const RenderGraphDescription &desc
     if (!IsGraphRevisionCurrent(desc.sourceRevision) && !ApplyGraph(desc))
         return false;
     UpdateParameterBlocks(updates);
-    CullingResults &culling = Cull();
-    SubmitCulling(culling);
+    SubmitPreparedGraph();
     return true;
+}
+
+void ScriptableRenderContext::SubmitPreparedGraph()
+{
+    if (m_waitingForFullscreenShaders && !m_recordedPlan->graph)
+        return;
+    const auto &view = *m_cachedCameraView;
+    if (m_execution && m_recordedPlan && m_captureCompletedWorld && view.renderToTexture && view.renderOnDemand &&
+        !m_hasCullData && m_orderedDrawCalls.empty() && m_pendingCommands.empty()) {
+        RecordViewSubmission(nullptr);
+    } else {
+        SubmitCulling(Cull());
+    }
 }
 
 bool ScriptableRenderContext::UsesPublishedWorldUI() const
@@ -238,6 +314,25 @@ void ScriptableRenderContext::SetScreenUISnapshot(CompletedUIFrame snapshot)
     if (!m_recordedPlan || !snapshot || !m_renderWorldOwner->OwnsUI(snapshot->World()))
         throw std::logic_error("Completed UI snapshot must belong to this exact captured World publication");
     m_recordedPlan->ui = std::move(snapshot);
+}
+
+bool ScriptableRenderContext::TryOmitScreenUI()
+{
+    if (!m_recordedPlan || !m_captureCompletedWorld || !m_cachedCameraView ||
+        !m_cachedCameraView->renderToTexture || !m_recordedPlan->worldUI)
+        return false;
+    const auto *graph = m_recordedPlan->graph.get();
+    if (!graph && m_retainedPlan)
+        graph = m_retainedPlan->graph.get();
+    if (!graph)
+        return false;
+    const auto drawsScreenUI = [](const GraphPassDesc &pass) {
+        return std::any_of(pass.commands.begin(), pass.commands.end(), [](const GraphCommandDesc &command) {
+            return command.type == GraphCommandType::DrawScreenUI;
+        });
+    };
+    m_recordedPlan->screenUIOmitted = !std::any_of(graph->passes.begin(), graph->passes.end(), drawsScreenUI);
+    return m_recordedPlan->screenUIOmitted;
 }
 
 void ScriptableRenderContext::ExecuteCommandBuffer(CommandBuffer &cmd)

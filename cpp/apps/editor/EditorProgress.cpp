@@ -25,8 +25,9 @@
 // Python GIL is occupied. EOF also closes the window if the Editor exits.
 int main(int argc, char **argv)
 {
-    if (argc != 5) {
-        std::fprintf(stderr, "Usage: InfernuxEditorProgress <editor-font> <editor-theme> <locale> <editor-pid>\n");
+    if (argc < 5 || argc > 9) {
+        std::fprintf(stderr, "Usage: InfernuxEditorProgress <editor-font> <editor-theme> <locale> <editor-pid> "
+                             "[title] [initial-message] [resume-hint] [footer-status]\n");
         return 1;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -34,7 +35,20 @@ int main(int argc, char **argv)
         return 1;
     }
     const bool chinese = std::string(argv[3]) == "zh";
-    const char *title = chinese ? "INFERNUX · 正在准备场景" : "INFERNUX · Preparing scene";
+    const char *title = (argc >= 6 && argv[5][0] != '\0')
+                            ? argv[5]
+                            : (chinese ? "INFERNUX · 正在准备场景" : "INFERNUX · Preparing scene");
+    const char *initialMessage = (argc >= 7 && argv[6][0] != '\0')
+                                     ? argv[6]
+                                     : (chinese ? "正在准备运行模式…" : "Preparing Play mode…");
+    const char *resumeHint =
+        (argc >= 8 && argv[7][0] != '\0')
+            ? argv[7]
+            : (chinese ? "正在准备场景，编辑器稍后即可继续操作。"
+                       : "The editor will resume when scene preparation finishes.");
+    const char *footerStatus = (argc >= 9 && argv[8][0] != '\0')
+                                   ? argv[8]
+                                   : (chinese ? "正在准备场景资源…" : "Preparing scene resources…");
     SDL_Window *window = SDL_CreateWindow(title, 560, 205,
                                           SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_UTILITY |
                                               SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -84,7 +98,7 @@ int main(int argc, char **argv)
     std::atomic<bool> done{false};
     std::mutex mutex;
     float progress = 0.0f;
-    std::string message = chinese ? "正在准备运行模式…" : "Preparing Play mode…";
+    std::string message = initialMessage;
     std::thread input([&] {
         char line[512];
         while (std::fgets(line, sizeof(line), stdin)) {
@@ -160,8 +174,7 @@ int main(int argc, char **argv)
                               ImGui::GetColorU32(stripe), 4.0f * dpi);
             draw->PopClipRect();
             ImGui::Spacing();
-            ImGui::TextWrapped("%s", chinese ? "正在准备场景，编辑器稍后即可继续操作。"
-                                             : "The editor will resume when scene preparation finishes.");
+            ImGui::TextWrapped("%s", resumeHint);
 
             const float activityY = io.DisplaySize.y - 18.0f * dpi;
             ImVec4 accent = infernux::EditorThemeRegistry::Color("ROLE_ACCENT");
@@ -169,7 +182,7 @@ int main(int argc, char **argv)
             ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(14.0f * dpi, activityY), 3.0f * dpi,
                                                         ImGui::ColorConvertFloat4ToU32(accent));
             ImGui::SetCursorPos(ImVec2(26.0f * dpi, activityY - ImGui::GetFontSize() * 0.5f));
-            ImGui::TextDisabled("%s", chinese ? "正在准备场景资源…" : "Preparing scene resources…");
+            ImGui::TextDisabled("%s", footerStatus);
             ImGui::End();
             ImGui::PopStyleColor();
             ImGui::Render();

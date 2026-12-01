@@ -23,6 +23,7 @@
 #include <function/resources/AssetDependencyGraph.h>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <platform/input/InputManager.h>
 
 namespace infernux
@@ -146,6 +147,13 @@ RuntimeWorld &SceneManager::BeginReservedRuntimeWorld(const std::shared_ptr<Runt
         handle->managementSession ? m_initialRuntimeWorldSettings.value() : CaptureAuthoringWorldSettings();
     auto world = std::make_unique<RuntimeWorld>(handle);
     auto &result = *world;
+    // Reserve the episode before cold scene/participant preparation creates
+    // publications. This state is owned by the local unique_ptr until the
+    // preparing collection accepts it; a failed observer/setup leaves the
+    // shared reservation available without exposing a partial World.
+    ++result.simulation.simulationEpoch;
+    result.simulation.initialPlayEpochReserved = true;
+    InstallTransformObserver(result);
     result.simulation.fixedTimeStep = initial.fixedTimeStep;
     result.simulation.maxFixedDeltaTime = initial.maxFixedDeltaTime;
     result.simulation.timeScale = initial.timeScale;
@@ -346,6 +354,12 @@ void SceneManager::BeginRuntimeWorldRetirement(uint64_t id)
             RefreshPublishedWorldSlots(static_cast<size_t>(next - worlds->begin()));
         }
         RefreshThreadDefaultRandomStorage();
+        // Future draws must immediately stop using this world. Accepted render
+        // work retains its resources through its own completion tickets.
+        if (m_runtimeFrameRetirement)
+            m_runtimeFrameRetirement(id);
+        if (m_runtimeRetirementSource)
+            m_runtimeFrameWork->Wake(m_runtimeRetirementSource);
         const bool playing = std::any_of(m_runtimeWorlds.begin(), m_runtimeWorlds.end(),
                                          [](const auto &candidate) { return candidate->simulation.isPlaying; });
         if (playing != wasPlaying && m_onPlayStateChanged)
@@ -367,28 +381,56 @@ bool SceneManager::RetireRuntimeWorldScenes(uint64_t id)
         return true;
     if (world.executionScopes || world.lifecycle.runtimeLifecycleFrameOpen)
         return false;
-    {
-        const WorldExecutionScope scope(&world);
-        const InputReadScope hostInput({}, 0);
-        if (m_runtimeFrameRetirement)
-            m_runtimeFrameRetirement(world.id);
-        // Scene destruction is the existing synchronous lifecycle quantum. Recheck
-        // the shared Host allowance between Scenes, never halfway through a destructor.
-        const auto available = [this] {
-            return !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() || m_runtimeFrameWork->Remaining() > 0;
-        };
-        if (world.scenes.persistent) {
-            if (!available())
-                return false;
-            ClearRuntimePersistentScene();
-        }
-        while (!world.scenes.loaded.empty()) {
-            if (!available())
-                return false;
-            UnloadScene(world.scenes.loaded.back().get());
-        }
-        world.retirementScenesComplete = true;
+    while (!world.retirementScenesComplete) {
+        // Scene destruction is one synchronous lifecycle quantum. Recheck the
+        // shared Host allowance between Scenes and still finish an empty world.
+        if ((world.scenes.persistent || !world.scenes.loaded.empty()) && m_runtimeFrameWork &&
+            m_runtimeFrameWork->IsActive() && m_runtimeFrameWork->Remaining() <= 0)
+            return false;
+        RetireOneRuntimeWorldScene(world);
     }
+    return true;
+}
+
+void SceneManager::RetireOneRuntimeWorldScene(RuntimeWorld &world)
+{
+    const WorldExecutionScope scope(&world);
+    const InputReadScope hostInput({}, 0);
+    if (world.scenes.persistent)
+        ClearRuntimePersistentScene();
+    else if (!world.scenes.loaded.empty())
+        UnloadScene(world.scenes.loaded.back().get());
+    world.retirementScenesComplete = !world.scenes.persistent && world.scenes.loaded.empty();
+}
+
+FrameWorkFacts SceneManager::DescribeRuntimeWorldRetirements() const
+{
+    FrameWorkFacts facts;
+    facts.pending = !m_retiringWorlds.empty();
+    if (!m_runtimeHasRenderOpportunity || !m_runtimeFrameWork->IsLate())
+        return facts;
+
+    for (const auto &world : m_retiringWorlds) {
+        if (world->executionScopes || world->lifecycle.runtimeLifecycleFrameOpen)
+            continue;
+        if (!world->retirementScenesComplete || PhysicsWorld::Instance().CanRetireDomain(*world)) {
+            facts.host = {world->id, 0, true};
+            break;
+        }
+    }
+    return facts;
+}
+
+bool SceneManager::AdvanceRuntimeWorldRetirement(uint64_t worldId)
+{
+    Scene::RequireNoWorldRetirement();
+    const auto it = std::find_if(m_retiringWorlds.begin(), m_retiringWorlds.end(),
+                                [worldId](const auto &world) { return world->id == worldId; });
+    if (it == m_retiringWorlds.end() || (*it)->executionScopes || (*it)->lifecycle.runtimeLifecycleFrameOpen)
+        return false;
+    if ((*it)->retirementScenesComplete)
+        return FinishRuntimeWorldRetirement(worldId);
+    RetireOneRuntimeWorldScene(**it);
     return true;
 }
 
@@ -448,8 +490,11 @@ void SceneManager::EnsureAuthoringWorld()
     }
     m_authoringWorld = std::make_unique<RuntimeWorld>();
     m_authoringWorld->random = Random::ToolStorage();
+    WorldStoreBundle::PublishSceneManager(this);
+    InstallTransformObserver(*m_authoringWorld);
     RefreshThreadDefaultRandomStorage();
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+    const WorldExecutionScope authorScope(m_authoringWorld.get());
     m_editorCameraObject = std::make_unique<GameObject>("Editor Camera");
     m_editorCameraComponent = m_editorCameraObject->AddComponent<Camera>();
     m_editorCamera.SetCamera(m_editorCameraComponent);
@@ -472,6 +517,92 @@ double SceneManager::GetQueuedSimulationSeconds() const noexcept
         if (!record.automaticHost)
             seconds += double(record.deltaTime) * record.explicitFrames;
     return seconds;
+}
+
+uint64_t SceneManager::GetTotalRuntimeFrameCount() const noexcept
+{
+    uint64_t total = 0;
+    for (const auto &world : m_runtimeWorlds)
+        total += world->simulation.runtimeFrameCount;
+    return total;
+}
+
+double SceneManager::GetSecondsUntilNextPacedFrame() const noexcept
+{
+    if (m_runtimeFramePeriod <= 0.0 || HasPendingRuntimeSteps() || m_pausedStepObservationPending)
+        return 0.0;
+    const double now = GameFrameClockSeconds();
+    double earliest = (std::numeric_limits<double>::max)();
+    bool anyPaced = false;
+    for (const auto &world : m_runtimeWorlds) {
+        if (!world->simulation.isPlaying || world->simulation.isPaused || world->pausedAuthor.Pending() ||
+            world->frame.phase != RuntimeWorld::FramePhase::Idle)
+            return 0.0;
+        if (world->frame.nextAutomaticStart <= now)
+            return 0.0;
+        earliest = (std::min)(earliest, world->frame.nextAutomaticStart - now);
+        anyPaced = true;
+    }
+    return anyPaced ? earliest : 0.0;
+}
+
+RuntimeWorld::FixedStepTimingSample *SceneManager::FindOrCreateFixedStepTiming(RuntimeWorld &world,
+                                                                               uint64_t stepIndex) noexcept
+{
+    auto &sim = world.simulation;
+    for (size_t i = 0; i < sim.fixedStepTimingCount; ++i) {
+        const size_t slot =
+            (sim.fixedStepTimingWrite + RuntimeWorld::SimulationState::kFixedStepTimingCapacity - 1 - i) %
+            RuntimeWorld::SimulationState::kFixedStepTimingCapacity;
+        auto &entry = sim.fixedStepTimings[slot];
+        if (entry.simulationEpoch == sim.simulationEpoch && entry.stepIndex == stepIndex)
+            return &entry;
+    }
+    const size_t slot = sim.fixedStepTimingWrite;
+    sim.fixedStepTimingWrite = (slot + 1) % RuntimeWorld::SimulationState::kFixedStepTimingCapacity;
+    if (sim.fixedStepTimingCount < RuntimeWorld::SimulationState::kFixedStepTimingCapacity)
+        ++sim.fixedStepTimingCount;
+    auto &entry = sim.fixedStepTimings[slot];
+    entry = {};
+    entry.stepIndex = stepIndex;
+    entry.simulationEpoch = sim.simulationEpoch;
+    return &entry;
+}
+
+void SceneManager::RecordPresentedWorldFrame(uint64_t worldId, uint64_t simulationEpoch, uint64_t completedWorldFrame,
+                                             uint64_t acceptedNs) noexcept
+{
+    if (!acceptedNs || !completedWorldFrame)
+        return;
+    auto *world = FindRuntimeWorld(worldId);
+    if (!world || world->simulation.simulationEpoch != simulationEpoch)
+        return;
+    auto &sim = world->simulation;
+    for (size_t i = 0; i < sim.fixedStepTimingCount; ++i) {
+        auto &entry = sim.fixedStepTimings[i];
+        if (entry.simulationEpoch == simulationEpoch && entry.logicalFrame != 0 &&
+            entry.logicalFrame <= completedWorldFrame && entry.presentAcceptedNs == 0) {
+            entry.presentAcceptedNs = acceptedNs;
+        }
+    }
+}
+
+std::vector<RuntimeWorld::FixedStepTimingSample> SceneManager::GetFixedStepTimings() const
+{
+    std::vector<RuntimeWorld::FixedStepTimingSample> result;
+    const auto *world = QueryWorld();
+    if (!world)
+        return result;
+    const auto &sim = world->simulation;
+    result.reserve(sim.fixedStepTimingCount);
+    const size_t capacity = RuntimeWorld::SimulationState::kFixedStepTimingCapacity;
+    const size_t start = sim.fixedStepTimingCount == capacity ? sim.fixedStepTimingWrite : 0;
+    for (size_t i = 0; i < sim.fixedStepTimingCount; ++i) {
+        const auto &entry = sim.fixedStepTimings[(start + i) % capacity];
+        if (entry.simulationEpoch == sim.simulationEpoch)
+            result.push_back(entry);
+    }
+    return result;
 }
 
 void SceneManager::SetRuntimeFramePublicationCallbacks(std::function<bool(RuntimeWorld &)> publish,
@@ -568,6 +699,7 @@ bool SceneManager::TryPublishRuntimeFrame()
     auto &world = CurrentWorld();
     if (world.frame.phase != RuntimeWorld::FramePhase::Publish || !CanContinueRuntimeFrame())
         return false;
+    const ScenePhaseTimer timer{IsOwnerThreadOrUnset() ? &m_lastFrameProfile.renderPublicationMs : nullptr};
     const auto admittedState = GetSimulationState();
     const auto publish = m_runtimeFramePublication;
     if (publish && !world.render.initialPhysicsPosesReady)
@@ -587,6 +719,15 @@ bool SceneManager::TryPublishRuntimeFrame()
     if (GetSimulationState() != admittedState)
         return false;
     CloseRuntimeFrame(true);
+    const uint64_t snapshotNs = GameFrameClockNanoseconds();
+    for (size_t i = 0; i < world.simulation.fixedStepTimingCount; ++i) {
+        auto &sample = world.simulation.fixedStepTimings[i];
+        if (sample.simulationEpoch == world.simulation.simulationEpoch && sample.publishedNs != 0 &&
+            sample.logicalFrame == 0) {
+            sample.logicalFrame = world.simulation.runtimeFrameCount;
+            sample.snapshotPublishedNs = snapshotNs;
+        }
+    }
     if (publishView)
         EmitRuntimeFrameBarrier(RuntimeFrameBarrier::SnapshotPublication);
     return GetSimulationState() == admittedState;
@@ -655,12 +796,15 @@ void SceneManager::PlayCurrentWorld()
     world.frame.stepLogicalFrameTarget = 0;
     world.simulation.stepFrameOpen = false;
     if (fresh) {
-        ++world.simulation.simulationEpoch;
+        if (!std::exchange(world.simulation.initialPlayEpochReserved, false))
+            ++world.simulation.simulationEpoch;
         world.simulation.startupPending = true;
         world.simulation.fixedStepIndex = 0;
         world.simulation.completedFixedStepIndex = 0;
         world.simulation.publishedFixedStepIndex = 0;
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+        world.simulation.fixedStepTimingWrite = 0;
+        world.simulation.fixedStepTimingCount = 0;
     }
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     AudioEngine::Instance().RefreshWorldState(world);

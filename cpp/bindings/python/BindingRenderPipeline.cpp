@@ -176,6 +176,8 @@ void RegisterRenderPipelineBindings(py::module_ &m)
                                [](const ScriptableRenderContext &c) { return c.UIWorld().CompletedWorldFrame(); })
         .def_property_readonly("_uses_shared_scene_ui", &ScriptableRenderContext::UsesSharedSceneUI)
         .def_property_readonly("_uses_published_world_ui", &ScriptableRenderContext::UsesPublishedWorldUI)
+        .def("_try_omit_screen_ui", &ScriptableRenderContext::TryOmitScreenUI)
+        .def("_submit_prepared_graph", &ScriptableRenderContext::SubmitPreparedGraph)
 #if !defined(INFERNUX_PYBIND_WEB_PLAYER)
         .def("capture_screen_ui", &ScriptableRenderContext::CaptureScreenUI, py::arg("renderer"))
 #endif

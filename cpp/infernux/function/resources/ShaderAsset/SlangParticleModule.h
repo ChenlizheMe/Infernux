@@ -38,6 +38,7 @@ public struct InxParticleInstance {
     public float4 scale_custom;
     public uint4 ribbon_data;
     public float4 custom_data;
+    public float4 custom_data1;
     public float4 previous_position_history;
 };
 public struct InxParticleDrawValues {

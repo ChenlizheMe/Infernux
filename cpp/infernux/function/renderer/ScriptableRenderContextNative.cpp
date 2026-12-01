@@ -3,11 +3,9 @@
 #include "EditorTools.h"
 #include "FullscreenRenderer.h"
 #include "GizmosDrawCallBuffer.h"
-#include "InxVkCoreModular.h"
 #include "SceneRenderGraph.h"
 #include "SceneSkyboxDraw.h"
 #include "ScriptableRenderContext.h"
-#include "vk/RhiVulkanTypes.h"
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxMesh/InxMesh.h>
@@ -38,8 +36,8 @@ const ScriptableRenderContext::Execution ScriptableRenderContext::s_nativeExecut
     [](const auto &context, uint64_t revision) { return context.IsNativeGraphCurrent(revision); },
 };
 
-ScriptableRenderContext::ScriptableRenderContext(InxVkCoreModular *vkCore, SceneRenderGraph *graph, uint64_t draw,
-                                                 const EditorGizmosContext &gizmoCtx,
+ScriptableRenderContext::ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph,
+                                                 uint64_t draw, const EditorGizmosContext &gizmoCtx,
                                                  std::shared_ptr<const RenderWorldFrame> world,
                                                  const RenderViewData &view, bool completedWorld)
     : m_vkCore(vkCore), m_graph(graph), m_draw(draw), m_gizmoCtx(gizmoCtx)
@@ -50,17 +48,38 @@ ScriptableRenderContext::ScriptableRenderContext(InxVkCoreModular *vkCore, Scene
         !graph || graph->GetRenderViewContext().kind != rhi::RenderViewKind::Preview;
     m_captureServices.prepareMaterial = [vkCore](const auto &material) { vkCore->PrepareMaterialAuthoring(material); };
     m_captureServices.acquireProgram = [vkCore](const auto &name) {
-        return vkCore->GetFullscreenPipelineCache()->AcquireProgram(name);
+        return vkCore->ShaderPrograms().GetFullscreenPipelineCache()->AcquireProgram(name);
+    };
+    if (graph && graph->HasExecutedCurrentGraph() && !view.editorView && !view.renderToTexture)
+        m_captureServices.prepareFullscreenShaders = [graph](const auto &description) {
+            return graph->PrepareFullscreenShaders(description);
+        };
+    const auto worldId = view.worldId;
+    m_captureServices.retainedPlan = [graph, completedWorld, worldId](uint64_t cameraId) -> std::shared_ptr<const RenderViewPlan> {
+        if (completedWorld) {
+            if (const auto latest = SceneRenderBridge::Instance().AcquireLatestDisplayPublication(worldId)) {
+                const auto found = latest->plans.find(cameraId);
+                if (found != latest->plans.end())
+                    return found->second;
+            }
+        }
+        return graph ? graph->GetAppliedPlan() : nullptr;
     };
     BeginViewCapture(std::move(world), view, completedWorld);
+    m_retainUnappliedParameters = m_retainedPlan && (!graph || graph->GetAppliedPlan() != m_retainedPlan);
     SetupCameraProperties();
 }
 
-ScriptableRenderContext::ScriptableRenderContext(InxVkCoreModular *vkCore, SceneRenderGraph *graph, uint64_t draw,
-                                                 const EditorGizmosContext &gizmoCtx, const RenderViewPlan &plan)
+ScriptableRenderContext::ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph,
+                                                 uint64_t draw, const EditorGizmosContext &gizmoCtx,
+                                                 const RenderViewPlan &plan)
     : m_execution(&s_nativeExecution), m_vkCore(vkCore), m_graph(graph), m_draw(draw), m_gizmoCtx(gizmoCtx),
       m_cachedCameraView(plan.view), m_renderWorldOwner(plan.world)
 {
+    if (plan.deferredShadowCasters.has_value()) {
+        m_captureServices.culler = &SceneRenderBridge::Instance().GetSceneRenderer();
+        m_captureServices.includeShadowCasters = *plan.deferredShadowCasters;
+    }
     SetupCameraProperties();
 }
 
@@ -76,7 +95,6 @@ void ScriptableRenderContext::SetupNativeCameraProperties()
 
 bool ScriptableRenderContext::ApplyNativeGraph(const RenderGraphDescription &desc)
 {
-
 #if INFERNUX_FRAME_PROFILE
     using Clock = std::chrono::high_resolution_clock;
     const auto t0 = Clock::now();
@@ -92,14 +110,12 @@ bool ScriptableRenderContext::ApplyNativeGraph(const RenderGraphDescription &des
 
 void ScriptableRenderContext::UpdateNativeParameterBlocks(const std::vector<GraphParameterBlockUpdate> &updates)
 {
-
     if (m_graph && !updates.empty())
         m_graph->UpdateParameterBlocks(updates);
 }
 
 void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 {
-
 #if INFERNUX_FRAME_PROFILE
     using Clock = std::chrono::high_resolution_clock;
     const auto submitStart = Clock::now();
@@ -128,14 +144,7 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         submissionSignature ^= value;
         submissionSignature *= 1099511628211ULL;
     };
-    // Camera culling publishes a monotonic content revision. RenderWorld
-    // publications rotate between recyclable frame objects, so pointer values
-    // cannot represent draw-list identity.
     mixSubmission(culling.visibleListRevision);
-    // RenderWorld publications rotate between recyclable frame objects. The
-    // shadow vector address therefore changes even when its contents do not.
-    // Use the camera cache revision as the durable identity instead of that
-    // transient address, otherwise a static scene can never reuse submission.
     mixSubmission(culling.shadowListRevision);
     const bool drawSkyboxForSignature =
         !m_cachedCameraView->valid || m_cachedCameraView->clearFlags == CameraClearFlags::Skybox;
@@ -153,7 +162,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     const bool signatureReusable =
         graphAvailable && m_graph->CanReuseCachedSubmission(submissionSignature, objectBufferRevision);
     if (!hasEditorAppenders && visibleListReusable && shadowListReusable && signatureReusable) {
-        // The cached shadow list borrows storage from the same retained world snapshot.
         if (m_cachedCameraView->valid)
             m_graph->SetCachedCameraView(*m_cachedCameraView);
         m_vkCore->SetDrawCalls(&m_graph->GetCachedDrawCalls());
@@ -182,8 +190,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     }
 #endif
 
-    // Reuse the graph's previously allocated DrawCall vector and update poses in place to avoid
-    // thousands of 32-char GUID string heap allocations and shared_ptr atomic refcount ops per step.
 #if INFERNUX_FRAME_PROFILE
     auto t0 = Clock::now();
 #endif
@@ -203,6 +209,19 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
             DrawCall &dst = m_orderedDrawCalls[i];
             const DrawCall &src = srcDraws[i];
             if (dst.identity == src.identity && dst.objectId == src.objectId && !src.forceBufferUpdate) {
+                if (src.devicePose.value && dst.devicePose.value &&
+                    dst.devicePose.element == src.devicePose.element &&
+                    dst.devicePose.continuity == src.devicePose.continuity && !dst.isStatic && !src.isStatic &&
+                    dst.frustumVisible == src.frustumVisible && dst.castsShadows == src.castsShadows &&
+                    dst.receivesShadows == src.receivesShadows && !dst.forceBufferUpdate &&
+                    dst.material.get() == src.material.get() && dst.parameterBlock.get() == src.parameterBlock.get() &&
+                    !dst.meshVertexBuffer && !src.meshVertexBuffer && !dst.skinBoneMatrices && !src.skinBoneMatrices &&
+                    dst.meshRuntimeVersion == src.meshRuntimeVersion && dst.meshVertices == src.meshVertices &&
+                    dst.meshIndices == src.meshIndices) {
+                    if (dst.devicePose.value.get() != src.devicePose.value.get())
+                        dst.devicePose.value = src.devicePose.value;
+                    continue;
+                }
                 dst.worldMatrix = src.worldMatrix;
                 dst.worldBounds = src.worldBounds;
                 dst.frustumVisible = src.frustumVisible;
@@ -234,8 +253,8 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         if (m_orderedDrawCalls.size() > srcDraws.size())
             m_orderedDrawCalls.resize(srcDraws.size());
         else if (m_orderedDrawCalls.size() < srcDraws.size())
-            m_orderedDrawCalls.insert(m_orderedDrawCalls.end(),
-                                      srcDraws.begin() + static_cast<ptrdiff_t>(commonCount), srcDraws.end());
+            m_orderedDrawCalls.insert(m_orderedDrawCalls.end(), srcDraws.begin() + static_cast<ptrdiff_t>(commonCount),
+                                      srcDraws.end());
         culling.visibleRenderers.Clear();
     } else {
         m_orderedDrawCalls = culling.visibleRenderers.Consume();
@@ -247,7 +266,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     g_srcProfileSnapshot.submitBaseMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 #endif
 
-    // Append skybox draw call only when ClearFlags == Skybox (or no camera set)
     if (signatureSkyboxMaterial) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
@@ -260,7 +278,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
     }
 
-    // Auto-append editor gizmos
     if (m_gizmoCtx.gizmos) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
@@ -277,7 +294,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
     }
 
-    // Auto-append component gizmos (script-side, depth-tested)
     if (m_gizmoCtx.componentGizmos && m_gizmoCtx.componentGizmos->HasData()) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
@@ -299,7 +315,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         hasIcons || m_gizmoCtx.editorTools ? glm::inverse(m_cachedView) : glm::mat4(1.0f);
     const glm::vec3 editorCameraPosition(editorCameraToWorld[3]);
 
-    // Auto-append component gizmo icons using the Scene camera snapshot.
     if (hasIcons) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
@@ -321,7 +336,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 #endif
     }
 
-    // Auto-append editor tools (translate/rotate/scale handles)
     if (m_gizmoCtx.editorTools) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
@@ -342,10 +356,6 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     const std::vector<DrawCall> *shadowSource =
         culling.shadowCasters.Empty() ? nullptr : &culling.shadowCasters.DrawCalls();
 
-    // Compute a lightweight resource-identity fingerprint. World matrices and
-    // visibility intentionally do not participate: neither changes mesh GPU
-    // buffers. The fingerprint still detects a same-sized but different
-    // visible set after camera movement.
     uint64_t bufferIdentity = 1469598103934665603ULL;
     bool hasForcedBufferUpdate = false;
     auto accumulateBufferIdentity = [&](const DrawCall &dc) {
@@ -395,30 +405,18 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
     g_srcProfileSnapshot.ensureBuffersMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 #endif
 
-    // Cache draw calls AND camera VP on the associated render graph.
-    // Each SceneRenderGraph stores its own draw-call set and VP matrices
-    // so the executor lambda can swap them before each graph execution,
-    // ensuring full isolation between Scene View and Game View rendering.
     if (m_graph) {
 #if INFERNUX_FRAME_PROFILE
         t0 = Clock::now();
 #endif
         m_graph->SetCachedRendererList(
             RendererList::Own(std::move(m_orderedDrawCalls), RendererListPurpose::CameraVisible, submittedDomains));
-        // A borrowed full-world shadow list shares the RenderWorld mesh identity.
         const uint64_t shadowIdentity =
             (shadowSource && m_renderWorldOwner && !m_renderWorldOwner->HasForcedBufferUpdate() &&
              shadowSource == &m_renderWorldOwner->DrawCalls().drawCalls)
                 ? m_renderWorldOwner->MeshBufferIdentity()
                 : 0;
         if (shadowSource) {
-            // The cull publication revision includes source content, CPU poses
-            // and transforms, so a newly demanded caster invalidates readiness
-            // even when its mesh buffers have not changed.
-            // A full-world visible source was copied without filtering and its
-            // complete mesh bindings were prepared above. It already owns this
-            // residency, including canonical skybox/editor appends. Forced or
-            // deferred geometry cannot publish the complete-source proof.
             const bool preparedByVisible = borrowedFullWorldList && shadowIdentity != 0 && objectBuffersReady;
             m_graph->SetCachedShadowRendererList(std::move(culling.shadowCasters), shadowIdentity,
                                                  culling.shadowListRevision, preparedByVisible);
@@ -430,11 +428,9 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
         if (m_cachedCameraView->valid) {
             m_graph->SetCachedCameraView(*m_cachedCameraView);
         }
-        // Point VkCore at the graph's cached copy (survives this scope).
         m_vkCore->SetDrawCalls(&m_graph->GetCachedDrawCalls(), true, bufferIdentity);
         m_vkCore->SetShadowDrawCalls(
-            m_graph->HasCachedShadowDrawCalls() ? &m_graph->GetCachedShadowDrawCalls() : nullptr, true,
-            shadowIdentity);
+            m_graph->HasCachedShadowDrawCalls() ? &m_graph->GetCachedShadowDrawCalls() : nullptr, true, shadowIdentity);
 #if INFERNUX_FRAME_PROFILE
         g_srcProfileSnapshot.cacheGraphMs += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 #endif
@@ -451,7 +447,9 @@ void ScriptableRenderContext::SubmitNativeCulling(CullingResults &culling)
 
 bool ScriptableRenderContext::IsNativeGraphCurrent(uint64_t sourceRevision) const
 {
-    return !m_recordedPlan && m_graph && m_graph->IsPythonGraphCurrent(sourceRevision);
+    if (!m_recordedPlan)
+        return m_graph && m_graph->IsPythonGraphCurrent(sourceRevision);
+    return !m_graph || m_graph->IsPythonGraphCurrent(sourceRevision);
 }
 
 void ScriptableRenderContext::MarkSubmitted(uint64_t objectBindingIdentity, bool reusesObjectBindings)
@@ -482,7 +480,7 @@ bool ScriptableRenderContext::ExecutePlan(const std::shared_ptr<const RenderView
         return false;
     if (plan->ui && !m_renderWorldOwner->OwnsUI(plan->ui->World()))
         throw std::logic_error("Game UI plan does not own the selected completed World");
-    if (!m_cachedCameraView->editorView && m_renderWorldOwner->CompletedWorldFrame() && !plan->ui)
+    if (!m_cachedCameraView->editorView && m_renderWorldOwner->CompletedWorldFrame() && !plan->HasCompletedScreenUI())
         throw std::logic_error("Completed Game view plan has no UI publication owner");
     if ((m_renderWorldOwner->CompletedWorldFrame() || m_renderWorldOwner->IsPausedAuthorPresentation()) &&
         !plan->worldUI)
@@ -508,7 +506,7 @@ bool ScriptableRenderContext::ExecutePlan(const std::shared_ptr<const RenderView
         m_pendingCommands = plan->commands;
     else
         m_pendingCommands.clear();
-    CullingResults culling = plan->culling;
+    CullingResults culling = plan->deferredShadowCasters.has_value() ? Cull() : plan->culling;
     SubmitCulling(culling);
     return m_submitted;
 }

@@ -38,6 +38,7 @@ Usage::
 """
 
 from .graph import BufferHandle, BufferInput, RenderGraph, RenderPassBuilder, TextureHandle, WorkBinding, Format, DepthCompare
+from .differentiable import DifferentiablePass, differentiable_pass
 from .renderer_selection import RendererSelection, DrawParameterBlock
 from .buffer_source import BufferSource, capture_buffer
 from .events import RenderEvent, events
@@ -61,6 +62,8 @@ def apply_result(request, targets, apply, *, required=False):
 
 __all__ = [
     "apply_result",
+    "DifferentiablePass",
+    "differentiable_pass",
     "BufferSource",
     "capture_buffer",
     "RenderEvent",

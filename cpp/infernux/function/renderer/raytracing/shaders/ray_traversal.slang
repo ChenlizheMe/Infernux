@@ -4,8 +4,6 @@ import inx_ray_layout;
 // deformed BVH2 nodes. Static traversal reads the wide hierarchy in the mesh page.
 static const uint ray_leaf_bit = 0x80000000u;
 static const uint ray_invalid_index = 0xffffffffu;
-// Near-first BVH2 traversal stack capacity; 16 entries bound depth while avoiding VGPR/scratch spill on mobile GPUs.
-static const uint ray_stack_capacity = 16u;
 static const uint ray_page_ready = 1u;
 
 StructuredBuffer<uint4> world_ray_geometry;
@@ -108,10 +106,74 @@ interface RayHitPolicy
 
 struct RayCursor
 {
-    uint2 pending[ray_stack_capacity]; // Node index and its conservative entry distance.
+    // Short stack backed by a 64-level Laine restart trail so deep or pathological
+    // BVH2 trees neither index out-of-bounds nor drop hit sibling subtrees.
+    uint2 pending[ray_bvh_maximum_depth];
+    uint pending_levels[(ray_bvh_maximum_depth + 3u) / 4u];
     uint count;
     uint2 current;
+    uint root;
+    float root_entry;
+    uint level;
+    uint2 trail;
+    bool overflowed;
 };
+
+bool ray_trail_get(uint2 trail, uint lvl)
+{
+    if (lvl >= 64u)
+        return true;
+    return lvl < 32u ? (((trail.x >> lvl) & 1u) != 0u) : (((trail.y >> (lvl - 32u)) & 1u) != 0u);
+}
+
+void ray_trail_set(inout uint2 trail, uint lvl, bool value)
+{
+    if (lvl >= 64u)
+        return;
+    if (lvl < 32u)
+    {
+        uint mask = 1u << lvl;
+        trail.x = value ? (trail.x | mask) : (trail.x & ~mask);
+    }
+    else
+    {
+        uint mask = 1u << (lvl - 32u);
+        trail.y = value ? (trail.y | mask) : (trail.y & ~mask);
+    }
+}
+
+void ray_trail_clear_from(inout uint2 trail, uint from_lvl)
+{
+    if (from_lvl == 0u)
+    {
+        trail = uint2(0u, 0u);
+    }
+    else if (from_lvl < 32u)
+    {
+        trail.x &= (1u << from_lvl) - 1u;
+        trail.y = 0u;
+    }
+    else if (from_lvl == 32u)
+    {
+        trail.y = 0u;
+    }
+    else if (from_lvl < 64u)
+    {
+        trail.y &= (1u << (from_lvl - 32u)) - 1u;
+    }
+}
+
+void ray_pack_pending_level(inout uint levels[(ray_bvh_maximum_depth + 3u) / 4u], uint slot, uint lvl)
+{
+    uint word_idx = slot >> 2u;
+    uint shift = (slot & 3u) * 8u;
+    levels[word_idx] = (levels[word_idx] & ~(0xffu << shift)) | ((lvl & 0xffu) << shift);
+}
+
+uint ray_unpack_pending_level(uint levels[(ray_bvh_maximum_depth + 3u) / 4u], uint slot)
+{
+    return (levels[slot >> 2u] >> ((slot & 3u) * 8u)) & 0xffu;
+}
 
 // Precompute each axis once in the instance's coordinate system. Keep exactly
 // parallel axes explicit so rays in a slab face work the same on WGSL and SPIR-V.
@@ -150,19 +212,51 @@ bool ray_box_entry(RayBoundsQuery ray, RayNode node, float maximum, out float en
 
 void ray_begin(uint nodes, out RayCursor cursor, RayBoundsQuery ray, uint root, float maximum)
 {
+    [unroll] for (uint i = 0u; i < (ray_bvh_maximum_depth + 3u) / 4u; ++i)
+        cursor.pending_levels[i] = 0u;
     cursor.count = 0u;
+    cursor.root = root;
+    cursor.level = 0u;
+    cursor.trail = uint2(0u, 0u);
+    cursor.overflowed = false;
     float entry = ray.minimum;
+    cursor.root_entry = entry;
     cursor.current = uint2(ray_invalid_index, asuint(entry));
     if (root != ray_invalid_index && ray_box_entry(ray, ray_node(nodes, root), maximum, entry))
+    {
+        cursor.root_entry = entry;
         cursor.current = uint2(root, asuint(entry));
+    }
 }
 
 uint2 ray_continue(inout RayCursor cursor)
 {
-    if (cursor.count == 0u)
-        return uint2(ray_invalid_index, 0u);
-    cursor.count -= 1u;
-    return cursor.pending[cursor.count];
+    if (cursor.count > 0u)
+    {
+        cursor.count -= 1u;
+        uint split_lvl = ray_unpack_pending_level(cursor.pending_levels, cursor.count);
+        ray_trail_set(cursor.trail, split_lvl, true);
+        ray_trail_clear_from(cursor.trail, split_lvl + 1u);
+        cursor.level = split_lvl + 1u;
+        return cursor.pending[cursor.count];
+    }
+    if (cursor.overflowed)
+    {
+        uint max_lvl = min(cursor.level, 64u);
+        for (uint rem = max_lvl; rem > 0u; --rem)
+        {
+            uint split_lvl = rem - 1u;
+            if (!ray_trail_get(cursor.trail, split_lvl))
+            {
+                ray_trail_set(cursor.trail, split_lvl, true);
+                ray_trail_clear_from(cursor.trail, split_lvl + 1u);
+                cursor.level = 0u;
+                return uint2(cursor.root, asuint(cursor.root_entry));
+            }
+        }
+        cursor.overflowed = false;
+    }
+    return uint2(ray_invalid_index, 0u);
 }
 
 uint2 ray_next_leaf(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, float maximum)
@@ -186,14 +280,32 @@ uint2 ray_next_leaf(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, floa
             if (left && right)
             {
                 bool left_first = left_entry <= right_entry;
-                if (cursor.count < ray_stack_capacity)
-                    cursor.pending[cursor.count++] = left_first ? right_record : left_record;
-                cursor.current = left_first ? left_record : right_record;
+                uint2 near_record = left_first ? left_record : right_record;
+                uint2 far_record = left_first ? right_record : left_record;
+                if (ray_trail_get(cursor.trail, cursor.level))
+                {
+                    cursor.current = far_record;
+                    cursor.level += 1u;
+                    continue;
+                }
+                if (cursor.count < ray_bvh_maximum_depth)
+                {
+                    ray_pack_pending_level(cursor.pending_levels, cursor.count, cursor.level);
+                    cursor.pending[cursor.count++] = far_record;
+                }
+                else
+                {
+                    cursor.overflowed = true;
+                }
+                cursor.current = near_record;
+                cursor.level += 1u;
                 continue;
             }
             if (left || right)
             {
+                ray_trail_set(cursor.trail, cursor.level, true);
                 cursor.current = left ? left_record : right_record;
+                cursor.level += 1u;
                 continue;
             }
         }
@@ -362,9 +474,6 @@ RayPage ray_deformed_page(RayPage page, uint tagged_root)
     }
 }
 
-// Wide 8-ary BVH pushes at most one sibling-mask word per tree level (8^12 > 6.8e10 leaves).
-static const uint ray_wide_stack_capacity = 12u;
-
 // Hit bits of one compressed node: inner children in bits 24-31, permuted by the
 // ray octant so the highest bit is the nearest child; leaf triangles in 0-23.
 uint ray_wide_hits<let DecodeBounds : bool>(uint4 w0, uint4 w1, uint4 w2, uint4 w3, uint4 w4,
@@ -427,20 +536,41 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
     bool decode_bounds = any(abs(direction) < 1.0e-20f);
     uint octant = (direction.x < 0.0f ? 4u : 0u) | (direction.y < 0.0f ? 2u : 0u) | (direction.z < 0.0f ? 1u : 0u);
     uint octant_inverse = (7u - octant) * 0x01010101u;
-    uint2 stack[ray_wide_stack_capacity];
+    // Collapsing the binary tree cannot increase depth. Retain up to
+    // ray_bvh_maximum_depth levels on the register stack and spill deeper
+    // levels (up to 64 wide levels = 192 binary levels) into a 4-bit-per-level
+    // octary trail + 64-bit spilled_mask so sibling nodes are never dropped.
+    uint2 stack[ray_bvh_maximum_depth];
     uint count = 0u;
-    uint2 group = uint2(instance.wide_root_and_orientation & ~ray_leaf_bit, ray_leaf_bit);
+    uint trail[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint2 spilled_mask = uint2(0u, 0u);
+    uint wide_root = instance.wide_root_and_orientation & ~ray_leaf_bit;
+    uint2 group = uint2(wide_root, ray_leaf_bit | (0xffu << 8u));
     for (;;)
     {
         uint2 triangles = uint2(0u);
         if ((group.y & 0xff000000u) != 0u)
         {
+            uint d = (group.y >> 8u) & 0xffu;
             uint bit = firstbithigh(group.y);
             group.y &= ~(1u << bit);
             uint slot = (bit - 24u) ^ (7u - octant);
             uint child = group.x + countbits(group.y & ((1u << slot) - 1u));
-            if ((group.y & 0xff000000u) != 0u && count < ray_wide_stack_capacity)
-                stack[count++] = group;
+            if (d < 64u)
+            {
+                uint t_idx = d >> 3u;
+                uint t_sh = (d & 7u) << 2u;
+                trail[t_idx] = (trail[t_idx] & ~(0xfu << t_sh)) | ((bit - 24u) << t_sh);
+            }
+            if ((group.y & 0xff000000u) != 0u)
+            {
+                if (count < ray_bvh_maximum_depth)
+                    stack[count++] = group;
+                else if (d < 32u)
+                    spilled_mask.x |= (1u << d);
+                else if (d < 64u)
+                    spilled_mask.y |= (1u << (d - 32u));
+            }
             uint node = page.wide_nodes + 5u * child;
             uint4 w0 = world_ray_meshes[node];
             uint4 w1 = world_ray_meshes[node + 1u];
@@ -452,7 +582,9 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
                 hits = ray_wide_hits<true>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
             else
                 hits = ray_wide_hits<false>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
-            group = uint2(w1.x, (hits & 0xff000000u) | (w0.w >> 24u));
+            uint next_d = (d == 0xffu) ? 0u : (d + 1u);
+            group = (next_d < 64u) ? uint2(w1.x, (hits & 0xff000000u) | (w0.w >> 24u) | (next_d << 8u))
+                                   : uint2(0u, 0u);
             triangles = uint2(w1.y, hits & 0x00ffffffu);
         }
         while (triangles.y != 0u)
@@ -482,6 +614,42 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
         }
         if ((group.y & 0xff000000u) == 0u)
         {
+            bool has_spill = (spilled_mask.x | spilled_mask.y) != 0u;
+            uint spilled_d = (spilled_mask.y != 0u) ? (32u + firstbithigh(spilled_mask.y))
+                                                    : (has_spill ? firstbithigh(spilled_mask.x) : 0u);
+            uint stack_d = (count > 0u) ? ((stack[count - 1u].y >> 8u) & 0xffu) : 0u;
+            if (has_spill && (count == 0u || spilled_d > stack_d))
+            {
+                if (spilled_d < 32u)
+                    spilled_mask.x &= ~(1u << spilled_d);
+                else
+                    spilled_mask.y &= ~(1u << (spilled_d - 32u));
+                uint cur = wide_root;
+                for (uint k = 0u; k < spilled_d; ++k)
+                {
+                    uint k_node = page.wide_nodes + 5u * cur;
+                    uint4 kw0 = world_ray_meshes[k_node];
+                    uint4 kw1 = world_ray_meshes[k_node + 1u];
+                    uint k_b = (trail[k >> 3u] >> ((k & 7u) << 2u)) & 7u;
+                    uint k_slot = k_b ^ (7u - octant);
+                    cur = kw1.x + countbits((kw0.w >> 24u) & ((1u << k_slot) - 1u));
+                }
+                uint s_node = page.wide_nodes + 5u * cur;
+                uint4 sw0 = world_ray_meshes[s_node];
+                uint4 sw1 = world_ray_meshes[s_node + 1u];
+                uint4 sw2 = world_ray_meshes[s_node + 2u];
+                uint4 sw3 = world_ray_meshes[s_node + 3u];
+                uint4 sw4 = world_ray_meshes[s_node + 4u];
+                uint s_hits;
+                [branch] if (decode_bounds)
+                    s_hits = ray_wide_hits<true>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
+                else
+                    s_hits = ray_wide_hits<false>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
+                uint last_b = (trail[spilled_d >> 3u] >> ((spilled_d & 7u) << 2u)) & 7u;
+                uint rem_mask = (last_b == 0u) ? 0u : (((1u << last_b) - 1u) << 24u);
+                group = uint2(sw1.x, (s_hits & rem_mask) | (sw0.w >> 24u) | (spilled_d << 8u));
+                continue;
+            }
             if (count == 0u)
                 return;
             group = stack[--count];
@@ -572,12 +740,40 @@ struct RaySurfaceHit
     bool front_face;
 };
 
-float4 ray_interpolate_attribute<let Dynamic : bool>(RayPage page, uint3 vertices, uint field, float3 weights)
+struct RaySurfaceVertex
 {
-    uint3 offset = page.attributes + 4u * (vertices - page.vertex_base) + field;
-    return asfloat(ray_mesh_word<Dynamic>(offset.x)) * weights.x +
-           asfloat(ray_mesh_word<Dynamic>(offset.y)) * weights.y +
-           asfloat(ray_mesh_word<Dynamic>(offset.z)) * weights.z;
+    float3 position;
+    float4 uv;
+    float3 normal;
+    float4 tangent;
+    float4 color;
+};
+
+struct RaySurfaceTriangle
+{
+    RaySurfaceVertex a;
+    RaySurfaceVertex b;
+    RaySurfaceVertex c;
+};
+
+RaySurfaceVertex ray_surface_vertex<let Dynamic : bool>(RayPage page, uint vertex)
+{
+    uint local = vertex - page.vertex_base;
+    uint attribute = page.attributes + 4u * local;
+    return {
+        asfloat(ray_mesh_word<Dynamic>(page.positions + local).xyz),
+        asfloat(ray_mesh_word<Dynamic>(attribute)),
+        asfloat(ray_mesh_word<Dynamic>(attribute + 1u).xyz),
+        asfloat(ray_mesh_word<Dynamic>(attribute + 2u)),
+        asfloat(ray_mesh_word<Dynamic>(attribute + 3u))
+    };
+}
+
+RaySurfaceTriangle ray_surface_triangle<let Dynamic : bool>(RayPage page, uint triangle_index)
+{
+    uint3 vertices = world_ray_meshes[page.triangles + triangle_index].xyz;
+    return {ray_surface_vertex<Dynamic>(page, vertices.x), ray_surface_vertex<Dynamic>(page, vertices.y),
+            ray_surface_vertex<Dynamic>(page, vertices.z)};
 }
 
 float3 ray_world_normal(float3 local_normal, RayInstanceTransform inverse)
@@ -596,32 +792,31 @@ float3 ray_transform_columns(float3 v, float3 column0, float3 column1, float3 co
     return v.x * column0 + v.y * column1 + v.z * column2;
 }
 
-float3 ray_corner_direction<let Dynamic : bool>(uint offset, float3 r0, float3 r1, float3 r2, float3 fallback)
+float3 ray_interpolate_direction(float3 a, float3 b, float3 c, float3 weights,
+                                  float3 r0, float3 r1, float3 r2, float3 fallback)
 {
-    float3 v = asfloat(ray_mesh_word<Dynamic>(offset).xyz);
-    return ray_surface_normalize(ray_transform_columns(v, r0, r1, r2), fallback);
-}
-
-float3 ray_interpolate_direction<let Dynamic : bool>(uint3 offsets, float3 weights, float3 r0, float3 r1, float3 r2, float3 fallback)
-{
-    float3 a = ray_corner_direction<Dynamic>(offsets.x, r0, r1, r2, fallback);
-    float3 b = ray_corner_direction<Dynamic>(offsets.y, r0, r1, r2, fallback);
-    float3 c = ray_corner_direction<Dynamic>(offsets.z, r0, r1, r2, fallback);
+    a = ray_surface_normalize(ray_transform_columns(a, r0, r1, r2), fallback);
+    b = ray_surface_normalize(ray_transform_columns(b, r0, r1, r2), fallback);
+    c = ray_surface_normalize(ray_transform_columns(c, r0, r1, r2), fallback);
     return ray_surface_normalize(a * weights.x + b * weights.y + c * weights.z, fallback);
 }
 
-// Only called on a valid hit. ComputeErrorBounds can be disabled for alpha-cutout acceptance tests.
-RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds : bool>(
-    RayPage page, TraceRay ray, RayHit hit, uint offset, RayInstance instance)
+// Keep surface reconstruction shared by the two vertex stores and by cutout queries.
+[noinline] RaySurfaceHit ray_surface_at_hit_impl(RayPage page, TraceRay ray, RayHit hit, bool compute_error_bounds)
 {
-    if (Dynamic)
-        page = ray_deformed_page(page, instance.root);
+    uint offset = ray_instance_offset(page, hit.instance_index);
+    RayInstance instance = ray_instance(offset);
+    RaySurfaceTriangle triangle;
+    [branch] if ((instance.root & ray_leaf_bit) != 0u)
+        triangle = ray_surface_triangle<true>(ray_deformed_page(page, instance.root), hit.triangle_index);
+    else
+        triangle = ray_surface_triangle<false>(page, hit.triangle_index);
+
     RayInstanceTransform inverse = ray_instance_transform(offset);
-    uint3 vertices = world_ray_meshes[page.triangles + hit.triangle_index].xyz;
     float3 weights = float3(1.0f - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-    float3 a = asfloat(ray_mesh_word<Dynamic>(page.positions + vertices.x - page.vertex_base).xyz);
-    float3 b = asfloat(ray_mesh_word<Dynamic>(page.positions + vertices.y - page.vertex_base).xyz);
-    float3 c = asfloat(ray_mesh_word<Dynamic>(page.positions + vertices.z - page.vertex_base).xyz);
+    float3 a = triangle.a.position;
+    float3 b = triangle.b.position;
+    float3 c = triangle.c.position;
     float3 local_geometric = cross(b - a, c - a);
     float3 world_geometric = ray_world_normal(local_geometric, inverse);
     float inverse_normal_length = rsqrt(dot(world_geometric, world_geometric));
@@ -630,9 +825,9 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds
     float3 r0 = inverse.x.xyz;
     float3 r1 = inverse.y.xyz;
     float3 r2 = inverse.z.xyz;
-    uint3 attributes = page.attributes + 4u * (vertices - page.vertex_base);
     // Raster transforms and normalizes each corner before interpolation.
-    float3 normal = ray_interpolate_direction<Dynamic>(attributes + 1u, weights, r0, r1, r2, geometric);
+    float3 normal = ray_interpolate_direction(triangle.a.normal, triangle.b.normal, triangle.c.normal,
+                                               weights, r0, r1, r2, geometric);
 
     // Use the original affine rows, rather than numerically inverting the inverse again.
     RayInstanceTransform model = ray_instance_transform(offset + 4u);
@@ -644,16 +839,13 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds
     float3 c2 = float3(forward_x.z, forward_y.z, forward_z.z);
     float3 axis = abs(normal.x) < 0.9f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
     float3 fallback = normalize(cross(normal, axis));
-    float3 tangent_ws = ray_interpolate_direction<Dynamic>(attributes + 2u, weights,
-        c0, c1, c2, fallback);
-    uint3 tangent_offsets = attributes + 2u;
-    float3 signs = float3(asfloat(ray_mesh_word<Dynamic>(tangent_offsets.x).w),
-                          asfloat(ray_mesh_word<Dynamic>(tangent_offsets.y).w),
-                          asfloat(ray_mesh_word<Dynamic>(tangent_offsets.z).w));
+    float3 tangent_ws = ray_interpolate_direction(triangle.a.tangent.xyz, triangle.b.tangent.xyz,
+                                                   triangle.c.tangent.xyz, weights, c0, c1, c2, fallback);
+    float3 signs = float3(triangle.a.tangent.w, triangle.b.tangent.w, triangle.c.tangent.w);
     float sign = dot(weights, signs) * orientation;
-    float4 uv_a = asfloat(ray_mesh_word<Dynamic>(attributes.x));
-    float4 uv_b = asfloat(ray_mesh_word<Dynamic>(attributes.y));
-    float4 uv_c = asfloat(ray_mesh_word<Dynamic>(attributes.z));
+    float4 uv_a = triangle.a.uv;
+    float4 uv_b = triangle.b.uv;
+    float4 uv_c = triangle.c.uv;
     float4 uv = uv_a * weights.x + uv_b * weights.y + uv_c * weights.z;
     RaySurfaceHit surface;
     float3 edge_u = b - a;
@@ -661,7 +853,7 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds
     float3 local_position = a + hit.barycentrics.x * edge_u + hit.barycentrics.y * edge_v;
     float4 homogeneous = float4(local_position, 1.0f);
     surface.position_ws = float3(dot(forward_x, homogeneous), dot(forward_y, homogeneous), dot(forward_z, homogeneous));
-    if (ComputeErrorBounds)
+    [branch] if (compute_error_bounds)
     {
         float3 local_error = ray_gamma(5.0f) * (abs(a) + abs(hit.barycentrics.x * edge_u) +
                                                 abs(hit.barycentrics.y * edge_v)) +
@@ -689,7 +881,7 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds
     surface.geometric_normal_ws = geometric;
     surface.normal_ws = normal;
     surface.tangent_ws = float4(tangent_ws, sign);
-    surface.color = ray_interpolate_attribute<Dynamic>(page, vertices, 3u, weights);
+    surface.color = triangle.a.color * weights.x + triangle.b.color * weights.y + triangle.c.color * weights.z;
     surface.uv0 = uv.xy;
     surface.uv1 = uv.zw;
     surface.edge_u_ws = ray_transform_columns(edge_u, c0, c1, c2);
@@ -702,20 +894,12 @@ RaySurfaceHit ray_surface_at_hit_impl<let Dynamic : bool, let ComputeErrorBounds
 
 RaySurfaceHit ray_surface_at_hit(RayPage page, TraceRay ray, RayHit hit)
 {
-    uint offset = ray_instance_offset(page, hit.instance_index);
-    RayInstance instance = ray_instance(offset);
-    if ((instance.root & ray_leaf_bit) != 0u)
-        return ray_surface_at_hit_impl<true, true>(page, ray, hit, offset, instance);
-    return ray_surface_at_hit_impl<false, true>(page, ray, hit, offset, instance);
+    return ray_surface_at_hit_impl(page, ray, hit, true);
 }
 
 RaySurfaceHit ray_surface_at_hit_fast(RayPage page, TraceRay ray, RayHit hit)
 {
-    uint offset = ray_instance_offset(page, hit.instance_index);
-    RayInstance instance = ray_instance(offset);
-    if ((instance.root & ray_leaf_bit) != 0u)
-        return ray_surface_at_hit_impl<true, false>(page, ray, hit, offset, instance);
-    return ray_surface_at_hit_impl<false, false>(page, ray, hit, offset, instance);
+    return ray_surface_at_hit_impl(page, ray, hit, false);
 }
 
 struct RayEmissiveSelection

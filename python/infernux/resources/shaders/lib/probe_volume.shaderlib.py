@@ -7,7 +7,7 @@ import infernux.shader as shader
 # hold an 8x8 tile per probe texel: a 6x6 octahedral map inside a one-texel border that
 # mirrors the map edges, so bilinear sampling never leaves the tile. Irradiance texels
 # hold irradiance / pi around their direction, depth texels the mean and mean square
-# hit distance. Mirrors InxProbeVolume in ray_transport.slang.
+# hit distance.
 #
 # Each frame traces the probe rows z = phase (mod 4), one ray per texel of a
 # (size.x * size.y, 8 * size.z / 4) image: row = ray * slots + z / 4. Python mirrors

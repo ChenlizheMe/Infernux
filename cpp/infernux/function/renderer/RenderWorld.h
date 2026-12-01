@@ -55,6 +55,7 @@ struct RenderProxyCacheData
 {
     size_t drawCallStart = 0;
     size_t drawCallCount = 0;
+    uint32_t lastWorldMatrixSerial = 0;
 };
 
 struct RenderProxy
@@ -162,6 +163,16 @@ class RenderWorldFrame final
         return m_meshBufferIdentity;
     }
 
+    /// Identity of the frozen draw publication, including transforms and layer flags.
+    [[nodiscard]] uint64_t DrawPublicationRevision() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->DrawPublicationRevision();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->DrawPublicationRevision();
+        return m_frameRevision;
+    }
+
     [[nodiscard]] bool HasForcedBufferUpdate() const noexcept
     {
         if (m_sourceFrame)
@@ -214,6 +225,10 @@ class RenderWorldFrame final
     {
         return m_simulationEpoch;
     }
+    [[nodiscard]] uint64_t ActiveSceneId() const noexcept
+    {
+        return m_activeSceneId;
+    }
     [[nodiscard]] const std::shared_ptr<const RenderLightingSource> &Lighting() const noexcept
     {
         return m_sourceFrame ? m_sourceFrame->Lighting() : m_lighting;
@@ -254,6 +269,33 @@ class RenderWorldFrame final
         return m_poseRevision;
     }
 
+    [[nodiscard]] uint64_t PoseBindingRevision() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->PoseBindingRevision();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->PoseBindingRevision();
+        return m_poseBindingRevision;
+    }
+
+    [[nodiscard]] bool HasUniformDevicePose() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->HasUniformDevicePose();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->HasUniformDevicePose();
+        return m_hasUniformDevicePose;
+    }
+
+    [[nodiscard]] const std::vector<std::shared_ptr<const RenderPoseValue>> &DevicePoseValues() const noexcept
+    {
+        if (m_sourceFrame)
+            return m_sourceFrame->DevicePoseValues();
+        if (m_unchangedGeometryOwner)
+            return m_unchangedGeometryOwner->DevicePoseValues();
+        return m_devicePoseValues;
+    }
+
     [[nodiscard]] uint64_t FrameRevision() const noexcept
     {
         return m_frameRevision;
@@ -277,6 +319,9 @@ class RenderWorldFrame final
     std::shared_ptr<const RenderWorldFrame> m_unchangedGeometryOwner;
     uint64_t m_meshBufferIdentity = 0;
     bool m_hasForcedBufferUpdate = false;
+    bool m_hasUniformDevicePose = false;
+    uint64_t m_poseBindingRevision = 0;
+    std::vector<std::shared_ptr<const RenderPoseValue>> m_devicePoseValues;
 
     std::vector<RenderProxy> m_proxies;
     DrawCallResult m_drawCalls;
@@ -287,6 +332,7 @@ class RenderWorldFrame final
     uint64_t m_completedWorldFrame = 0;
     PausedAuthorProvenance m_pausedAuthor;
     uint64_t m_simulationEpoch = 0;
+    uint64_t m_activeSceneId = 0;
     std::shared_ptr<const RenderLightingSource> m_lighting;
     uint64_t m_worldId = 0;
     uint64_t m_structuralRevision = 0;
@@ -295,6 +341,10 @@ class RenderWorldFrame final
     uint64_t m_contentRevision = 0;
     uint64_t m_sourceContentRevision = 0;
     uint64_t m_poseRevision = 0;
+    uint64_t m_ownedTransformRevision = 0;
+    uint64_t m_ownedSourceContentRevision = 0;
+    uint64_t m_ownedPoseRevision = 0;
+    uint64_t m_ownedPoseBindingRevision = 0;
     uint64_t m_frameRevision = 0;
 };
 
@@ -320,6 +370,9 @@ class RenderWorldSnapshot final
         frame.m_unchangedGeometryOwner.reset();
         frame.m_meshBufferIdentity = 0;
         frame.m_hasForcedBufferUpdate = false;
+        frame.m_hasUniformDevicePose = false;
+        frame.m_poseBindingRevision = 0;
+        frame.m_devicePoseValues.clear();
         frame.m_proxies.clear();
         frame.m_drawCalls = {};
         frame.m_surfaceRecords.reset();
@@ -329,6 +382,7 @@ class RenderWorldSnapshot final
         frame.m_completedWorldFrame = 0;
         frame.m_pausedAuthor = {};
         frame.m_simulationEpoch = 0;
+        frame.m_activeSceneId = 0;
         frame.m_lighting.reset();
         frame.m_worldId = 0;
         frame.m_structuralRevision = 0;
@@ -336,6 +390,10 @@ class RenderWorldSnapshot final
         frame.m_rayTransformRevision = 0;
         frame.m_contentRevision = 0;
         frame.m_poseRevision = 0;
+        frame.m_ownedTransformRevision = 0;
+        frame.m_ownedSourceContentRevision = 0;
+        frame.m_ownedPoseRevision = 0;
+        frame.m_ownedPoseBindingRevision = 0;
         Publish();
     }
 

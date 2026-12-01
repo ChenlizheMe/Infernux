@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from infernux.rendergraph.graph import RenderGraph, RenderPassBuilder
+    from infernux.rendergraph.graph import (
+        BufferHandle,
+        RenderGraph,
+        RenderPassBuilder,
+        TextureHandle,
+    )
 
 COLOR_TEXTURE: str
 DEPTH_TEXTURE: str
@@ -43,6 +49,7 @@ def draw_deferred_lighting(
     render_pass: RenderPassBuilder,
     buffers: Mapping[str, TextureHandle | BufferHandle],
     *, visibility: TextureHandle | None = None, strength: float = 0.0, contrast: float = 1.0,
+    min_visibility: float = 0.4, contact_offset: float = 0.1,
 ) -> None: ...
 def add_shadow_caster_pass(
     graph: RenderGraph,

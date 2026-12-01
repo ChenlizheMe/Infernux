@@ -194,7 +194,12 @@ class SharedPackageCache:
             try:
                 # Publish once, atomically. Installed projects use this archive
                 # as their update baseline; another download must not replace it.
-                os.link(temporary, destination)
+                if os.name == "nt":
+                    # Windows rename publishes in the same directory and fails
+                    # if a competing installer has already created the file.
+                    os.rename(temporary, destination)
+                else:
+                    os.link(temporary, destination)
             except FileExistsError:
                 if not filecmp.cmp(temporary, destination, shallow=False):
                     message = (

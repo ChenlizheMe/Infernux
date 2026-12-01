@@ -24,7 +24,7 @@ from .value_types import SCALAR_STORAGE_TYPES
 from .work_item import WorkItem, normalize_work_item
 from .cache import compiler_cache_root, prune_cache_files
 from .kernel_contract import WORK_ITEM_FAST_MATH
-from .gpu_artifact import (_CACHE_ABI, CompilerArtifact, RangeContract, parameter_key, _specialization_identity,
+from .gpu_artifact import (_CACHE_ABI, ArtifactFormatError, CompilerArtifact, RangeContract, parameter_key, _specialization_identity,
                            _compilation_request, _decode_artifact, _encode_artifact, _validate_device_count)
 
 
@@ -258,8 +258,14 @@ def _source_location(origin, definition, *, role):
             "line": origin.line_offset + definition.lineno, "column": definition.col_offset + 1}
 
 
+def _decode_slang_source(payload: bytes) -> str:
+    # Match read_text() used by the Player cook when hashing the same source.
+    return payload.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _read_library_source(path):
     from infernux.application import Application
+    from infernux.engine.platform_player_bootstrap import read_project_bytes
     from infernux.resources import resources_path
 
     source = Path(path)
@@ -274,7 +280,7 @@ def _read_library_source(path):
         assets = next((index for index, part in enumerate(parts) if part.casefold() == "assets"), None)
         if assets is not None:
             source = Path(Application.asset_path("/".join(parts[assets:])))
-    return source.read_text(encoding="utf-8-sig")
+    return _decode_slang_source(read_project_bytes(source))
 
 
 def _load_library(graph, reference, owner, location):
@@ -647,11 +653,22 @@ class _HelperEmitter(_NumericalEmitter):
 
 class _LocalEmitter(_KernelEmitter):
     """The local differentiable function receives values, not GPU resources."""
+    def __init__(self, *args, selected_names=(), output_names=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self._selected_names = set(selected_names)
+        self._output_names = set(output_names)
+        self._nodiff_global_buffers = set()
+
     def visit_Subscript(self, node):
         if isinstance(node.value, ast.Name) and node.value.id in self.buffers:
-            if not isinstance(node.slice, ast.Name) or node.slice.id != self.plan.work_item.index_name:
+            name = node.value.id
+            is_curr_row = isinstance(node.slice, ast.Name) and node.slice.id == self.plan.work_item.index_name
+            if not is_curr_row:
+                if name not in self._selected_names and name not in self._output_names:
+                    self._nodiff_global_buffers.add(name)
+                    return super().visit_Subscript(node)
                 self.error(node, "Local differentiation reads the current row", code="author.derivative")
-            return "inx_local_" + self.argument_symbols[node.value.id]
+            return "inx_local_" + self.argument_symbols[name]
         return super().visit_Subscript(node)
 
     def assign(self, target, value):
@@ -669,12 +686,12 @@ class _LocalEmitter(_KernelEmitter):
 
 
 def _local_derivative_source(plan, params, primal):
-    inputs = [name for name in primal.names if primal.accesses.get(name, 0) & 1]
+    raw_inputs = [name for name in primal.names if primal.accesses.get(name, 0) & 1]
     outputs = [name for name in primal.names if primal.accesses.get(name, 0) & 2]
     index = plan.work_item.index_name
     selected = {primal.names[position] for position in plan.gradient_parameters}
     forward = plan.autodiff_mode == "forward"
-    if set(inputs) & set(outputs) or not outputs:
+    if set(raw_inputs) & set(outputs) or not outputs:
         primal.error(plan.definition, "Local differentiation requires separate input and output buffers",
                      code="author.derivative")
     if forward:
@@ -682,7 +699,7 @@ def _local_derivative_source(plan, params, primal):
 
         if not selected.intersection(outputs):
             primal.error(plan.definition, "Local JVP requires an output tangent buffer", code="author.derivative")
-        if selected.difference(inputs, outputs):
+        if selected.difference(raw_inputs, outputs):
             primal.error(plan.definition, "Local JVP tangent buffers require a corresponding row input or output",
                          code="author.derivative")
         complete = _definite_row_writes(plan.definition.body, index, outputs)
@@ -692,7 +709,8 @@ def _local_derivative_source(plan, params, primal):
     for node in ast.walk(plan.definition):
         if isinstance(node, ast.Name) and node.id == index and isinstance(node.ctx, ast.Store):
             primal.error(node, "Local differentiation keeps the execution-domain index fixed", code="author.derivative")
-    local = _LocalEmitter(plan, params, primal.path, plan.work_item.origin.source)
+    local = _LocalEmitter(plan, params, primal.path, plan.work_item.origin.source,
+                          selected_names=selected, output_names=outputs)
     local.line_offset = primal.line_offset
     local.declare_locals(plan.definition.body)
     local.local_declarations()
@@ -701,6 +719,7 @@ def _local_derivative_source(plan, params, primal):
     for name in outputs:
         local.line(f"{types[name]} inx_local_{symbols[name]};")
     local.block(plan.definition.body)
+    inputs = [name for name in raw_inputs if name not in local._nodiff_global_buffers]
     local.line("LocalOutputs result;")
     for name in outputs:
         local.line(f"result.{symbols[name]} = inx_local_{symbols[name]};")
@@ -714,6 +733,8 @@ def _local_derivative_source(plan, params, primal):
     local_function = "struct LocalOutputs : IDifferentiable { " + fields + " };\n[Differentiable]\nLocalOutputs inx_primal(" + ", ".join(parameters) + ") {\n" + "\n".join(local.lines) + "\n}"
     primal.lines.clear()
     primal.accesses.clear()
+    for name in local._nodiff_global_buffers:
+        primal.accesses[name] = 1
     index_node = ast.Name(id=index, ctx=ast.Load())
     arguments = [primal.value_names[index]]
     for name in inputs:
@@ -945,12 +966,19 @@ class _CachedArtifactRequest:
         return Path(Application.persistent_data_path()) / "Cache" / "Compute" / "GPU" / self.path.name
 
     def load(self):
-        artifact = _decode_artifact(self.path, specialization=self.specialization)
-        if artifact is None and self.player:
+        if self.player:
+            artifact = _decode_artifact(self.path, specialization=self.specialization)
+            if artifact is not None:
+                return artifact
+        try:
             return _decode_artifact(self._cache_path(), specialization=self.specialization)
-        return artifact
+        except ArtifactFormatError:
+            # Only writable cache entries can be regenerated from the frozen request.
+            return None
 
     def store(self, artifact):
+        from infernux.engine.filesystem import replace_path
+
         path = self._cache_path()
         root = path.parent
         payload = _encode_artifact(artifact, self.specialization)
@@ -960,12 +988,7 @@ class _CachedArtifactRequest:
         try:
             with os.fdopen(descriptor, "wb") as destination:
                 destination.write(payload)
-            # The name identifies immutable content. On Windows a concurrent
-            # writer can win the rename while other processes already read it.
-            try:
-                temporary.rename(path)
-            except FileExistsError:
-                pass
+            replace_path(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
         prune_cache_files(root, "*.inxgpu", file_limit=128, byte_limit=256 * 1024 * 1024)
@@ -1010,88 +1033,834 @@ def compile_kernel(function, params, **options):
 
 
 _SLANG_CONSTANTS_MODULE = "inx_specialization"
-_SLANG_DISPATCH_ABI = 2
+_SLANG_DIFF_MODULE = "infernux_diff"
+_SLANG_DISPATCH_ABI = 3
+
+
+def _build_infernux_diff_module(*, target: str = "spirv", hw_f32_atomic: bool = False) -> str:
+    """Return the built-in ``infernux_diff`` Slang library source for ``target``."""
+    hw_block = ""
+    if target == "spirv" and hw_f32_atomic:
+        hw_block = """
+static const int INX_ENABLE_FLOAT32_ATOMIC_ADD = 1;
+public void diff_atomic_add_f32(RWStructuredBuffer<float> buf, uint idx, float delta)
+{
+    if (delta == 0.0f) return;
+    InterlockedAdd(buf[idx], delta);
+}
+"""
+    bab_block = ""
+    if target == "spirv":
+        bab_block = """
+public void diff_atomic_add_f32(RWByteAddressBuffer buf, uint byte_offset, float delta)
+{
+    if (delta == 0.0f) return;
+    uint expected;
+    buf.InterlockedAdd(byte_offset, 0u, expected);
+    [allow_uav_condition]
+    for (;;) {
+        uint desired = asuint(asfloat(expected) + delta);
+        uint original = 0u;
+        buf.InterlockedCompareExchange(byte_offset, expected, desired, original);
+        if (original == expected) break;
+        expected = original;
+    }
+}
+"""
+    return (
+        hw_block
+        + bab_block
+        + """
+public void diff_atomic_add_f32(RWStructuredBuffer<Atomic<uint>> buf, uint idx, float delta)
+{
+    if (delta == 0.0f) return;
+    uint orig = buf[idx].load();
+    for (;;) {
+        uint assumed = orig;
+        orig = buf[idx].compareExchange(assumed, asuint(asfloat(assumed) + delta));
+        if (orig == assumed) break;
+    }
+}
+
+public void diff_atomic_add_f32(RWStructuredBuffer<uint> buf, uint idx, float delta)
+{
+    if (delta == 0.0f) return;
+    uint expected = buf[idx];
+    [allow_uav_condition]
+    while (true) {
+        uint desired = asuint(asfloat(expected) + delta);
+        uint original = 0u;
+        InterlockedCompareExchange(buf[idx], expected, desired, original);
+        if (original == expected) break;
+        expected = original;
+    }
+}
+
+[Differentiable]
+public float diff_lerp_2d(float v00, float v10, float v01, float v11, float2 w)
+{
+    float top = v00 * (1.0f - w.x) + v10 * w.x;
+    float bot = v01 * (1.0f - w.x) + v11 * w.x;
+    return top * (1.0f - w.y) + bot * w.y;
+}
+
+[Differentiable]
+public float4 diff_lerp_2d(float4 v00, float4 v10, float4 v01, float4 v11, float2 w)
+{
+    float4 top = v00 * (1.0f - w.x) + v10 * w.x;
+    float4 bot = v01 * (1.0f - w.x) + v11 * w.x;
+    return top * (1.0f - w.y) + bot * w.y;
+}
+
+void _bilinear_coords_2d(int height, int width, float2 uv, bool align_corners,
+                         out int x0, out int y0, out int x1, out int y1,
+                         out float wx, out float wy, out float sx, out float sy)
+{
+    sx = align_corners ? float(max(width - 1, 0)) : float(width);
+    sy = align_corners ? float(max(height - 1, 0)) : float(height);
+    float fx = align_corners ? (uv.x * sx) : (uv.x * sx - 0.5f);
+    float fy = align_corners ? (uv.y * sy) : (uv.y * sy - 0.5f);
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    wx = fx - float(ix);
+    wy = fy - float(iy);
+    x0 = clamp(ix, 0, max(width - 1, 0));
+    y0 = clamp(iy, 0, max(height - 1, 0));
+    x1 = clamp(ix + 1, 0, max(width - 1, 0));
+    y1 = clamp(iy + 1, 0, max(height - 1, 0));
+    if (ix < 0 || ix >= width - 1) wx = (ix < 0) ? 0.0f : 0.0f;
+    if (iy < 0 || iy >= height - 1) wy = (iy < 0) ? 0.0f : 0.0f;
+}
+
+public void diff_sample_bilinear_2d_uv_bwd(
+    StructuredBuffer<float> img, int height, int width,
+    inout DifferentialPair<float2> uv, bool align_corners, float d_out)
+{
+    if (height <= 0 || width <= 0) return;
+    float sx = align_corners ? float(max(width - 1, 0)) : float(width);
+    float sy = align_corners ? float(max(height - 1, 0)) : float(height);
+    float fx = align_corners ? (uv.p.x * sx) : (uv.p.x * sx - 0.5f);
+    float fy = align_corners ? (uv.p.y * sy) : (uv.p.y * sy - 0.5f);
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    float wx = fx - float(ix);
+    float wy = fy - float(iy);
+    int x0 = clamp(ix, 0, width - 1);
+    int y0 = clamp(iy, 0, height - 1);
+    int x1 = clamp(ix + 1, 0, width - 1);
+    int y1 = clamp(iy + 1, 0, height - 1);
+    uint uw = uint(width);
+    float v00 = img[uint(y0) * uw + uint(x0)];
+    float v10 = img[uint(y0) * uw + uint(x1)];
+    float v01 = img[uint(y1) * uw + uint(x0)];
+    float v11 = img[uint(y1) * uw + uint(x1)];
+    float dfx = ((v10 - v00) * (1.0f - wy) + (v11 - v01) * wy) * d_out;
+    float dfy = ((v01 - v00) * (1.0f - wx) + (v11 - v10) * wx) * d_out;
+    if (ix < 0 || ix >= width - 1) dfx = 0.0f;
+    if (iy < 0 || iy >= height - 1) dfy = 0.0f;
+    uv = diffPair(uv.p, uv.d + float2(dfx * sx, dfy * sy));
+}
+
+[BackwardDerivative(diff_sample_bilinear_2d_uv_bwd)]
+public float diff_sample_bilinear_2d(
+    StructuredBuffer<float> img, int height, int width, float2 uv, no_diff bool align_corners = false)
+{
+    if (height <= 0 || width <= 0) return 0.0f;
+    float sx = align_corners ? float(max(width - 1, 0)) : float(width);
+    float sy = align_corners ? float(max(height - 1, 0)) : float(height);
+    float fx = align_corners ? (uv.x * sx) : (uv.x * sx - 0.5f);
+    float fy = align_corners ? (uv.y * sy) : (uv.y * sy - 0.5f);
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    float wx = fx - float(ix);
+    float wy = fy - float(iy);
+    int x0 = clamp(ix, 0, width - 1);
+    int y0 = clamp(iy, 0, height - 1);
+    int x1 = clamp(ix + 1, 0, width - 1);
+    int y1 = clamp(iy + 1, 0, height - 1);
+    uint uw = uint(width);
+    float v00 = img[uint(y0) * uw + uint(x0)];
+    float v10 = img[uint(y0) * uw + uint(x1)];
+    float v01 = img[uint(y1) * uw + uint(x0)];
+    float v11 = img[uint(y1) * uw + uint(x1)];
+    return diff_lerp_2d(v00, v10, v01, v11, float2(wx, wy));
+}
+
+public void diff_sample_bilinear_2d_bwd(
+    StructuredBuffer<float> img, RWStructuredBuffer<Atomic<uint>> d_img,
+    int height, int width, float2 uv, float d_out, out float2 d_uv, bool align_corners = false)
+{
+    d_uv = float2(0.0f, 0.0f);
+    if (height <= 0 || width <= 0) return;
+    float sx = align_corners ? float(max(width - 1, 0)) : float(width);
+    float sy = align_corners ? float(max(height - 1, 0)) : float(height);
+    float fx = align_corners ? (uv.x * sx) : (uv.x * sx - 0.5f);
+    float fy = align_corners ? (uv.y * sy) : (uv.y * sy - 0.5f);
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    float wx = fx - float(ix);
+    float wy = fy - float(iy);
+    int x0 = clamp(ix, 0, width - 1);
+    int y0 = clamp(iy, 0, height - 1);
+    int x1 = clamp(ix + 1, 0, width - 1);
+    int y1 = clamp(iy + 1, 0, height - 1);
+    uint uw = uint(width);
+    uint i00 = uint(y0) * uw + uint(x0);
+    uint i10 = uint(y0) * uw + uint(x1);
+    uint i01 = uint(y1) * uw + uint(x0);
+    uint i11 = uint(y1) * uw + uint(x1);
+    float v00 = img[i00];
+    float v10 = img[i10];
+    float v01 = img[i01];
+    float v11 = img[i11];
+    diff_atomic_add_f32(d_img, i00, d_out * (1.0f - wx) * (1.0f - wy));
+    diff_atomic_add_f32(d_img, i10, d_out * wx * (1.0f - wy));
+    diff_atomic_add_f32(d_img, i01, d_out * (1.0f - wx) * wy);
+    diff_atomic_add_f32(d_img, i11, d_out * wx * wy);
+    float dfx = (ix < 0 || ix >= width - 1) ? 0.0f : ((v10 - v00) * (1.0f - wy) + (v11 - v01) * wy) * d_out;
+    float dfy = (iy < 0 || iy >= height - 1) ? 0.0f : ((v01 - v00) * (1.0f - wx) + (v11 - v10) * wx) * d_out;
+    d_uv = float2(dfx * sx, dfy * sy);
+}
+
+public void diff_sample_bilinear_2d_bwd(
+    StructuredBuffer<float> img, RWStructuredBuffer<uint> d_img,
+    int height, int width, float2 uv, float d_out, out float2 d_uv, bool align_corners = false)
+{
+    d_uv = float2(0.0f, 0.0f);
+    if (height <= 0 || width <= 0) return;
+    float sx = align_corners ? float(max(width - 1, 0)) : float(width);
+    float sy = align_corners ? float(max(height - 1, 0)) : float(height);
+    float fx = align_corners ? (uv.x * sx) : (uv.x * sx - 0.5f);
+    float fy = align_corners ? (uv.y * sy) : (uv.y * sy - 0.5f);
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    float wx = fx - float(ix);
+    float wy = fy - float(iy);
+    int x0 = clamp(ix, 0, width - 1);
+    int y0 = clamp(iy, 0, height - 1);
+    int x1 = clamp(ix + 1, 0, width - 1);
+    int y1 = clamp(iy + 1, 0, height - 1);
+    uint uw = uint(width);
+    uint i00 = uint(y0) * uw + uint(x0);
+    uint i10 = uint(y0) * uw + uint(x1);
+    uint i01 = uint(y1) * uw + uint(x0);
+    uint i11 = uint(y1) * uw + uint(x1);
+    float v00 = img[i00];
+    float v10 = img[i10];
+    float v01 = img[i01];
+    float v11 = img[i11];
+    diff_atomic_add_f32(d_img, i00, d_out * (1.0f - wx) * (1.0f - wy));
+    diff_atomic_add_f32(d_img, i10, d_out * wx * (1.0f - wy));
+    diff_atomic_add_f32(d_img, i01, d_out * (1.0f - wx) * wy);
+    diff_atomic_add_f32(d_img, i11, d_out * wx * wy);
+    float dfx = (ix < 0 || ix >= width - 1) ? 0.0f : ((v10 - v00) * (1.0f - wy) + (v11 - v01) * wy) * d_out;
+    float dfy = (iy < 0 || iy >= height - 1) ? 0.0f : ((v01 - v00) * (1.0f - wx) + (v11 - v10) * wx) * d_out;
+    d_uv = float2(dfx * sx, dfy * sy);
+}
+"""
+    )
+
+
+def _mask_slang_comments_and_strings(text: str) -> str:
+    """Replace comments and string literals with equal-length spaces for token/brace scanning."""
+    out = list(text)
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < n:
+                c2 = text[i]
+                if c2 != "\n":
+                    out[i] = " "
+                i += 1
+                if c2 == "\\" and i < n:
+                    if text[i] != "\n":
+                        out[i] = " "
+                    i += 1
+                    continue
+                if c2 == quote:
+                    break
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _find_slang_entry_candidates(source_text: str, candidates: tuple[str, ...]) -> str | None:
+    masked = _mask_slang_comments_and_strings(source_text)
+    for cand in candidates:
+        pattern = re.compile(rf"\bvoid\s+{re.escape(cand)}\s*\(")
+        if pattern.search(masked):
+            return cand
+    return None
+
+
+def _extract_slang_function_body(source_text: str, fn_name: str) -> tuple[str, str]:
+    masked = _mask_slang_comments_and_strings(source_text)
+    match = re.search(rf"\bvoid\s+{re.escape(fn_name)}\s*\(([^)]*)\)\s*\{{", masked)
+    if match is None:
+        raise ValueError(f"Cannot locate Slang entry point '{fn_name}' for automatic differentiation")
+    params_raw = source_text[match.start(1) : match.end(1)]
+    brace_open = match.end() - 1
+    depth = 1
+    pos = brace_open + 1
+    n = len(masked)
+    while pos < n and depth > 0:
+        if masked[pos] == "{":
+            depth += 1
+        elif masked[pos] == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        raise ValueError(f"Unbalanced braces in Slang entry point '{fn_name}'")
+    body_raw = source_text[brace_open + 1 : pos - 1]
+    return params_raw, body_raw
+
+
+def _rewrite_buffer_subscripts_load(body: str, buf_names: set[str]) -> str:
+    """Rewrite ``buf[idx_expr]`` reads to ``__inx_load_buf(uint(idx_expr))`` handling nested brackets."""
+    if not buf_names:
+        return body
+    ident_pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(buf_names, key=len, reverse=True)) + r")\s*\[")
+    out: list[str] = []
+    pos = 0
+    n = len(body)
+    masked = _mask_slang_comments_and_strings(body)
+    while pos < n:
+        m = ident_pat.search(masked, pos)
+        if m is None:
+            out.append(body[pos:])
+            break
+        # Ensure not preceded by '.' (member access)
+        start = m.start()
+        k = start - 1
+        while k >= 0 and masked[k].isspace():
+            k -= 1
+        if k >= 0 and masked[k] == ".":
+            out.append(body[pos : m.end()])
+            pos = m.end()
+            continue
+        bname = m.group(1)
+        bracket_open = m.end() - 1
+        depth = 1
+        cur = bracket_open + 1
+        while cur < n and depth > 0:
+            if masked[cur] == "[":
+                depth += 1
+            elif masked[cur] == "]":
+                depth -= 1
+            cur += 1
+        if depth != 0:
+            out.append(body[pos:])
+            break
+        inner = _rewrite_buffer_subscripts_load(body[bracket_open + 1 : cur - 1], buf_names)
+        out.append(body[pos:start])
+        out.append(f"__inx_load_{bname}(uint({inner}))")
+        pos = cur
+    return "".join(out)
+
+
+def _rewrite_output_stores(body: str, diff_outs: set[str], undiff_outs: set[str], *, forward_mode: bool) -> str:
+    all_outs = diff_outs | undiff_outs
+    if not all_outs:
+        return body
+    ident_pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(all_outs, key=len, reverse=True)) + r")\s*\[")
+    out: list[str] = []
+    pos = 0
+    n = len(body)
+    masked = _mask_slang_comments_and_strings(body)
+    while pos < n:
+        m = ident_pat.search(masked, pos)
+        if m is None:
+            out.append(body[pos:])
+            break
+        start = m.start()
+        bname = m.group(1)
+        bracket_open = m.end() - 1
+        depth = 1
+        cur = bracket_open + 1
+        while cur < n and depth > 0:
+            if masked[cur] == "[":
+                depth += 1
+            elif masked[cur] == "]":
+                depth -= 1
+            cur += 1
+        if depth != 0:
+            out.append(body[pos:])
+            break
+        idx_expr = body[bracket_open + 1 : cur - 1]
+        after = cur
+        while after < n and masked[after].isspace():
+            after += 1
+        op = None
+        if after + 1 < n and masked[after : after + 2] == "+=":
+            op = "+="
+            rhs_start = after + 2
+        elif after < n and masked[after] == "=" and (after + 1 >= n or masked[after + 1] != "="):
+            op = "="
+            rhs_start = after + 1
+        if op is None:
+            out.append(body[pos:cur])
+            pos = cur
+            continue
+        p_depth = 0
+        semi = rhs_start
+        while semi < n:
+            ch = masked[semi]
+            if ch in "([{":
+                p_depth += 1
+            elif ch in ")]}":
+                p_depth = max(0, p_depth - 1)
+            elif ch == ";" and p_depth == 0:
+                break
+            semi += 1
+        if semi >= n:
+            out.append(body[pos:])
+            break
+        rhs_expr = body[rhs_start:semi].strip()
+        out.append(body[pos:start])
+        if bname in diff_outs:
+            if forward_mode:
+                store_fn = f"__inx_add_store_{bname}" if op == "+=" else f"__inx_store_{bname}"
+                out.append(f"{store_fn}(uint({idx_expr}), {rhs_expr});")
+            else:
+                out.append(f"__inx_loss_acc += __inx_dot_seed({rhs_expr}, no_diff __inx_seed_{bname}(uint({idx_expr})));")
+        else:
+            out.append(f"{{ let __inx_unused = ({rhs_expr}); }}")
+        pos = semi + 1
+    return "".join(out)
+
+
+def _synthesize_slang_autodiff_source(
+    source_text: str,
+    entry_point: str,
+    workgroup_size: list[int] | tuple[int, ...],
+    fwd_layouts: list[dict],
+    fwd_writes: set[int],
+    gradient_parameters: tuple[int, ...],
+    autodiff_mode: str,
+    next_binding: int,
+) -> tuple[str, str, dict[str, int]]:
+    """Synthesize a ``bwd_diff`` or ``fwd_diff`` Slang compute entry wrapping ``entry_point``."""
+    slang_elem = {
+        "float32": ("float", 1),
+        "vector2": ("float2", 2),
+        "vector3": ("float3", 3),
+        "vector4": ("float4", 4),
+    }
+    params_raw, body_raw = _extract_slang_function_body(source_text, entry_point)
+
+    # Parse entry parameters into (no_diff param decls, arg names)
+    nodiff_decls: list[str] = []
+    arg_names: list[str] = []
+    for chunk in params_raw.split(","):
+        cleaned = chunk.split(":", 1)[0].strip()
+        if not cleaned:
+            continue
+        tokens = cleaned.split()
+        arg_name = tokens[-1]
+        type_part = " ".join(tokens[:-1])
+        if not type_part.startswith("no_diff "):
+            type_part = "no_diff " + type_part
+        nodiff_decls.append(f"{type_part} {arg_name}")
+        arg_names.append(arg_name)
+
+    diff_inputs: dict[str, tuple[int, str, int]] = {}
+    diff_outputs: dict[str, tuple[int, str, int]] = {}
+    undiff_outputs: set[str] = set()
+    for idx, layout in enumerate(fwd_layouts):
+        if layout["kind"] != "external_buffer":
+            continue
+        bname = layout["name"]
+        dt = layout["dtype"]
+        if idx in fwd_writes:
+            if idx in gradient_parameters:
+                if dt not in slang_elem:
+                    raise TypeError(f"Slang autodiff output '{bname}' requires float/float2/float3/float4 elements")
+                diff_outputs[bname] = (idx, *slang_elem[dt])
+            else:
+                undiff_outputs.add(bname)
+        elif idx in gradient_parameters:
+            if dt not in slang_elem:
+                raise TypeError(f"Slang autodiff input '{bname}' requires float/float2/float3/float4 elements")
+            diff_inputs[bname] = (idx, *slang_elem[dt])
+
+    if not diff_outputs:
+        raise ValueError(f"Slang autodiff on '{entry_point}' requires at least one output gradient parameter")
+
+    forward_mode = autodiff_mode == "forward"
+    grad_binding_map: dict[str, int] = {}
+    extra_lines: list[str] = [
+        "",
+        "[Differentiable] float __inx_dot_seed(float a, no_diff float b) { return a * b; }",
+        "[Differentiable] float __inx_dot_seed(float2 a, no_diff float2 b) { return a.x * b.x + a.y * b.y; }",
+        "[Differentiable] float __inx_dot_seed(float3 a, no_diff float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }",
+        "[Differentiable] float __inx_dot_seed(float4 a, no_diff float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }",
+        "void __inx_atomic_add_word(RWStructuredBuffer<Atomic<uint>> buf, uint idx, float delta) {",
+        "    if (delta == 0.0f) return;",
+        "    uint orig = buf[idx].load();",
+        "    for (;;) {",
+        "        uint assumed = orig;",
+        "        orig = buf[idx].compareExchange(assumed, asuint(asfloat(assumed) + delta));",
+        "        if (orig == assumed) break;",
+        "    }",
+        "}",
+    ]
+
+    cur_bind = int(next_binding)
+    for bname, (param_idx, stype, lanes) in diff_outputs.items():
+        gname = f"__inx_d_{bname}"
+        grad_binding_map[gname] = param_idx
+        if forward_mode:
+            extra_lines.append(f"[[vk::binding({cur_bind}, 0)]] RWStructuredBuffer<{stype}> {gname};")
+            extra_lines.append(
+                f"void __inx_store_{bname}_fwd(uint idx, DifferentialPair<{stype}> v) {{ {bname}[idx] = v.p; {gname}[idx] = v.d; }}"
+            )
+            extra_lines.append(
+                f"[ForwardDerivative(__inx_store_{bname}_fwd)] void __inx_store_{bname}(no_diff uint idx, {stype} v) {{ {bname}[idx] = v; }}"
+            )
+            extra_lines.append(
+                f"void __inx_add_store_{bname}_fwd(uint idx, DifferentialPair<{stype}> v) {{ {bname}[idx] += v.p; {gname}[idx] += v.d; }}"
+            )
+            extra_lines.append(
+                f"[ForwardDerivative(__inx_add_store_{bname}_fwd)] void __inx_add_store_{bname}(no_diff uint idx, {stype} v) {{ {bname}[idx] += v; }}"
+            )
+        else:
+            extra_lines.append(f"[[vk::binding({cur_bind}, 0)]] StructuredBuffer<{stype}> {gname};")
+            extra_lines.append(f"{stype} __inx_seed_{bname}(uint idx) {{ return {gname}[idx]; }}")
+        cur_bind += 1
+
+    for bname, (param_idx, stype, lanes) in diff_inputs.items():
+        gname = f"__inx_d_{bname}"
+        grad_binding_map[gname] = param_idx
+        if forward_mode:
+            extra_lines.append(f"[[vk::binding({cur_bind}, 0)]] StructuredBuffer<{stype}> {gname};")
+            extra_lines.append(
+                f"DifferentialPair<{stype}> __inx_load_{bname}_fwd(uint idx) {{ return diffPair({bname}[idx], {gname}[idx]); }}"
+            )
+            extra_lines.append(
+                f"[ForwardDerivative(__inx_load_{bname}_fwd)] {stype} __inx_load_{bname}(no_diff uint idx) {{ return {bname}[idx]; }}"
+            )
+        else:
+            extra_lines.append(f"[[vk::binding({cur_bind}, 0)]] RWStructuredBuffer<Atomic<uint>> {gname};")
+            if lanes == 1:
+                extra_lines.append(
+                    f"void __inx_load_{bname}_bwd(uint idx, float d) {{ __inx_atomic_add_word({gname}, idx, d); }}"
+                )
+            else:
+                acc_stmts = " ".join(
+                    f"__inx_atomic_add_word({gname}, idx * {lanes}u + {ln}u, d[{ln}]);" for ln in range(lanes)
+                )
+                extra_lines.append(f"void __inx_load_{bname}_bwd(uint idx, {stype} d) {{ {acc_stmts} }}")
+            extra_lines.append(
+                f"[BackwardDerivative(__inx_load_{bname}_bwd)] {stype} __inx_load_{bname}(no_diff uint idx) {{ return {bname}[idx]; }}"
+            )
+        cur_bind += 1
+
+    rewritten = body_raw
+    if not forward_mode:
+        for bname in diff_outputs:
+            rewritten = re.sub(rf"\b{re.escape(bname)}\s*\.\s*GetDimensions\b", f"__inx_d_{bname}.GetDimensions", rewritten)
+    rewritten = _rewrite_output_stores(
+        rewritten,
+        set(diff_outputs),
+        undiff_outputs if not forward_mode else set(),
+        forward_mode=forward_mode,
+    )
+    rewritten = _rewrite_buffer_subscripts_load(rewritten, set(diff_inputs))
+
+    wgx, wgy, wgz = int(workgroup_size[0]), int(workgroup_size[1]), int(workgroup_size[2])
+    synth_entry = "__inx_auto_fwd_main" if forward_mode else "__inx_auto_bwd_main"
+    call_args = ", ".join(arg_names)
+    if forward_mode:
+        extra_lines.append("[Differentiable]")
+        extra_lines.append(f"void __inx_auto_primal({', '.join(nodiff_decls)}) {{")
+        extra_lines.append(rewritten)
+        extra_lines.append("}")
+        extra_lines.append('[shader("compute")]')
+        extra_lines.append(f"[numthreads({wgx}, {wgy}, {wgz})]")
+        extra_lines.append(f"void {synth_entry}({params_raw}) {{")
+        extra_lines.append(f"    fwd_diff(__inx_auto_primal)({call_args});")
+        extra_lines.append("}")
+    else:
+        rewritten = re.sub(r"\breturn\s*;", "return __inx_loss_acc;", rewritten)
+        extra_lines.append("[Differentiable]")
+        extra_lines.append(f"float __inx_surrogate_loss({', '.join(nodiff_decls)}) {{")
+        extra_lines.append("    float __inx_loss_acc = 0.0f;")
+        extra_lines.append(rewritten)
+        extra_lines.append("    return __inx_loss_acc;")
+        extra_lines.append("}")
+        extra_lines.append('[shader("compute")]')
+        extra_lines.append(f"[numthreads({wgx}, {wgy}, {wgz})]")
+        extra_lines.append(f"void {synth_entry}({params_raw}) {{")
+        sep = ", " if call_args else ""
+        extra_lines.append(f"    bwd_diff(__inx_surrogate_loss)({call_args}{sep}1.0f);")
+        extra_lines.append("}")
+
+    return source_text + "\n" + "\n".join(extra_lines) + "\n", synth_entry, grad_binding_map
+
+
+def _push_constant_sizes(root_constants: dict | None) -> tuple[int, int]:
+    if root_constants is None:
+        return 0, 0
+    pc_bytes = int(root_constants["byte_size"])
+    if pc_bytes < 0 or pc_bytes > 256:
+        raise ValueError(f"Slang push constants ({pc_bytes} bytes) exceed the 256-byte limit")
+    fields = root_constants.get("fields", ())
+    if fields:
+        min_bytes = max(int(f["offset"]) + int(f["byte_size"]) for f in fields)
+    else:
+        min_bytes = pc_bytes
+    return pc_bytes, min(pc_bytes, max(0, min_bytes))
 
 
 @dataclass(frozen=True, slots=True)
 class _SlangKernelSource:
     path: str
     entry_point: str
-    domain: str
+    domain: str | None
     source: str
     modules: tuple[tuple[str, str, str], ...]
     constants: tuple[tuple[str, int], ...]
     graph_inputs: tuple[str, ...]
+    complete_writes: tuple[str, ...] = ()
+    bwd_entry_point: str | None = None
+    fwd_entry_point: str | None = None
+
+    def _linked_modules_for(self, target: str = "spirv", *, hw_f32_atomic: bool = False):
+        mods = list(self.modules)
+        existing = {name for name, _, _ in mods}
+        if _SLANG_DIFF_MODULE not in existing and _SLANG_DIFF_MODULE in self.source:
+            mods.append((_SLANG_DIFF_MODULE, f"{_SLANG_DIFF_MODULE}.slang",
+                         _build_infernux_diff_module(target=target, hw_f32_atomic=hw_f32_atomic)))
+        if self.constants:
+            name = _SLANG_CONSTANTS_MODULE
+            text = "\n".join(f"export static const int {key} = {value};" for key, value in self.constants)
+            mods.append((name, f"{name}.slang", text))
+        return tuple(mods)
 
     @property
     def _linked_modules(self):
-        if not self.constants:
-            return self.modules
-        name = _SLANG_CONSTANTS_MODULE
-        text = "\n".join(f"export static const int {key} = {value};" for key, value in self.constants)
-        return (*self.modules, (name, f"{name}.slang", text))
+        return self._linked_modules_for("spirv", hw_f32_atomic=False)
 
-    def artifact_key(self, specialization):
+    def artifact_key(self, specialization, *, hw_f32_atomic: bool = False, target: str = "spirv"):
         from infernux.lib import _Infernux
 
+        linked = self._linked_modules_for(target, hw_f32_atomic=hw_f32_atomic)
         identity = (_CACHE_ABI, _SLANG_DISPATCH_ABI, _Infernux._slang_version(), self.path, self.entry_point, self.domain,
-                    self.source, self._linked_modules, specialization, True)
+                    self.source, linked, specialization, True)
         if self.graph_inputs:
             identity += (self.graph_inputs,)
+        if self.complete_writes:
+            identity += (("complete_writes", self.complete_writes),)
+        if self.bwd_entry_point or self.fwd_entry_point:
+            identity += (("deriv_entries", self.bwd_entry_point, self.fwd_entry_point),)
         return hashlib.blake2b(json.dumps(identity).encode(), digest_size=16).hexdigest()
 
-    def _request(self, target, key):
-        def finalize(result):
-            return _slang_dispatch_artifact(result, self.path, self.entry_point, self.domain, self.modules, key,
-                                            self.graph_inputs)
+    def _request(self, target, key, *, autodiff_mode: str = "none", gradient_parameters: tuple[int, ...] = (),
+                 hw_f32_atomic: bool = False):
+        linked = self._linked_modules_for(target, hw_f32_atomic=hw_f32_atomic)
+        if autodiff_mode == "none" and not gradient_parameters:
+            def finalize(result):
+                return _slang_dispatch_artifact(result, self.path, self.entry_point, self.domain, self.modules, key,
+                                                self.graph_inputs, self.complete_writes, source_text=self.source)
 
-        return _ArtifactRequest(self.source, self.path, target, self._linked_modules, finalize,
-                                entry_point=self.entry_point, graph_metadata=bool(self.graph_inputs))
+            return _ArtifactRequest(self.source, self.path, target, linked, finalize,
+                                    entry_point=self.entry_point, graph_metadata=bool(self.graph_inputs))
 
-    def compile(self, target, key):
-        return self._request(target, key).compile()
+        # Compile/reflect forward entry first to capture primal layout and bindings
+        from infernux.lib import _Infernux
+
+        fwd_raw = _Infernux._compile_shader_program(
+            self.source, self.path, "inx_kernel", libraries=linked, targets=[target],
+            precise=True, entry_point=self.entry_point, graph_metadata=bool(self.graph_inputs),
+        )["targets"][0]
+        fwd_artifact = _slang_dispatch_artifact(
+            fwd_raw, self.path, self.entry_point, self.domain, self.modules, key + "_fwd",
+            self.graph_inputs, self.complete_writes, source_text=self.source,
+        )
+        fwd_layouts = list(fwd_artifact.argument_layout["parameters"])
+        fwd_buf_layouts = [ly for ly in fwd_layouts if ly["kind"] == "external_buffer"]
+        fwd_writes = set(fwd_artifact.continuation.output_parameters)
+        max_group0_bind = max(
+            (int(r["binding"]) for r in fwd_raw["resources"] if int(r["set"]) == 0),
+            default=-1,
+        )
+
+        explicit_entry = self.bwd_entry_point if autodiff_mode == "reverse" else self.fwd_entry_point
+        if explicit_entry is None:
+            cands = (
+                (f"{self.entry_point}_bwd", f"bwd_{self.entry_point}", "bwd_main", "backward")
+                if autodiff_mode == "reverse"
+                else (f"{self.entry_point}_fwd", f"fwd_{self.entry_point}", "fwd_main", "forward_diff")
+            )
+            cands = tuple(c for c in cands if c != self.entry_point)
+            explicit_entry = _find_slang_entry_candidates(self.source, cands)
+
+        if explicit_entry is not None:
+            compile_src = self.source
+            compile_entry = explicit_entry
+            synth_grad_map: dict[str, int] = {}
+        else:
+            wg_size = fwd_raw["entries"][0]["workgroup_size"]
+            compile_src, compile_entry, synth_grad_map = _synthesize_slang_autodiff_source(
+                self.source,
+                self.entry_point,
+                wg_size,
+                fwd_buf_layouts,
+                fwd_writes,
+                gradient_parameters,
+                autodiff_mode,
+                max_group0_bind + 1,
+            )
+
+        def finalize_deriv(result):
+            return _slang_deriv_dispatch_artifact(
+                result,
+                self.path,
+                self.entry_point,
+                compile_entry,
+                self.modules,
+                key,
+                fwd_artifact,
+                gradient_parameters,
+                autodiff_mode,
+                synth_grad_map=synth_grad_map,
+                source_text=compile_src,
+            )
+
+        return _ArtifactRequest(compile_src, self.path, target, linked, finalize_deriv,
+                                entry_point=compile_entry, graph_metadata=bool(self.graph_inputs))
+
+    def compile(self, target, key, *, autodiff_mode: str = "none", gradient_parameters: tuple[int, ...] = (),
+                hw_f32_atomic: bool = False):
+        return self._request(
+            target, key, autodiff_mode=autodiff_mode, gradient_parameters=gradient_parameters,
+            hw_f32_atomic=hw_f32_atomic,
+        ).compile()
 
 
-def _read_slang_kernel_source(path, entry_point, domain, libraries, constants, graph_inputs, *, read_source):
+def _read_slang_kernel_source(path, entry_point, domain, libraries, constants, graph_inputs, *, read_source,
+                              inline_source=None, complete_writes=(), bwd_entry_point=None, fwd_entry_point=None):
     if constants and any(name == _SLANG_CONSTANTS_MODULE for name, _ in libraries):
         raise ValueError(f"Slang library name '{_SLANG_CONSTANTS_MODULE}' is used for link constants")
     modules = read_slang_libraries(libraries, read_source=read_source)
-    return _SlangKernelSource(path, entry_point, domain, read_source(path), modules, constants, graph_inputs)
+    text = inline_source if inline_source is not None else read_source(path)
+    return _SlangKernelSource(path, entry_point, domain, text, modules, constants, graph_inputs,
+                              tuple(complete_writes), bwd_entry_point=bwd_entry_point, fwd_entry_point=fwd_entry_point)
 
 
 def _read_slang_asset(asset):
     from infernux.application import Application
+    from infernux.engine.platform_player_bootstrap import read_project_bytes
 
-    return Path(Application.asset_path(asset)).read_text(encoding="utf-8-sig")
+    return _decode_slang_source(read_project_bytes(Application.asset_path(asset)))
 
 
 def read_slang_libraries(libraries, *, read_source=_read_slang_asset):
     return tuple((name, asset, read_source(asset)) for name, asset in libraries)
 
 
-def _prepare_slang_artifact(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target):
+def _prepare_slang_artifact(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target,
+                            inline_source=None, complete_writes=(), autodiff_mode="none", gradient_parameters=(),
+                            bwd_entry_point=None, fwd_entry_point=None, hw_f32_atomic=False):
+    grad_indices = _compilation_request(params, autodiff_mode, gradient_parameters)
     source = _read_slang_kernel_source(path, entry_point, domain, libraries, constants, graph_inputs,
-                                       read_source=_read_slang_asset)
-    specialization = _specialization_identity(params, target=target)
-    key = source.artifact_key(specialization)
-    return _cache_artifact_request(source._request(target, key), specialization, key)
+                                       read_source=_read_slang_asset, inline_source=inline_source,
+                                       complete_writes=complete_writes, bwd_entry_point=bwd_entry_point,
+                                       fwd_entry_point=fwd_entry_point)
+    specialization = _specialization_identity(
+        params, target=target, autodiff_mode=autodiff_mode, gradient_parameters=grad_indices,
+    )
+    key = source.artifact_key(specialization, hw_f32_atomic=bool(hw_f32_atomic), target=target)
+    request = source._request(
+        target, key, autodiff_mode=autodiff_mode, gradient_parameters=grad_indices,
+        hw_f32_atomic=bool(hw_f32_atomic),
+    )
+    return _cache_artifact_request(request, specialization, key)
 
 
-def compile_slang_kernel(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target):
-    return _prepare_slang_artifact(path, entry_point, domain, libraries, constants, graph_inputs, params,
-                                   target=target).compile()
+def compile_slang_kernel(path, entry_point, domain, libraries, constants, graph_inputs, params, *, target,
+                         inline_source=None, complete_writes=(), autodiff_mode="none", gradient_parameters=(),
+                         bwd_entry_point=None, fwd_entry_point=None, hw_f32_atomic=False):
+    return _prepare_slang_artifact(
+        path, entry_point, domain, libraries, constants, graph_inputs, params,
+        target=target, inline_source=inline_source, complete_writes=complete_writes,
+        autodiff_mode=autodiff_mode, gradient_parameters=gradient_parameters,
+        bwd_entry_point=bwd_entry_point, fwd_entry_point=fwd_entry_point,
+        hw_f32_atomic=hw_f32_atomic,
+    ).compile()
 
 
-def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, graph_inputs):
+_SLANG_STRUCTURED_DTYPES = {
+    (0, 2, 1): "int32",
+    (0, 3, 1): "uint32",
+    (0, 7, 1): "float32",
+    (1, 2, 2): "int32",
+    (1, 2, 3): "int3",
+    (1, 2, 4): "int32",
+    (1, 3, 2): "uint32",
+    (1, 3, 3): "uint3",
+    (1, 3, 4): "uint32",
+    (1, 7, 2): "vector2",
+    (1, 7, 3): "vector3",
+    (1, 7, 4): "vector4",
+}
+
+
+def _reflect_slang_buffer_resource(resource: dict, target_name: str):
+    """Validate and classify one group-0 Slang buffer binding."""
+    name = resource["name"]
+    rtype = int(resource["type"])
+    value = resource["value"]
+    if rtype == 0:  # UniformBuffer (ConstantBuffer<T>)
+        min_bytes = max(4, int(resource["min_buffer_binding_size"] or value["byte_size"]))
+        return "uniform", "any", True, min_bytes
+    if rtype != 1:
+        return None
+    # ByteAddressBuffer / RWByteAddressBuffer reflect scalar==0 and element_stride==4
+    if int(value["kind"]) == 0 and int(value["scalar"]) == 0 and int(resource["element_stride"]) == 4:
+        return ("read_only_storage" if resource["read_only"] else "storage"), "any", False, 4
+    dtype = _SLANG_STRUCTURED_DTYPES.get((int(value["kind"]), int(value["scalar"]), int(value["columns"])))
+    if dtype is None:
+        return None
+    stride = int(resource["element_stride"])
+    packed_stride = 4 * int(value["columns"])
+    if stride != packed_stride:
+        raise ValueError(f"Slang binding '{name}' uses {stride}-byte elements on {target_name}; "
+                         f"inx.buffer {dtype} requires {packed_stride}-byte elements")
+    return ("read_only_storage" if resource["read_only"] else "storage"), dtype, False, packed_stride
+
+
+def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, graph_inputs, complete_writes=(),
+                             *, source_text=""):
     entry, = compiled["entries"]
-    if entry["root_constants"] is not None:
-        raise ValueError("Slang compute Work does not accept push constants")
+    push_constant_bytes, push_constant_min_bytes = _push_constant_sizes(entry["root_constants"])
 
     resources = {(item["set"], item["binding"]): item for item in compiled["resources"]}
-    # ShaderProgramLayout.h supplies the value kind, scalar kind and vector width.
-    dtypes = {(0, 2, 1): "int32", (0, 3, 1): "uint32", (0, 7, 1): "float32",
-              (1, 7, 2): "vector2", (1, 7, 4): "vector4"}
     bindings, layouts, writes = [], [], []
+    complete_write_set = set(complete_writes)
+    complete_write_indices = []
     graph_bindings = set()
     texture_domain = None
     for group, binding in sorted(entry["bindings"]):
@@ -1109,51 +1878,219 @@ def _slang_dispatch_artifact(compiled, path, entry_point, domain, modules, key, 
                     raise ValueError(f"Slang graph dispatch domain '{name}' requires a 2D or 3D texture")
                 texture_domain = name
             continue
-        value = resource["value"]
-        dtype = dtypes.get((value["kind"], value["scalar"], value["columns"]))
-        if group != 0 or resource["type"] != 1 or resource["count"] != 1 or dtype is None:
-            raise ValueError(f"Slang binding '{name}' requires a float32, int32, uint32, float2 or float4 "
-                             "structured buffer in group 0")
-        stride = resource["element_stride"]
-        packed_stride = 4 * value["columns"]
-        if stride != packed_stride:
-            raise ValueError(f"Slang binding '{name}' uses {stride}-byte elements on {compiled['target']}; "
-                             f"inx.buffer {dtype} requires {packed_stride}-byte elements")
-        index = len(layouts)
-        read_only = resource["read_only"]
+        if group != 0 or resource["count"] != 1:
+            raise ValueError(f"Slang binding '{name}' requires one buffer resource in group 0")
+        classified = _reflect_slang_buffer_resource(resource, compiled["target"])
+        if classified is None:
+            raise ValueError(
+                f"Slang binding '{name}' requires a float32, int32, uint32, float2, float3, float4, "
+                "ByteAddressBuffer, or ConstantBuffer resource in group 0"
+            )
+        binding_type, dtype, is_uniform, min_bytes = classified
+        read_only = binding_type in ("uniform", "read_only_storage")
         if graph_input:
             if not read_only:
-                raise ValueError(f"Slang graph input '{name}' must be a read-only structured buffer")
+                raise ValueError(f"Slang graph input '{name}' must be a read-only buffer")
             graph_bindings.add(name)
             continue
-        layouts.append({"kind": "external_buffer", "name": name, "dtype": dtype})
-        bindings.append({"binding": binding, "binding_type": "read_only_storage" if read_only else "storage",
+        index = len(layouts)
+        is_complete_write = (not read_only) and (name in complete_write_set)
+        ly = {"kind": "external_buffer", "name": name, "dtype": dtype}
+        if dtype == "any":
+            ly["min_bytes"] = min_bytes
+            if is_uniform:
+                ly["uniform"] = True
+        layouts.append(ly)
+        bindings.append({"binding": binding, "binding_type": binding_type,
                          "resource_kind": "external_buffer", "argument_indices": [index],
-                         "access": 1 if read_only else 3})
+                         "is_grad": False,
+                         "access": 1 if read_only else (2 if is_complete_write else 3)})
         if not read_only:
             writes.append(index)
+            if is_complete_write:
+                complete_write_indices.append(index)
     missing = set(graph_inputs) - graph_bindings
     if missing:
         raise ValueError(f"Slang entry '{entry_point}' does not reflect graph inputs: {', '.join(sorted(missing))}")
     domain_index = next((index for index, layout in enumerate(layouts) if layout["name"] == domain), None)
-    if domain_index is None and texture_domain is None:
+    if domain is not None and domain_index is None and texture_domain is None:
         raise ValueError(f"Slang dispatch domain '{domain}' must name a reflected buffer or graph texture "
                          f"of entry '{entry_point}'")
 
     # An authored dispatch can use group barriers and arbitrary storage
     # indexing. Reflect its accesses and require complete incoming contents.
-    contract = RangeContract(None, None, tuple(range(len(layouts))), tuple(writes), 0,
-        (f"Slang entry '{entry_point}' executes as a whole dispatch",), ())
+    read_indices = tuple(i for i in range(len(layouts)) if i not in complete_write_indices)
+    contract = RangeContract(None, None, read_indices, tuple(writes), 0,
+        (f"Slang entry '{entry_point}' executes as a whole dispatch",), tuple(complete_write_indices))
     workgroup_size = entry["workgroup_size"]
     metadata = {"entry_point": entry["name"], "threads_per_group": workgroup_size[0], "workgroup_size": workgroup_size,
                 "buffer_bindings": bindings, "task_type": "native_dispatch"}
+    if push_constant_bytes > 0:
+        metadata["push_constant_bytes"] = push_constant_bytes
+        metadata["push_constant_min_bytes"] = push_constant_min_bytes
+    if domain is None:
+        metadata["explicit_dispatch"] = True
+        layouts.extend({"kind": "int32", "name": name} for name in ("groups_x", "groups_y", "groups_z"))
     if graph_inputs:
         metadata["graph_metadata"] = base64.b64encode(compiled["graph_metadata"]).decode("ascii")
     if texture_domain is not None:
         metadata["graph_domain"] = texture_domain
     locations = ({"role": "entry", "path": path, "function": entry_point, "entry_point": entry_point, "line": 1, "column": 1},
                  *({"role": "library", "path": asset, "line": 1, "column": 1} for _, asset, _ in modules))
-    return CompilerArtifact(compiled["target"], (entry["code"],), (metadata,), domain_index,
-        {"size": 0, "parameters": layouts}, {"shader_float32_preserve": compiled["target"] == "spirv"},
-        locations, contract, WORK_ITEM_FAST_MATH, identity=key)
+    is_spirv = compiled["target"] == "spirv"
+    is_coop_mat = "CoopMat<" in source_text
+    is_coop_vec = "CoopVec<" in source_text or "inx_neural_coopvec" in source_text
+    req_caps = {
+        "shader_float32_preserve": is_spirv and not (is_coop_mat or is_coop_vec),
+    }
+    if is_spirv and "INX_ENABLE_FLOAT32_ATOMIC_ADD" in _mask_slang_comments_and_strings(source_text):
+        req_caps["shader_buffer_float32_atomic_add"] = True
+    if is_spirv and is_coop_mat:
+        req_caps["cooperative_matrix_fp16_acc_fp32_16x16x16"] = True
+    if is_spirv and is_coop_vec:
+        req_caps["cooperative_vector_fp16"] = True
+    return CompilerArtifact(
+        compiled["target"], (entry["code"],), (metadata,), domain_index,
+        {"size": 0, "parameters": layouts}, req_caps,
+        locations, contract, WORK_ITEM_FAST_MATH, identity=key,
+        push_constant_bytes=push_constant_bytes,
+        push_constant_min_bytes=push_constant_min_bytes,
+    )
+
+
+def _slang_deriv_dispatch_artifact(
+    compiled,
+    path: str,
+    primal_entry_point: str,
+    deriv_entry_point: str,
+    modules,
+    key: str,
+    fwd_artifact: CompilerArtifact,
+    gradient_parameters: tuple[int, ...],
+    autodiff_mode: str,
+    *,
+    synth_grad_map: dict[str, int],
+    source_text: str = "",
+) -> CompilerArtifact:
+    """Build a ``CompilerArtifact`` for a forward- or reverse-differentiated Slang compute entry."""
+    entry, = compiled["entries"]
+    push_constant_bytes, push_constant_min_bytes = _push_constant_sizes(entry["root_constants"])
+    resources = {(item["set"], item["binding"]): item for item in compiled["resources"]}
+
+    fwd_params = list(fwd_artifact.argument_layout["parameters"])
+    fwd_bufs = [(idx, ly) for idx, ly in enumerate(fwd_params) if ly["kind"] == "external_buffer"]
+    fwd_name_to_idx = {ly["name"]: idx for idx, ly in fwd_bufs}
+    fwd_writes = set(fwd_artifact.continuation.output_parameters)
+
+    # Naming aliases for explicit backward/forward entry points
+    alias_to_grad_idx: dict[str, int] = dict(synth_grad_map)
+    for idx in gradient_parameters:
+        fname = fwd_params[idx]["name"]
+        for alias in (
+            f"d_{fname}",
+            f"grad_{fname}",
+            f"d{fname}",
+            f"{fname}_grad",
+            f"{fname}_bwd",
+            f"{fname}_fwd",
+            f"d_{fname}_u32",
+            f"grad_{fname}_u32",
+        ):
+            alias_to_grad_idx.setdefault(alias, idx)
+
+    if autodiff_mode == "reverse":
+        unmatched_ro_grads = [idx for idx in gradient_parameters if idx in fwd_writes]
+        unmatched_rw_grads = [idx for idx in gradient_parameters if idx not in fwd_writes]
+    else:
+        unmatched_ro_grads = [idx for idx in gradient_parameters if idx not in fwd_writes]
+        unmatched_rw_grads = [idx for idx in gradient_parameters if idx in fwd_writes]
+
+    bindings = []
+    for group, binding in sorted(entry["bindings"]):
+        resource = resources[group, binding]
+        name = resource["name"]
+        if group != 0 or resource["count"] != 1:
+            raise ValueError(f"Differentiated Slang binding '{name}' requires one resource in group 0")
+        classified = _reflect_slang_buffer_resource(resource, compiled["target"])
+        if classified is None:
+            raise ValueError(f"Differentiated Slang binding '{name}' has unsupported buffer type")
+        binding_type, _dtype, _is_uniform, _min_bytes = classified
+        read_only = binding_type in ("uniform", "read_only_storage")
+
+        if name in fwd_name_to_idx:
+            param_idx = fwd_name_to_idx[name]
+            is_grad = False
+        elif name in alias_to_grad_idx:
+            param_idx = alias_to_grad_idx[name]
+            is_grad = True
+            if param_idx in unmatched_ro_grads:
+                unmatched_ro_grads.remove(param_idx)
+            if param_idx in unmatched_rw_grads:
+                unmatched_rw_grads.remove(param_idx)
+        else:
+            pool = unmatched_ro_grads if read_only else unmatched_rw_grads
+            if not pool:
+                raise ValueError(
+                    f"Cannot match differentiated Slang binding '{name}' in '{deriv_entry_point}' "
+                    "to a primal or gradient parameter"
+                )
+            param_idx = pool.pop(0)
+            is_grad = True
+
+        bindings.append({
+            "binding": binding,
+            "binding_type": binding_type,
+            "resource_kind": "external_buffer",
+            "argument_indices": [param_idx],
+            "is_grad": is_grad,
+            "access": 1 if read_only else 3,
+        })
+
+    workgroup_size = entry["workgroup_size"]
+    metadata = {
+        "entry_point": entry["name"],
+        "threads_per_group": workgroup_size[0],
+        "workgroup_size": workgroup_size,
+        "buffer_bindings": bindings,
+        "task_type": "native_dispatch",
+    }
+    if push_constant_bytes > 0:
+        metadata["push_constant_bytes"] = push_constant_bytes
+        metadata["push_constant_min_bytes"] = push_constant_min_bytes
+    if fwd_artifact.explicit_dispatch:
+        metadata["explicit_dispatch"] = True
+
+    locations = (
+        {"role": "entry", "path": path, "function": primal_entry_point, "entry_point": entry["name"], "line": 1, "column": 1},
+        *({"role": "library", "path": asset, "line": 1, "column": 1} for _, asset, _ in modules),
+    )
+    is_spirv = compiled["target"] == "spirv"
+    req_caps = {"shader_float32_preserve": is_spirv}
+    if is_spirv and "INX_ENABLE_FLOAT32_ATOMIC_ADD" in _mask_slang_comments_and_strings(source_text):
+        req_caps["shader_buffer_float32_atomic_add"] = True
+    contract = RangeContract(
+        None,
+        None,
+        fwd_artifact.continuation.input_parameters,
+        fwd_artifact.continuation.output_parameters,
+        0,
+        (f"Slang differentiated entry '{entry['name']}' executes as a whole dispatch",),
+        (),
+    )
+    return CompilerArtifact(
+        compiled["target"],
+        (entry["code"],),
+        (metadata,),
+        fwd_artifact.domain_parameter,
+        dict(fwd_artifact.argument_layout),
+        req_caps,
+        locations,
+        contract,
+        WORK_ITEM_FAST_MATH,
+        autodiff_mode=autodiff_mode,
+        gradient_parameters=gradient_parameters,
+        identity=key,
+        push_constant_bytes=push_constant_bytes,
+        push_constant_min_bytes=push_constant_min_bytes,
+    )
 

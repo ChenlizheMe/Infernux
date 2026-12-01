@@ -1,20 +1,28 @@
-"""First-order differentiation of NN values."""
+"""First-order and higher-order differentiation of NN values."""
 
-from ._tensor import Tensor
+from ._autograd_tape import run_tape_backward
 from ._jvp import jvp
+from ._tensor import Tensor
 
 
-def grad(outputs, inputs, grad_outputs=None, retain_graph=None, create_graph=False,
-         only_inputs=True, allow_unused=None, is_grads_batched=False, materialize_grads=False):
-    """Return the summed VJP for the requested leaves, in input order.
+def grad(
+    outputs,
+    inputs,
+    grad_outputs=None,
+    retain_graph=None,
+    create_graph: bool = False,
+    only_inputs: bool = True,
+    allow_unused=None,
+    is_grads_batched: bool = False,
+    materialize_grads: bool = False,
+):
+    """Return the sum of the vector-Jacobian products for the requested inputs.
 
-    Outputs can come from several composed or independent invocations on the
-    same device and compute host. The call consumes the contributing forward
-    executions and leaves existing .grad values untouched. Disconnected leaves
-    return None with allow_unused=True, or zero Tensors with materialize_grads=True.
+    Supports compiled plans and eager tensor graphs. Set `create_graph=True`
+    to differentiate the result. Existing `.grad` values are left untouched.
     """
-    if retain_graph not in (None, False) or create_graph or is_grads_batched or only_inputs is not True:
-        raise NotImplementedError("grad supports first-order, unbatched differentiation without retaining the graph")
+    if is_grads_batched or only_inputs is not True:
+        raise NotImplementedError("grad requires unbatched grad_outputs and only_inputs=True")
     if allow_unused is None:
         allow_unused = materialize_grads
     if materialize_grads and not allow_unused:
@@ -28,22 +36,45 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None, create_graph=Fal
         raise TypeError("grad inputs must be a Tensor or a nonempty sequence of Tensors")
     if any(not value.requires_grad for value in inputs):
         raise RuntimeError("grad inputs must require gradients")
-    if any(value._run is not None or value._loss is not None for value in inputs):
-        raise NotImplementedError("grad inputs must be leaf Tensors or Parameters")
 
     if grad_outputs is None:
-        grad_outputs = (None,) * len(outputs)
+        grad_seeds = (None,) * len(outputs)
     elif isinstance(grad_outputs, Tensor):
-        grad_outputs = (grad_outputs,)
+        grad_seeds = (grad_outputs,)
     else:
-        grad_outputs = tuple(grad_outputs)
-    if len(outputs) != len(grad_outputs):
+        grad_seeds = tuple(grad_outputs)
+    if len(outputs) != len(grad_seeds):
         raise ValueError("grad_outputs must provide one seed per output")
 
-    from ._plan import _reverse_runs
-    sources = tuple(value._backward_source(seed) for value, seed in zip(outputs, grad_outputs))
-    gradients = _reverse_runs(sources, inputs=inputs, allow_unused=allow_unused)
+    uses_tape = (
+        create_graph
+        or retain_graph
+        or any(getattr(o, "_grad_fn", None) is not None for o in outputs)
+        or any(getattr(i, "_grad_fn", None) is not None for i in inputs)
+    )
+    if uses_tape:
+        gradients = run_tape_backward(
+            outputs,
+            grad_seeds,
+            inputs=inputs,
+            retain_graph=retain_graph,
+            create_graph=bool(create_graph),
+            accumulate_leaf_grads=False,
+            allow_unused=bool(allow_unused),
+        )
+    else:
+        if any(value._run is not None or value._loss is not None for value in inputs):
+            raise NotImplementedError("static Plan grad inputs must be leaf Tensors or Parameters")
+        from ._plan import _reverse_runs
+
+        sources = tuple(value._backward_source(seed) for value, seed in zip(outputs, grad_seeds))
+        gradients = _reverse_runs(sources, inputs=inputs, allow_unused=allow_unused)
+
     if materialize_grads:
         from .functional import zeros_like
+
         return tuple(zeros_like(value) if gradient is None else gradient for value, gradient in zip(inputs, gradients))
     return gradients
+
+
+__all__ = ["grad", "jvp"]

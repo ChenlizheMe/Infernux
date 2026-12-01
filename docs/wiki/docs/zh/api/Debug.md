@@ -43,9 +43,9 @@ Console 同时保存普通日志和有明确归属的当前问题。Shader 编�
 自定义工具也可以发布和解决自己的问题：
 
 ```python
-from infernux.debug import Debug
+import infernux as inx
 
-Debug.set_diagnostic(
+inx.Debug.set_diagnostic(
     "navigation", "level_main",
     "导航数据缺少入口区域",
     source_file="Assets/Levels/main.py",
@@ -54,7 +54,7 @@ Debug.set_diagnostic(
 )
 
 # 同一个 owner/key 的再次报告更新同一项；构建成功后明确解决。
-Debug.resolve_diagnostic("navigation", "level_main")
+inx.Debug.resolve_diagnostic("navigation", "level_main")
 ```
 
 需要读取当前问题时，使用 `DebugConsole.instance().get_diagnostics()`；传入 `owner` 可只读取一个功能的问题。无需扫描全部日志，也不需要按错误文本猜测哪个问题已经解决。

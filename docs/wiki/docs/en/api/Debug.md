@@ -43,9 +43,9 @@ An `owner` identifies the reporting subsystem and a `key` identifies its operati
 Custom tools can publish and resolve their own problems:
 
 ```python
-from infernux.debug import Debug
+import infernux as inx
 
-Debug.set_diagnostic(
+inx.Debug.set_diagnostic(
     "navigation", "level_main",
     "Navigation data has no entrance region",
     source_file="Assets/Levels/main.py",
@@ -54,7 +54,7 @@ Debug.set_diagnostic(
 )
 
 # Reporting the same owner/key updates that record. Resolve it after success.
-Debug.resolve_diagnostic("navigation", "level_main")
+inx.Debug.resolve_diagnostic("navigation", "level_main")
 ```
 
 Read current problems with `DebugConsole.instance().get_diagnostics()`, optionally supplying an `owner`. This queries active diagnostics without scanning log history or inferring recovery from message text.

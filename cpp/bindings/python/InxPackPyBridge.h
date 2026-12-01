@@ -2,13 +2,36 @@
 #include "BufferPyView.h"
 #include <platform/filesystem/InxPack.h>
 #include <platform/filesystem/InxPath.h>
+#include <platform/filesystem/VfsMount.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include <stdexcept>
 #include <utility>
 
 namespace infernux::binding
 {
 namespace py = pybind11;
+
+struct MappedSlicePyView
+{
+    vfs::VfsMappedSlice slice;
+};
+
+inline py::object VfsStatToPython(const std::optional<vfs::VfsEntryStat> &stat)
+{
+    if (!stat)
+        return py::none();
+    py::dict d;
+    d["virtual_path"] = stat->virtualPath;
+    d["mount_id"] = stat->mountId;
+    d["raw_bytes"] = stat->rawBytes;
+    d["stored_bytes"] = stat->storedBytes;
+    d["archive_file_offset"] = stat->archiveFileOffset;
+    d["alignment"] = stat->alignment;
+    d["compressed"] = stat->compressed;
+    d["memory_mapped"] = stat->memoryMapped;
+    return std::move(d);
+}
 
 inline py::dict InxPackManifestToPython(const inxpack::Manifest &manifest)
 {
@@ -34,6 +57,7 @@ inline py::dict InxPackManifestToPython(const inxpack::Manifest &manifest)
         item["stored_bytes"] = entry.storedBytes;
         item["raw_bytes"] = entry.rawBytes;
         item["codec"] = inxpack::CodecName(entry.codec);
+        item["alignment"] = entry.alignment;
         files.append(std::move(item));
     }
     result["files"] = std::move(files);
@@ -80,9 +104,12 @@ inline std::vector<std::string> InxPackAllowedRootsFromPython(py::handle value)
     return roots;
 }
 
-inline inxpack::WriteOptions InxPackWriteOptionsFromPython(py::handle compressionLevel, const std::string &profile)
+inline inxpack::WriteOptions InxPackWriteOptionsFromPython(py::handle compressionLevel, const std::string &profile,
+                                                           bool pageAlign = false, bool forceStore = false)
 {
     inxpack::WriteOptions options;
+    options.pageAlign = pageAlign;
+    options.forceStore = forceStore;
     if (profile == "development")
         options.profile = inxpack::CompressionProfile::Development;
     else if (profile == "release")
@@ -103,11 +130,11 @@ inline void BindPackFunctions(py::module_ &m)
     m.def(
         "_inxpack_write",
         [](py::handle sources, const std::string &destination, py::handle compressionLevel, const std::string &profile,
-           std::string textHeader) {
+           std::string textHeader, bool pageAlign, bool forceStore) {
             std::vector<py::buffer_info> pins;
             auto sourceFiles = InxPackSourcesFromPython(sources, pins);
             const auto destinationPath = ToFsPath(destination);
-            auto options = InxPackWriteOptionsFromPython(compressionLevel, profile);
+            auto options = InxPackWriteOptionsFromPython(compressionLevel, profile, pageAlign, forceStore);
             if (!textHeader.empty())
                 options.textHeader = std::make_shared<const std::string>(std::move(textHeader));
             inxpack::Manifest manifest;
@@ -120,8 +147,9 @@ inline void BindPackFunctions(py::module_ &m)
             return InxPackManifestToPython(manifest);
         },
         py::arg("sources"), py::arg("destination"), py::arg("compression_level") = py::none(),
-        py::arg("profile") = "development", py::arg("text_header") = "",
-        "Write native InxPack from file paths or borrowed contiguous buffers, optionally with an INM text header.");
+        py::arg("profile") = "development", py::arg("text_header") = "", py::arg("page_align") = false,
+        py::arg("force_store") = false,
+        "Write native InxPack from file paths or borrowed contiguous buffers, optionally page-aligned.");
     m.def(
         "_inxpack_read_manifest",
         [](const std::string &path) {
@@ -157,5 +185,100 @@ inline void BindPackFunctions(py::module_ &m)
             return py::bytes(reinterpret_cast<const char *>(bytes.data()), bytes.size());
         },
         py::arg("path"), py::arg("entry_path"), "Read and decode one native InxPack entry.");
+
+    if (auto *existingSlice = py::detail::get_type_info(typeid(MappedSlicePyView))) {
+        m.attr("_VfsMappedSlice") =
+            py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject *>(existingSlice->type));
+    } else {
+        py::class_<MappedSlicePyView, std::shared_ptr<MappedSlicePyView>>(m, "_VfsMappedSlice", py::module_local(),
+                                                                          py::buffer_protocol())
+            .def_buffer([](MappedSlicePyView &view) {
+                return py::buffer_info(const_cast<uint8_t *>(view.slice.data), sizeof(uint8_t),
+                                       py::format_descriptor<uint8_t>::format(), 1,
+                                       {static_cast<py::ssize_t>(view.slice.bytes)}, {sizeof(uint8_t)}, true);
+            });
+    }
+    if (auto *existingRegistry = py::detail::get_type_info(typeid(vfs::VfsRegistry))) {
+        m.attr("_VfsRegistry") =
+            py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject *>(existingRegistry->type));
+    } else {
+        py::class_<vfs::VfsRegistry>(m, "_VfsRegistry", py::module_local())
+            .def(py::init<>())
+            .def(
+                "mount_directory",
+                [](vfs::VfsRegistry &reg, const std::string &mountPoint, const std::string &hostRoot, int priority,
+                   const std::string &mountId) {
+                    py::gil_scoped_release release;
+                    return reg.MountLooseDirectory(mountPoint, ToFsPath(hostRoot), priority, mountId);
+                },
+                py::arg("mount_point"), py::arg("host_root"), py::arg("priority") = 0, py::arg("mount_id") = "")
+            .def(
+                "mount_inxpack",
+                [](vfs::VfsRegistry &reg, const std::string &mountPoint, const std::string &archivePath, int priority,
+                   bool enableMmap, const std::string &mountId) {
+                    py::gil_scoped_release release;
+                    return reg.MountInxPack(mountPoint, ToFsPath(archivePath), priority, enableMmap, mountId);
+                },
+                py::arg("mount_point"), py::arg("archive_path"), py::arg("priority") = 0,
+                py::arg("enable_mmap") = true, py::arg("mount_id") = "")
+            .def("unmount", &vfs::VfsRegistry::Unmount, py::arg("mount_id"))
+            .def("clear", &vfs::VfsRegistry::Clear)
+            .def("exists", &vfs::VfsRegistry::Exists, py::arg("virtual_path"))
+            .def("stat", [](const vfs::VfsRegistry &reg, const std::string &vp) { return VfsStatToPython(reg.Stat(vp)); },
+                 py::arg("virtual_path"))
+            .def("list_entries", &vfs::VfsRegistry::ListEntries, py::arg("prefix") = "")
+            .def(
+                "read_range",
+                [](const vfs::VfsRegistry &reg, const std::string &vp, uint64_t offset, size_t length) {
+                    std::string out(length, '\0');
+                    size_t got = 0;
+                    {
+                        py::gil_scoped_release release;
+                        got = reg.ReadRange(vp, offset, reinterpret_cast<uint8_t *>(out.data()), length);
+                    }
+                    out.resize(got);
+                    return py::bytes(out);
+                },
+                py::arg("virtual_path"), py::arg("offset"), py::arg("length"))
+            .def(
+                "read_into",
+                [](const vfs::VfsRegistry &reg, const std::string &vp, uint64_t offset, py::handle dst) {
+                    auto info = bindings::ContiguousBuffer(dst, true);
+                    const size_t cap = static_cast<size_t>(info.size * info.itemsize);
+                    py::gil_scoped_release release;
+                    return reg.ReadRange(vp, offset, static_cast<uint8_t *>(info.ptr), cap);
+                },
+                py::arg("virtual_path"), py::arg("offset"), py::arg("destination"))
+            .def(
+                "read_all",
+                [](const vfs::VfsRegistry &reg, const std::string &vp) {
+                    std::vector<uint8_t> data;
+                    {
+                        py::gil_scoped_release release;
+                        data = reg.ReadAll(vp);
+                    }
+                    return py::bytes(reinterpret_cast<const char *>(data.data()), data.size());
+                },
+                py::arg("virtual_path"))
+            .def(
+                "materialize",
+                [](const vfs::VfsRegistry &reg, const std::string &vp, const std::string &destination) {
+                    py::gil_scoped_release release;
+                    reg.Materialize(vp, ToFsPath(destination));
+                },
+                py::arg("virtual_path"), py::arg("destination"))
+            .def(
+                "try_map_slice",
+                [](const vfs::VfsRegistry &reg, const std::string &vp, uint64_t offset, size_t length) -> py::object {
+                    auto mapped = reg.TryMapSlice(vp, offset, length);
+                    if (!mapped)
+                        return py::none();
+                    auto holder = std::make_shared<MappedSlicePyView>();
+                    holder->slice = std::move(*mapped);
+                    return py::cast(std::move(holder));
+                },
+                py::arg("virtual_path"), py::arg("offset"), py::arg("length"));
+    }
+    m.def("_vfs_global_registry", &vfs::VfsRegistry::Instance, py::return_value_policy::reference);
 }
 } // namespace infernux::binding

@@ -234,7 +234,7 @@ void TestMissingAndDeletedAuthorBaselines(const std::filesystem::path &root)
     Require(ReadText(target) == "current", "valid guarded creation failed");
 }
 
-void TestGuardedRecoveryRetainsLaterAuthorEdit(const std::filesystem::path &root, bool createNew)
+void TestGuardedRecoveryRetainsLaterAuthorEdit(const std::filesystem::path &root, bool createNew, bool legacy = false)
 {
     std::filesystem::create_directories(root / "Assets");
     std::filesystem::create_directories(root / "Library");
@@ -245,7 +245,10 @@ void TestGuardedRecoveryRetainsLaterAuthorEdit(const std::filesystem::path &root
     const auto index = root / "Library" / "GuardedRecoveryIndex.json";
     if (!createNew)
         WriteText(first, "before import");
-    const auto baseline = infernux::CaptureAtomicFileState(first.u8string());
+    auto baseline = infernux::CaptureAtomicFileState(first.u8string());
+    const auto baselineModified = createNew ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(first);
+    if (legacy)
+        baseline.revision.reset(); // The baseline format of previously recorded journals.
     std::filesystem::create_directories(second);
     WriteText(index, "old index");
     bool failed = false;
@@ -270,6 +273,22 @@ void TestGuardedRecoveryRetainsLaterAuthorEdit(const std::filesystem::path &root
     Require(ReadText(first) == "external author after failure", "recovery lost the later revision");
     Require(!std::filesystem::exists(second), "recovery did not preflight its complete write set");
     Require(std::filesystem::exists(journal) && std::filesystem::exists(index), "failed recovery destroyed evidence");
+
+    if (!createNew && !legacy) {
+        // Matching the original bytes and restored mtime must not erase a new
+        // external revision during recovery. The journal must retain identity.
+        WriteText(first, "before import");
+        std::filesystem::last_write_time(first, baselineModified);
+        failed = false;
+        try {
+            (void)DocumentTransaction::Recover(root.u8string(), journal.u8string());
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
+        Require(failed, "journal discarded the exact revision of its original baseline");
+        Require(ReadText(first) == "before import", "recovery overwrote a same-byte external revision");
+        Require(!std::filesystem::exists(second), "revision rejection partially replayed the journal");
+    }
 
     // A tool/user explicitly restores the transaction's already-completed
     // document. Recovery accepts that exact payload without rewriting it.
@@ -300,6 +319,7 @@ int main()
         TestMissingAndDeletedAuthorBaselines(root);
         TestGuardedRecoveryRetainsLaterAuthorEdit(root / "guarded-existing", false);
         TestGuardedRecoveryRetainsLaterAuthorEdit(root / "guarded-created", true);
+        TestGuardedRecoveryRetainsLaterAuthorEdit(root / "guarded-legacy", false, true);
         std::filesystem::remove_all(root);
         std::cout << "DocumentTransaction tests passed\n";
         return 0;

@@ -101,19 +101,34 @@ class RayShadowChanges
             }
             case Phase::Lights:
                 if (m_cursor == m_lighting.lights.size()) {
-                    m_cursor = 0;
-                    m_phase = m_lights.empty() || m_page.nodes.empty() ? Phase::Done : Phase::Query;
+                    m_cursor = m_page.nodes.size();
+                    if (m_lights.empty() || m_cursor == 0) {
+                        m_phase = Phase::Done;
+                    } else {
+                        m_receivers.resize(m_cursor);
+                        m_phase = Phase::IndexReceivers;
+                    }
                     break;
                 }
                 PrepareLight(m_lighting.lights[m_cursor++]);
                 --budget;
                 break;
+            case Phase::IndexReceivers:
+                if (m_cursor == 0) {
+                    m_phase = Phase::Query;
+                    break;
+                }
+                IndexReceivers(static_cast<uint32_t>(--m_cursor));
+                --budget;
+                break;
             case Phase::Query:
-                if (m_stackSize != 0) {
-                    Visit(m_page.nodes[m_stack[--m_stackSize]]);
-                } else if (m_nextCaster == m_changedCasters.size()) {
+                if (m_receivers.front().layers == 0 ||
+                    (m_stackSize == 0 && m_nextCaster == m_changedCasters.size())) {
                     m_phase = Phase::Done;
                     break;
+                }
+                if (m_stackSize != 0) {
+                    Visit(m_stack[--m_stackSize]);
                 } else {
                     PrepareQuery(m_changedCasters[m_nextCaster], m_lights[m_nextLight]);
                     if (++m_nextLight == m_lights.size()) {
@@ -164,8 +179,15 @@ class RayShadowChanges
         Compare,
         ResetSlots,
         Lights,
+        IndexReceivers,
         Query,
         Done
+    };
+
+    struct ReceiverNode
+    {
+        uint32_t layers = 0;
+        uint32_t parent = kInvalidRayIndex;
     };
 
     static Vec NumericPadding(const Vec &magnitude)
@@ -346,6 +368,8 @@ class RayShadowChanges
 
     void PrepareQuery(size_t instanceIndex, const ShadowLight &light)
     {
+        if ((m_receivers.front().layers & light.layers) == 0)
+            return;
         m_queryLight = &light;
         m_queryCasterCount = 0;
         const auto add = [&](const RayShadowInstance &caster) {
@@ -360,9 +384,35 @@ class RayShadowChanges
             m_stack[m_stackSize++] = 0;
     }
 
-    void Visit(const spatial::BvhNode &node)
+    const RayShadowInstance &Receiver(uint32_t index) const
     {
-        if (!MayReach(PaddedBox(node)))
+        return m_state.instances[m_page.topology->primitiveOrder[index]];
+    }
+
+    uint32_t ReceiverLayers(const RayShadowInstance &receiver)
+    {
+        return receiver.receivesShadows && Stamp(receiver.surfaceId) != m_state.serial ? receiver.layerMask : 0;
+    }
+
+    void IndexReceivers(uint32_t index)
+    {
+        const auto &node = m_page.nodes[index];
+        auto &layers = m_receivers[index].layers;
+        if ((node.second & spatial::kBvhLeafBit) == 0) {
+            m_receivers[node.first].parent = index;
+            m_receivers[node.second].parent = index;
+            layers = m_receivers[node.first].layers | m_receivers[node.second].layers;
+        } else {
+            const auto count = node.second & ~spatial::kBvhLeafBit;
+            for (uint32_t i = node.first; i < node.first + count; ++i)
+                layers |= ReceiverLayers(Receiver(i));
+        }
+    }
+
+    void Visit(uint32_t index)
+    {
+        const auto &node = m_page.nodes[index];
+        if ((m_receivers[index].layers & m_queryLight->layers) == 0 || !MayReach(PaddedBox(node)))
             return;
         if ((node.second & spatial::kBvhLeafBit) == 0) {
             m_stack[m_stackSize++] = node.second;
@@ -370,12 +420,24 @@ class RayShadowChanges
             return;
         }
         const auto count = node.second & ~spatial::kBvhLeafBit;
+        uint32_t remaining = 0;
         for (uint32_t i = node.first; i < node.first + count; ++i) {
-            const auto &receiver = m_state.instances[m_page.topology->primitiveOrder[i]];
-            auto &stamp = Stamp(receiver.surfaceId);
-            if (stamp != m_state.serial && receiver.receivesShadows &&
-                (receiver.layerMask & m_queryLight->layers) != 0u && MayReach(PaddedBox(receiver.bounds)))
-                stamp = m_state.serial;
+            const auto &receiver = Receiver(i);
+            const auto layers = ReceiverLayers(receiver);
+            if ((layers & m_queryLight->layers) != 0u && MayReach(PaddedBox(receiver.bounds)))
+                Stamp(receiver.surfaceId) = m_state.serial;
+            else
+                remaining |= layers;
+        }
+        // Receiver stamps only advance during this traversal. Retire empty
+        // branches so later casters need not test the same bounds.
+        while (m_receivers[index].layers != remaining) {
+            m_receivers[index].layers = remaining;
+            index = m_receivers[index].parent;
+            if (index == kInvalidRayIndex)
+                break;
+            const auto &parent = m_page.nodes[index];
+            remaining = m_receivers[parent.first].layers | m_receivers[parent.second].layers;
         }
     }
 
@@ -389,6 +451,7 @@ class RayShadowChanges
     size_t m_cursor = 0;
     std::vector<size_t> m_changedCasters;
     std::vector<ShadowLight> m_lights;
+    std::vector<ReceiverNode> m_receivers;
     size_t m_nextCaster = 0;
     size_t m_nextLight = 0;
     const ShadowLight *m_queryLight = nullptr;

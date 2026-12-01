@@ -26,19 +26,19 @@ void RhiSceneRenderer::Impl::PrepareLighting(const RenderViewData &cameraView, R
     auto &resources = *current;
     const auto &source = frame->Lighting();
     const auto &panorama = source->environmentPanorama;
-    if (resources.environmentSource != panorama) {
-        resources.environmentSource = panorama;
+    if (panorama ? resources.environmentImage != panorama->image : resources.environmentImage.has_value()) {
+        resources.environmentImage = panorama ? std::optional{panorama->image} : std::nullopt;
         resources.environmentPanorama.reset();
         resources.environmentPending = panorama.has_value();
     }
     bool environmentReady = false;
     if (resources.environmentPending && textureCallbacks.resolveAsset) {
         const MaterialTextureSampler sampler;
-        const auto &guid = panorama->textureGuid;
+        const auto &guid = panorama->image.textureGuid;
         const auto lookup = textureCallbacks.resolveAsset(guid, sampler);
         resources.environmentPending = (lookup.status == RhiSceneTextureCallbacks::AssetStatus::Pending);
         if (lookup.status == RhiSceneTextureCallbacks::AssetStatus::Ready && lookup.texture &&
-            AssetRegistry::Instance().GetAssetContentGeneration(guid) == panorama->contentGeneration) {
+            AssetRegistry::Instance().GetAssetContentGeneration(guid) == panorama->image.contentGeneration) {
             resources.environmentPanorama = lookup.texture;
             environmentReady = true;
             graph.InvalidateHistory();
@@ -46,21 +46,25 @@ void RhiSceneRenderer::Impl::PrepareLighting(const RenderViewData &cameraView, R
     }
     const bool lightingChanged =
         resources.viewLighting.Prepare(source, cameraView, shadowsEnabled ? shadowResolution : 0, receivers);
-    if (!lightingChanged && !environmentReady)
+    const auto &lights = resources.viewLighting.Lights();
+    const auto &snapshot = lights.GetCanonicalLightSnapshot();
+    const auto shadowOverride = graph.UpdateScreenDirectionalShadow(snapshot.directionalLights);
+    if (!lightingChanged && !environmentReady && shadowOverride == resources.screenDirectionalShadowOverride)
         return;
 
-    const auto &lights = resources.viewLighting.Lights();
     auto lightingData = lights.GetShaderLightingUBO();
+    lightingData.shadowViewHeader.w = shadowOverride;
     const auto &image = resources.environmentPanorama ? resources.environmentPanorama : black;
     resources.fullscreenBindings.textures[kEnvironmentPanoramaViewBinding] = {
         kEnvironmentPanoramaViewBinding, rhi::BindingType::SampledTexture, image->GetView()};
     if (resources.environmentPanorama)
         lightingData.environmentPanorama = panorama->radianceAndRotation;
     Uniform(resources.lighting, lightingData);
-    const auto &snapshot = lights.GetCanonicalLightSnapshot();
+    resources.screenDirectionalShadowOverride = shadowOverride;
     if (snapshot.generation != resources.canonicalGeneration) {
         const auto upload = lighting::BuildCanonicalLightUpload(snapshot);
         Upload(resources.canonicalLights, upload.bytes.data(), upload.bytes.size(), rhi::BufferUsageFlags::Storage);
+        resources.canonicalDataBytes = upload.bytes.size();
         resources.canonicalGeneration = snapshot.generation;
     }
     const auto &shadows = lights.GetShadowFrame();
@@ -69,9 +73,8 @@ void RhiSceneRenderer::Impl::PrepareLighting(const RenderViewData &cameraView, R
     for (size_t i = 0; i < shadows.views.size(); ++i) {
         const auto &shadow = shadows.views[i];
         UniformBufferObject lightView{};
-        lightView.model = lightView.view = glm::mat4(1);
-        lightView.proj = shadow.viewProjection;
-        lightView.previousViewProj = shadow.viewProjection;
+        lightView.view = glm::mat4(1);
+        lightView.viewProj = lightView.proj = lightView.previousViewProj = shadow.viewProjection;
         lightView.inverseViewProj = glm::inverse(shadow.viewProjection);
         Uniform(resources.shadowCameras[i], lightView);
         Uniform(resources.shadowParameters[i], shadow.PassParameters());
@@ -131,8 +134,17 @@ void RhiSceneRenderer::Impl::PrepareFullscreenView()
 RhiSceneRenderer::Impl::Geometry &RhiSceneRenderer::Impl::ResolveGeometry(const DrawCall &draw)
 {
     const bool privateInline = draw.meshDataOwner && draw.meshAssetGuid.empty() && draw.identity.IsValid();
-    auto &result = privateInline ? ownedGeometry[draw.identity] : geometry[draw.meshVertices];
     const uint64_t revision = IsBuiltinMeshGuid(draw.meshAssetGuid) ? uint64_t{1} : draw.meshRuntimeVersion;
+    if (!privateInline && draw.meshVertices == lastResolvedVertices && lastResolvedGeometry &&
+        !draw.forceBufferUpdate && lastResolvedGeometry->indices &&
+        (draw.meshVertexBuffer || lastResolvedGeometry->vertices) &&
+        lastResolvedGeometry->owner == draw.meshDataOwner && lastResolvedGeometry->revision == revision &&
+        lastResolvedGeometry->sourceIndices == draw.meshIndices &&
+        lastResolvedGeometry->sourceFormat == draw.meshIndexFormat) {
+        lastResolvedGeometry->lastFrame = frameIndex;
+        return *lastResolvedGeometry;
+    }
+    auto &result = privateInline ? ownedGeometry[draw.identity] : geometry[draw.meshVertices];
     const bool changed = !result.indices || result.owner != draw.meshDataOwner || result.revision != revision ||
                          result.sourceVertices != draw.meshVertices || result.sourceIndices != draw.meshIndices ||
                          result.sourceFormat != draw.meshIndexFormat ||
@@ -169,6 +181,10 @@ RhiSceneRenderer::Impl::Geometry &RhiSceneRenderer::Impl::ResolveGeometry(const 
                rhi::BufferUsageFlags::Vertex);
     }
     result.lastFrame = frameIndex;
+    if (!privateInline) {
+        lastResolvedVertices = draw.meshVertices;
+        lastResolvedGeometry = &result;
+    }
     return result;
 }
 
@@ -189,7 +205,8 @@ RhiSceneRenderer::Impl::Material &RhiSceneRenderer::Impl::ResolveMaterial(const 
     return result;
 }
 
-void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool cameraVisible, bool gpuVisibility)
+void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool cameraVisible, bool gpuVisibility,
+                                    uint64_t shadowMask)
 {
     if (!source.meshVertices || !source.meshIndices || !source.indexCount || !source.material)
         return;
@@ -199,6 +216,7 @@ void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool came
     draw.source.frustumVisible = cameraVisible;
     draw.sky = sky;
     draw.gpuVisibility = gpuVisibility;
+    draw.shadowMask = shadowMask;
     draw.vertices = mesh.vertices;
     draw.indices = mesh.indices;
     draw.indexFormat = mesh.format;
@@ -209,6 +227,7 @@ void RhiSceneRenderer::Impl::AddDraw(const DrawCall &source, bool sky, bool came
     } else {
         draw.vertexBuffer = mesh.vertices->GetBuffer();
     }
+    auto &draws = current->draws;
     draw.instance = static_cast<uint32_t>(draws.size());
     if (current->useMotion) {
         if (const auto *previous =
@@ -234,38 +253,81 @@ void RhiSceneRenderer::Impl::PrepareDirectInstance(Draw &draw)
     instanceValues.push_back(BuildSceneInstanceAuxData(source, previous));
 }
 
-void RhiSceneRenderer::Impl::PrepareVisibility(const RenderViewData &camera)
+void RhiSceneRenderer::Impl::PrepareVisibilityInputs(ViewResources &resources)
 {
-    visibilityPlan.Clear();
-    instanceSeeds.clear();
-    for (auto &draw : draws) {
-        if (!draw.gpuVisibility) {
-            visibilityPlan.BreakBatch();
-            continue;
-        }
+    // Reuse packed candidates only while the world, accepted motion history,
+    // batch membership and physical geometry bindings describe the same input.
+    const std::array revision{frame->WorldId(), frame->StructuralRevision(), frame->ContentRevision(),
+                              frame->TransformRevision(), frame->PoseRevision(), frame->PoseBindingRevision(),
+                              resources.useMotion ? resources.motion.AcceptedRevision() : uint64_t{0},
+                              InxMaterial::GetRoutingPublicationRevision()};
+    const auto batchKey = [](const Draw &draw) -> std::optional<SceneMeshBatchKey> {
+        if (!draw.gpuVisibility)
+            return std::nullopt;
         const auto &source = draw.source;
-        const auto location =
-            visibilityPlan.Add(source, static_cast<uint32_t>(instanceSeeds.size()),
-                               {source.material.get(), source.parameterBlock.get(),
-                                PoseAllocations(source.devicePose, {draw.previousPose}),
-                                SceneMeshBufferKey(draw.vertexBuffer),
-                                SceneMeshBufferKey(draw.indices->GetBuffer()), draw.indexFormat, source.indexCount,
-                                source.indexStart, source.vertexStart});
-        draw.visibilityBatch = location.batch;
-        draw.visibilityHead = location.head;
-        instanceSeeds.push_back(MakeSceneMeshInstanceSeed(source, current->useMotion ? &current->motion : nullptr));
+        return SceneMeshBatchKey{source.material.get(), source.parameterBlock.get(),
+                                 PoseAllocations(source.devicePose, {draw.previousPose}), SceneMeshBufferKey(draw.vertexBuffer),
+                                 SceneMeshBufferKey(draw.indices->GetBuffer()), draw.indexFormat, source.indexCount,
+                                 source.indexStart, source.vertexStart};
+    };
+    auto &cache = resources.visibilityInputs;
+    const auto &draws = resources.draws;
+    if (cache.inputRevision && cache.sourceRevision == revision && cache.draws.size() == draws.size() &&
+        std::equal(draws.begin(), draws.end(), cache.draws.begin(), [&](const Draw &draw, const auto &cached) {
+            return (!draw.gpuVisibility || draw.source.identity == cached.identity) && batchKey(draw) == cached.key;
+        })) {
+        return;
     }
-    if (!visibilityPlan.FitsDevice(device->GetCapabilities())) {
-        for (auto &draw : draws)
-            draw.gpuVisibility = false;
-        visibilityPlan.Clear();
-        instanceSeeds.clear();
+
+    cache.plan.Clear();
+    cache.seeds.clear();
+    cache.draws.clear();
+    cache.draws.reserve(draws.size());
+    for (const auto &draw : draws) {
+        auto &entry = cache.draws.emplace_back();
+        entry.identity = draw.source.identity;
+        entry.key = batchKey(draw);
+        if (entry.key) {
+            entry.location = cache.plan.Add(draw.source, static_cast<uint32_t>(cache.seeds.size()), *entry.key);
+            cache.seeds.push_back(MakeSceneMeshInstanceSeed(draw.source, resources.useMotion ? &resources.motion : nullptr));
+        } else {
+            cache.plan.BreakBatch();
+        }
+    }
+    cache.fits = cache.plan.FitsDevice(device->GetCapabilities());
+    if (!cache.fits) {
+        cache.plan.Clear();
+        cache.seeds.clear();
+    }
+    auto &batchCounts = resources.visibilityBatchInstanceCounts;
+    batchCounts.clear();
+    batchCounts.reserve(cache.plan.batches.size());
+    for (const auto &batch : cache.plan.batches)
+        batchCounts.push_back(batch.instanceCount);
+    cache.sourceRevision = revision;
+    ++cache.inputRevision;
+}
+
+bool RhiSceneRenderer::Impl::PrepareVisibility(const RenderViewData &camera)
+{
+    PrepareVisibilityInputs(*current);
+    const auto &cache = current->visibilityInputs;
+    const auto &visibilityPlan = cache.plan;
+    for (size_t index = 0; index < current->draws.size(); ++index) {
+        auto &draw = current->draws[index];
+        if (!draw.gpuVisibility)
+            continue;
+        draw.gpuVisibility = cache.fits;
+        draw.visibilityBatch = cache.draws[index].location.batch;
+        draw.visibilityHead = cache.draws[index].location.head;
     }
     if (!visibilityPlan.candidates.empty() && !current->visibility) {
         if (!visibilityProgram) {
             visibilityProgram = std::make_shared<SceneMeshVisibilityProgram>(
                 *device, LoadBuiltinSceneProgram(BuiltinSceneProgram::MeshVisibility));
         }
+        if (!visibilityProgram->TryPublish())
+            return false;
         current->visibility = std::make_unique<SceneMeshVisibilityFrame>(visibilityProgram);
     }
     if (current->visibility) {
@@ -274,8 +336,9 @@ void RhiSceneRenderer::Impl::PrepareVisibility(const RenderViewData &camera)
         const auto &culler = SceneRenderBridge::Instance().GetSceneRenderer();
         current->visibility->Prepare(visibilityPlan.candidates, visibilityPlan.batches, frustum, camera.cullingMask,
                                      culler.IsFrustumCullingEnabled() ? (1u << Frustum::Count) - 1u : 0u,
-                                     visibilityPlan.batchBounds, instanceSeeds);
+                                     visibilityPlan.batchBounds, cache.seeds, cache.inputRevision);
     }
+    return true;
 }
 
 bool RhiSceneRenderer::Impl::BindResources(const Draw &draw, uint32_t shadowView, bool visibleInstances,
@@ -401,31 +464,133 @@ bool RhiSceneRenderer::Impl::BindResources(const Draw &draw, uint32_t shadowView
     throw std::invalid_argument("Unsupported scene resource: " + resource.name);
 }
 
-void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &commands, const Draw &draw,
-                                        const GraphCommandDesc &command, const SceneDrawMaterialBinding &binding,
-                                        MaterialPassPipelineDescriptor descriptor,
-                                        const rhi::TextureResource *sunShadowMask, uint32_t shadowView,
-                                        bool visibleInstances, uint32_t instanceCount)
+std::shared_ptr<SceneMaterialPipeline> RhiSceneRenderer::Impl::ResolveMaterialPipeline(
+    const std::shared_ptr<const ShaderProgramArtifact> &artifact, const RenderState &state,
+    const MaterialPassPipelineDescriptor &pass, bool visibleInstances)
 {
+    MaterialPipelineKey key{artifact.get(), state, pass, visibleInstances};
+    // These fields affect values and draw order. They never enter the device descriptor.
+    key.state.alphaClipEnabled = false;
+    key.state.alphaClipThreshold = 0.0f;
+    key.state.renderQueue = 0;
+    if (const auto found = materialPipelines.find(key); found != materialPipelines.end())
+        return found->second;
+
+    auto pipeline = std::make_shared<SceneMaterialPipeline>(*device, artifact, state, pass, visibleInstances);
+    return materialPipelines.emplace(std::move(key), std::move(pipeline)).first->second;
+}
+
+bool RhiSceneRenderer::Impl::PrepareDrawPasses(const RhiRenderGraph &graph)
+{
+    current->drawPassCount = 0;
+    bool ready = true;
+    for (const auto index : graph.ExecutionOrder()) {
+        for (const auto &command : graph.Description().passes[index].commands) {
+            switch (command.type) {
+            case GraphCommandType::DrawRenderers:
+            case GraphCommandType::DrawSkybox:
+            case GraphCommandType::DrawShadowCasters:
+                ready &= PrepareDrawPass(command, graph.GetMaterialPass(index));
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    return ready;
+}
+
+bool RhiSceneRenderer::Impl::PrepareDrawPass(const GraphCommandDesc &command, MaterialPassPipelineDescriptor descriptor)
+{
+    const bool shadow = command.type == GraphCommandType::DrawShadowCasters;
+    const bool transparent = command.sortMode == "back_to_front";
+    const bool useVisibility = UsesUnorderedSceneMeshBatches(command);
+    descriptor.target = shadow ? ShaderCompileTarget::Shadow : command.shaderTarget;
+    if (!shadow)
+        descriptor.invertCulling = view->invertCulling;
+    auto &drawPasses = current->drawPasses;
+    auto &drawPassCount = current->drawPassCount;
+    if (drawPassCount == drawPasses.size())
+        drawPasses.emplace_back();
+    auto &pass = drawPasses[drawPassCount++];
+    pass.command = &command;
+    pass.target = descriptor.target;
+    pass.draws.clear();
+    const auto shadowCount = shadow ? current->viewLighting.Lights().GetShadowFrame().views.size() : 0;
+    pass.shadowDraws.resize(shadowCount);
+    for (auto &visible : pass.shadowDraws)
+        visible.clear();
+    const auto &draws = current->draws;
+    bool ready = true;
+    MaterialKey lastKey{};
+    Material::Program *lastProgram = nullptr;
+    bool lastIndirect = false;
+    bool lastProgramReady = false;
+    for (size_t index = 0; index < draws.size(); ++index) {
+        const auto &draw = draws[index];
+        if (shadow && draw.shadowMask == 0)
+            continue;
+        const bool indirect = useVisibility && draw.gpuVisibility;
+        if (indirect && !draw.visibilityHead)
+            continue;
+        const auto binding = SelectScenePassDraw(command, draw.source, draw.sky, indirect);
+        if (!binding.material)
+            continue;
+        if (transparent && draw.source.devicePose.value)
+            throw std::invalid_argument("Device poses require a device-side transparent sort");
+
+        const auto *parameters = binding.parameters ? binding.parameters->get() : nullptr;
+        const auto pose = PoseAllocations(draw.source.devicePose, {draw.previousPose});
+        const MaterialKey currentKey{binding.material->get(), parameters, pose};
+        Material::Program *programPtr = nullptr;
+        if (lastProgram && indirect == lastIndirect && currentKey == lastKey) {
+            programPtr = lastProgram;
+            ready &= lastProgramReady;
+        } else {
+            auto &material = ResolveMaterial(**binding.material, parameters, pose);
+            auto &program = material.programs[&command][indirect];
+            if (!program.bindings || program.pass != descriptor) {
+                program = {};
+                program.pass = descriptor;
+                program.bindings = std::make_unique<SceneMaterialPass>(
+                    *device, ResolveMaterialPipeline(material.artifact, material.state, descriptor, indirect));
+            }
+            lastProgramReady = program.bindings->TryPublishPipeline();
+            ready &= lastProgramReady;
+            lastKey = currentKey;
+            lastIndirect = indirect;
+            lastProgram = &program;
+            programPtr = &program;
+        }
+        const float depth = transparent ? SceneDrawViewDepth(draw.source, view->view) : 0.0f;
+        pass.draws.push_back({index, depth, binding, programPtr, indirect});
+    }
+    if (transparent) {
+        SortSceneDrawsBackToFront(pass.draws, &OrderedDraw::depth,
+                                  [&](const auto &entry) -> const DrawCall & { return draws[entry.index].source; });
+    }
+    if (shadow) {
+        for (uint32_t index = 0; index < pass.draws.size(); ++index) {
+            auto mask = draws[pass.draws[index].index].shadowMask;
+            for (size_t view = 0; mask; ++view, mask >>= 1)
+                if (mask & 1)
+                    pass.shadowDraws[view].push_back(index);
+        }
+    }
+    return ready;
+}
+
+void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &commands, const OrderedDraw &selected,
+                                        ShaderCompileTarget target, const rhi::TextureResource *sunShadowMask,
+                                        uint32_t shadowView, uint32_t instanceCount)
+{
+    const auto &draws = current->draws;
+    const auto &draw = draws[selected.index];
+    const auto &binding = selected.binding;
     const auto &material = *binding.material;
     const auto parameters = binding.parameters ? *binding.parameters : nullptr;
-    descriptor.target = command.shaderTarget;
-    if (command.type == GraphCommandType::DrawShadowCasters)
-        descriptor.target = ShaderCompileTarget::Shadow;
-    else
-        descriptor.invertCulling = view->invertCulling;
-    const auto poseKey = PoseAllocations(draw.source.devicePose, {draw.previousPose});
-    auto &materialEntry = ResolveMaterial(*material, parameters.get(), poseKey);
-    auto &program = materialEntry.programs[&command][visibleInstances];
-    if (!program.pipeline || program.artifact != material->GetSelectedShaderArtifact() ||
-        !(program.state == material->GetRenderState()) || program.pass != descriptor) {
-        program = {};
-        program.artifact = material->GetSelectedShaderArtifact();
-        program.state = material->GetRenderState();
-        program.pass = descriptor;
-        program.pipeline = std::make_unique<SceneMaterialPass>(*device, program.artifact, program.state, descriptor,
-                                                               visibleInstances);
-    }
+    auto &program = *selected.program;
+    const bool visibleInstances = selected.indirect;
     const uint32_t slot = shadowView == UINT32_MAX ? 0 : shadowView;
     bool ready = false;
     if (slot < program.preparedFrame.size() && program.preparedFrame[slot] == frameIndex &&
@@ -435,7 +600,7 @@ void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &comma
         Draw bound = draw;
         bound.source.material = material;
         bound.source.parameterBlock = parameters;
-        ready = program.pipeline->Prepare(
+        ready = program.bindings->Prepare(
             material, parameters,
             [&](const auto &resource, auto &group) {
                 return BindResources(bound, shadowView, visibleInstances, sunShadowMask, resource, group);
@@ -449,7 +614,7 @@ void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &comma
     }
     if (!ready)
         return;
-    program.pipeline->Bind(commands, slot);
+    program.bindings->Bind(commands, slot);
     commands.BindVertexBuffer(0, draw.vertexBuffer, 0, draw.vertexBytes);
     commands.BindIndexBuffer(draw.indices->GetBuffer(),
                              draw.indexFormat == MeshIndexFormat::UInt16 ? rhi::IndexFormat::Uint16
@@ -460,9 +625,9 @@ void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &comma
         commands.DrawIndexed(draw.source.indexCount, instanceCount, draw.source.indexStart, draw.source.vertexStart,
                              draw.directInstance);
     }
-    if (UsesInstanceMotion(descriptor.target)) {
+    if (UsesInstanceMotion(target)) {
         const auto count =
-            visibleInstances ? visibilityPlan.batches[draw.visibilityBatch].instanceCount : instanceCount;
+            visibleInstances ? current->visibilityBatchInstanceCounts[draw.visibilityBatch] : instanceCount;
         for (uint32_t index = draw.instance; index < draw.instance + count; ++index) {
             const auto &source = draws[index].source;
             current->motion.Record(source.identity, source.worldMatrix, source.skinBoneMatrices,
@@ -471,65 +636,34 @@ void RhiSceneRenderer::Impl::RecordDraw(const rhi::GraphicsCommandEncoder &comma
     }
 }
 
-void RhiSceneRenderer::RecordPreparation(const rhi::CommandEncoder &encoder)
+const SceneMeshVisibilityFrame *RhiSceneRenderer::VisibilityWork() const noexcept
 {
-    auto &s = *m_impl;
-    constexpr std::array<SceneVisibilityStage, 4> visibilityStages{
-        SceneVisibilityStage::InitializeInstances,
-        SceneVisibilityStage::Classify,
-        SceneVisibilityStage::PrepareDraws,
-        SceneVisibilityStage::Scatter,
-    };
-    const bool hasVisibilityWork =
-        s.current->visibility && std::any_of(visibilityStages.begin(), visibilityStages.end(),
-                                             [&](const auto stage) { return s.current->visibility->HasWork(stage); });
-    if (!hasVisibilityWork && !s.current->usesGrid)
-        return;
+    return m_impl->current->visibility.get();
+}
 
-    encoder.ComputePass("ScenePreparation", [&](const rhi::ComputeCommandEncoder &commands) {
-        if (hasVisibilityWork) {
-            for (const auto stage : visibilityStages) {
-                if (s.current->visibility->HasWork(stage))
-                    s.current->visibility->Record(stage, commands);
-            }
-        }
-        if (s.current->usesGrid) {
-            const auto &view = *s.view;
-            lighting::ForwardPlusGridConstants constants{};
-            std::memcpy(constants.viewProjection, &s.preparedViewProjection[0][0], sizeof(constants.viewProjection));
-            constants.viewportAndProjectionScale[2] = std::abs(view.projection[0][0]);
-            constants.viewportAndProjectionScale[3] = std::abs(view.projection[1][1]);
-            s.current->grid->Record(0, commands, constants);
-        }
-    });
+lighting::ForwardPlusGraphWork RhiSceneRenderer::ForwardPlusWork() const
+{
+    const auto &s = *m_impl;
+    if (!s.current->usesGrid)
+        return {};
+    return {s.current->grid.get(), 0,
+            lighting::MakeForwardPlusGridConstants(s.view->projection, s.preparedViewProjection)};
 }
 
 void RhiSceneRenderer::Record(const rhi::GraphicsCommandEncoder &commands, const GraphCommandDesc &command,
-                              const MaterialPassPipelineDescriptor &pipeline,
                               const rhi::TextureResource *sunShadowMask)
 {
     auto &s = *m_impl;
-    const bool shadow = command.type == GraphCommandType::DrawShadowCasters;
-    const bool useVisibility = UsesUnorderedSceneMeshBatches(command);
+    const auto &draws = s.current->draws;
+    const auto &drawPasses = s.current->drawPasses;
+    const auto end = drawPasses.begin() + s.current->drawPassCount;
+    const auto prepared = std::find_if(drawPasses.begin(), end, [&](const auto &pass) {
+        return pass.command == &command;
+    });
+    if (prepared == end)
+        throw std::logic_error("Scene draw command has no prepared view");
+    const auto &orderedDraws = prepared->draws;
     const bool transparent = command.sortMode == "back_to_front";
-    s.orderedDraws.clear();
-    for (size_t index = 0; index < s.draws.size(); ++index) {
-        const auto &draw = s.draws[index];
-        const bool indirect = useVisibility && draw.gpuVisibility;
-        if (indirect && !draw.visibilityHead)
-            continue;
-        const auto binding = SelectScenePassDraw(command, draw.source, draw.sky, indirect);
-        if (!binding.material)
-            continue;
-        if (transparent && draw.source.devicePose.value)
-            throw std::invalid_argument("Device poses require a device-side transparent sort");
-        const float depth = transparent ? SceneDrawViewDepth(draw.source, s.view->view) : 0.0f;
-        s.orderedDraws.push_back({index, depth, binding});
-    }
-    if (transparent) {
-        SortSceneDrawsBackToFront(s.orderedDraws, &Impl::OrderedDraw::depth,
-                                  [&](const auto &entry) -> const DrawCall & { return s.draws[entry.index].source; });
-    }
     const auto canCoalesceDirect = [&](const Impl::OrderedDraw &firstEntry, const Impl::Draw &firstDraw,
                                        const Impl::OrderedDraw &nextEntry, const Impl::Draw &nextDraw,
                                        uint32_t runCount) {
@@ -547,7 +681,7 @@ void RhiSceneRenderer::Record(const rhi::GraphicsCommandEncoder &commands, const
                PoseAllocations(nextDraw.source.devicePose, {nextDraw.previousPose}) ==
                    PoseAllocations(firstDraw.source.devicePose, {firstDraw.previousPose});
     };
-    if (shadow) {
+    if (command.type == GraphCommandType::DrawShadowCasters) {
         const auto &shadows = s.current->viewLighting.Lights().GetShadowFrame();
         for (uint32_t index = 0; index < shadows.views.size(); ++index) {
             const auto &light = shadows.views[index];
@@ -558,45 +692,37 @@ void RhiSceneRenderer::Record(const rhi::GraphicsCommandEncoder &commands, const
             commands.SetViewport(static_cast<float>(innerX), static_cast<float>(innerY), static_cast<float>(innerSize),
                                  static_cast<float>(innerSize), 0.0f, 1.0f);
             commands.SetScissor(innerX, innerY, innerSize, innerSize);
-            for (size_t cursor = 0; cursor < s.orderedDraws.size();) {
-                const auto &selected = s.orderedDraws[cursor];
-                const auto &draw = s.draws[selected.index];
-                if (!(draw.source.layerMask & light.cullingMask)) {
-                    ++cursor;
-                    continue;
-                }
+            const auto &visible = prepared->shadowDraws[index];
+            for (size_t cursor = 0; cursor < visible.size();) {
+                const auto &selected = orderedDraws[visible[cursor]];
+                const auto &draw = draws[selected.index];
                 uint32_t runCount = 1;
-                while (cursor + runCount < s.orderedDraws.size()) {
-                    const auto &nextSelected = s.orderedDraws[cursor + runCount];
-                    const auto &nextDraw = s.draws[nextSelected.index];
-                    if (!(nextDraw.source.layerMask & light.cullingMask) ||
-                        !canCoalesceDirect(selected, draw, nextSelected, nextDraw, runCount))
+                while (cursor + runCount < visible.size()) {
+                    const auto &nextSelected = orderedDraws[visible[cursor + runCount]];
+                    const auto &nextDraw = draws[nextSelected.index];
+                    if (!canCoalesceDirect(selected, draw, nextSelected, nextDraw, runCount))
                         break;
                     ++runCount;
                 }
-                s.RecordDraw(commands, draw, command, selected.binding, pipeline, sunShadowMask, index, false,
-                             runCount);
+                s.RecordDraw(commands, selected, prepared->target, sunShadowMask, index, runCount);
                 cursor += runCount;
             }
         }
     } else {
-        for (size_t cursor = 0; cursor < s.orderedDraws.size();) {
-            const auto &selected = s.orderedDraws[cursor];
-            const auto &draw = s.draws[selected.index];
-            const bool indirect = useVisibility && draw.gpuVisibility;
+        for (size_t cursor = 0; cursor < orderedDraws.size();) {
+            const auto &selected = orderedDraws[cursor];
+            const auto &draw = draws[selected.index];
             uint32_t runCount = 1;
-            if (!indirect && !transparent) {
-                while (cursor + runCount < s.orderedDraws.size()) {
-                    const auto &nextSelected = s.orderedDraws[cursor + runCount];
-                    const auto &nextDraw = s.draws[nextSelected.index];
-                    if ((useVisibility && nextDraw.gpuVisibility) ||
-                        !canCoalesceDirect(selected, draw, nextSelected, nextDraw, runCount))
+            if (!selected.indirect && !transparent) {
+                while (cursor + runCount < orderedDraws.size()) {
+                    const auto &nextSelected = orderedDraws[cursor + runCount];
+                    const auto &nextDraw = draws[nextSelected.index];
+                    if (nextSelected.indirect || !canCoalesceDirect(selected, draw, nextSelected, nextDraw, runCount))
                         break;
                     ++runCount;
                 }
             }
-            s.RecordDraw(commands, draw, command, selected.binding, pipeline, sunShadowMask, UINT32_MAX, indirect,
-                         runCount);
+            s.RecordDraw(commands, selected, prepared->target, sunShadowMask, UINT32_MAX, runCount);
             cursor += runCount;
         }
     }

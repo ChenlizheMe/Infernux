@@ -10,6 +10,7 @@ struct RenderStatistics
     uint64_t indirectDrawCalls = 0;
     uint64_t savedMeshDrawCalls = 0;
     uint64_t meshTriangles = 0;
+    uint64_t shadowMeshTriangles = 0;
     uint64_t meshIndices = 0;
     uint64_t cpuMeshCandidates = 0;
     uint64_t cpuMeshVisible = 0;

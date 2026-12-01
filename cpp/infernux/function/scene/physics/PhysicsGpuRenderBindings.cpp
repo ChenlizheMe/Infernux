@@ -111,7 +111,8 @@ PhysicsGpuMotionRead PhysicsGpuMotionRead::Append(
         return read;
     }
     if (packer) {
-        packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads, fixedStatus);
+        packer->AppendMotionReadback(source, uniqueRows, mask, read.m_rowWords, updates, dispatches, reads,
+                                     fixedStatus);
         read.m_packsFixedStatus = bool(fixedStatus);
         read.m_transferWords.push_back(words);
         return read;
@@ -149,7 +150,7 @@ void PhysicsGpuMotionRead::ReadWords(const rhi::PreparedComputeBatch *source, st
         const size_t words = m_transferWords[receipt];
         const auto readback = source->Readback(receipt);
         (void)readback->IsComplete();
-        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word) + (m_packsFixedStatus ? sizeof(uint32_t) : 0));
+        readback->ReadInto(raw[wordsRead].data(), words * sizeof(Word) + (m_packsFixedStatus ? 2 * sizeof(uint32_t) : 0));
         wordsRead += words;
     }
 }
@@ -296,6 +297,8 @@ struct PhysicsGpuRenderBindings::Snapshot
     std::vector<RendererValue> renderers;
     std::unordered_map<uint32_t, uint64_t> continuity;
     uint64_t bodyIdentityRevision = 0;
+    uint64_t meshRendererVersion = 0;
+    uint64_t renderContentRevision = 0;
     uint64_t lifetime = 0;
 };
 
@@ -305,9 +308,8 @@ using Snapshot = PhysicsGpuRenderBindings::Snapshot;
 
 bool SameSnapshot(const Snapshot &a, const Snapshot &b)
 {
-    if (a.bodyIdentityRevision != b.bodyIdentityRevision ||
-        a.transforms.size() != b.transforms.size() || a.renderers.size() != b.renderers.size() ||
-        a.continuity != b.continuity)
+    if (a.bodyIdentityRevision != b.bodyIdentityRevision || a.transforms.size() != b.transforms.size() ||
+        a.renderers.size() != b.renderers.size() || a.continuity != b.continuity)
         return false;
     for (size_t i = 0; i < a.transforms.size(); ++i) {
         const auto &x = a.transforms[i];
@@ -375,6 +377,7 @@ std::vector<uint8_t> CurrentHierarchy(const Snapshot &snapshot)
 {
     std::vector<uint8_t> current(snapshot.transforms.size(), 0);
     auto &store = TransformECSStore::Instance();
+    const bool checkFrameCache = store.IsFrameCacheActive() && store.HasUncommittedPoseWrites();
     // Capture stores parents first. A changed ancestor invalidates every
     // descendant in this one pass instead of being checked for each mesh.
     for (size_t index = 0; index < snapshot.transforms.size(); ++index) {
@@ -382,9 +385,13 @@ std::vector<uint8_t> CurrentHierarchy(const Snapshot &snapshot)
         if ((value.parent != NoNode && !current[value.parent]) || value.reference.GetComponent() != value.identity)
             continue;
         auto *object = value.identity->GetGameObject();
+        const auto handle = value.identity->GetECSHandle();
         if (!object || !object->GetScene() || object->GetScene()->GetWorldId() != value.world ||
-            store.GetAuthoredPoseRevision(value.identity->GetECSHandle()) != value.authored ||
-            store.GetLocalScale(value.identity->GetECSHandle()) != value.scale)
+            store.GetAuthoredPoseRevision(handle) != value.authored || store.GetLocalScale(handle) != value.scale)
+            continue;
+        if (!value.actor.IsValid() &&
+            ((checkFrameCache && store.HasFrameCachePoseWrite(handle)) ||
+             store.GetLocalPosition(handle) != value.position || store.GetLocalRotation(handle) != value.rotation))
             continue;
         const auto *parent = value.identity->GetParent();
         if (parent != (value.parent == NoNode ? nullptr : snapshot.transforms[value.parent].identity))
@@ -444,25 +451,31 @@ PhysicsGpuRenderBindings::~PhysicsGpuRenderBindings()
     Clear();
 }
 
-PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeWorld &world,
-                                                                        uint64_t bodyIdentityRevision,
-                                                                        bool reuseAccepted) const
+PhysicsGpuRenderBindings::SnapshotPtr
+PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevision, bool reuseAccepted) const
 {
     if (reuseAccepted && m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision)
         return m_impl->published;
 
     const WorldExecutionScope ownerScope(&world);
-    const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
+    auto &manager = SceneManager::Instance();
+    const auto &renderers = manager.GetActiveMeshRenderers();
     if (renderers.empty() && m_impl->entries.empty())
         return {};
-    // Fast linear verification before allocating hash maps: camera/UI transform edits bump
-    // global renderTransformRevision without touching any physics-driven renderer hierarchy.
+    const uint64_t currentRendererVersion = manager.GetMeshRendererVersion();
+    const uint64_t currentContentRevision = manager.GetRenderContentRevision();
+    // Fast linear verification before allocating hash maps: camera/UI transform edits and
+    // active frame caches bump global transform serials without touching physics-driven hierarchies.
     if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&
-        m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity &&
-        !TransformECSStore::Instance().IsFrameCacheActive()) {
+        m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity) {
         const auto &pub = *m_impl->published;
         const auto validHierarchy = CurrentHierarchy(pub);
-        bool hierarchyIntact = std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
+        bool hierarchyIntact =
+            std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
+        if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
+            pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
+            return m_impl->published;
+        }
         if (hierarchyIntact) {
             size_t matchedRenderers = 0;
             ActiveHierarchy activeCheck;
@@ -496,6 +509,8 @@ PhysicsGpuRenderBindings::SnapshotPtr PhysicsGpuRenderBindings::Capture(RuntimeW
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->continuity = m_impl->continuity;
     snapshot->bodyIdentityRevision = bodyIdentityRevision;
+    snapshot->meshRendererVersion = currentRendererVersion;
+    snapshot->renderContentRevision = currentContentRevision;
     snapshot->lifetime = m_impl->lifetime;
     auto &transforms = TransformECSStore::Instance();
     auto &physics = PhysicsECSStore::Instance();
@@ -690,9 +705,10 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     return prepared;
 }
 
-PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(
-    SnapshotPtr snapshot, const std::shared_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> &layout,
-    const ResolveBody &resolve) const
+PhysicsGpuRenderBindings::Export
+PhysicsGpuRenderBindings::PrepareExport(SnapshotPtr snapshot,
+                                        const std::shared_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> &layout,
+                                        const ResolveBody &resolve) const
 {
     // A layout freezes the body rows of every enrolled world. Rebuild only
     // when those rows or the captured render hierarchy change.
@@ -706,9 +722,9 @@ PhysicsGpuRenderBindings::Export PhysicsGpuRenderBindings::PrepareExport(
     return result;
 }
 
-PhysicsGpuRenderPoseBatch
-PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &source, const std::vector<Export *> &exports,
-                                             const PhysicsGpuRenderPoses &program)
+PhysicsGpuRenderPoseBatch PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &source,
+                                                                         const std::vector<Export *> &exports,
+                                                                         const PhysicsGpuRenderPoses &program)
 {
     std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> inputs;
     inputs.reserve(exports.size());
@@ -727,18 +743,25 @@ PhysicsGpuRenderBindings::PrepareDeviceExports(const PhysicsGpuPoseSource &sourc
 }
 
 void PhysicsGpuRenderBindings::SealDeviceExports(const std::vector<Export *> &exports,
-                                                const PhysicsGpuRenderPoseOutput &completed)
+                                                 const PhysicsGpuRenderPoseOutput &completed,
+                                                 std::optional<rhi::SubmissionTicket> producer)
 {
     auto models = completed.models->Freeze();
     auto bounds = completed.bounds->Freeze();
     for (auto *output : exports) {
         output->models = models;
         output->bounds = bounds;
+        output->firstOutput += completed.firstOutput;
+        output->producer = producer;
+        output->sliceLease = completed.sliceLease;
     }
 }
 
-bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGeneration, bool authorUnchanged)
+bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGeneration, bool authorUnchanged,
+                                       bool *reboundTargets)
 {
+    if (reboundTargets)
+        *reboundTargets = false;
     const auto &prepared = *work.bindings;
     const auto &models = work.models;
     const auto &bounds = work.bounds;
@@ -748,7 +771,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     auto &source = m_impl->source;
     if (authorUnchanged && source && m_impl->published == prepared.snapshot &&
         m_impl->publishedBindings.lock() == work.bindings && snapshot.continuity == m_impl->continuity) {
-        source->Publish(models, bounds, work.firstOutput, work.firstOutput);
+        source->PublishWithProducer(models, bounds, work.firstOutput, work.firstOutput, work.producer, work.sliceLease);
         m_impl->numericalGeneration = numericalGeneration;
         return true;
     }
@@ -809,29 +832,40 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
             entry->bodyContinuity != target.continuity || current != entry->source)
             pendingBindings.push_back({output, entry});
     }
+    bool reboundAny = false;
     // Removed components and explicit replacement sources no longer belong
     // to the automatic publication. Clearing them cannot release a user source.
-    if (retainedCount != m_impl->entries.size())
+    if (retainedCount != m_impl->entries.size()) {
         for (auto it = m_impl->entries.begin(); it != m_impl->entries.end();) {
             if (it->second.coverage != coverage) {
                 Impl::ClearOwned(it->first, it->second);
                 it = m_impl->entries.erase(it);
+                reboundAny = true;
             } else
                 ++it;
         }
+    }
     if (!allPublished) {
         m_impl->published.reset();
+        if (reboundTargets)
+            *reboundTargets = reboundAny;
         return false;
     }
     // A world's meshes select rows from one accepted pose allocation. Publish
     // that range once while retaining the row and continuity of each endpoint.
     if (!hasOutputs) {
+        if (source)
+            reboundAny = true;
         source.reset();
     } else {
-        if (!reuseSource)
-            source = std::make_shared<RenderPoseBuffer>(models, bounds, count, work.firstOutput, work.firstOutput);
-        else
-            source->Publish(models, bounds, work.firstOutput, work.firstOutput);
+        if (!reuseSource) {
+            source = std::make_shared<RenderPoseBuffer>(models, bounds, count, work.firstOutput, work.firstOutput,
+                                                        work.producer, work.sliceLease);
+            reboundAny = true;
+        } else {
+            source->PublishWithProducer(models, bounds, work.firstOutput, work.firstOutput, work.producer,
+                                        work.sliceLease);
+        }
     }
     for (const auto &[output, existing] : pendingBindings) {
         const auto &target = prepared.targets[output];
@@ -859,8 +893,11 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         if (rebind) {
             entry.continuity = ++m_impl->nextContinuity;
             renderer->SetPoseBuffer(source, output, entry.continuity);
+            reboundAny = true;
         }
     }
+    if (reboundTargets)
+        *reboundTargets = reboundAny;
     m_impl->published = prepared.snapshot;
     if (source && m_impl->entries.size() == count)
         m_impl->publishedBindings = work.bindings;

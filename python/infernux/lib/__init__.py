@@ -168,7 +168,6 @@ _SYSTEM_DLL_CHECKS = (
 
 _ENGINE_DLLS = (
     "SDL3.dll",
-    "assimp.dll",
     "Jolt.dll",
 )
 
@@ -394,11 +393,14 @@ _native_game_object_get_component = GameObject.get_component
 _native_game_object_get_components = GameObject.get_components
 _native_game_object_get_component_in_children = GameObject.get_component_in_children
 _native_game_object_get_component_in_parent = GameObject.get_component_in_parent
+
+
 def _native_game_object_instantiate(
     original,
     parent=None,
     instantiate_in_world_space=False,
-    configure_created=None,
+    position=None,
+    rotation=None,
 ):
     scene = parent.scene if parent is not None else original.scene
     if scene is None:
@@ -410,12 +412,52 @@ def _native_game_object_instantiate(
         original,
         parent,
         instantiate_in_world_space=instantiate_in_world_space,
-        configure_created=configure_created,
+        position=position,
+        rotation=rotation,
     )
 
 
 def _call_native_game_object(method_name: str, native_method, game_object, *args):
     return native_method(game_object, *args)
+
+
+def _game_object_deserialize_document(self, document, *, remap_local_ids=False):
+    """Replace this subtree only after its complete candidate is admitted.
+
+    The target GameObject and Transform retain their logical identities.
+    By default, document identities are preserved and its root must match this
+    target. Use ``remap_local_ids=True`` for a newly generated graph: positive
+    source-local IDs are remapped to fresh child/component identities. Authored
+    active/enabled states are retained. No physics step is run by this call.
+    """
+    from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
+    from infernux.components.value_ownership import scene_owner, value_world
+    from infernux.engine.component_restore import deserialize_game_object_document_transactionally
+
+    assert_runtime_owner_thread()
+    if not isinstance(document, dict):
+        raise TypeError("deserialize_document requires an ObjectGraph dictionary")
+    if type(remap_local_ids) is not bool:
+        raise TypeError("remap_local_ids must be a bool")
+    scene = self.scene
+    if scene is None:
+        raise RuntimeError("deserialize_document requires a GameObject attached to a Scene")
+    if not remap_local_ids:
+        def require_published_ids(node):
+            if "local_id" in node:
+                raise ValueError("Source-local object IDs require remap_local_ids=True")
+            for child in node.get("children", ()):
+                require_published_ids(child)
+
+        require_published_ids(document)
+        transform = document.get("transform")
+        if (document.get("id") != int(self.id) or not isinstance(transform, dict) or
+                transform.get("component_id") != int(self.transform.component_id)):
+            raise ValueError("In-place document root identities must match the target; "
+                             "use remap_local_ids=True for source-local identities")
+    with value_world(scene_owner(scene)):
+        return bool(deserialize_game_object_document_transactionally(
+            self, document, preserve_document_ids=not remap_local_ids))
 
 
 def _is_vector3_like(value) -> bool:
@@ -604,11 +646,15 @@ def _game_object_instantiate(original, *args, **kwargs):
                 stack.extend(current.get_children())
             return False
 
-        # Pure-native hierarchies use one owner-thread transaction: capacity
-        # reservation and renderer publication are coalesced, while every
-        # returned item remains a normal independent GameObject.
-        if source_kind == "game_object" and not _contains_python_components(source):
+        if source_kind == "game_object":
             destination = parent.scene if parent is not None else source.scene
+            if _contains_python_components(source):
+                from infernux.engine.component_restore import clone_game_objects_transactionally
+
+                result = clone_game_objects_transactionally(
+                    destination, source, positions, rotations, scales, parent, instantiate_in_world_space,
+                )
+                return result if return_objects else len(result)
             result = destination._clone_game_objects(
                 source,
                 positions,
@@ -620,13 +666,11 @@ def _game_object_instantiate(original, *args, **kwargs):
             )
             return list(result) if return_objects else int(result)
 
-        # Python-backed components retain the existing transactional preflight
-        # and publication contract. This path is intentionally correctness
-        # first; native-only high-volume geometry takes the fast path above.
         result = []
         for index in range(positions.shape[0]):
             position = Vector3(*map(float, positions[index]))
             rotation = None if rotations is None else quatf(*map(float, rotations[index]))
+            local_scale = None if scales is None else Vector3(*map(float, scales[index]))
             scalar_kwargs = {
                 "position": position,
                 "parent": parent,
@@ -637,8 +681,8 @@ def _game_object_instantiate(original, *args, **kwargs):
             instance = _game_object_instantiate(original, **scalar_kwargs)
             if instance is None:
                 continue
-            if scales is not None:
-                instance.transform.local_scale = Vector3(*map(float, scales[index]))
+            if local_scale is not None:
+                instance.transform.local_scale = local_scale
             result.append(instance)
         return result if return_objects else len(result)
 
@@ -657,7 +701,7 @@ def _game_object_instantiate(original, *args, **kwargs):
             source,
             parent,
             instantiate_in_world_space,
-            _configure_created,
+            configure_created=_configure_created,
         )
     else:
         if source is None:
@@ -668,7 +712,8 @@ def _game_object_instantiate(original, *args, **kwargs):
             source,
             parent,
             instantiate_in_world_space,
-            _configure_created,
+            position,
+            rotation,
         )
 
     if instance is None:
@@ -1072,16 +1117,49 @@ def _game_object_get_remove_component_blockers(self, component):
     )
 
 
+def _game_object_try_get_component(self, component_type):
+    component = _game_object_get_component(self, component_type)
+    return (component is not None, component)
+
+
+def _game_object_get_components_in_children(self, component_type=None, include_inactive=False):
+    results = []
+
+    def _collect(current):
+        if not include_inactive and not current.is_active_in_hierarchy():
+            return
+        results.extend(_game_object_get_components(current, component_type))
+        for child in current.get_children() or ():
+            _collect(child)
+
+    _collect(self)
+    return results
+
+
+def _game_object_get_components_in_parent(self, component_type=None, include_inactive=False):
+    results = []
+    current = self
+    while current is not None:
+        if include_inactive or current.is_active_in_hierarchy():
+            results.extend(_game_object_get_components(current, component_type))
+        current = current.get_parent()
+    return results
+
+
 GameObject.add_component = _game_object_add_component
 GameObject.remove_component = _game_object_remove_component
 GameObject.can_remove_component = _game_object_can_remove_component
 GameObject.get_remove_component_blockers = _game_object_get_remove_component_blockers
 GameObject.get_py_component = _game_object_get_py_component
 GameObject.get_component = _game_object_get_component
+GameObject.try_get_component = _game_object_try_get_component
 GameObject.get_components = _game_object_get_components
 GameObject.get_component_in_children = _game_object_get_component_in_children
+GameObject.get_components_in_children = _game_object_get_components_in_children
 GameObject.get_component_in_parent = _game_object_get_component_in_parent
+GameObject.get_components_in_parent = _game_object_get_components_in_parent
 GameObject.instantiate = staticmethod(_game_object_instantiate)
+GameObject.deserialize_document = _game_object_deserialize_document
 
 
 def _game_object_self_alias(self):

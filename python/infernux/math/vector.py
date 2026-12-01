@@ -1,9 +1,7 @@
 """
-Unity-compatible vector2 / vector3 / vector4 wrapper classes.
+Python wrappers for the engine's 2D, 3D, and 4D vectors.
 
-These wrap the C++ ``Vector2`` / ``Vector3`` / ``vec4f`` types and add Unity-style
-class-level properties that do NOT require parentheses — matching Unity's C#
-calling convention while using Python-friendly lowercase names.
+Common directions and constants are exposed as read-only class properties.
 
 Vectors are mutable and approximately comparable, so they are unhashable.
 Use ``tuple(value)`` when an immutable, exact dictionary or set key is needed.
@@ -12,14 +10,14 @@ Usage::
 
     from infernux.math import vector3, vector2, vector4
 
-    direction = vector3.forward          # (0, 0, 1) — no parentheses!
+    direction = vector3.forward          # (0, 0, 1)
     origin    = vector3.zero             # (0, 0, 0)
     v         = vector3(1, 2, 3)
     print(v.magnitude)                   # instance property
     n         = v.normalized             # instance property, returns new vector3
     print(vector3.dot(v, direction))     # static method
     print(vector3.distance(v, origin))   # static method
-    isinstance(v, vector3)              # True!
+    isinstance(v, vector3)              # True
 
 Naming convention
 -----------------

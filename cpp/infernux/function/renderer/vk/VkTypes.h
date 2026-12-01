@@ -43,7 +43,7 @@ class VkDeviceContext;
 class VkSwapchainManager;
 class VkPipelineManager;
 class VkResourceManager;
-class RenderGraph;
+class VulkanGraphBindings;
 class RenderPass;
 
 // ============================================================================

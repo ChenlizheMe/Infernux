@@ -1,8 +1,7 @@
 """Shared ImGui key-code constants.
 
 Values match the ``ImGuiKey`` enum in imgui.h (starting at 512 for
-named keys).  Import from here instead of hard-coding magic numbers
-in individual panel files.
+named keys). Use these constants in panel code.
 
 Usage::
 

@@ -487,14 +487,10 @@ class SceneManager:
     def prepare_scene(
         scene: Union[int, str], mode: LoadSceneMode = LoadSceneMode.SINGLE
     ) -> bool:
-        """Prepare a scene without replacing the live scene.
+        """Prepare a scene while the current scene remains active.
 
-        Reading, resource preflight, and Python component preflight advance in
-        the background while the current scene keeps running. The transaction
-        stops immediately before its live-scene commit until
-        :meth:`activate_prepared_scene` is called. This is useful for seamless
-        cinematic transitions where the commit must happen under a fully
-        opaque frame.
+        Reading and preflight advance in the background. Call
+        :meth:`activate_prepared_scene` when ready to publish the prepared scene.
         """
         load_mode = SceneManager._coerce_load_mode(mode)
         path = SceneManager._resolve_load_path(scene)
@@ -635,7 +631,9 @@ class SceneManager:
         load_mode = SceneManager._coerce_load_mode(mode)
         sfm = SceneFileManager.instance()
         if sfm is not None and load_mode is LoadSceneMode.SINGLE:
-            return sfm._create_open_scene_transaction(path), sfm, None
+            # A running World loads against its accepted script publication.
+            # The editor's source watcher owns updates to that publication.
+            return sfm._create_open_scene_transaction(path, publish_disk_scripts=False), sfm, None
 
         sm = _NativeSceneManager.instance()
         if load_mode is LoadSceneMode.ADDITIVE:
@@ -654,6 +652,7 @@ class SceneManager:
                 path=path,
                 asset_database=asset_database,
                 clear_registries=load_mode is LoadSceneMode.SINGLE,
+                publish_disk_scripts=False,
                 before_commit=(
                     getattr(sm, "prepare_active_scene_replacement", None)
                     if load_mode is LoadSceneMode.SINGLE
@@ -831,7 +830,7 @@ class SceneManager:
             Debug.log_error(f"SceneManager: runtime scene load failed for {path}: {error}")
             return
         if sfm is not None and load_mode is LoadSceneMode.SINGLE:
-            sfm._finish_open_scene(path, runtime_load=True)
+            sfm._finish_open_scene(path, runtime_load=True, content_prepared=True)
 
         sm = _NativeSceneManager.instance()
         if load_mode is LoadSceneMode.ADDITIVE:

@@ -96,19 +96,54 @@ const bool registeredTransform = ComponentFactory::Register(
     Transform::GetTypeConstraints(), DescribeTransform);
 } // namespace
 
-Transform::Transform() : m_ecsHandle(TransformECSStore::Instance().Allocate(this))
+Transform::Transform() : m_store(&TransformECSStore::Instance()), m_ecsHandle(m_store->Allocate(this))
 {
 }
 
 Transform::~Transform()
 {
     SceneManager::Instance().ForgetSkeletonBone(this);
-    TransformECSStore::Instance().Release(m_ecsHandle);
+    m_store->Release(m_ecsHandle);
+}
+
+void Transform::MigrateToStore(TransformECSStore &targetStore)
+{
+    if (m_store == &targetStore)
+        return;
+    TransformECSStore &oldStore = *m_store;
+    const auto src = oldStore.GetSnapshot(m_ecsHandle);
+    const auto newHandle = targetStore.Allocate(this);
+
+    TransformECSData dst = src;
+    dst.owner = this;
+    dst.dirty = true;
+    dst.worldMatrixDirty = true;
+    targetStore.SetSnapshot(newHandle, dst);
+    oldStore.MoveRectLayoutTo(m_ecsHandle, targetStore, newHandle);
+    oldStore.Release(m_ecsHandle);
+    m_store = &targetStore;
+    m_ecsHandle = newHandle;
+    if (m_gameObject) {
+        if (auto *parentObj = m_gameObject->GetParent()) {
+            if (auto *parentTf = parentObj->GetTransform(); parentTf && &parentTf->Store() == &targetStore) {
+                targetStore.SetParentLink(newHandle, parentTf->GetECSHandle());
+            }
+        }
+        for (size_t i = 0; i < m_gameObject->GetChildCount(); ++i) {
+            if (auto *childObj = m_gameObject->GetChild(i)) {
+                if (auto *childTf = childObj->GetTransform(); childTf && &childTf->Store() == &targetStore) {
+                    targetStore.SetParentLink(childTf->GetECSHandle(), newHandle);
+                }
+            }
+        }
+    }
+    if (m_store->GetRectLayout(m_ecsHandle))
+        RectTransformLayout::RefreshSubtree(this);
 }
 
 void Transform::EnsureCpuPhysicsPose() const
 {
-    if (!TransformECSStore::Instance().IsPhysicsPoseReadSuppressed())
+    if (!m_store->IsPhysicsPoseReadSuppressed())
         PhysicsWorld::Instance().EnsureCpuPhysicsPose(*const_cast<Transform *>(this));
 }
 
@@ -117,7 +152,7 @@ bool Transform::HasSimulatedLocalPose() const
     const auto *body = m_gameObject ? m_gameObject->GetComponent<Rigidbody>() : nullptr;
     if (!body || !body->IsEnabled() || body->GetBodyId() == UINT32_MAX)
         return false;
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = body->Store();
     const auto actor = store.GetRigidbody(body->GetECSHandle()).actorHandle;
     return store.GetActor(actor).runtimeWorld->simulation.isPlaying;
 }
@@ -134,18 +169,17 @@ void PhysicsWorld::MaterializeCpuPoseForRelease(Transform &requested)
 
 void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
 {
-    auto &transforms = TransformECSStore::Instance();
+    auto &transforms = *m_store;
     if (!world.IsInitialized() || (!release && transforms.IsPhysicsPoseReadSuppressed()))
         return;
 
-    auto &physics = PhysicsECSStore::Instance();
     auto *object = GetGameObject();
-    if (!release && object) {
-        const auto *scene = object->GetScene();
-        const auto *owner = scene ? scene->GetRuntimeWorld() : nullptr;
-        if (owner && owner->GetPhysicsBackend() == PhysicsBackend::CPU)
-            return; // CPU Fixed publishes Transform before this pose can be consumed.
-    }
+    const auto *initialScene = object ? object->GetScene() : nullptr;
+    auto *ownerWorld = initialScene ? initialScene->GetRuntimeWorld() : nullptr;
+    if (!release && ownerWorld && ownerWorld->GetPhysicsBackend() == PhysicsBackend::CPU)
+        return; // CPU Fixed publishes Transform before this pose can be consumed.
+
+    auto &physics = ownerWorld ? *ownerWorld->stores.physics : PhysicsECSStore::Instance();
     auto actorHandle = physics.FindActor(object);
     while (object && !physics.IsValid(actorHandle)) {
         object = object->GetParent();
@@ -274,7 +308,7 @@ void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
 
 void Transform::SetLocalEulerAngles(const glm::vec3 &euler)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     store.SetLocalEulerAngles(m_ecsHandle, euler);
     store.SetLocalRotation(m_ecsHandle, NormalizeStoredRotation(EulerYXZToQuat(euler)));
     store.RecordLocalPoseWrite(m_ecsHandle, false, true);
@@ -285,7 +319,7 @@ void Transform::SetLocalEulerAngles(const glm::vec3 &euler)
 
 void Transform::SetLocalRotation(const glm::quat &rotation)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     const auto normalized = NormalizeStoredRotation(rotation);
     if (!store.HasFrameCacheWorldRotationOverride(m_ecsHandle) && store.GetLocalRotation(m_ecsHandle) == normalized &&
         !HasSimulatedLocalPose())
@@ -328,7 +362,7 @@ void Transform::SetWorldPosition(const glm::vec3 &worldPos)
 {
     if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z))
         return;
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     if (store.GetRectLayout(m_ecsHandle)) {
         const auto *parent = GetParentTransformSafe();
         SetLocalPosition(parent ? parent->InverseTransformPoint(worldPos) : worldPos);
@@ -350,7 +384,7 @@ void Transform::SetWorldPosition(const glm::vec3 &worldPos)
 
 void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::quat &worldRot, bool applyRotation)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     TransformECSStore::PhysicsPoseReadScope applying(store);
     if (store.IsFrameCacheActiveFor(m_ecsHandle)) {
         store.SetCachedWorldPoseFromPhysics(m_ecsHandle.index, worldPos, glm::normalize(worldRot), applyRotation);
@@ -368,16 +402,7 @@ void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::
     if (applyRotation) {
         const glm::quat safeWorldRot = glm::normalize(worldRot);
         const glm::quat localRot = WorldRotationToLocal(safeWorldRot);
-        store.SetLocalEulerAngles(m_ecsHandle,
-                                  ExtractEulerAnglesNear(localRot, store.GetLocalEulerAngles(m_ecsHandle)));
-        store.SetLocalRotation(m_ecsHandle, localRot);
-        if (store.GetHasCachedWorldEulerAngles(m_ecsHandle)) {
-            store.SetCachedWorldEulerAngles(
-                m_ecsHandle, ExtractEulerAnglesNear(safeWorldRot, store.GetCachedWorldEulerAngles(m_ecsHandle)));
-        } else {
-            store.SetCachedWorldEulerAngles(m_ecsHandle, ExtractEulerAngles(safeWorldRot));
-            store.SetHasCachedWorldEulerAngles(m_ecsHandle, true);
-        }
+        store.SetLocalRotationFromPhysics(m_ecsHandle, localRot);
     }
 
     store.SetDirty(m_ecsHandle, true);
@@ -392,7 +417,7 @@ void Transform::ApplyWorldPoseFromPhysics(const glm::vec3 &worldPos, const glm::
 const glm::mat4 &Transform::GetWorldMatrix() const
 {
     EnsureCpuPhysicsPose();
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     // Staged world writes invalidate this matrix and its descendants. The
     // local getters retain the existing affine interpretation of those writes.
     if (!store.GetWorldMatrixDirty(m_ecsHandle)) {
@@ -418,7 +443,7 @@ const glm::mat4 &Transform::GetWorldMatrix() const
 
 void Transform::InvalidateWorldMatrix(bool clearWorldEulerExact) const
 {
-    TransformECSStore::Instance().InvalidateSubtree(const_cast<Transform *>(this), clearWorldEulerExact);
+    m_store->InvalidateSubtree(const_cast<Transform *>(this), clearWorldEulerExact);
 }
 
 // ============================================================================
@@ -428,7 +453,7 @@ void Transform::InvalidateWorldMatrix(bool clearWorldEulerExact) const
 glm::quat Transform::GetWorldRotation() const
 {
     EnsureCpuPhysicsPose();
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldRotationOverride(m_ecsHandle)) {
         return store.GetCachedWorldRotation(m_ecsHandle.index);
     }
@@ -439,7 +464,7 @@ glm::quat Transform::GetWorldRotation() const
 glm::quat Transform::GetLocalRotation() const
 {
     EnsureCpuPhysicsPose();
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsFrameCacheActiveFor(m_ecsHandle) && store.HasFrameCacheWorldRotationOverride(m_ecsHandle))
         return store.GetFrameDerivedLocalRotation(m_ecsHandle.index);
     return store.GetLocalRotation(m_ecsHandle);
@@ -465,7 +490,7 @@ glm::quat Transform::WorldRotationToLocal(const glm::quat &world) const
 
 void Transform::SetWorldRotation(const glm::quat &worldRot)
 {
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
     const glm::quat newLocalRot = NormalizeStoredRotation(WorldRotationToLocal(worldRot));
     if (!store.HasFrameCacheWorldRotationOverride(m_ecsHandle) && store.GetLocalRotation(m_ecsHandle) == newLocalRot &&
         !HasSimulatedLocalPose())
@@ -489,7 +514,7 @@ void Transform::SetWorldRotation(const glm::quat &worldRot)
 glm::vec3 Transform::GetWorldEulerAngles() const
 {
     EnsureCpuPhysicsPose();
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
 
     // If world euler was set directly (not via quaternion), return the exact value
     if (store.GetWorldEulerExact(m_ecsHandle)) {
@@ -511,7 +536,7 @@ void Transform::SetWorldEulerAngles(const glm::vec3 &euler)
 {
     const glm::quat localRot = NormalizeStoredRotation(WorldRotationToLocal(EulerYXZToQuat(euler)));
 
-    auto &store = TransformECSStore::Instance();
+    auto &store = *m_store;
 
     Transform *parentTransform = GetParentTransformSafe();
     const auto localEuler =
@@ -528,7 +553,7 @@ void Transform::SetWorldEulerAngles(const glm::vec3 &euler)
     }
     store.SetLocalEulerAngles(m_ecsHandle, localEuler);
 
-    // Set exact world euler AFTER InvalidateWorldMatrix so the cascade doesn't clear it
+    // Restore the exact world Euler angles after invalidation clears the cache.
     store.SetCachedWorldEulerAngles(m_ecsHandle, euler);
     store.SetHasCachedWorldEulerAngles(m_ecsHandle, true);
     store.SetWorldEulerExact(m_ecsHandle, true);
@@ -839,7 +864,7 @@ nlohmann::json Transform::SerializeDocument() const
 
     // Position
     glm::vec3 pos = GetLocalPosition();
-    const auto *rectState = TransformECSStore::Instance().GetRectLayout(m_ecsHandle);
+    const auto *rectState = m_store->GetRectLayout(m_ecsHandle);
     if (rectState && (rectState->drive || rectState->drivenParent)) {
         const auto authored = rectState->AuthoringLocalPosition();
         pos.x = authored[0];
@@ -855,7 +880,7 @@ nlohmann::json Transform::SerializeDocument() const
     glm::vec3 scale = GetLocalScale();
     j["scale"] = {scale.x, scale.y, scale.z};
 
-    if (const auto *layout = TransformECSStore::Instance().GetRectLayout(m_ecsHandle)) {
+    if (const auto *layout = m_store->GetRectLayout(m_ecsHandle)) {
         const auto spec = layout->AuthoringSpec();
         j["rect_layout"] = {{"anchor_min", spec.anchorMin},
                             {"anchor_max", spec.anchorMax},
@@ -901,14 +926,14 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
             return false;
         }
 
+        auto &store = *m_store;
         if (!j.contains("rect_layout"))
-            TransformECSStore::Instance().DisableRectLayout(m_ecsHandle);
+            store.DisableRectLayout(m_ecsHandle);
         SetLocalPosition(j["position"][0].get<float>(), j["position"][1].get<float>(), j["position"][2].get<float>());
         SetLocalEulerAngles(j["rotation"][0].get<float>(), j["rotation"][1].get<float>(),
                             j["rotation"][2].get<float>());
         SetLocalScale(j["scale"][0].get<float>(), j["scale"][1].get<float>(), j["scale"][2].get<float>());
 
-        auto &store = TransformECSStore::Instance();
         if (j.contains("rect_layout")) {
             auto &state = store.EnableRectLayout(m_ecsHandle);
             state.drive.reset();
@@ -921,7 +946,7 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
             spec.pivot = layout["pivot"].get<ui::RectPoint>();
             spec.sizeDelta = layout["size_delta"].get<ui::RectPoint>();
             spec.anchoredPosition = layout["anchored_position"].get<ui::RectPoint>();
-            store.MarkRectLayoutInputChanged();
+            store.MarkRectLayoutInputChanged(m_ecsHandle);
             RectTransformLayout::RefreshSubtree(this);
         } else {
             // Removing a rectangle also removes its direct children's parent
@@ -943,8 +968,9 @@ bool Transform::DeserializeDocument(const nlohmann::json &j)
 void Transform::CloneDataTo(Transform &target) const
 {
     EnsureCpuPhysicsPose();
-    auto &store = TransformECSStore::Instance();
-    const auto src = store.GetSnapshot(m_ecsHandle);
+    auto &srcStore = *m_store;
+    auto &dstStore = *target.m_store;
+    const auto src = srcStore.GetSnapshot(m_ecsHandle);
 
     TransformECSData dst{};
     dst.localPosition = src.localPosition;
@@ -955,16 +981,17 @@ void Transform::CloneDataTo(Transform &target) const
     dst.hasCachedWorldEulerAngles = false;
     dst.worldEulerExact = false;
     dst.worldMatrixDirty = true;
-    dst.owner = store.GetOwner(target.m_ecsHandle);
-    store.SetSnapshot(target.m_ecsHandle, dst);
-    if (const auto *layout = store.GetRectLayout(m_ecsHandle)) {
-        auto &copied = store.EnableRectLayout(target.m_ecsHandle);
+    dst.owner = dstStore.GetOwner(target.m_ecsHandle);
+    dstStore.SetSnapshot(target.m_ecsHandle, dst);
+    if (const auto *layout = srcStore.GetRectLayout(m_ecsHandle)) {
+        auto &copied = dstStore.EnableRectLayout(target.m_ecsHandle);
         copied = *layout;
         copied.spec = layout->AuthoringSpec();
         copied.drive.reset();
+        dstStore.MarkRectLayoutInputChanged(target.m_ecsHandle);
         RectTransformLayout::RefreshSubtree(&target);
     } else
-        store.DisableRectLayout(target.m_ecsHandle);
+        dstStore.DisableRectLayout(target.m_ecsHandle);
 
     target.SetEnabled(IsEnabled());
 }

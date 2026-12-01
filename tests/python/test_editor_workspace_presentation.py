@@ -81,13 +81,44 @@ def test_serialized_widget_failure_always_ends_its_group(monkeypatch):
     ctx = SimpleNamespace(begin_group=lambda: depth.append("group"), end_group=lambda: depth.pop())
     metadata = FieldMetadata(name="speed", field_type=FieldType.FLOAT, default=0.0)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("widget failed")
 
     monkeypatch.setattr(field_draw, "_draw_value_widget", fail)
     with pytest.raises(RuntimeError, match="widget failed"):
         field_draw.draw_field(ctx, metadata, 1.0, label_width=100, on_change=lambda value: None)
     assert depth == []
+
+
+def test_renderstack_ssao_uses_bounded_drag_for_editable_numbers(monkeypatch):
+    from contextlib import nullcontext
+    from infernux.components.fields import get_serialized_fields
+    from infernux.engine.ui import field_draw, inspector_renderstack_view as view
+    from infernux.renderstack import DefaultDeferredPipeline
+
+    pipeline = DefaultDeferredPipeline()
+    fields = get_serialized_fields(type(pipeline))
+    assert view._SSAO_PARAMETERS == {name for name in fields if name.startswith("ssao_")}
+    assert not any(fields[name].slider for name in view._SSAO_PARAMETERS)
+    assert not any(view._present_pipeline_field(pipeline, name, fields[name].default)[1]
+                   for name in view._SSAO_PARAMETERS)
+    pipeline.ssao = True
+    assert all(view._present_pipeline_field(pipeline, name, fields[name].default)[1]
+               for name in view._SSAO_PARAMETERS)
+
+    metadata = fields["ssao_min_visibility"]
+    calls = []
+
+    def drag(wid, value, speed, minimum, maximum):
+        calls.append((wid, value, speed, minimum, maximum))
+        return minimum
+
+    monkeypatch.setattr(field_draw.IGUI, "mono_font", lambda _ctx: nullcontext())
+    ctx = SimpleNamespace(drag_float=drag, is_item_edited=lambda: False)
+    assert field_draw._draw_float(ctx, "##ssao", metadata, 0.4) == 0.4
+    assert calls == [("##ssao", 0.4, field_draw.DRAG_SPEED_DEFAULT, 0.0, 1.0)]
+    ctx.is_item_edited = lambda: True
+    assert field_draw._draw_float(ctx, "##ssao", metadata, 0.4) == 0.0
 
 
 def test_list_renderer_failure_always_pops_item_id_and_body(monkeypatch):

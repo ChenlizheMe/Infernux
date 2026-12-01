@@ -54,7 +54,7 @@ public InxCameraContext inx_camera_context()
     InxCameraContext result;
     result.view_matrix = inx_view.view;
     result.projection_matrix = inx_canonical_projection(inx_view.projection);
-    result.view_projection_matrix = mul(result.projection_matrix, result.view_matrix);
+    result.view_projection_matrix = inx_canonical_projection(inx_view.view_projection);
     result.previous_view_projection_matrix = inx_canonical_projection(inx_view.previous_view_projection);
     // inverse(FlipY * VP) = inverse(VP) * FlipY.
     result.inverse_view_projection_matrix = mul(inx_view.inverse_view_projection,

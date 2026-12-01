@@ -34,7 +34,7 @@ bool VerifyFrameSubmissionFailureIsTerminal()
                      "Frame failure fixture initialization failed"))
             return false;
         core.SetFrameComputeSubmissionCallback([&](bool submitted) { notifications.push_back(submitted); });
-        core.SetFrameSubmissionBuilder([&](vk::VulkanFrameSubmission &submission,
+        core.SetFrameSubmissionBuilder([&](rhi::FrameSubmissionHost &submission,
                                            const std::vector<uint32_t> &frameDependencies, uint32_t,
                                            std::vector<uint32_t> &presentationDependencies) {
             if (mode == 2)
@@ -42,7 +42,7 @@ bool VerifyFrameSubmissionFailureIsTerminal()
             const auto work = submission.AddWork(
                 core.GetDeviceContext().GetDeviceId(), rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame,
                 rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, frameDependencies,
-                [&](VkCommandBuffer) {
+                [&](rhi::CommandRecordingHandle) {
                     ++recordings;
                     if (mode == 1)
                         throw std::runtime_error("frame recorder sentinel");

@@ -9,11 +9,6 @@
 #include <string>
 #include <vector>
 
-namespace infernux::vk
-{
-class RenderGraph;
-}
-
 namespace infernux::particle
 {
 
@@ -25,7 +20,6 @@ namespace infernux::particle
 class ParticleGpuGraphSpawnDomain
 {
   public:
-    struct GraphResources;
     static constexpr uint32_t WorkgroupSize = 256;
     static constexpr uint64_t IndirectOffset = offsetof(GpuParticleSpawnMetadata, dispatchGroupCountX);
 
@@ -49,7 +43,6 @@ class ParticleGpuGraphSpawnDomain
     [[nodiscard]] bool HasPendingUploads() const noexcept;
     [[nodiscard]] bool RecordPendingUploads(const rhi::TransferCommandEncoder &encoder);
     void NotifySubmission(bool submitted) noexcept;
-    [[nodiscard]] bool Attach(vk::RenderGraph &graph, const std::string &namePrefix, GraphResources &resources);
 
     void MarkFramePending() noexcept
     {

@@ -50,7 +50,14 @@ bool VerifyForwardPlusTileCoverage(TestResources &resources)
     lights.values[1].metadata = {1, ~0u, 0, CanonicalLightAffectsParticles};
     owner.canonical = device.CreateBuffer(
         {sizeof(lights), rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferDestination});
-    if (!Require(owner.canonical.IsValid() && owner.grid.Initialize(device, 2, code.targets[0]),
+    const auto gridProgram = ForwardPlusLightGrid::CreateProgram(device, code.targets[0]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ForwardPlusLightGrid::TryPublishProgram(*gridProgram)) {
+        if (!Require(std::chrono::steady_clock::now() < deadline, "Forward+ grid pipeline publication timed out"))
+            return false;
+        std::this_thread::yield();
+    }
+    if (!Require(owner.canonical.IsValid() && owner.grid.Initialize(gridProgram, 2),
                  "Forward+ grid initialization failed"))
         return false;
     for (uint32_t frame = 0; frame < 2; ++frame) {

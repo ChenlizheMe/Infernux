@@ -451,7 +451,8 @@ struct ReadTask::State : IoStepState
 #ifdef INX_PLATFORM_WINDOWS
         // Pin the same file revision for async ranges before its pathname can
         // be replaced while the caller is using the parsed archive directory.
-        if (!cooperative && !rangeReader && cursor.GetState() == ReadState::Opening)
+        if (!cooperative && !rangeReader && cursor.GetState() == ReadState::Opening &&
+            !cursor.OpenedFile().IsVirtual())
             rangeReader = std::make_shared<OverlappedFile>(cursor.OpenedFile());
 #endif
     }
@@ -657,11 +658,16 @@ struct ReadTask::EntryStep : std::enable_shared_from_this<EntryStep>
 #ifdef INX_PLATFORM_WINDOWS
                 const auto range = state->Prepare(destination);
                 if (range.bytes) {
-                    Submit(range);
-                    RecordYield(started);
-                    return;
+                    if (state->rangeReader) {
+                        Submit(range);
+                        RecordYield(started);
+                        return;
+                    }
+                    // Nested archives already have a retained VFS entry. Its
+                    // bounded read runs under this IO worker's existing grant.
+                    state->cursor.OpenedFile().ReadAt(range.offset, range.destination, range.bytes);
                 }
-                more = Commit(destination, 0, started, previous);
+                more = Commit(destination, range.bytes, started, previous);
 #else
                 more = Commit(destination, state->ReadBlockingRange(destination), started, previous);
                 if (more && !targetNs && !Cancelled()) {

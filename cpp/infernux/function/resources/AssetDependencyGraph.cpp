@@ -208,7 +208,10 @@ void AssetDependencyGraph::RemoveRuntimeDependency(const std::string &objectGuid
 
 void AssetDependencyGraph::ClearRuntimeDependenciesOf(const std::string &objectGuid)
 {
+    const auto snapshot = GetAssetSnapshot();
     std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (snapshot->m_nodes.count(objectGuid) == 0)
+        m_contentRevisions.erase(objectGuid);
     const auto forward = m_runtimeDependencies.find(objectGuid);
     if (forward == m_runtimeDependencies.end())
         return;
@@ -264,8 +267,11 @@ void AssetDependencyGraph::RemoveAsset(const std::string &guid)
     if (guid.empty())
         throw std::invalid_argument("Asset GUID cannot be empty");
     PublishAssetMutation([&](AssetDependencySnapshot &snapshot) { ClearEdgesOf(snapshot, guid); });
+    const auto snapshot = GetAssetSnapshot();
 
     std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (snapshot->m_nodes.count(guid) == 0)
+        m_contentRevisions.erase(guid);
     const auto outgoing = m_runtimeDependencies.find(guid);
     if (outgoing != m_runtimeDependencies.end()) {
         for (const auto &assetGuid : outgoing->second) {

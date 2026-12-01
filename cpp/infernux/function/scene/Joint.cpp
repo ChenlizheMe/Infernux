@@ -11,6 +11,19 @@
 
 namespace infernux
 {
+namespace
+{
+constexpr const char *kBreakForce = "break_force";
+constexpr const char *kBreakTorque = "break_torque";
+constexpr const char *kReportReaction = "report_reaction";
+
+void RequireBreakThreshold(float threshold, const char *field)
+{
+    if (!std::isfinite(threshold) || threshold < 0.0f)
+        throw std::invalid_argument(std::string("Joint.") + field + " must be finite and nonnegative");
+}
+} // namespace
+
 nlohmann::json &Joint::AddJointField(SemanticTypeDescriptor &type, const char *name, const char *kind,
                                      nlohmann::json initial)
 {
@@ -60,7 +73,15 @@ SemanticTypeDescriptor Joint::DescribeJointType(const char *name, const char *re
     connected["serialized_name"] = "connected_body_component_id";
     connected["document_type"] = "FieldType.UINT";
     AddJointField(type, "enable_collision", "BOOL", false);
+    DescribeReactionFields(type);
     return type;
+}
+
+void Joint::DescribeReactionFields(SemanticTypeDescriptor &type)
+{
+    AddJointField(type, kBreakForce, "FLOAT", 0.0)["tooltip"] = "Break force in N. Zero disables this limit.";
+    AddJointField(type, kBreakTorque, "FLOAT", 0.0)["tooltip"] = "Break torque in N·m. Zero disables this limit.";
+    AddJointField(type, kReportReaction, "BOOL", false)["tooltip"] = "Publish peak joint reaction after each fixed step.";
 }
 
 Joint::~Joint()
@@ -105,6 +126,8 @@ Rigidbody *Joint::GetConnectedBody() const
 
 void Joint::RebuildConstraint()
 {
+    if (m_broken)
+        return;
     auto &world = PhysicsWorld::Instance();
     auto *object = GetGameObject();
     if (!IsEnabled() || IsBeingDestroyed() || IsDestroyed() || !object || !object->IsActiveInHierarchy() ||
@@ -131,6 +154,8 @@ void Joint::RebuildConstraint()
     ReleaseConstraint();
     m_retryOnRetire = true;
     m_constraintId = CreateConstraint(world, bodyId, connectedBodyId);
+    if (m_reactionSettings.Observed())
+        world.SetJointReactionSettings(m_constraintId, m_reactionSettings);
     m_boundBodyId = bodyId;
     m_boundConnectedBodyId = connectedBodyId;
     OnConstraintCreated();
@@ -154,7 +179,7 @@ void Joint::OnPhysicsConstraintDestroyed() noexcept
     Ragdoll::MarkPhysicsMembership(GetGameObject());
     m_constraintId = 0;
     m_boundBodyId = m_boundConnectedBodyId = 0xFFFFFFFF;
-    if (m_retryOnRetire)
+    if (m_retryOnRetire && !m_broken)
         PhysicsECSStore::Instance().QueuePendingJoint(*this);
 }
 
@@ -189,12 +214,75 @@ void Joint::SetEnableCollision(bool enabled)
     UpdateConstraintSettings();
 }
 
+void Joint::SetBreakForce(float force)
+{
+    RequireBreakThreshold(force, kBreakForce);
+    auto settings = m_reactionSettings;
+    settings.breakForce = force;
+    SetReactionSettings(settings);
+}
+
+void Joint::SetBreakTorque(float torque)
+{
+    RequireBreakThreshold(torque, kBreakTorque);
+    auto settings = m_reactionSettings;
+    settings.breakTorque = torque;
+    SetReactionSettings(settings);
+}
+
+void Joint::SetReportReaction(bool report)
+{
+    auto settings = m_reactionSettings;
+    settings.reportReaction = report;
+    SetReactionSettings(settings);
+}
+
+void Joint::SetReactionSettings(const PhysicsJointReactionSettings &settings)
+{
+    if (m_reactionSettings.breakForce == settings.breakForce && m_reactionSettings.breakTorque == settings.breakTorque &&
+        m_reactionSettings.reportReaction == settings.reportReaction)
+        return;
+    if (m_constraintId)
+        PhysicsWorld::Instance().SetJointReactionSettings(m_constraintId, settings);
+    m_reactionSettings = settings;
+}
+
+void Joint::SetBroken(bool broken)
+{
+    if (m_broken == broken)
+        return;
+    m_broken = broken;
+    Ragdoll::MarkPhysicsMembership(GetGameObject());
+}
+
+std::optional<glm::vec3> Joint::GetReactionForce() const
+{
+    const auto *reaction = PhysicsWorld::Instance().ReadJointReaction(m_constraintId);
+    return reaction ? std::optional<glm::vec3>(reaction->force) : std::nullopt;
+}
+
+bool Joint::QueryIsBroken() const
+{
+    if (m_constraintId)
+        (void)PhysicsWorld::Instance().ReadJointReaction(m_constraintId);
+    return m_broken;
+}
+
+std::optional<glm::vec3> Joint::GetReactionTorque() const
+{
+    const auto *reaction = PhysicsWorld::Instance().ReadJointReaction(m_constraintId);
+    return reaction ? std::optional<glm::vec3>(reaction->torque) : std::nullopt;
+}
+
 nlohmann::json Joint::SerializeDocument() const
 {
     auto document = Component::SerializeDocument();
     document["anchor"] = {m_anchor.x, m_anchor.y, m_anchor.z};
     document["connected_body_component_id"] = m_connectedBodyComponentId;
     document["enable_collision"] = m_enableCollision;
+    document[kBreakForce] = m_reactionSettings.breakForce;
+    document[kBreakTorque] = m_reactionSettings.breakTorque;
+    document[kReportReaction] = m_reactionSettings.reportReaction;
     return document;
 }
 
@@ -204,6 +292,11 @@ void Joint::ValidateJointDocumentFields(const nlohmann::json &document, const ch
     RequireFiniteVector(document, "anchor", 3, typeName);
     RequireUnsignedInteger(document, "connected_body_component_id", typeName);
     RequireBoolean(document, "enable_collision", typeName);
+    for (const auto field : {kBreakForce, kBreakTorque})
+        if (document.contains(field))
+            RequireBreakThreshold(RequireFiniteFloat(document, field, typeName), field);
+    if (document.contains(kReportReaction))
+        RequireBoolean(document, kReportReaction, typeName);
 }
 
 void Joint::ReadJointDocumentFields(const nlohmann::json &document)
@@ -212,6 +305,8 @@ void Joint::ReadJointDocumentFields(const nlohmann::json &document)
     m_anchor = {anchor[0].get<float>(), anchor[1].get<float>(), anchor[2].get<float>()};
     m_connectedBodyComponentId = document.at("connected_body_component_id").get<uint64_t>();
     m_enableCollision = document.at("enable_collision").get<bool>();
+    m_reactionSettings = {document.value(kBreakForce, 0.0f), document.value(kBreakTorque, 0.0f),
+                          document.value(kReportReaction, false)};
 }
 
 void Joint::CopyJointFieldsTo(Joint &destination) const
@@ -221,6 +316,7 @@ void Joint::CopyJointFieldsTo(Joint &destination) const
     destination.m_anchor = m_anchor;
     destination.m_connectedBodyComponentId = m_connectedBodyComponentId;
     destination.m_enableCollision = m_enableCollision;
+    destination.m_reactionSettings = m_reactionSettings;
 }
 
 void Joint::RemapComponentReferences(const std::unordered_map<uint64_t, uint64_t> &remap)

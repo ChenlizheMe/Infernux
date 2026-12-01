@@ -53,8 +53,8 @@ AssetMutationResult AssetDatabase::ImportAsset(const std::string &requestedPath,
     auto *textureSource = type == ResourceType::Texture ? &capture : nullptr;
     const auto writeScope = PathWriteScope::BeginWrite({path, InxResourceMeta::GetMetaFilePath(path)}, parentScope);
     const auto &authorization = parentScope.IsOpen() ? parentScope : writeScope;
-    std::string guid = CreateOrLoadMetadata(path, type, readOnly, !readOnly, normalizedPath, &expectedMetadata,
-                                            authorization, textureSource, &result.error);
+    std::string guid = CreateOrLoadMetadata(result, readOnly, normalizedPath, &expectedMetadata, authorization,
+                                            textureSource);
     if (guid.empty()) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         if (result.error.empty())
@@ -64,11 +64,9 @@ AssetMutationResult AssetDatabase::ImportAsset(const std::string &requestedPath,
     result.guid = guid;
 
     UpdateMapping(guid, path);
-    // Python owns script compilation, dependency analysis, and live class
-    // publication. ScriptImporter has no artifact or dependency output, so
-    // routing a new script through the generic importer only rewrites the
-    // metadata sidecar that CreateOrLoadMetadata just persisted and commits a
-    // heavyweight filesystem transaction on the editor thread.
+    // Python handles script compilation, dependencies, and class publication.
+    // The generic importer has no artifact to produce for a script.
+    // Skip the extra metadata write on the editor thread.
     std::optional<std::string> failure;
     if (type == ResourceType::Script)
         m_importResults[guid] = {true, {}};
@@ -155,7 +153,7 @@ AssetMutationResult AssetDatabase::ReimportAsset(const std::string &path, const 
                                    &candidate.expectedMetadata.value(), authorization, textureSource)) {
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         result.error = std::move(*failure);
-        if (settings.is_null())
+        if (settings.is_null() || result.resourceType == ResourceType::Mesh)
             ReportAssetLoadFailure(result.guid, result.error);
         result.queryGeneration = GetQueryGeneration();
         return result;
@@ -227,6 +225,7 @@ bool AssetDatabase::PrepareReimportMetadata(WorkerMetadataPrepare &candidate, co
         result.errorCode = AssetMutationErrorCode::ImportFailed;
         result.error =
             candidate.error.empty() ? "metadata preparation did not preserve the registered GUID" : candidate.error;
+        result.shaderDiagnostics = std::move(candidate.shaderDiagnostics);
         return false;
     }
     if (!settings.is_null() && type == ResourceType::Mesh)
@@ -275,7 +274,7 @@ bool AssetDatabase::IsWatcherImportPending() const noexcept
 }
 
 bool AssetDatabase::BeginWatcherImport(const std::string &requestedPath, WatcherImportReady ready,
-                                       WatcherImportFinished finished, bool metadataOnly)
+                                       WatcherImportFinished finished, bool metadataOnly, bool retrySourceFailure)
 {
     AssertMutationThread("BeginWatcherImport");
     if (IsWatcherImportPending() || IsRefreshPending() || IsModelReimportPublishing())
@@ -289,6 +288,8 @@ bool AssetDatabase::BeginWatcherImport(const std::string &requestedPath, Watcher
     result.path = ResolveFilesystemPath(requestedPath);
     const auto path = ToFsPath(result.path);
     result.resourceType = GetResourceTypeForPath(result.path);
+    pending->retrySourceFailure = retrySourceFailure && !metadataOnly &&
+                                  (result.resourceType == ResourceType::Mesh || result.resourceType == ResourceType::Texture);
     metadata.file.path = result.path;
     metadata.file.normalizedPath = FilesystemPathKey(result.path);
     metadata.file.identityKey = metadata.file.normalizedPath;
@@ -540,6 +541,8 @@ bool AssetDatabase::AdvanceWatcherImport(bool managed)
             auto &capture = pending->textureSource;
             if (!pending->metadata.metadata && !IsWatcherSourceCurrent(*pending)) {
                 pending->outcome = "superseded";
+            } else if (!pending->metadata.metadata && pending->retrySourceFailure) {
+                pending->outcome = "retry_source";
             } else if (!pending->metadata.metadata || capture.workingBytes > m_frameWork->CpuStorageLimit()) {
                 result.errorCode = AssetMutationErrorCode::ImportFailed;
                 result.error = !pending->metadata.metadata
@@ -580,6 +583,10 @@ bool AssetDatabase::AdvanceWatcherImport(bool managed)
             if (GetGuidFromCatalogPath(result.path) != pending->metadata.fallbackGuid ||
                 !IsWatcherSourceCurrent(*pending)) {
                 pending->outcome = "superseded";
+            } else if (!worker.artifact && pending->retrySourceFailure) {
+                // A watched source may be open for a non-atomic copy or export.
+                // Leave the catalog and its published bindings intact during settling.
+                pending->outcome = "retry_source";
             } else if (!pending->ready(result, true)) {
                 pending->outcome = "skipped";
             } else if (pending->metadata.publishedSidecar &&
@@ -633,8 +640,11 @@ bool AssetDatabase::AdvanceWatcherImport(bool managed)
     m_watcherWork.DropUnsubmitted();
     if (pending->outcome.empty())
         pending->outcome = result.succeeded ? "published" : "failed";
-    if (pending->outcome == "failed")
-        INXLOG_ERROR_INTERNAL("External asset import failed for '", result.path, "': ", result.error);
+    if (pending->outcome == "failed") {
+        result.shaderDiagnostics = std::move(pending->metadata.shaderDiagnostics);
+        if (result.shaderDiagnostics.empty())
+            INXLOG_ERROR_INTERNAL("External asset import failed for '", result.path, "': ", result.error);
+    }
     pending->writeScope.Close();
     pending->worker.artifact.reset();
     pending->textureSource.source.reset();

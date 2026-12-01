@@ -174,13 +174,67 @@ class _CompiledCpuRange(CpuRangeProgram, _CompiledCpuFunction):
         # specializes exact readonly/layout types without reading/writing rows.
         self._compiled(*values, np.int32(0), np.int32(0))
 
-def _prepare_cpu_work_item(function, params, *, receiver_fields=None):
+class _PortableCpuRange(CpuRangeProgram):
+    """Numba/dlopen-free portable CPU range fallback for environments without runtime JIT."""
+
+    def __init__(self, generated, item, parameter_names, parameter_kinds, domain_parameter, plan):
+        super().__init__(parameter_names, parameter_kinds, domain_parameter, plan)
+        self._generated = generated
+        self._work_item = item
+        self._compiled = None
+        self._c_entry = None
+
+    def _native_entry(self):
+        if self._c_entry is not None:
+            return self._c_entry
+        try:
+            from infernux._compiler import cpu_c99
+            from infernux._compiler.cache import compiler_cache_root
+            from infernux.cpu_programs import NativeCpuLibrary, _NativeEntry, _library_path
+            import types
+
+            cache_dir = compiler_cache_root() / "c99_single"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            record, files = cpu_c99.build((self,), cache_dir)
+            lib_rel, lib_src = files[0]
+            file_desc = types.SimpleNamespace(path=str(lib_src), sha256=record["library"]["sha256"])
+            symbol = record["entries"][0]["symbol"]
+            library = NativeCpuLibrary.load(file_desc, (symbol,))
+            library._publish()
+            self._c_entry = _NativeEntry(library, symbol)
+            return self._c_entry
+        except Exception as exc:
+            raise RuntimeError("native CPU work-item continuation is unavailable on this target") from exc
+
+    def __call__(self, *params, begin, end):
+        import numpy as np
+
+        values, _, _, begin, end = self._range_arguments(params, begin, end)
+        if begin != end:
+            with np.errstate(over="ignore"):
+                self._generated(*values, np.int32(begin), np.int32(end))
+
+
+def _cpu_work_item_identity(item, parameter_kinds):
+    """Frozen source/type identity shared by JIT and persistent native recipes."""
+    import ast
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps(dict(
+        source=ast.dump(ast.Module(body=[*item.helpers, item.definition], type_ignores=[]), include_attributes=False),
+        constants=item.compile_values, kinds=parameter_kinds, fast_math=WORK_ITEM_FAST_MATH,
+        error_model=CPU_WORK_ITEM_ERROR_MODEL,
+    ), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _prepare_cpu_work_item(function, params, *, receiver_fields=None, _allow_portable_fallback=False):
     import numpy as np
     from infernux._compiler.kernel_contract import ARRAY_KINDS
     from infernux._compiler.work_item import normalize_work_item
     from infernux.jit_hir import TypeRef, ValueType
 
-    if not _jit_runtime_available():
+    if not _allow_portable_fallback and not _jit_runtime_available():
         raise RuntimeError("native CPU work-item continuation is unavailable on this target")
     item = normalize_work_item(function, len(params), receiver_fields=receiver_fields, target="CPU/Native")
     names = tuple(argument.arg for argument in (*item.definition.args.posonlyargs, *item.definition.args.args))
@@ -206,8 +260,6 @@ def _compile_work_item(function, params, *, receiver_fields=None):
 def _compile_cpu_work_item(function, item, params, hir, plan, parameter_kinds):
     import ast
     import builtins
-    import hashlib
-    import json
     import numpy as np
 
     names = tuple(argument.arg for argument in (*item.definition.args.posonlyargs, *item.definition.args.args))
@@ -248,21 +300,35 @@ def _compile_cpu_work_item(function, item, params, hir, plan, parameter_kinds):
     generated = namespace[definition.name]
     # Retain only the existing backend's actual global references, not the
     # author module's scene/editor objects or a new source-text cache.
-    from infernux._jit_backend import _global_names
-    required = set(_global_names(generated.__code__)) | {"__builtins__"}
+    import dis
+    from types import CodeType
+
+    def _code_global_names(code_obj):
+        for instruction in dis.get_instructions(code_obj):
+            if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                yield instruction.argval
+        for constant in code_obj.co_consts:
+            if isinstance(constant, CodeType):
+                yield from _code_global_names(constant)
+
+    required = set(_code_global_names(generated.__code__)) | {"__builtins__"}
     for name in tuple(namespace):
         if name not in required:
             del namespace[name]
+    cost_identity = _cpu_work_item_identity(item, parameter_kinds)
+    if not _jit_runtime_available():
+        result = _PortableCpuRange(generated, item, names, parameter_kinds, item.domain_parameter, plan)
+        result.cost_identity = cost_identity
+        result.hir = hir
+        result.arithmetic_types = ("float32",)
+        return result
     compiled = compile(generated, auto_parallel=False, fastmath=WORK_ITEM_FAST_MATH,
                        error_model=CPU_WORK_ITEM_ERROR_MODEL)
     result = _CompiledCpuRange(compiled._compiled, names, parameter_kinds, item.domain_parameter, plan)
+    result._work_item = item
     # Frozen code/constant identity; cost metadata never keys on live buffers or
     # the changing parameter generation of a trained model.
-    result.cost_identity = hashlib.sha256(json.dumps(dict(
-        source=ast.dump(ast.Module(body=[*item.helpers, item.definition], type_ignores=[]), include_attributes=False),
-        constants=item.compile_values, kinds=parameter_kinds, fast_math=WORK_ITEM_FAST_MATH,
-        error_model=CPU_WORK_ITEM_ERROR_MODEL,
-    ), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    result.cost_identity = cost_identity
     warmup(result, *params)
     result.hir = hir
     result.arithmetic_types = tuple(sorted({str(signature.return_type)
@@ -278,6 +344,7 @@ def _compile_reduction_work_item(function, params, *, receiver_fields=None, _pre
     """Cold, finite CPU programs from one ordered region; no execution/scheduling."""
     import numpy as np
 
+    use_native_entries = native_entries and _jit_runtime_available()
     programs = {}
     carry = lowered = samples = program = whole = variants = None
     item = values = hir = plan = kinds = None
@@ -288,7 +355,7 @@ def _compile_reduction_work_item(function, params, *, receiver_fields=None, _pre
         region = plan.ordered_reduction
         whole = _compile_cpu_work_item(function, item, values, hir, plan, kinds)
         programs["whole"] = whole
-        if native_entries:
+        if use_native_entries:
             whole._native_entry()
         count = len(whole._bind(values)[0][whole.domain_parameter])
         if region.count > 1:
@@ -300,7 +367,7 @@ def _compile_reduction_work_item(function, params, *, receiver_fields=None, _pre
                 samples = (*values, carry[0], carry[1], np.int32(begin), np.int32(end))
                 program = _compile_cpu_work_item(function, lowered.item, samples, hir,
                                                 lowered.continuation, lowered.parameter_kinds)
-                if native_entries:
+                if use_native_entries:
                     program._native_entry()
                 programs[kind] = program
         whole._inner_variants = {kind: program for kind, program in programs.items() if kind != "whole"}

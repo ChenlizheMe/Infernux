@@ -1,6 +1,6 @@
 # 代码签名策略（Code signing policy）
 
-**当前状态：**SignPath 尚在审核，Infernux 0.4.1 本次按 Windows 未签名包发布。
+**当前状态：**SignPath 尚在审核，Infernux 0.4.8 本次按 Windows 未签名包发布。
 以下政策说明获批后的签名流程，不代表本期已经签名。
 
 本策略适用于从
@@ -58,4 +58,4 @@ HTTPS 请求元数据，例如客户端 IP 地址、User-Agent 和所请求的�
 与 SignPath Foundation 证书有关的问题也可以发送至
 [`support@signpath.io`](mailto:support@signpath.io)。
 
-最后更新：2026-09-30。
+最后更新：2026-11-28。

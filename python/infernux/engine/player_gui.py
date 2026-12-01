@@ -330,7 +330,7 @@ class PlayerGUI(InxGUIRenderable):
         touch_viewport = (pad_x / vp_w, pad_y / vp_h, display_w / vp_w, display_h / vp_h)
         Input.set_game_viewport_size(float(display_w), float(display_h))
 
-        game_tex = self._engine.get_game_texture_id()
+        game_tex = self._engine.get_game_live_texture_id()
         if not game_tex or not self._engine.get_native_engine().game_presentation_ready:
             self._publish_pointer_view(None)
             return

@@ -2,18 +2,19 @@
 
 #include "CaptureService.h"
 #include "GameScreenOutputs.h"
-#include "InxVkCoreModular.h"
 #include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
 #include "SceneShadowMeshDemand.h"
 #include "SceneSkyboxDraw.h"
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuSystemManager.h"
+#include "rhi/RhiBackendHost.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <core/threading/FrameWorkOwner.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
+#include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
 #include <function/scene/SceneRenderExtractor.h>
@@ -44,24 +45,39 @@ void InxRenderer::WaitForGpuIdle()
         graph->ClearCachedFrameState();
     }
 
-    // Drop the currently staged draw list as well. If the upcoming frame skips
-    // re-submitting one of the graphs (for example because no valid game camera
-    // exists yet), VkCore must not keep drawing the previous scene's objects.
     m_vkCore->SetDrawCalls(nullptr);
 
-    // Scene replacement destroys meshes/materials/textures immediately.
-    // A full device drain avoids probabilistic crashes from old-scene resources
-    // still being referenced by previously submitted command buffers.
     m_vkCore->WaitForPresentation();
-    m_vkCore->GetDeviceContext().WaitIdle();
+    m_vkCore->WaitDeviceIdle();
     m_vkCore->FlushRetiredGpuResources();
 
-    // Pump the OS message queue so Windows does not flag the application
-    // as "Not Responding" during long GPU drains (scene switch, MSAA change).
     SDL_PumpEvents();
 }
 
-void InxRenderer::PrepareSceneAssets()
+void InxRenderer::RetireActiveSceneViews()
+{
+    if (!m_vkCore)
+        return;
+
+    const auto &authoring = SceneManager::Instance().AuthoringWorld();
+    const auto *current = WorldExecutionScope::Current();
+    const auto &world = current ? *current : authoring;
+    if (world.id == authoring.id)
+        InvalidateGpuViewStateForSceneBoundary();
+    RetireRuntimeRenderFrame(world.id, /*keepScreenConsumers=*/true);
+    RequestFullSpeedFrame();
+}
+
+std::string InxRenderer::GetSceneViewError() const
+{
+    if (!m_sceneRenderGraph)
+        return {};
+    if (const auto *error = m_sceneRenderGraph->GetWorldRayMaterialError())
+        return *error;
+    return m_sceneRenderGraph->HasRejectedOutput() ? "Scene render graph preparation failed. See Console." : "";
+}
+
+void InxRenderer::PrepareSceneAssets(bool waitForMeshUploads)
 {
     auto &bridge = SceneRenderBridge::Instance();
     std::shared_ptr<const RenderWorldFrame> world;
@@ -70,25 +86,19 @@ void InxRenderer::PrepareSceneAssets()
     auto &manager = SceneManager::Instance();
     auto *owner = WorldExecutionScope::Current();
     if (owner && owner != &manager.AuthoringWorld()) {
-        // Cold World preparation is not a simulation frame or a presentation.
-        // Capture after initial Start so runtime-created geometry is ready too.
         manager.PublishSkeletonPoses();
-        // Asset residency only needs mesh and material identity. Its temporary
-        // transforms must not pull device-owned body poses back to the host.
         const TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
         (void)extractor.ExtractRuntimeFrame(prepared, *owner);
         world = prepared.Acquire();
     } else {
         bridge.PrepareFrame();
-        world = bridge.AcquirePreparedEditorFrame();
+        world = manager.IsRuntimeWorldManagementActive() ? bridge.AcquirePreparedEditorFrame()
+                                                         : bridge.AcquirePreparedGameFrame();
     }
     if (!world)
         return;
 
     std::vector<const DrawCall *> required;
-    // Scene readiness belongs to the loaded world, not the first camera's
-    // frustum. Otherwise rotating into an unseen object schedules its first
-    // upload on an interactive frame and prevents the view from being admitted.
     const auto &draws = world->DrawCalls().drawCalls;
     required.reserve(draws.size() + 1);
     for (const auto &draw : draws)
@@ -98,7 +108,7 @@ void InxRenderer::PrepareSceneAssets()
         skyboxDraw = MakeSceneSkyboxDraw(lighting->skyboxMaterial);
         required.push_back(&skyboxDraw);
     }
-    m_vkCore->PrepareSceneAssets(required);
+    m_vkCore->PrepareSceneAssets(required, waitForMeshUploads);
     SDL_PumpEvents();
 }
 
@@ -106,10 +116,26 @@ bool InxRenderer::PrepareSceneMaterialTextures(const std::vector<std::string> &g
 {
     bool complete = true;
     for (const auto &guid : guids) {
-        const auto result = m_vkCore->ResolveTextureForMaterial(guid, "ParticleGraph", nullptr, wait);
-        complete &= result.status != TextureResolveStatus::Pending;
+        const auto result = m_vkCore->ResolveMaterialTexture(guid, "ParticleGraph", nullptr, wait);
+        complete &= result.status != rhi::MaterialTextureStatus::Pending;
     }
     return complete;
+}
+
+void InxRenderer::QueueSceneMaterialAssets(const std::vector<std::string> &materialGuids)
+{
+    auto &registry = AssetRegistry::Instance();
+    std::vector<DrawCall> materials;
+    materials.reserve(materialGuids.size());
+    for (const auto &guid : materialGuids) {
+        if (auto material = registry.GetAsset<InxMaterial>(guid))
+            materials.emplace_back().material = std::move(material);
+    }
+    std::vector<const DrawCall *> draws;
+    draws.reserve(materials.size());
+    for (const auto &material : materials)
+        draws.push_back(&material);
+    m_vkCore->PrepareSceneAssets(draws, false);
 }
 
 void InxRenderer::SetAuthoringParticlePrograms(std::vector<particle::GpuParticleOutputProgram> outputs)
@@ -127,141 +153,141 @@ void InxRenderer::SetAuthoringScreenMaterials(std::vector<UIShaderMaterialBindin
 
 size_t InxRenderer::GetPendingMeshUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetPendingMeshUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetPendingMeshUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetSubmittedMeshUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetSubmittedMeshUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetSubmittedMeshUploadCount() : 0;
 }
 
 size_t InxRenderer::GetResidentMeshVertexBufferCount() const
 {
-    return m_vkCore ? m_vkCore->GetResidentMeshVertexBufferCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetResidentMeshVertexBufferCount() : 0;
 }
 
 uint64_t InxRenderer::GetCompletedMeshUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetCompletedMeshUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetCompletedMeshUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetAsyncMeshUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetAsyncMeshUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetAsyncMeshUploadCount() : 0;
 }
 
 size_t InxRenderer::GetPendingTextureCpuLoadCount() const
 {
-    return m_vkCore ? m_vkCore->GetPendingTextureCpuLoadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetPendingTextureCpuLoadCount() : 0;
 }
 
 size_t InxRenderer::GetPendingTextureUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetPendingTextureUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetPendingTextureUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetSubmittedTextureUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetSubmittedTextureUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetSubmittedTextureUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetCompletedTextureUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetCompletedTextureUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetCompletedTextureUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetAsyncTextureUploadCount() const
 {
-    return m_vkCore ? m_vkCore->GetAsyncTextureUploadCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetAsyncTextureUploadCount() : 0;
 }
 
 uint64_t InxRenderer::GetStagingPoolBytes() const
 {
-    return m_vkCore ? m_vkCore->GetStagingPoolBytes() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetStagingPoolBytes() : 0;
 }
 
 size_t InxRenderer::GetStagingPoolBufferCount() const
 {
-    return m_vkCore ? m_vkCore->GetStagingPoolBufferCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetStagingPoolBufferCount() : 0;
 }
 
 uint64_t InxRenderer::GetStagingAllocationCount() const
 {
-    return m_vkCore ? m_vkCore->GetStagingAllocationCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetStagingAllocationCount() : 0;
 }
 
 uint64_t InxRenderer::GetStagingReuseCount() const
 {
-    return m_vkCore ? m_vkCore->GetStagingReuseCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetStagingReuseCount() : 0;
 }
 
 uint64_t InxRenderer::GetStagingDiscardCount() const
 {
-    return m_vkCore ? m_vkCore->GetStagingDiscardCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetStagingDiscardCount() : 0;
 }
 
 uint64_t InxRenderer::GetTextureGpuResidentBytes() const
 {
-    return m_vkCore ? m_vkCore->GetTextureGpuResidentBytes() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetTextureGpuResidentBytes() : 0;
 }
 
 uint64_t InxRenderer::GetTextureGpuBudgetBytes() const
 {
-    return m_vkCore ? m_vkCore->GetTextureGpuBudgetBytes() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetTextureGpuBudgetBytes() : 0;
 }
 
 size_t InxRenderer::GetTextureGpuCacheEntryCount() const
 {
-    return m_vkCore ? m_vkCore->GetTextureGpuCacheEntryCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetTextureGpuCacheEntryCount() : 0;
 }
 
 size_t InxRenderer::GetRetiredTextureGpuLeaseCount() const
 {
-    return m_vkCore ? m_vkCore->GetRetiredTextureGpuLeaseCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetRetiredTextureGpuLeaseCount() : 0;
 }
 
 uint64_t InxRenderer::GetTextureGpuEvictionCount() const
 {
-    return m_vkCore ? m_vkCore->GetTextureGpuEvictionCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetTextureGpuEvictionCount() : 0;
 }
 
 void InxRenderer::SetTextureGpuBudgetBytes(uint64_t bytes)
 {
     if (!m_vkCore)
         throw std::logic_error("Cannot set the GPU texture budget before renderer initialization");
-    m_vkCore->SetTextureGpuBudgetBytes(bytes);
+    m_vkCore->Residency().SetTextureGpuBudgetBytes(bytes);
 }
 
 size_t InxRenderer::TrimTextureGpuBudget()
 {
     if (!m_vkCore)
         throw std::logic_error("Cannot trim the GPU texture budget before renderer initialization");
-    return m_vkCore->TrimTextureGpuBudget();
+    return m_vkCore->Residency().TrimTextureGpuBudget();
 }
 
 uint64_t InxRenderer::GetMeshGpuResidentBytes() const
 {
-    return m_vkCore ? m_vkCore->GetMeshGpuResidentBytes() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetMeshGpuResidentBytes() : 0;
 }
 
 uint64_t InxRenderer::GetMeshGpuBudgetBytes() const
 {
-    return m_vkCore ? m_vkCore->GetMeshGpuBudgetBytes() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetMeshGpuBudgetBytes() : 0;
 }
 
 size_t InxRenderer::GetMeshGpuCacheEntryCount() const
 {
-    return m_vkCore ? m_vkCore->GetMeshGpuCacheEntryCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetMeshGpuCacheEntryCount() : 0;
 }
 
 size_t InxRenderer::GetRetiredMeshGpuLeaseCount() const
 {
-    return m_vkCore ? m_vkCore->GetRetiredMeshGpuLeaseCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetRetiredMeshGpuLeaseCount() : 0;
 }
 
 uint64_t InxRenderer::GetMeshGpuEvictionCount() const
 {
-    return m_vkCore ? m_vkCore->GetMeshGpuEvictionCount() : 0;
+    return m_vkCore ? m_vkCore->Residency().GetMeshGpuEvictionCount() : 0;
 }
 
 MeshIndexFormat InxRenderer::GetObjectMeshIndexFormat(uint64_t objectId) const
@@ -280,14 +306,14 @@ void InxRenderer::SetMeshGpuBudgetBytes(uint64_t bytes)
 {
     if (!m_vkCore)
         throw std::logic_error("Cannot set the GPU mesh budget before renderer initialization");
-    m_vkCore->SetMeshGpuBudgetBytes(bytes);
+    m_vkCore->Residency().SetMeshGpuBudgetBytes(bytes);
 }
 
 size_t InxRenderer::TrimMeshGpuBudget()
 {
     if (!m_vkCore)
         throw std::logic_error("Cannot trim the GPU mesh budget before renderer initialization");
-    return m_vkCore->TrimMeshGpuBudget();
+    return m_vkCore->Residency().TrimMeshGpuBudget();
 }
 
 uint64_t InxRenderer::GetGpuResidencyBudgetBytes() const
@@ -301,13 +327,14 @@ uint64_t InxRenderer::GetGpuResidencyBudgetBytes() const
     return totalManagedBudget > editorTextureBudget ? totalManagedBudget - editorTextureBudget : totalManagedBudget;
 }
 
-bool InxRenderer::HasPendingBackgroundGpuWork() const
+bool InxRenderer::HasPendingBackgroundGpuWork(bool includeScreenOutputs) const
 {
     if (!m_vkCore)
         return false;
-    const auto &resources = m_vkCore->GetResourceManager();
-    return !m_retiringGameGraphs.empty() || (m_gameScreenOutputs && m_gameScreenOutputs->HasPendingCompletion()) ||
-           resources.GetPendingAsyncGraphicsSubmissionCount() != 0 || resources.GetPendingGpuTransferCount() != 0;
+    const auto stats = m_vkCore->Residency().GetTransferResidencyStats();
+    return !m_retiringGameGraphs.empty() ||
+           (includeScreenOutputs && m_gameScreenOutputs && m_gameScreenOutputs->HasPendingCompletion()) ||
+           stats.pendingAsyncGraphicsSubmissionCount != 0 || stats.pendingGpuTransferCount != 0;
 }
 
 GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
@@ -317,6 +344,7 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
         return snapshot;
 
     snapshot = m_vkCore->GetBackendContext().GetGpuResidencySnapshot();
+    const auto transferStats = m_vkCore->Residency().GetTransferResidencyStats();
     const uint64_t totalManagedBudget = snapshot.runtimeBudgetBytes;
     snapshot.editorTextureBudgetBytes = m_gui && !m_guiPlayerMode ? m_gui->GetImGuiTextureBudgetBytes() : 0;
     snapshot.runtimeBudgetBytes = m_gpuResidencyBudgetBytes != 0
@@ -325,21 +353,20 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
                                              ? totalManagedBudget - snapshot.editorTextureBudgetBytes
                                              : totalManagedBudget);
     snapshot.budgetBytes = snapshot.runtimeBudgetBytes + snapshot.editorTextureBudgetBytes;
-    snapshot.meshBytes = m_vkCore->GetMeshGpuResidentBytes();
-    snapshot.textureBytes = m_vkCore->GetTextureGpuResidentBytes();
+    snapshot.meshBytes = m_vkCore->Residency().GetMeshGpuResidentBytes();
+    snapshot.textureBytes = m_vkCore->Residency().GetTextureGpuResidentBytes();
     snapshot.imguiTextureBytes = m_gui ? m_gui->GetImGuiTextureResidentBytes() : 0;
     snapshot.pendingImguiTextureBytes = m_gui ? m_gui->GetAllocatedImGuiTextureUploadBytes() : 0;
-    snapshot.stagingPoolBytes = m_vkCore->GetStagingPoolBytes();
-    snapshot.pendingReadbackBytes = m_vkCore->GetResourceManager().GetPendingImageReadbackBytes();
-    snapshot.pendingReadbackCount = m_vkCore->GetResourceManager().GetPendingImageReadbackCount();
-    snapshot.pendingGpuTransferCount = m_vkCore->GetResourceManager().GetPendingGpuTransferCount();
-    snapshot.uploadTimelineEnabled = m_vkCore->GetResourceManager().IsUploadTimelineEnabled();
-    snapshot.timelineUploadPublicationCount = m_vkCore->GetResourceManager().GetTimelineUploadPublicationCount();
-    snapshot.deviceWaitIdleCount = m_vkCore->GetDeviceContext().GetWaitIdleCount();
-    snapshot.shaderHotReloadRetirementCount = m_vkCore->GetShaderHotReloadRetirementCount();
-    snapshot.pendingAsyncGraphicsSubmissionCount =
-        m_vkCore->GetResourceManager().GetPendingAsyncGraphicsSubmissionCount();
-    snapshot.asyncGraphicsSubmissionCount = m_vkCore->GetResourceManager().GetAsyncGraphicsSubmissionCount();
+    snapshot.stagingPoolBytes = m_vkCore->Residency().GetStagingPoolBytes();
+    snapshot.pendingReadbackBytes = transferStats.pendingReadbackBytes;
+    snapshot.pendingReadbackCount = transferStats.pendingReadbackCount;
+    snapshot.pendingGpuTransferCount = transferStats.pendingGpuTransferCount;
+    snapshot.uploadTimelineEnabled = transferStats.uploadTimelineEnabled;
+    snapshot.timelineUploadPublicationCount = transferStats.timelineUploadPublicationCount;
+    snapshot.deviceWaitIdleCount = m_vkCore->GetDeviceWaitIdleCount();
+    snapshot.shaderHotReloadRetirementCount = m_vkCore->Residency().GetShaderHotReloadRetirementCount();
+    snapshot.pendingAsyncGraphicsSubmissionCount = transferStats.pendingAsyncGraphicsSubmissionCount;
+    snapshot.asyncGraphicsSubmissionCount = transferStats.asyncGraphicsSubmissionCount;
     snapshot.renderTargetBytes = (m_sceneRenderTarget ? m_sceneRenderTarget->GetResidentBytes() : 0) +
                                  (m_gameScreenOutputs ? m_gameScreenOutputs->ResidentBytes() : 0);
     snapshot.renderGraphBytes = m_sceneRenderGraph ? m_sceneRenderGraph->GetResidentBytes() : 0;
@@ -349,9 +376,8 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     }
     for (const auto &graph : m_retiringGameGraphs)
         snapshot.renderGraphBytes += graph->GetResidentBytes();
-    // Legacy telemetry field; temporary image ownership is in each RenderGraph.
     snapshot.transientPoolBytes = 0;
-    const MaterialGpuResidencySnapshot materialResidency = m_vkCore->GetMaterialGpuResidency();
+    const MaterialGpuResidencySnapshot materialResidency = m_vkCore->Residency().GetMaterialGpuResidency();
     snapshot.materialUboBytes = materialResidency.uboBytes;
     snapshot.materialRenderDataCount = materialResidency.renderDataCount;
     snapshot.runtimeMaterialCount = materialResidency.runtimeMaterialCount;
@@ -361,10 +387,10 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.retiredMaterialDescriptorSetCount = materialResidency.retiredDescriptorSetCount;
     snapshot.materialDescriptorPoolCount = materialResidency.descriptorPoolCount;
     snapshot.materialPipelineCount = materialResidency.pipelineCount;
-    snapshot.runtimeMeshEntryCount = m_vkCore->GetRuntimeMeshGpuEntryCount();
-    snapshot.runtimeMeshBytes = m_vkCore->GetRuntimeMeshGpuResidentBytes();
-    snapshot.scheduledReleaseBytes = m_vkCore->GetRetiredMeshGpuLeaseBytes() +
-                                     m_vkCore->GetRetiredTextureGpuLeaseBytes() +
+    snapshot.runtimeMeshEntryCount = m_vkCore->Residency().GetRuntimeMeshGpuEntryCount();
+    snapshot.runtimeMeshBytes = m_vkCore->Residency().GetRuntimeMeshGpuResidentBytes();
+    snapshot.scheduledReleaseBytes = m_vkCore->Residency().GetRetiredMeshGpuLeaseBytes() +
+                                     m_vkCore->Residency().GetRetiredTextureGpuLeaseBytes() +
                                      (m_gui ? m_gui->GetScheduledTextureReleaseBytes() : 0);
     snapshot.trackedBytes = snapshot.meshBytes + snapshot.textureBytes + snapshot.imguiTextureBytes +
                             snapshot.pendingImguiTextureBytes + snapshot.stagingPoolBytes +
@@ -373,8 +399,6 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.unclassifiedBytes = snapshot.allocatorAllocationBytes > snapshot.trackedBytes
                                      ? snapshot.allocatorAllocationBytes - snapshot.trackedBytes
                                      : 0;
-    // These effective values are eviction projections, not available space
-    // for a new allocation. Admission must use the actual VMA allocation above.
     snapshot.effectiveAllocationBytes = snapshot.deviceLocalAllocationBytes > snapshot.scheduledReleaseBytes
                                             ? snapshot.deviceLocalAllocationBytes - snapshot.scheduledReleaseBytes
                                             : 0;
@@ -402,7 +426,7 @@ void InxRenderer::PollGpuCompletions()
 {
     if (m_vkCore) {
         m_vkCore->CollectRetiredGpuResources();
-        if (m_vkCore->GetDeviceContext().GetRhiDevice().HasDeviceLocalAllocationPressure())
+        if (m_vkCore->GetRhiDevice().HasDeviceLocalAllocationPressure())
             (void)TrimGpuResidencyBudget();
     }
     if (m_gui)
@@ -416,10 +440,8 @@ void InxRenderer::RetireReplacedViewTargets()
 {
     if (m_replacedViewTargets.empty())
         return;
-    // Cached GUI data can submit the old descriptor again. After it is
-    // replaced, retire against the last epoch that could have used it.
     auto &retirement = m_vkCore->GetRetirementQueue();
-    const auto epoch = m_vkCore->GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+    const auto epoch = m_vkCore->GetLastReservedCompletionEpoch();
     const auto retired =
         std::remove_if(m_replacedViewTargets.begin(), m_replacedViewTargets.end(), [&](const auto &target) {
             if (m_gui->IsTextureReferencedByCurrentDrawData(target->GetImGuiTextureId()))
@@ -433,14 +455,14 @@ void InxRenderer::RetireReplacedViewTargets()
 uint64_t InxRenderer::RegisterFrameWork(FrameWorkOwner &owner)
 {
     m_frameWorkOwner = &owner;
-    m_vkCore->GetDeviceContext().GetRhiDevice().SetManagedHeapLimits([this] {
+    m_vkCore->GetRhiDevice().SetManagedHeapLimits([this] {
         if (!m_gpuResidencyBudgetBytes)
             return uint64_t{0};
         const uint64_t editor = m_gui && !m_guiPlayerMode ? m_gui->GetImGuiTextureBudgetBytes() : 0;
         return (std::min)(m_gpuResidencyBudgetBytes, (std::numeric_limits<uint64_t>::max)() - editor) + editor;
     });
-    const auto textureSource = owner.AddSource(m_vkCore->GetTextureWorkSource(owner));
-    m_vkCore->RegisterMeshUploadWork(owner);
+    const auto textureSource = owner.AddSource(m_vkCore->Residency().GetTextureWorkSource(owner));
+    m_vkCore->Residency().RegisterMeshUploadWork(owner);
     if (m_particleGpuSystemManager)
         m_particleGpuSystemManager->RegisterMeshUploadWork(owner);
     m_captureService = std::make_unique<CaptureService>(owner);
@@ -449,7 +471,7 @@ uint64_t InxRenderer::RegisterFrameWork(FrameWorkOwner &owner)
 
 bool InxRenderer::AdvanceRequiredRenderResources(const std::function<FrameGpuAvailability()> &gpuAvailability)
 {
-    return m_vkCore->AdvanceRequiredMeshUploads(gpuAvailability);
+    return m_vkCore->Residency().AdvanceRequiredViewResources(gpuAvailability);
 }
 
 void InxRenderer::SetGpuResidencyBudgetBytes(uint64_t bytes)
@@ -466,7 +488,7 @@ size_t InxRenderer::TrimGpuResidencyBudget()
         throw std::logic_error("Cannot trim GPU residency before renderer initialization");
 
     const auto snapshot = GetGpuResidencySnapshot();
-    const auto pressure = m_vkCore->GetDeviceContext().GetRhiDevice().TakeDeviceLocalAllocationPressure();
+    const auto pressure = m_vkCore->GetRhiDevice().TakeDeviceLocalAllocationPressure();
     const auto uncoveredPressure = pressure - (std::min)(pressure, snapshot.scheduledReleaseBytes);
     auto bytesToRetire = (std::max)(snapshot.runtimeOverBudgetBytes, uncoveredPressure);
     size_t evicted = m_gui ? m_gui->TrimImGuiTextureBudget() : 0;
@@ -489,18 +511,18 @@ size_t InxRenderer::TrimGpuResidencyBudget()
                 domain = candidateDomain;
             }
         };
-        consider(Domain::Mesh, m_vkCore->PeekOldestMeshGpuEvictable());
-        consider(Domain::Texture, m_vkCore->PeekOldestTextureGpuEvictable());
+        consider(Domain::Mesh, m_vkCore->Residency().PeekOldestMeshGpuEvictable());
+        consider(Domain::Texture, m_vkCore->Residency().PeekOldestTextureGpuEvictable());
         if (!selected.valid)
             break;
 
         uint64_t releasedBytes = 0;
         switch (domain) {
         case Domain::Mesh:
-            releasedBytes = m_vkCore->EvictOldestMeshGpu();
+            releasedBytes = m_vkCore->Residency().EvictOldestMeshGpu();
             break;
         case Domain::Texture:
-            releasedBytes = m_vkCore->EvictOldestTextureGpu();
+            releasedBytes = m_vkCore->Residency().EvictOldestTextureGpu();
             break;
         case Domain::None:
             break;
@@ -515,7 +537,7 @@ size_t InxRenderer::TrimGpuResidencyBudget()
 
 std::vector<GpuAssetResidencyRecord> InxRenderer::GetAssetGpuResidency() const
 {
-    return m_vkCore ? m_vkCore->GetAssetGpuResidency() : std::vector<GpuAssetResidencyRecord>{};
+    return m_vkCore ? m_vkCore->Residency().GetAssetGpuResidency() : std::vector<GpuAssetResidencyRecord>{};
 }
 
 } // namespace infernux

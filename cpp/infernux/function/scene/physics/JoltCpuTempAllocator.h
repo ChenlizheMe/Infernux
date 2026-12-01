@@ -23,6 +23,23 @@ class JoltCpuTempAllocator final : public JPH::TempAllocator
     {
     }
 
+    void Prewarm(size_t bytes)
+    {
+        if (!IsEmpty() || !m_chunks.empty())
+            return;
+        const size_t clamped = std::min(m_limit, bytes);
+        if (clamped == 0)
+            return;
+        const size_t padding = (ChunkBytes - clamped % ChunkBytes) % ChunkBytes;
+        const size_t capacity = clamped + std::min(padding, m_limit - clamped);
+        const size_t slot = AllocateChunk(capacity);
+        m_peakActiveBytes = std::max(m_peakActiveBytes, capacity);
+        // Touch each page to commit the temporary arena before the first physics step.
+        auto *raw = m_chunks[slot].data.get();
+        for (size_t offset = 0; offset < capacity; offset += 4096)
+            raw[offset] = std::byte{0};
+    }
+
     ~JoltCpuTempAllocator() override
     {
         JPH_ASSERT(IsEmpty());

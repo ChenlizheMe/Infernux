@@ -5,11 +5,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from threading import Condition, Lock, Thread
 import uuid
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
+
+from infernux.engine.filesystem import replace_path
 
 from .context import automation_context
 from .queries import emit_signal
@@ -64,8 +67,10 @@ class ManagedPlayers:
                     else:
                         return
                     emit_signal("player.changed")
-                except FileNotFoundError:
-                    return  # A later atomic replacement is a separate filesystem event.
+                except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                    # A notification can arrive before a Windows rename/write
+                    # handle closes. The bounded wait below resamples the file.
+                    return
                 except Exception as exc:
                     with controller._condition:
                         controller._error = str(exc)
@@ -101,7 +106,7 @@ class ManagedPlayers:
 
         Thread(target=exited, name="InfernuxPlayerProcess", daemon=True).start()
         with self._condition:
-            ready = self._condition.wait_for(lambda: self._ready or self._error or self.process.poll() is not None, timeout)
+            ready = self._wait_for_channel(lambda: self._ready or self._error or self.process.poll() is not None, timeout)
             if not ready or self._ready != "ENGINE_LOADED":
                 raise RuntimeError(self._error or self._ready or f"Player did not become ready: {self.status()}")
         return self.status()
@@ -115,6 +120,25 @@ class ManagedPlayers:
                 "ready": running and self._ready == "ENGINE_LOADED", "error": self._error,
                 "artifact_root": str(self.root) if process is not None else ""}
 
+    def _wait_for_channel(self, complete, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            # Watcher delivery is a hint, and can be lost when a replace is
+            # momentarily unreadable. Always sample before testing process exit.
+            for path, attribute in ((self.ready_path, "_ready"), (self.response_path, "_response")):
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    value = text.strip() if attribute == "_ready" else json.loads(text)
+                except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                    continue
+                setattr(self, attribute, value)
+            if complete():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._condition.wait(min(remaining, 0.05))
+
     def control(self, action, arguments=None, timeout=30.0):
         with self._command:
             if self.process is None or self.process.poll() is not None:
@@ -123,9 +147,9 @@ class ManagedPlayers:
             value = {**(arguments or {}), "action": action, "command_id": identity, "token": self.token}
             temporary = self.request_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-            temporary.replace(self.request_path)
+            replace_path(temporary, self.request_path)
             with self._condition:
-                complete = self._condition.wait_for(lambda: self._response.get("command_id") == identity
+                complete = self._wait_for_channel(lambda: self._response.get("command_id") == identity
                                                    or self._error or self.process.poll() is not None, timeout)
                 if not complete or self._response.get("command_id") != identity:
                     raise TimeoutError(f"Player command outcome is unknown: {action}. {self._error}")

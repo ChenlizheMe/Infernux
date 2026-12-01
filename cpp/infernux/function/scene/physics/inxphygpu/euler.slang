@@ -93,35 +93,17 @@ void advanceSceneBody(uint jointIndex, uint world)
     const uint pos = world * size.state.x + joint.indices.y;
     const uint vel = world * size.state.y + joint.indices.z;
     const float dt = timestep[world];
-    const SceneRigidMotion motion = sceneMotion[body];
-    const float3 center = sceneBodies[body].inertialPosition.xyz;
-    const float4 rotation = float4(qpos[pos + 3], qpos[pos + 4], qpos[pos + 5], qpos[pos + 6]);
-    const float3 offset = rotateVector(center, rotation);
-    const float3 before = float3(qvel[vel + 3], qvel[vel + 4], qvel[vel + 5]);
     const float3 linearAccel = float3(qacc[vel], qacc[vel + 1], qacc[vel + 2]);
     const float3 spinAccel = float3(qacc[vel + 3], qacc[vel + 4], qacc[vel + 5]);
-    const float3 originVelocity = float3(qvel[vel], qvel[vel + 1], qvel[vel + 2]) + dt * linearAccel;
-    const float3 integratedSpin = before + dt * spinAccel;
-    const float3 integratedCenter = originVelocity + cross(rotateVector(integratedSpin, rotation), offset) +
-        dt * centerTransport(rotateVector(before, rotation), offset);
-    const uint frozenAxes = sceneBodies[body].subtree.w;
-    const float3 centerVelocity = clampSceneSpeed(projectSceneAxes(integratedCenter, frozenAxes), motion.velocityLimit.x);
-    const float3 spin = clampSceneSpeed(projectSceneSpin(integratedSpin, rotation, frozenAxes >> 3u),
-                                       motion.velocityLimit.y);
-    // Integrate the center of mass. The generalized translation lives at the body origin.
-    const float4 next = integrateQuat(rotation, spin, dt);
-    const float3 nextOffset = rotateVector(center, next);
-    const float3 nextVelocity = centerVelocity - cross(rotateVector(spin, next), nextOffset);
+    const SceneRigidState next = integrateSceneRigidBody(loadSceneRigidState(pos, vel, qpos, qvel),
+        linearAccel, spinAccel, sceneBodies[body].inertialPosition.xyz, sceneMotion[body].velocityLimit,
+        sceneBodies[body].subtree.w, dt);
+    storeSceneRigidState(next, pos, vel, qpos, qvel);
     for (uint axis = 0; axis < 3; ++axis)
     {
-        qpos[pos + axis] += dt * centerVelocity[axis] + offset[axis] - nextOffset[axis];
-        qvel[vel + axis] = nextVelocity[axis];
-        qvel[vel + 3 + axis] = spin[axis];
         qaccWarmstart[vel + axis] = linearAccel[axis];
         qaccWarmstart[vel + 3 + axis] = spinAccel[axis];
     }
-    for (uint lane = 0; lane < 4; ++lane)
-        qpos[pos + 3 + lane] = next[lane];
 }
 
 [shader("compute")]

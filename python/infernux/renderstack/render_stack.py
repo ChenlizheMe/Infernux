@@ -30,6 +30,7 @@ Usage::
 from __future__ import annotations
 
 import json as _json
+import os
 from dataclasses import dataclass, field
 from contextlib import nullcontext
 from typing import Dict, Optional
@@ -46,6 +47,8 @@ from infernux.renderstack._pipeline_common import (
     ensure_standard_screen_ui_tail,
 )
 from infernux.renderstack.effect_slot import EffectSlot
+from infernux.renderstack.render_effect_compiler import RenderEffectArtifactRegistry
+from infernux.renderstack.render_pipeline import RenderPipeline
 from infernux.renderstack.resource_bus import ResourceBus
 
 
@@ -66,6 +69,7 @@ class _ViewGraphState:
     rejected_shader_revision: int | None = None
     pipeline_error: str = ""
     rejected_texture_inputs: tuple = ()
+    lighting_signature: tuple | None = None
 
 
 @disallow_multiple
@@ -199,6 +203,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     # ---- Runtime state (not serialized) ----
     _pipeline = None  # Optional[RenderPipeline]
     _graph_states: dict[int, _ViewGraphState] = None
+    _lighting_graph_variants: dict[tuple, dict[int, _ViewGraphState]] = None
     _active_graph_state: Optional[_ViewGraphState] = None
     _output_samples: int = 0
     _resource_bus: Optional[ResourceBus] = None
@@ -242,8 +247,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         at a time. Activation is managed through ``on_enable`` and
         ``on_disable``.
         """
-        # Initialize instance-level fields (not serialized), but do NOT
-        # stomp values already restored by on_after_deserialize().
+        # Initialize runtime fields while preserving values restored by
+        # on_after_deserialize().
         if self._pipeline_param_store is None:
             self._pipeline_param_store = {}
         if self.effect_slots is None:
@@ -282,6 +287,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             self._pipeline.dispose()
         self._pipeline = None
         self._graph_states = None
+        self._lighting_graph_variants = None
         self._active_graph_state = None
         self._topology_probe_error = ""
         self._resource_bus = None
@@ -392,6 +398,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             value = coerce_serialized_field_input(value, fields[field_name], f"{selected_pipeline}.{field_name}")
             value = normalize_runtime_field_value(value, fields[field_name])
         if pipeline is not None:
+            previous_params = self._encode_pipeline_params(pipeline)
             params = self._encode_pipeline_params(pipeline, {field_name: value})
         else:
             params = dict((self._pipeline_param_store or {}).get(key, {}))
@@ -400,9 +407,13 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         candidate = dict(self._pipeline_param_store or {})
         candidate[key] = params
         serialized = _json.dumps(candidate, allow_nan=False)
+        changed = pipeline is None or previous_params != params
+        previous_signature = None
+        if changed and pipeline is not None and field_name in {"global_illumination", "ray_quality"}:
+            previous_signature = self._lighting_graph_signature(pipeline, previous_params)
         # Validate and encode the entire candidate before changing the live
         # projection or its authoritative saved document.
-        if pipeline is not None:
+        if pipeline is not None and changed:
             previous_deserializing = getattr(pipeline, "_inf_deserializing", False)
             pipeline._inf_deserializing = True
             try:
@@ -412,8 +423,56 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         self._pipeline_param_store = candidate
         if self.pipeline_params_json != serialized:
             self.pipeline_params_json = serialized
-        if selected_pipeline == self.pipeline_class_name:
-            self.invalidate_graph()
+        if selected_pipeline == self.pipeline_class_name and changed:
+            if previous_signature is None:
+                self.invalidate_graph()
+            else:
+                self._switch_lighting_graph_variant(
+                    previous_signature, self._lighting_graph_signature(pipeline, params),
+                )
+
+    @staticmethod
+    def _lighting_graph_signature(pipeline, params=None):
+        # Custom pipelines may depend on mutable state beyond their serialized
+        # parameters; only the built-in lighting declarations have this contract.
+        from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+        from infernux.renderstack.default_deferred_pipeline import DefaultDeferredPipeline
+
+        if type(pipeline) not in (DefaultForwardPipeline, DefaultDeferredPipeline):
+            return None
+        return (
+            type(pipeline), Shader._runtime_revision,
+            RenderEffectArtifactRegistry.topology_generation(),
+            tuple(sorted((name, value) for name, value in os.environ.items()
+                         if name == "INFERNUX_RENDER_PROFILE" or name.startswith("INFERNUX_MOBILE_"))),
+            _json.dumps(RenderStack._encode_pipeline_params(pipeline) if params is None else params,
+                        sort_keys=True, allow_nan=False),
+        )
+
+    def _switch_lighting_graph_variant(self, previous_signature, signature) -> None:
+        variants = self._lighting_graph_variants
+        if variants is None:
+            variants = self._lighting_graph_variants = {}
+        # Shader/effect/source/profile changes cannot resurrect older graphs.
+        for key in tuple(variants):
+            if key[:-1] != signature[:-1]:
+                del variants[key]
+        reusable = {
+            samples: state for samples, state in (self._graph_states or {}).items()
+            if state.description is not None and not state.build_failed
+            and state.lighting_signature == previous_signature
+        }
+        if reusable and previous_signature[:-1] == signature[:-1]:
+            variants.pop(previous_signature, None)
+            variants[previous_signature] = reusable
+        self._graph_states = variants.pop(signature, {})
+        while len(variants) > 6:
+            del variants[next(iter(variants))]
+        self._active_graph_state = None
+        self._select_graph_state(self._output_samples)
+        self._topology_probe_cache = None
+        self._publish_pipeline_diagnostic()
+        self._notify_graph_edit()
 
     def on_after_deserialize(self) -> None:
         """Restore the canonical pipeline and EffectStage state."""
@@ -758,12 +817,16 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         This is called automatically after effect or pipeline changes.
         """
         self._clear_graph_cache()
+        self._notify_graph_edit()
+
+    def _notify_graph_edit(self) -> None:
         if self._scene_instances.get(self._scene_key(self._owning_scene)) is self:
             owner = self._try_get_game_object()
             if owner is not None:
                 _Infernux._notify_presentation_author_edit(owner)
 
     def _clear_graph_cache(self) -> None:
+        self._lighting_graph_variants = None
         for state in (self._graph_states or {}).values():
             state.description = None
             state.bindings = []
@@ -771,6 +834,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             state.build_failed = False
             state.rejected_shader_revision = None
             state.rejected_texture_inputs = ()
+            state.lighting_signature = None
         # A new declaration/parameter edit may reproduce the same error after
         # script publication has retired the preceding source diagnostics.
         self._pipeline_console_message = ""
@@ -940,7 +1004,6 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         self._graph_state.bindings = compiled_effects
         self._graph_state.errors = tuple(effect_errors)
         self._graph_state.upload_revisions = {}
-        from infernux.debug import Debug
 
         screen_ui_passes = tuple(
             render_pass.name
@@ -964,12 +1027,28 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             context: The render context provided by the engine.
             view: The view to render from.
         """
+        self._render(context, view)
+
+    def _render(self, context, view, *, prepare_screen_ui=None) -> None:
+        view_pipeline = self._pipeline.get_view_pipeline(view) if self._pipeline is not None else None
+        if view_pipeline is not None:
+            render = view_pipeline.render
+            if prepare_screen_ui is not None:
+                if (
+                    getattr(render, "__func__", None) is RenderPipeline.render
+                    and getattr(view_pipeline.render_view, "__func__", None) is RenderPipeline.render_view
+                ):
+                    view_pipeline._render_standalone(context, view, prepare_screen_ui=prepare_screen_ui)
+                    return
+                if not prepare_screen_ui(context, view):
+                    return
+            render(context, view)
+            return
+        if prepare_screen_ui is not None and not prepare_screen_ui(context, view):
+            return
         self._select_graph_state(context.output_samples)
         state = self._graph_state
         updates = []
-        from infernux.renderstack.render_effect_compiler import (
-            RenderEffectArtifactRegistry,
-        )
 
         if state.description is not None or state.build_failed:
             if (
@@ -981,7 +1060,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         if state.description is not None:
             if not state.description._render_texture_layouts_current():
                 self._clear_graph_cache()
-            else:
+            elif state.bindings:
                 requires_rebuild, updates = self._collect_effect_parameter_updates(
                     context, force=not context.is_graph_revision_current(state.description.source_revision),
                 )
@@ -1022,6 +1101,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
                 self._reject_graph_publication(state.description, context._graph_rejection)
                 return
             if not state.build_failed:
+                state.lighting_signature = self._lighting_graph_signature(self.pipeline)
                 state.pipeline_error = ""
                 self._publish_pipeline_diagnostic()
 

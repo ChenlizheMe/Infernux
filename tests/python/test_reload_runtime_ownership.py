@@ -30,6 +30,7 @@ def test_work_created_during_callback_inherits_source_lifetime(reload_project, e
             def marker(self): return "current-service"
         def callback(*args):
             scopes.append(ExecutionScope())
+            scopes.append(ExecutionScope())
             install_runtime_service("derived-owner-test", Service())
     ''') + {
         "update": '\nregistration = register_update(callback, phase="service_update")\n',
@@ -49,10 +50,14 @@ def test_work_created_during_callback_inherits_source_lifetime(reload_project, e
             module.signal.emit()
         assert get_runtime_service("derived-owner-test").marker() == "current-service"
         assert module.scopes[0].state == "active"
+        module.scopes[0].close()
+        assert module.scopes[0].state == "closed"
+        assert module.scopes[1].state == "active"
+        assert get_runtime_service("derived-owner-test").marker() == "current-service"
         write("RuntimeDerivedOwner", "def invalid(:\n")
         coordinator.request((path,))
         assert get_runtime_service("derived-owner-test") is None
-        assert module.scopes[0].state == "closed"
+        assert module.scopes[1].state == "closed"
         assert module.signal.emit() == ()
         assert not module.signal._receivers
         assert not _update_snapshot()["service_update"]

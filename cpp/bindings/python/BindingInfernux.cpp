@@ -38,6 +38,7 @@
 #include <function/renderer/particle/ParticleGpuSystemManager.h>
 #include <function/renderer/particle/ParticleSceneSources.h>
 #include <function/renderer/vk/VkResourceManager.h>
+#include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/scene/EditorCameraController.h>
 #include <function/scene/SceneRenderBridge.h>
@@ -126,10 +127,8 @@ std::string ExceptionMessageUtf8(const char *raw)
 
 void LogPythonFrameCallbackError(const char *callbackName, const py::error_already_set &error)
 {
-    // error_already_set has already fetched and cleared the Python error
-    // indicator. Never restore it here: these callbacks run every frame, and
-    // leaving PyErr set poisons every later callback while the native render
-    // loop continues, stranding deferred tasks and MCP main-thread commands.
+    // error_already_set has cleared the Python error indicator.
+    // Restoring it here would leave PyErr set for later callbacks.
     INXLOG_ERROR("[PythonFrameCallback] {} failed: {}", callbackName, error.what());
 }
 
@@ -173,28 +172,28 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .value("Headless", RuntimeMode::Headless)
         .export_values();
 
-    py::enum_<vk::ImageReadbackStatus>(m, "ImageReadbackStatus")
-        .value("Pending", vk::ImageReadbackStatus::Pending)
-        .value("Completed", vk::ImageReadbackStatus::Completed)
-        .value("Failed", vk::ImageReadbackStatus::Failed)
-        .value("Cancelled", vk::ImageReadbackStatus::Cancelled);
+    py::enum_<rhi::TextureReadbackStatus>(m, "ImageReadbackStatus")
+        .value("Pending", rhi::TextureReadbackStatus::Pending)
+        .value("Completed", rhi::TextureReadbackStatus::Completed)
+        .value("Failed", rhi::TextureReadbackStatus::Failed)
+        .value("Cancelled", rhi::TextureReadbackStatus::Cancelled);
 
-    py::class_<vk::ImageReadbackTicket, std::shared_ptr<vk::ImageReadbackTicket>>(m, "ImageReadbackTicket")
-        .def_property_readonly("status", &vk::ImageReadbackTicket::GetStatus)
-        .def_property_readonly("done", &vk::ImageReadbackTicket::IsDone)
-        .def_property_readonly("width", &vk::ImageReadbackTicket::GetWidth)
-        .def_property_readonly("height", &vk::ImageReadbackTicket::GetHeight)
-        .def_property_readonly("channel_count", &vk::ImageReadbackTicket::GetChannelCount)
-        .def_property_readonly("element_type", &vk::ImageReadbackTicket::GetElementType)
-        .def_property_readonly("byte_size", &vk::ImageReadbackTicket::GetByteSize)
-        .def_property_readonly("error", &vk::ImageReadbackTicket::GetError)
-        .def("cancel", &vk::ImageReadbackTicket::Cancel)
+    py::class_<rhi::TextureReadbackTicket, std::shared_ptr<rhi::TextureReadbackTicket>>(m, "ImageReadbackTicket")
+        .def_property_readonly("status", &rhi::TextureReadbackTicket::GetStatus)
+        .def_property_readonly("done", &rhi::TextureReadbackTicket::IsDone)
+        .def_property_readonly("width", &rhi::TextureReadbackTicket::GetWidth)
+        .def_property_readonly("height", &rhi::TextureReadbackTicket::GetHeight)
+        .def_property_readonly("channel_count", &rhi::TextureReadbackTicket::GetChannelCount)
+        .def_property_readonly("element_type", &rhi::TextureReadbackTicket::GetElementType)
+        .def_property_readonly("byte_size", &rhi::TextureReadbackTicket::GetByteSize)
+        .def_property_readonly("error", &rhi::TextureReadbackTicket::GetError)
+        .def("cancel", &rhi::TextureReadbackTicket::Cancel)
         .def("result_bytes",
-             [](const vk::ImageReadbackTicket &ticket) {
+             [](const rhi::TextureReadbackTicket &ticket) {
                  const auto &data = ticket.GetData();
                  return py::bytes(reinterpret_cast<const char *>(data.data()), data.size());
              })
-        .def("result_numpy", [](const std::shared_ptr<vk::ImageReadbackTicket> &ticket) {
+        .def("result_numpy", [](const std::shared_ptr<rhi::TextureReadbackTicket> &ticket) {
             const auto &data = ticket->GetData();
             const py::ssize_t channels = static_cast<py::ssize_t>(ticket->GetChannelCount());
             const py::ssize_t width = static_cast<py::ssize_t>(ticket->GetWidth());
@@ -216,6 +215,9 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def_property_readonly("superseded", &LinkedShaderProgramLoadTicket::IsSuperseded)
         .def_property_readonly("produced_on_worker", &LinkedShaderProgramLoadTicket::WasProducedOnWorker)
         .def("cancel", &LinkedShaderProgramLoadTicket::Cancel);
+    py::class_<ShaderAuthorReloadTicket, std::shared_ptr<ShaderAuthorReloadTicket>>(m, "_ShaderAuthorReloadTicket")
+        .def_property_readonly("superseded", &ShaderAuthorReloadTicket::IsSuperseded)
+        .def("cancel", &ShaderAuthorReloadTicket::Cancel);
 
     // No Python constructor or raw pointer access. The returned lease retains
     // its engine wrapper; explicit Cleanup also checks outstanding leases.
@@ -287,17 +289,18 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "_request_game_screen",
             [](Infernux &engine, const std::string &consumer, uint64_t world, uint32_t width, uint32_t height,
-               bool nearest, bool required) {
+               bool nearest, bool required, bool hidden) {
                 GameScreenOutputConfig config;
                 config.width = width;
                 config.height = height;
                 config.filter = nearest ? rhi::FilterMode::Nearest : rhi::FilterMode::Linear;
-                RequireRenderer(engine).RequestGameScreenOutput(consumer, world, config,
-                                                                required ? GameScreenConsumerKind::Required
-                                                                         : GameScreenConsumerKind::Presentation);
+                const auto kind = required ? GameScreenConsumerKind::Required
+                                           : (hidden ? GameScreenConsumerKind::HiddenPresentation
+                                                     : GameScreenConsumerKind::Presentation);
+                RequireRenderer(engine).RequestGameScreenOutput(consumer, world, config, kind);
             },
             py::arg("consumer"), py::arg("world"), py::arg("width"), py::arg("height"), py::arg("nearest") = false,
-            py::arg("required") = false)
+            py::arg("required") = false, py::arg("hidden") = false)
         .def("_release_game_screen",
              [](Infernux &engine, const std::string &consumer) {
                  RequireRenderer(engine).ReleaseGameScreenOutput(consumer);
@@ -326,6 +329,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 py::dict result;
                 result["generation"] = sample->generation;
                 result["sequence"] = sample->sequence;
+                result["simulation_epoch"] = sample->simulationEpoch;
                 if (const auto &publication = sample->admission->publication) {
                     if (publication->logicMilliseconds)
                         result["logic_ms"] = *publication->logicMilliseconds;
@@ -333,8 +337,10 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                         const auto &interval = *publication->gameFrameInterval;
                         result["frame_interval_ms"] = (interval.workSeconds + interval.pacingSeconds) * 1000.0;
                         result["frame_work_ms"] = interval.workSeconds * 1000.0;
-                        if (interval.verticalSync && renderer.GetVSyncCount() > 0)
+                        if (interval.verticalSync && renderer.GetVSyncCount() > 0) {
                             result["vsync_wait_ms"] = interval.pacingSeconds * 1000.0;
+                            result["vsync_wait_total_ms"] = interval.vsyncWaitTotalSeconds * 1000.0;
+                        }
                     }
                 }
                 result["width"] = sample->admission->config.width;
@@ -353,6 +359,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     if (stats->meshCountsComplete) {
                         result["saved_draws"] = stats->savedMeshDrawCalls;
                         result["mesh_triangles"] = stats->meshTriangles;
+                        result["shadow_mesh_triangles"] = stats->shadowMeshTriangles;
                         result["mesh_indices"] = stats->meshIndices;
                         result["gpu_mesh_candidates"] = stats->gpuMeshCandidates;
                         result["gpu_mesh_culled"] = stats->gpuMeshCandidates - stats->gpuMeshVisible;
@@ -376,9 +383,14 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                  value["generation"] = status.generation;
                  value["gui_recorded_sequence"] = status.guiRecordedSequence;
                  value["gui_recording_count"] = status.guiRecordingCount;
+                 value["presented_sequence"] = status.presentedSequence;
+                 value["presented_count"] = status.presentedCount;
+                 value["presented_ns"] = status.presentedNs;
                  value["pending"] = status.pendingSamples;
                  value["accepted_sequence"] = status.accepted ? status.accepted->sequence : 0;
                  value["completed_sequence"] = status.completed ? status.completed->sequence : 0;
+                 if (status.retainedPresentation)
+                     value["retained_presentation"] = std::const_pointer_cast<GameScreenSample>(status.retainedPresentation);
                  value["allocated_slots"] = status.allocatedSlots;
                  value["slot_stalls"] = status.slotStalls;
                  value["consumers"] = status.consumers;
@@ -411,7 +423,8 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             },
             py::arg("name"), py::arg("texture_guid"))
         .def("begin_prepare_linked_shader_programs", &Infernux::BeginPrepareLinkedShaderPrograms,
-             py::arg("material_guids"), "Compile linked shader programs for loaded materials on the engine JobSystem")
+             py::arg("material_guids"), py::arg("material_tickets") = std::vector<std::shared_ptr<AssetLoadTicket>>{},
+             "Compile linked shader programs for loaded or ready unpublished materials on the engine JobSystem")
         .def("try_commit_linked_shader_programs", &Infernux::TryCommitLinkedShaderPrograms, py::arg("ticket"),
              "Publish a completed linked-shader preload on the engine owner thread")
         .def_property_readonly("has_renderer", [](const Infernux &self) { return self.GetRenderer() != nullptr; })
@@ -1188,6 +1201,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "pump_events",
             [](Infernux &self) -> bool {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (!r) {
                     SDL_PumpEvents();
@@ -1242,6 +1256,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "cleanup",
             [](Infernux &self) {
+                self.RequireOwnerThread();
                 self.RequireCleanupBoundary();
                 self.RequireComputeHostsReleased();
                 // Python frame callbacks must be released while this binding
@@ -1270,6 +1285,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "confirm_close",
             [](Infernux &self) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->ConfirmClose();
@@ -1278,6 +1294,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "cancel_close",
             [](Infernux &self) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->CancelClose();
@@ -1286,6 +1303,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "show",
             [](Infernux &self) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->ShowWindow();
@@ -1294,6 +1312,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "hide",
             [](Infernux &self) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->HideWindow();
@@ -1309,6 +1328,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "set_window_icon",
             [](Infernux &self, const std::string &iconPath) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->SetWindowIcon(iconPath);
@@ -1317,6 +1337,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "set_fullscreen",
             [](Infernux &self, bool fullscreen) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->SetWindowFullscreen(fullscreen);
@@ -1325,6 +1346,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "set_window_title",
             [](Infernux &self, const std::string &title) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->SetWindowTitle(title);
@@ -1333,6 +1355,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "set_maximized",
             [](Infernux &self, bool maximized) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->SetWindowMaximized(maximized);
@@ -1341,6 +1364,7 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
         .def(
             "set_resizable",
             [](Infernux &self, bool resizable) {
+                self.RequireOwnerThread();
                 auto *r = self.GetRenderer();
                 if (r)
                     r->SetWindowResizable(resizable);
@@ -1350,9 +1374,17 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
              "Query published standalone stages and linked material programs without loading resources.")
         .def("reload_shader_runtime", &Infernux::ReloadShaderRuntime, py::arg("shader_path"),
              py::arg("previous_shader_id"), py::arg("previous_source_path") = "",
+             py::call_guard<py::gil_scoped_release>(),
              "Compile an already-imported shader and refresh renderer state. Returns empty string on success.")
+        .def("_begin_shader_author_reload", &Infernux::BeginShaderAuthorReload, py::arg("path"),
+             py::arg("removed_surface") = "", py::arg("refreshed_sources") = std::vector<std::string>{},
+             py::call_guard<py::gil_scoped_release>())
+        .def("_group_refreshed_shader_sources", &Infernux::GroupRefreshedShaderSources, py::arg("guids"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("_try_commit_shader_author_reload", &Infernux::TryCommitShaderAuthorReload, py::arg("ticket"),
+             py::arg("wait") = false, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("_shader_reload_sources", &Infernux::GetShaderReloadSources,
-                               "Source receipt for the last synchronous shader candidate publication.")
+                               "Source receipt for the last shader candidate publication.")
         .def_property_readonly(
             "_shader_reload_diagnostics",
             [](const Infernux &engine) { return ShaderDiagnosticsToPython(engine.GetShaderReloadDiagnostics()); })
@@ -1381,6 +1413,39 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
             },
             py::arg("name"), py::arg("pixels"), py::arg("width"), py::arg("height"), py::arg("nearest") = false,
             py::arg("pinned") = false, "Submit RGBA8 data for ImGui display and return its monotonic upload version")
+        .def(
+            "publish_immediate_imgui_texture",
+            [](Infernux &self, const std::string &name, const py::buffer &pixels, int width, int height, bool nearest,
+               bool pinned) -> uint64_t {
+                auto *r = self.GetRenderer();
+                if (!r)
+                    throw std::logic_error("Cannot publish an ImGui texture without an initialized renderer");
+                const py::buffer_info info = pixels.request();
+                if (info.ndim != 1 || info.itemsize != 1 || info.strides[0] != 1)
+                    throw std::invalid_argument("ImGui pixels must be a contiguous one-dimensional byte buffer");
+                const rhi::FilterMode f = nearest ? rhi::FilterMode::Nearest : rhi::FilterMode::Linear;
+                py::gil_scoped_release release;
+                return r->PublishImmediateRgba8TextureForImGui(
+                    name, static_cast<const unsigned char *>(info.ptr), static_cast<size_t>(info.size), width, height,
+                    f, pinned);
+            },
+            py::arg("name"), py::arg("pixels"), py::arg("width"), py::arg("height"), py::arg("nearest") = false,
+            py::arg("pinned") = false,
+            "Immediately upload and publish RGBA8 bytes as a Frame-1 resident ImGui/ScreenUI texture ID")
+        .def(
+            "publish_compute_buffer_imgui_texture",
+            [](Infernux &self, const std::string &name, const std::shared_ptr<rhi::ComputeBuffer> &buffer,
+               uint64_t byteOffset, int width, int height, bool nearest, bool pinned) -> uint64_t {
+                auto *r = self.GetRenderer();
+                if (!r)
+                    throw std::logic_error("Cannot publish a GPU buffer ImGui texture without an initialized renderer");
+                const rhi::FilterMode f = nearest ? rhi::FilterMode::Nearest : rhi::FilterMode::Linear;
+                py::gil_scoped_release release;
+                return r->PublishComputeBufferTextureForImGui(name, buffer, byteOffset, width, height, f, pinned);
+            },
+            py::arg("name"), py::arg("buffer"), py::arg("byte_offset"), py::arg("width"), py::arg("height"),
+            py::arg("nearest") = false, py::arg("pinned") = false,
+            "Copy a GPU ComputeBuffer RGBA8 range directly to a Frame-1 resident ImGui/ScreenUI texture ID")
         .def(
             "remove_imgui_texture",
             [](Infernux &self, const std::string &name) {
@@ -1432,6 +1497,10 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
              py::arg("mat_file_path"), py::arg("material_json") = "", py::arg("file_mtime_hint") = 0,
              py::arg("authoring") = false, py::call_guard<py::gil_scoped_release>(),
              "Combined query + schedule for material preview. Returns ImGui texture id.")
+        .def("query_or_schedule_live_material_preview", &Infernux::QueryOrScheduleLiveMaterialPreview,
+             py::arg("resource_key"), py::arg("mat_file_path"), py::arg("live_material"), py::arg("authoring") = true,
+             py::call_guard<py::gil_scoped_release>(),
+             "Zero-JSON live material preview scheduling directly from InxMaterial.")
         .def("query_or_schedule_mesh_preview", &Infernux::QueryOrScheduleMeshPreview, py::arg("resource_key"),
              py::arg("mesh_file_path"), py::arg("file_mtime_hint") = 0, py::call_guard<py::gil_scoped_release>(),
              "Combined query + schedule for mesh/model preview. Returns ImGui texture id.")
@@ -1557,16 +1626,20 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                     r->WaitForGpuIdle();
             },
             "Drain pending GPU work before destructive scene replacement")
+        .def("_retire_active_scene_views",
+             [](Infernux &self) { RequireRenderer(self).RetireActiveSceneViews(); })
+        .def("_get_scene_view_error",
+             [](Infernux &self) { return RequireRenderer(self).GetSceneViewError(); })
         .def(
             "_prepare_scene_render_assets",
-            [](Infernux &self, uint64_t worldId) {
+            [](Infernux &self, uint64_t worldId, bool waitForMeshUploads) {
                 auto *world = worldId ? SceneManager::Instance().FindRuntimeWorld(worldId) : nullptr;
                 if (worldId && !world)
                     throw std::invalid_argument("Cannot prepare render assets for an unknown World");
                 const WorldExecutionScope scope(world);
-                RequireRenderer(self).PrepareSceneAssets();
+                RequireRenderer(self).PrepareSceneAssets(waitForMeshUploads);
             },
-            py::arg("world_id") = 0, py::call_guard<py::gil_scoped_release>())
+            py::arg("world_id") = 0, py::arg("wait_for_mesh_uploads") = true, py::call_guard<py::gil_scoped_release>())
         .def(
             "_prepare_authoring_screen_materials",
             [](Infernux &self, const std::vector<std::pair<std::string, uint64_t>> &sources) {
@@ -1583,6 +1656,11 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 return RequireRenderer(self).PrepareSceneMaterialTextures(guids, wait);
             },
             py::arg("guids"), py::arg("wait"), py::call_guard<py::gil_scoped_release>())
+        .def("_queue_scene_material_assets",
+             [](Infernux &self, const std::vector<std::string> &guids) {
+                 RequireRenderer(self).QueueSceneMaterialAssets(guids);
+             },
+             py::arg("material_guids"), py::call_guard<py::gil_scoped_release>())
         .def(
             "resize_scene_render_target",
             [](Infernux &self, uint32_t width, uint32_t height) {
@@ -1610,6 +1688,13 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 return r ? r->GetGameTextureId() : 0;
             },
             "Get game render target texture ID for ImGui display")
+        .def(
+            "get_game_live_texture_id",
+            [](Infernux &self) -> uint64_t {
+                auto *r = self.GetRenderer();
+                return r ? r->GetGameLiveTextureId() : 0;
+            },
+            "Get zero-lag same-submission live game render target texture ID for ImGui display")
         .def(
             "request_render_target_readback",
             [](Infernux &self, bool gameView) {
@@ -1682,9 +1767,14 @@ void infernux::RegisterInfernuxBindings(py::module_ &m)
                 if (callback.is_none()) {
                     renderer->SetCaptureCompletionCallback({});
                 } else {
-                    renderer->SetCaptureCompletionCallback([callback = py::function(callback)](uint64_t captureId) {
+                    auto fn = std::make_shared<PythonCallback>(py::cast<py::function>(callback));
+                    renderer->SetCaptureCompletionCallback([fn](uint64_t captureId) {
                         py::gil_scoped_acquire gil;
-                        callback(captureId);
+                        try {
+                            fn->function(captureId);
+                        } catch (const py::error_already_set &e) {
+                            LogPythonFrameCallbackError("capture completion", e);
+                        }
                     });
                 }
             },

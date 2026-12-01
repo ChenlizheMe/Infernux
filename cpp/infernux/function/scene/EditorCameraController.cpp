@@ -216,7 +216,7 @@ void EditorCameraController::ApplyRotation(float deltaX, float deltaY)
     while (m_yaw < -180.0f)
         m_yaw += 360.0f;
 
-    // Apply rotation using Euler angles (not quaternion!)
+    // Apply the accumulated pitch and yaw as Euler angles.
     transform->SetEulerAngles(m_pitch, m_yaw, 0.0f);
 
     // Update focus point to stay consistent with the new viewing direction

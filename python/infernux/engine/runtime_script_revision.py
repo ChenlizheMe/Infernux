@@ -104,16 +104,16 @@ class ScriptRevisionJournal:
         display_path = os.fspath(path)
         identity_key = _path_key(display_path)
         payload = _source_bytes(source)
-        content_hash = hashlib.sha256(payload).hexdigest()
         force_new_generation = self._resolve_force(force_new_generation, force)
         with self._lock:
             state = self._states.setdefault(identity_key, _RevisionState())
             if (
                 not force_new_generation
                 and state.latest is not None
-                and state.latest.content_hash == content_hash
+                and state.latest.source == payload
             ):
                 return None
+            content_hash = hashlib.sha256(payload).hexdigest()
             state.next_generation += 1
             revision = ScriptRevision(
                 path=display_path,
@@ -186,7 +186,7 @@ class ScriptRevisionJournal:
             return ()
         with self._lock:
             validated: list[tuple[_RevisionState, ScriptRevisionResult]] = []
-            for key, display_path in entries:
+            for key, _display_path in entries:
                 state = self._states.get(key)
                 result = state.pending if state is not None else None
                 if (

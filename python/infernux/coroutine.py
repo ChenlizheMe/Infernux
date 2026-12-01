@@ -365,7 +365,7 @@ class CoroutineScheduler:
         return self._stale_epoch_count
 
     def diagnostics(self) -> dict[str, int]:
-        """Return cheap counters for runtime/editor diagnostics."""
+        """Return runtime counters for diagnostics."""
         return {
             "active_count": len(self._coroutines),
             "stale_epoch_count": self._stale_epoch_count,

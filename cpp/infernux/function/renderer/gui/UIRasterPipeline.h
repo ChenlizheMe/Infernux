@@ -65,8 +65,8 @@ inline ScreenUIPushConstants MakeOrthoPushConstants(uint32_t width, uint32_t hei
     return constants;
 }
 
-inline rhi::GraphicsPipelineDesc DescribeUIRasterPipeline(const rhi::GraphicsRenderingSignature &target,
-                                                          bool world, bool alwaysOnTop = false)
+inline rhi::GraphicsPipelineDesc DescribeUIRasterPipeline(const rhi::GraphicsRenderingSignature &target, bool world,
+                                                          bool alwaysOnTop = false)
 {
     if (target.colorFormatCount != 1 || (world && target.depthFormat == rhi::PixelFormat::Undefined))
         throw std::invalid_argument("UI requires one color attachment and World UI also requires depth");

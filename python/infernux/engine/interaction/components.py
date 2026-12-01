@@ -250,6 +250,17 @@ class ComponentCommandService:
                 description or f"Remove {type_name}",
             )
         manager = self._manager()
+        from .post_gui_queue import PostGuiMutationQueue
+
+        post_gui = PostGuiMutationQueue.instance()
+        if post_gui.is_in_gui_draw:
+            comp_id = int(getattr(component, "component_id", 0) or id(component))
+            post_gui.enqueue(
+                lambda cmd=command, org=origin: manager.execute(cmd, origin=org),
+                description=command.description,
+                coalesce_key=f"remove_component:{object_id}:{comp_id}",
+            )
+            return True
         return bool(manager.execute(command, origin=origin))
 
     def set_field(

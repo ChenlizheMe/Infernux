@@ -16,3 +16,23 @@ def no_grad():
         yield
     finally:
         _enabled.reset(token)
+
+
+@contextmanager
+def enable_grad():
+    token = _enabled.set(True)
+    try:
+        yield
+    finally:
+        _enabled.reset(token)
+
+
+@contextmanager
+def set_grad_enabled(mode: bool):
+    if not isinstance(mode, bool):
+        raise TypeError("set_grad_enabled mode must be bool")
+    token = _enabled.set(mode)
+    try:
+        yield
+    finally:
+        _enabled.reset(token)

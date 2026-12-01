@@ -32,7 +32,7 @@ function htmlBlocks(source) {
     return [...source.matchAll(/<pre\b[^>]*>\s*<code\b[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/g)].map((match) => decode(match[1]));
 }
 
-const forbidden = /^\s*(?:from\s+[Ii]nfernux\b|import\s+Infernux\b|import\s+infernux(?!\s+as\s+inx\s*$)\S*)/;
+const forbidden = /^\s*(?:from\s+[Ii]nfernux\b|import\s+Infernux\b|import\s+infernux(?!(?:\s+as\s+inx|\.shader\s+as\s+shader)\s*$)\S*)/;
 let blocks = 0;
 function inspect(relative, code) {
     blocks += 1;
@@ -44,7 +44,6 @@ function inspect(relative, code) {
 const markdownFiles = [
     path.join(repoRoot, "README.md"),
     path.join(repoRoot, "README-zh.md"),
-    ...await walk(path.join(docsRoot, "learn"), /\.md$/),
     ...await walk(path.join(docsRoot, "wiki", "docs"), /\.md$/),
 ];
 for (const file of markdownFiles) {
@@ -53,7 +52,6 @@ for (const file of markdownFiles) {
 
 const pageFiles = [
     ...(await readdir(docsRoot)).filter((name) => name.endsWith(".html")).map((name) => path.join(docsRoot, name)),
-    ...await walk(path.join(docsRoot, "learn"), /\.html$/),
 ];
 for (const file of pageFiles) {
     for (const code of htmlBlocks(await readFile(file, "utf8"))) {

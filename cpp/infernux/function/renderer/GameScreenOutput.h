@@ -1,7 +1,7 @@
 #pragma once
 
-#include "rhi/RenderViewContext.h"
 #include "rhi/RenderStatistics.h"
+#include "rhi/RenderViewContext.h"
 #include "rhi/RhiDescriptors.h"
 #include "rhi/RhiSubmission.h"
 #include <cstddef>
@@ -22,6 +22,7 @@ struct RenderTextureGeneration;
 enum class GameScreenConsumerKind : uint8_t
 {
     Presentation,
+    HiddenPresentation,
     Required,
 };
 
@@ -136,11 +137,13 @@ struct GameScreenOutputStatus
     bool sourcePublished = false, hasScreenCamera = false;
     bool hasPresentationConsumer = false, hasRequiredConsumer = false;
     uint64_t guiRecordedSequence = 0, guiRecordingCount = 0;
+    uint64_t presentedSequence = 0, presentedCount = 0, presentedNs = 0;
     uint64_t slotStalls = 0;
     // Snapshot facts for the shared SceneManager Step owner. Desired config
     // above never changes the identity/config of these retained records.
     std::shared_ptr<const GameScreenAdmission> admitted;
     std::shared_ptr<const GameScreenSample> accepted, completed;
+    std::shared_ptr<const GameScreenSample> retainedPresentation;
     std::string error;
     std::string publicationWaitReason;
 };

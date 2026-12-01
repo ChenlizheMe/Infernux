@@ -47,7 +47,7 @@ from infernux.lib import (
 from infernux.debug import Debug, debug, log, log_warning, log_error, log_exception
 from infernux import scene
 from infernux.scene import GameObjectQuery, LayerMask, SceneManager
-from infernux.world import World, WorldManager
+from infernux.world import World, WorldManager, WorldSnapshot
 from infernux.timing import Time
 from infernux.mathf import Mathf
 from infernux.ui import (
@@ -69,6 +69,33 @@ from infernux.batch import (
     batch_write,
     create_batch_handle,
     create_component_batch_handle,
+)
+from infernux.channel import Channel, load, store, load as channel_load, store as channel_store
+from infernux.core.vfs import VfsRegistry, VfsStat, prune_unreachable_assets, write_streaming_inxpack
+from infernux.components.fields import FormerlySerializedAs as formerly_serialized_as
+from infernux.nn.dtypes import (
+    DType,
+    QuantizationSpec,
+    float16,
+    float32,
+    float64,
+    tf32,
+    bfloat16,
+    float8_e4m3fn,
+    float8_e5m2,
+    int8,
+    uint8,
+    int16,
+    uint16,
+    int32,
+    uint32,
+    int64,
+    uint64,
+    int4,
+    uint4,
+    nf4,
+    bool_,
+    complex64,
 )
 from infernux.instantiate import Instantiate, Destroy
 from infernux.lifecycle import InxPreload, PreloadContext
@@ -93,6 +120,11 @@ def __getattr__(name: str):
         value = getattr(compute_module, name)
         globals()[name] = value
         return value
+    if name in {"Tensor", "tensor", "as_tensor", "from_buffer", "from_dlpack"}:
+        nn_module = importlib.import_module("infernux.nn")
+        value = getattr(nn_module, name)
+        globals()[name] = value
+        return value
     if name in {
         "warmup",
         "JIT_AVAILABLE",
@@ -104,6 +136,7 @@ def __getattr__(name: str):
         "editor",
         "input",
         "lifecycle",
+        "nn",
         "physics",
         "rendergraph",
         "renderstack",
@@ -204,6 +237,7 @@ __all__ = [
     "CapsuleCollider",
     "CylinderCollider",
     "MeshCollider",
+    "HeightfieldCollider",
     "PhysicsBody",
     "Rigidbody",
     "RigidbodyConstraints",
@@ -315,11 +349,18 @@ __all__ = [
     "WaitForFixedUpdate",
     "WaitUntil",
     "WaitWhile",
-    # Batch processing
+    # Batch processing & channels
     "batch_read",
     "batch_write",
     "create_batch_handle",
     "create_component_batch_handle",
+    "Channel",
+    "load",
+    "store",
+    "World",
+    "WorldManager",
+    "WorldSnapshot",
+    "rl",
     # Object lifecycle
     "Instantiate",
     "Destroy",

@@ -47,4 +47,14 @@ class ComputePassContext
 
 using ComputePassExecuteCallback = std::function<void(ComputePassContext &)>;
 
+template <typename Record>
+void RecordComputePass(const CommandEncoder &encoder, const char *name, const Record &record,
+                       TransferCommandEncoder transfer = {}, ComputePassContext::DispatchObserver observer = {})
+{
+    encoder.ComputePass(name, [&](const ComputeCommandEncoder &commands) {
+        ComputePassContext context(commands, transfer, std::move(observer));
+        record(context);
+    });
+}
+
 } // namespace infernux::rhi

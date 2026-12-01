@@ -54,10 +54,12 @@ std::vector<ShaderStageSelection> SelectEntries(const ShaderTargetCode &program,
     return result;
 }
 
-std::vector<rhi::BindingLayoutDesc> BuildBindingLayouts(const std::vector<ShaderResourceLayout> &resources)
+} // namespace
+
+std::vector<rhi::BindingLayoutDesc> DescribeShaderBindingLayouts(const ShaderStageLayout &linked)
 {
     std::vector<rhi::BindingLayoutDesc> descriptions;
-    for (const auto &resource : resources) {
+    for (const auto &resource : linked.resources) {
         if (resource.set >= rhi::GraphicsPipelineDesc::MaxBindingLayouts)
             throw std::invalid_argument("Shader exceeds the device program binding-set capacity: " + resource.name);
         descriptions.resize(std::max(descriptions.size(), static_cast<size_t>(resource.set) + 1));
@@ -70,7 +72,6 @@ std::vector<rhi::BindingLayoutDesc> BuildBindingLayouts(const std::vector<Shader
     }
     return descriptions;
 }
-} // namespace
 
 std::vector<ShaderStageSelection> SelectGraphicsShaderEntries(const ShaderTargetCode &code)
 {
@@ -83,7 +84,7 @@ std::vector<ShaderStageSelection> SelectGraphicsShaderEntries(const ShaderTarget
 
 void ValidateDeviceShaderBindings(const std::vector<ShaderStageSelection> &entries)
 {
-    (void)BuildBindingLayouts(LinkShaderStages(entries).resources);
+    (void)DescribeShaderBindingLayouts(LinkShaderStages(entries));
 }
 
 ShaderStageLayout LinkShaderStages(const std::vector<ShaderStageSelection> &entries)
@@ -190,9 +191,9 @@ DeviceShaderProgram::DeviceShaderProgram(rhi::Device &device, const std::vector<
     : m_impl(std::make_unique<Impl>(device))
 {
     auto linked = LinkShaderStages(entries);
+    const auto descriptions = DescribeShaderBindingLayouts(linked);
     m_impl->resources = std::move(linked.resources);
     m_impl->rootConstantBytes = linked.rootConstants ? static_cast<uint32_t>(linked.rootConstants->byteSize) : 0;
-    const auto descriptions = BuildBindingLayouts(m_impl->resources);
     for (const auto &selection : entries) {
         const auto &code = selection.program;
         const auto &entry = code.entries.at(selection.entry);

@@ -9,6 +9,11 @@
 #include <cstring>
 #include <vector>
 
+namespace infernux::rhi
+{
+class BufferResource;
+}
+
 namespace infernux::lighting
 {
 
@@ -55,6 +60,7 @@ struct CanonicalLightUpload
 
 struct CanonicalLightGpuFrame
 {
+    std::shared_ptr<const rhi::BufferResource> owner;
     rhi::BufferHandle buffer{};
     uint64_t capacityBytes = 0;
     uint64_t dataBytes = 0;

@@ -1,34 +1,50 @@
 #include "NativeModule.h"
 
-#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX)
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS) || defined(__EMSCRIPTEN__)
 #include "IoStep.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
-#ifdef INX_PLATFORM_LINUX
+#if defined(__EMSCRIPTEN__)
+#include <dlfcn.h>
+#include <emscripten/emscripten.h>
+#include <emscripten/promise.h>
+#elif defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID)
 #include <dlfcn.h>
 #include <elf.h>
 #include <limits>
+#include <map>
+#include <unistd.h>
+#elif defined(INX_PLATFORM_MACOS)
+#include <dlfcn.h>
+#include <limits>
+#include <mach-o/loader.h>
 #include <map>
 #include <unistd.h>
 #endif
 
 namespace infernux
 {
-#ifdef INX_PLATFORM_LINUX
+#if defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) || defined(INX_PLATFORM_MACOS)
 namespace
 {
-// A single loader name per open inode. glibc retains names on a shared handle,
-// so the descriptor in that name must live until its final mapping retires.
-class ElfImages
+// A single loader name per open inode. Dynamic loaders retain names on a shared
+// handle, so the verified file remains alive until its final mapping retires.
+class PosixImages
 {
   public:
     void *Open(const std::shared_ptr<VerifiedFile> &file)
     {
+#if defined(INX_PLATFORM_LINUX) && !defined(INX_PLATFORM_ANDROID)
         const auto path = NativeDescriptorPath(file->Descriptor());
+#else
+        const auto path = file->Path().string();
+#endif
         std::lock_guard lock(m_mutex);
         const auto [entry, inserted] = m_images.try_emplace(file->Identity());
         auto &image = entry->second;
@@ -65,9 +81,9 @@ class ElfImages
     std::map<std::pair<uint64_t, uint64_t>, Image> m_images;
 };
 
-std::shared_ptr<ElfImages> ProcessElfImages()
+std::shared_ptr<PosixImages> ProcessPosixImages()
 {
-    static const auto images = std::make_shared<ElfImages>();
+    static const auto images = std::make_shared<PosixImages>();
     return images;
 }
 } // namespace
@@ -84,6 +100,12 @@ struct NativeModule::Impl
         PeSignature,
         OptionalMagic,
         ImageSize,
+#elif defined(INX_PLATFORM_MACOS)
+        MachHeader,
+        MachCommands,
+#elif defined(__EMSCRIPTEN__)
+        WasmHeader,
+        WasmDylink,
 #else
         ElfHeader,
         ElfSegments,
@@ -119,9 +141,12 @@ struct NativeModule::Impl
             ::FreeLibrary(loaded);
         if (guard != INVALID_HANDLE_VALUE)
             ::CloseHandle(std::exchange(guard, INVALID_HANDLE_VALUE));
+#elif defined(__EMSCRIPTEN__)
+        if (loaded)
+            ::dlclose(loaded);
 #else
         if (loaded)
-            elfImages->Close(*file);
+            posixImages->Close(*file);
 #endif
         file.reset();
     }
@@ -137,6 +162,12 @@ struct NativeModule::Impl
                                                                                          {"module.pe_signature", 6},
                                                                                          {"module.optional_magic", 2},
                                                                                          {"module.image_size", 4}}};
+#elif defined(INX_PLATFORM_MACOS)
+    std::array<std::pair<std::string_view, uint64_t>, 2> inspection = {
+        {{"module.mach_header", sizeof(mach_header_64)}, {"module.mach_commands", 0}}};
+#elif defined(__EMSCRIPTEN__)
+    std::array<std::pair<std::string_view, uint64_t>, 2> inspection = {
+        {{"module.wasm_header", 8}, {"module.wasm_dylink", 0}}};
 #else
     std::array<std::pair<std::string_view, uint64_t>, 2> inspection = {
         {{"module.elf_header", sizeof(Elf64_Ehdr)}, {"module.elf_segments", 0}}};
@@ -169,9 +200,9 @@ struct NativeModule::Impl
         if (static_cast<size_t>(current) < inspection.size()) {
             for (size_t i = static_cast<size_t>(current); i < inspection.size(); ++i) {
                 const auto [operation, bytes] = inspection[i];
-#ifdef INX_PLATFORM_LINUX
+#ifndef INX_PLATFORM_WINDOWS
                 if (!bytes)
-                    break; // The ELF header supplies the segment table extent.
+                    break; // Header inspection supplies the segment/load-command extent.
 #endif
                 result.push_back({{{bytes ? "bytes" : "atom",
                                     operation,
@@ -252,15 +283,83 @@ struct NativeModule::Impl
                 Next(Phase::Inspected);
             }
             return;
+#elif defined(INX_PLATFORM_MACOS)
+        case Phase::MachHeader:
+            if (Read(0, sizeof(mach_header_64), maximum)) {
+                mach_header_64 header;
+                std::memcpy(&header, scratch.data(), sizeof(header));
+                if (header.magic != MH_MAGIC_64 || header.filetype != MH_DYLIB || !header.sizeofcmds)
+                    throw std::runtime_error("native CPU program requires a 64-bit Mach-O dylib");
+                segmentOffset = sizeof(mach_header_64);
+                auto &bytes = inspection[static_cast<size_t>(Phase::MachCommands)].second;
+                bytes = header.sizeofcmds;
+                if (segmentOffset > file->Bytes() || bytes > file->Bytes() - segmentOffset)
+                    throw std::runtime_error("native CPU program Mach-O load commands exceed the image file");
+                machCommands.resize(static_cast<size_t>(bytes));
+                Next(Phase::MachCommands);
+            }
+            return;
+        case Phase::MachCommands: {
+            const auto bytes = inspection[static_cast<size_t>(Phase::MachCommands)].second;
+            const auto count = std::min(maximum, static_cast<size_t>(bytes - position));
+            file->ReadAt(segmentOffset + position, machCommands.data() + position, count);
+            position += count;
+            readBytes += count;
+            if (position == bytes) {
+                size_t cursor = 0;
+                uint64_t totalVm = 0;
+                while (cursor + sizeof(load_command) <= machCommands.size()) {
+                    load_command cmd;
+                    std::memcpy(&cmd, machCommands.data() + cursor, sizeof(cmd));
+                    if (cmd.cmdsize < sizeof(load_command) || cursor + cmd.cmdsize > machCommands.size())
+                        throw std::runtime_error("native CPU program has malformed Mach-O load commands");
+                    if (cmd.cmd == LC_SEGMENT_64 && cmd.cmdsize >= sizeof(segment_command_64)) {
+                        segment_command_64 seg;
+                        std::memcpy(&seg, machCommands.data() + cursor, sizeof(seg));
+                        totalVm += seg.vmsize;
+                    }
+                    cursor += cmd.cmdsize;
+                }
+                if (!totalVm)
+                    throw std::runtime_error("native CPU program Mach-O dylib has zero virtual size");
+                imageBytes = static_cast<size_t>(totalVm);
+                machCommands.clear();
+                machCommands.shrink_to_fit();
+                Next(Phase::Inspected);
+            }
+            return;
+        }
+#elif defined(__EMSCRIPTEN__)
+        case Phase::WasmHeader:
+            if (Read(0, 8, maximum)) {
+                constexpr std::array<uint8_t, 8> header{0, 'a', 's', 'm', 1, 0, 0, 0};
+                if (scratch != header)
+                    throw std::runtime_error("native CPU program requires a version 1 Wasm side module");
+                wasmCursor = 8;
+                wasmLimit = file->Bytes();
+                // Conservative scan extent until dylink.0 supplies the image
+                // footprint. Each inspection still reads at most its allowance.
+                inspection[static_cast<size_t>(Phase::WasmDylink)].second = wasmLimit - 8;
+                Next(Phase::WasmDylink);
+            }
+            return;
+        case Phase::WasmDylink:
+            InspectWasmDylink(maximum);
+            return;
 #else
         case Phase::ElfHeader:
             if (Read(0, sizeof(Elf64_Ehdr), maximum)) {
                 Elf64_Ehdr header;
                 std::memcpy(&header, scratch.data(), sizeof(header));
+#if defined(__aarch64__)
+                constexpr Elf64_Half expectedMachine = EM_AARCH64;
+#else
+                constexpr Elf64_Half expectedMachine = EM_X86_64;
+#endif
                 if (std::memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
-                    header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != EM_X86_64 ||
+                    header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != expectedMachine ||
                     header.e_type != ET_DYN || header.e_phentsize != sizeof(Elf64_Phdr) || !header.e_phnum)
-                    throw std::runtime_error("native CPU program requires an x86-64 ELF shared image");
+                    throw std::runtime_error("native CPU program requires a matching 64-bit ELF shared image");
                 segmentOffset = header.e_phoff;
                 auto &bytes = inspection[static_cast<size_t>(Phase::ElfSegments)].second;
                 bytes = uint64_t{header.e_phnum} * sizeof(Elf64_Phdr);
@@ -277,7 +376,102 @@ struct NativeModule::Impl
             throw std::logic_error("native code inspection is already complete");
         }
     }
-#ifdef INX_PLATFORM_LINUX
+#if defined(__EMSCRIPTEN__)
+    void InspectWasmDylink(size_t maximum)
+    {
+        for (size_t consumed = 0; consumed < maximum; ++consumed) {
+            const auto limit = wasmField >= WasmField::MemorySize ? wasmSubsectionEnd : wasmLimit;
+            if (wasmCursor >= limit)
+                throw std::runtime_error("native CPU program has incomplete dylink.0 memory metadata");
+            uint8_t byte;
+            file->ReadAt(wasmCursor++, &byte, 1);
+            ++readBytes;
+            position = static_cast<size_t>(wasmCursor - 8);
+            if (wasmField == WasmField::Section) {
+                if (byte != 0)
+                    throw std::runtime_error("native CPU program requires dylink.0 as its first Wasm section");
+                wasmField = WasmField::SectionSize;
+                continue;
+            }
+            if (wasmField == WasmField::Name) {
+                constexpr std::string_view name = "dylink.0";
+                if (byte != static_cast<uint8_t>(name[wasmNameIndex++]))
+                    throw std::runtime_error("native CPU program requires an Emscripten dylink.0 section");
+                if (wasmNameIndex == name.size())
+                    wasmField = WasmField::Subsection;
+                continue;
+            }
+            if (wasmShift == 28 && (byte & 0xf0))
+                throw std::runtime_error("native CPU program has an overflowing Wasm uint32");
+            wasmNumber |= static_cast<uint32_t>(byte & 0x7f) << wasmShift;
+            if (byte & 0x80) {
+                wasmShift += 7;
+                continue;
+            }
+            const uint32_t value = std::exchange(wasmNumber, 0);
+            wasmShift = 0;
+            switch (wasmField) {
+            case WasmField::SectionSize:
+                if (value > wasmLimit - wasmCursor)
+                    throw std::runtime_error("native CPU program dylink.0 section exceeds the image file");
+                wasmLimit = wasmCursor + value;
+                wasmField = WasmField::NameSize;
+                break;
+            case WasmField::NameSize:
+                if (value != 8)
+                    throw std::runtime_error("native CPU program requires an Emscripten dylink.0 section");
+                wasmField = WasmField::Name;
+                break;
+            case WasmField::Subsection:
+                wasmSubsection = value;
+                wasmField = WasmField::SubsectionSize;
+                break;
+            case WasmField::SubsectionSize:
+                if (value > wasmLimit - wasmCursor)
+                    throw std::runtime_error("native CPU program dylink.0 subsection exceeds its section");
+                wasmSubsectionEnd = wasmCursor + value;
+                if (wasmSubsection == 1)
+                    wasmField = WasmField::MemorySize;
+                else {
+                    wasmCursor = wasmSubsectionEnd;
+                    position = static_cast<size_t>(wasmCursor - 8);
+                    wasmField = WasmField::Subsection;
+                }
+                break;
+            case WasmField::MemorySize:
+                wasmMemory = value;
+                wasmField = WasmField::MemoryAlignment;
+                break;
+            case WasmField::MemoryAlignment:
+                if (value > 31)
+                    throw std::runtime_error("native CPU program has invalid Wasm memory alignment");
+                wasmMemoryPadding = (uint64_t{1} << value) - 1;
+                wasmField = WasmField::TableSize;
+                break;
+            case WasmField::TableSize:
+                wasmTable = value;
+                wasmField = WasmField::TableAlignment;
+                break;
+            case WasmField::TableAlignment: {
+                if (value > 31 || wasmCursor != wasmSubsectionEnd)
+                    throw std::runtime_error("native CPU program has invalid Wasm table metadata");
+                // Encoded code and declared static/table storage are observable;
+                // browser VM compilation overhead is not part of this extent.
+                const uint64_t bytes = file->Bytes() + wasmMemory + wasmMemoryPadding +
+                    (wasmTable + (uint64_t{1} << value) - 1) * sizeof(uintptr_t);
+                if (bytes > std::numeric_limits<size_t>::max())
+                    throw std::runtime_error("native CPU program Wasm image exceeds the address space");
+                imageBytes = static_cast<size_t>(bytes);
+                Next(Phase::Inspected);
+                return;
+            }
+            default:
+                throw std::logic_error("unknown native Wasm inspection field");
+            }
+        }
+    }
+#endif
+#if defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID)
     void InspectElfSegments(size_t maximum)
     {
         const auto bytes = inspection[static_cast<size_t>(Phase::ElfSegments)].second;
@@ -293,14 +487,14 @@ struct NativeModule::Impl
                     continue;
                 if (segment.p_memsz > std::numeric_limits<uint64_t>::max() - segment.p_vaddr)
                     throw std::runtime_error("native CPU program segment exceeds its address range");
-                imageStart = std::min(imageStart, segment.p_vaddr);
-                imageEnd = std::max(imageEnd, segment.p_vaddr + segment.p_memsz);
+                imageStart = std::min<uint64_t>(imageStart, segment.p_vaddr);
+                imageEnd = std::max<uint64_t>(imageEnd, segment.p_vaddr + segment.p_memsz);
             }
             position += count;
             readBytes += count;
         }
         if (position == bytes) {
-            const auto pageMask = static_cast<uint64_t>(::getpagesize()) - 1;
+            const auto pageMask = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) - 1;
             if (imageStart >= imageEnd || imageEnd > std::numeric_limits<uint64_t>::max() - pageMask)
                 throw std::runtime_error("native CPU program has no valid load image");
             imageBytes = ((imageEnd + pageMask) & ~pageMask) - (imageStart & ~pageMask);
@@ -329,9 +523,22 @@ struct NativeModule::Impl
         if (!loaded)
             throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
                                     "Cannot load native CPU program");
+#elif defined(__EMSCRIPTEN__)
+        // JSPI suspends the existing owner/IO continuation while the standard
+        // loader compiles and relocates the side module into our memory/table.
+        const auto path = file->Path().string();
+        const auto promise = emscripten_dlopen_promise(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        const auto settled = emscripten_promise_await(promise);
+        emscripten_promise_destroy(promise);
+        if (settled.result != EM_PROMISE_FULFILL || !settled.value) {
+            const char *error = ::dlerror();
+            throw std::runtime_error(std::string("Cannot load native Wasm CPU program: ") +
+                                     (error ? error : "asynchronous loader failed"));
+        }
+        const auto loaded = settled.value;
 #else
-        elfImages = ProcessElfImages();
-        const auto loaded = elfImages->Open(file);
+        posixImages = ProcessPosixImages();
+        const auto loaded = posixImages->Open(file);
 #endif
         module.store(loaded, std::memory_order_release);
         for (size_t index = 0; index < symbols.size(); ++index) {
@@ -367,9 +574,29 @@ struct NativeModule::Impl
     std::atomic<HMODULE> module{nullptr};
     std::atomic<Phase> phase{Phase::Open};
     uint32_t peOffset = 0;
+#elif defined(INX_PLATFORM_MACOS)
+    std::array<uint8_t, 64> scratch{};
+    std::vector<uint8_t> machCommands;
+    std::shared_ptr<PosixImages> posixImages;
+    std::atomic<void *> module{nullptr};
+    std::atomic<Phase> phase{Phase::MachHeader};
+    uint64_t segmentOffset = 0;
+#elif defined(__EMSCRIPTEN__)
+    enum class WasmField {
+        Section, SectionSize, NameSize, Name, Subsection, SubsectionSize,
+        MemorySize, MemoryAlignment, TableSize, TableAlignment
+    };
+    std::array<uint8_t, 8> scratch{};
+    std::atomic<void *> module{nullptr};
+    std::atomic<Phase> phase{Phase::WasmHeader};
+    WasmField wasmField = WasmField::Section;
+    uint64_t wasmCursor = 0, wasmLimit = 0, wasmSubsectionEnd = 0;
+    uint64_t wasmMemory = 0, wasmMemoryPadding = 0, wasmTable = 0;
+    uint32_t wasmNumber = 0, wasmSubsection = 0;
+    uint8_t wasmShift = 0, wasmNameIndex = 0;
 #else
     std::array<uint8_t, sizeof(Elf64_Phdr) * 16> scratch{};
-    std::shared_ptr<ElfImages> elfImages;
+    std::shared_ptr<PosixImages> posixImages;
     std::atomic<void *> module{nullptr};
     std::atomic<Phase> phase{Phase::ElfHeader};
     uint64_t segmentOffset = 0, imageStart = std::numeric_limits<uint64_t>::max(), imageEnd = 0;
@@ -520,8 +747,10 @@ struct NativeModuleTask::State : detail::IoStepState
 NativeModuleTask::NativeModuleTask(std::shared_ptr<VerifiedFile> file, std::vector<std::string> symbols)
     : m_state(std::make_shared<State>())
 {
+#if !defined(__EMSCRIPTEN__)
     if (JobSystem::Get().IsInline())
         throw std::runtime_error("native module IO requires the existing worker pool");
+#endif
     m_state->module = std::shared_ptr<NativeModule>(new NativeModule(std::move(file), std::move(symbols)));
     m_state->Snapshot();
 }

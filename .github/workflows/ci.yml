@@ -3,7 +3,7 @@ name: Desktop Release And Tests
 on:
   pull_request:
   push:
-    branches: [master, main, '041-post/**']
+    branches: [master, main, '041-post/**', '050/**']
   workflow_call:
     inputs:
       hub_only:

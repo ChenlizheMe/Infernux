@@ -1,4 +1,5 @@
 #include "SceneMeshVisibility.h"
+#include "rhi/RhiComputePipelinePublication.h"
 
 #include <function/resources/InxMaterial/InxMaterial.h>
 
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -43,6 +45,9 @@ constexpr std::array<std::string_view, BufferCount> BufferNames{"view",
                                                                 "instance_skins",
                                                                 "instance_aux"};
 
+constexpr uint32_t kPoseOffsetsEnabledBit = 0x80000000u;
+constexpr uint32_t kPoseValidHistoryBit = 0x80000000u;
+
 struct alignas(16) VisibilityView
 {
     std::array<glm::vec4, 6> planes;
@@ -55,8 +60,25 @@ struct alignas(16) VisibilityView
     uint32_t hasDeviceBounds = 0;
     uint32_t instanceCount = 0;
     uint32_t instanceGroupsX = 0;
+    uint32_t poseFirstModel = 0;
+    uint32_t posePreviousFirstModel = 0;
+    uint32_t poseFirstBounds = 0;
 };
 static_assert(sizeof(VisibilityView) == 144);
+
+void ApplyPoseOffsets(VisibilityView &view, const SceneVisibilityPoseOffsets &offsets) noexcept
+{
+    if (offsets.enabled) {
+        view.poseFirstModel = offsets.firstModel;
+        view.posePreviousFirstModel =
+            (offsets.previousFirstModel & 0x7fffffffu) | (offsets.validHistory ? kPoseValidHistoryBit : 0u);
+        view.poseFirstBounds = (offsets.firstBounds & 0x7fffffffu) | kPoseOffsetsEnabledBit;
+    } else {
+        view.poseFirstModel = 0;
+        view.posePreviousFirstModel = 0;
+        view.poseFirstBounds = 0;
+    }
+}
 
 struct BatchRecord
 {
@@ -94,7 +116,7 @@ std::array<uint32_t, 2> DispatchGrid(uint32_t groups, const rhi::DeviceCaps &cap
 
 struct Pipeline
 {
-    Pipeline(rhi::Device &owner, const ShaderTargetCode &code, std::string_view name) : device(owner)
+    Pipeline(rhi::Device &owner, const ShaderTargetCode &code, std::string_view name)
     {
         const auto it = std::find_if(code.entries.begin(), code.entries.end(),
                                      [name](const auto &entry) { return entry.name == name; });
@@ -113,19 +135,11 @@ struct Pipeline
         }
         rhi::ComputePipelineDesc desc;
         shader->Apply(desc);
-        handle = owner.CreateComputePipeline(desc);
-        if (!handle.IsValid())
-            throw std::runtime_error("Could not create scene mesh visibility pipeline: " + std::string(name));
+        publication.emplace(owner, desc);
     }
 
-    ~Pipeline()
-    {
-        device.Release(handle);
-    }
-
-    rhi::Device &device;
     std::unique_ptr<DeviceShaderProgram> shader;
-    rhi::ComputePipelineHandle handle;
+    std::optional<rhi::ComputePipelinePublication> publication;
 };
 } // namespace
 
@@ -290,6 +304,26 @@ struct SceneMeshVisibilityFrame::Impl
         buffer = std::make_unique<rhi::BufferResource>(device, handle, capacity);
     }
 
+    void EnsureEmptyBuffers()
+    {
+        using Usage = rhi::BufferUsageFlags;
+        using Memory = rhi::BufferMemory;
+        constexpr auto Upload = Usage::TransferDestination;
+        Reserve(View, sizeof(VisibilityView), Usage::Uniform | Upload, Memory::Upload);
+        Reserve(Candidates, sizeof(SceneVisibilityCandidate), Usage::Storage | Upload, Memory::Upload);
+        Reserve(Batches, sizeof(BatchRecord), Usage::Storage | Upload, Memory::Upload);
+        Reserve(Tiles, sizeof(TileRecord), Usage::Storage | Upload, Memory::Upload);
+        Reserve(Ranks, sizeof(uint32_t), Usage::Storage, Memory::DeviceLocal);
+        Reserve(TileVisibility, sizeof(TileRecord), Usage::Storage, Memory::DeviceLocal);
+        Reserve(Visible, sizeof(uint32_t), Usage::Storage | Usage::Vertex, Memory::DeviceLocal);
+        Reserve(IndirectArguments, ArgumentStride, Usage::Storage | Usage::Indirect | Usage::TransferSource,
+                Memory::DeviceLocal);
+        Reserve(InstanceSeeds, sizeof(SceneMeshInstanceSeed), Usage::Storage | Upload, Memory::Upload);
+        Reserve(InstanceModels, sizeof(glm::mat4), Usage::Storage, Memory::DeviceLocal);
+        Reserve(InstanceSkins, sizeof(GPUSkinInstanceData), Usage::Storage, Memory::DeviceLocal);
+        Reserve(InstanceAux, sizeof(GPUInstanceAuxData), Usage::Storage, Memory::DeviceLocal);
+    }
+
     void Write(visibility::Buffer slot, const void *source, uint64_t bytes, uint64_t offset = 0)
     {
         if (!program->m_impl->device.WriteBuffer(buffers[slot]->GetBuffer(), offset, source, bytes))
@@ -405,6 +439,14 @@ SceneMeshVisibilityProgram::SceneMeshVisibilityProgram(rhi::Device &device, cons
 
 SceneMeshVisibilityProgram::~SceneMeshVisibilityProgram() = default;
 
+bool SceneMeshVisibilityProgram::TryPublish()
+{
+    bool ready = true;
+    for (const auto &entry : m_impl->pipelines)
+        ready &= entry->publication->TryPublish();
+    return ready;
+}
+
 SceneMeshVisibilityFrame::SceneMeshVisibilityFrame(std::shared_ptr<const SceneMeshVisibilityProgram> program)
     : m_impl(std::make_unique<Impl>(std::move(program)))
 {
@@ -416,7 +458,8 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
                                        const std::vector<SceneVisibilityBatch> &batches, const Frustum &frustum,
                                        uint32_t layerMask, uint32_t planeMask,
                                        const std::vector<std::shared_ptr<rhi::ComputeBuffer>> &batchBounds,
-                                       const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision)
+                                       const std::vector<SceneMeshInstanceSeed> &seeds, uint64_t inputRevision,
+                                       SceneVisibilityPoseOffsets poseOffsets)
 {
     auto &frame = *m_impl;
     frame.uploadBytes = 0;
@@ -431,7 +474,9 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
             const auto &plane = frustum.GetPlane(static_cast<Frustum::PlaneIndex>(index));
             view.planes[index] = {plane.normal, plane.distance};
         }
+        ApplyPoseOffsets(view, poseOffsets);
         frame.Write(View, &view, sizeof(view));
+        frame.preparedView = view;
         return;
     }
     frame.inputRevision = 0;
@@ -440,13 +485,14 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
     frame.tileGrid = {};
     frame.hasStaticTiles = false;
     if (candidates.empty()) {
+        frame.EnsureEmptyBuffers();
         frame.ClearPoseBindings();
         return;
     }
     if (candidates.size() > std::numeric_limits<uint32_t>::max() ||
         batches.size() > std::numeric_limits<uint32_t>::max() / ArgumentStride)
         throw std::length_error("Scene mesh visibility input exceeds its GPU address range");
-    if (batchBounds.size() != batches.size())
+    if (!batchBounds.empty() && batchBounds.size() != batches.size())
         throw std::invalid_argument("Each mesh batch needs one bounds source");
     frame.batchRecords.clear();
     frame.tileRecords.clear();
@@ -459,7 +505,7 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
             throw std::invalid_argument("Scene mesh visibility batch exceeds its candidate range");
         const auto firstTile = static_cast<uint32_t>(frame.tileRecords.size());
         const auto tileCount = CeilDivide(batch.instanceCount, TileSize);
-        if (tileCount && batchBounds[index]) {
+        if (tileCount && index < batchBounds.size() && batchBounds[index]) {
             const auto &bounds = batchBounds[index];
             if (!poseRanges.empty() && poseRanges.back().bounds->GetBuffer() == bounds->GetBuffer() &&
                 poseRanges.back().firstTile + poseRanges.back().tileCount == firstTile)
@@ -506,14 +552,18 @@ void SceneMeshVisibilityFrame::Prepare(const std::vector<SceneVisibilityCandidat
     frame.Reserve(IndirectArguments, batches.size() * ArgumentStride,
                   Usage::Storage | Usage::Indirect | Usage::TransferSource, Memory::DeviceLocal);
     const uint64_t count = seeds.size();
-    frame.instanceGrid = DispatchGrid(CeilDivide(static_cast<uint32_t>(count), TileSize), caps);
+    frame.instanceGrid = count ? DispatchGrid(CeilDivide(static_cast<uint32_t>(count), TileSize), caps)
+                               : std::array<uint32_t, 2>{};
     view.instanceCount = static_cast<uint32_t>(count);
     view.instanceGroupsX = frame.instanceGrid[0];
-    frame.Reserve(InstanceSeeds, count * sizeof(SceneMeshInstanceSeed), Usage::Storage | Upload, Memory::Upload);
-    frame.Reserve(InstanceModels, count * sizeof(glm::mat4), Usage::Storage, Memory::DeviceLocal);
-    frame.Reserve(InstanceSkins, count * sizeof(GPUSkinInstanceData), Usage::Storage, Memory::DeviceLocal);
-    frame.Reserve(InstanceAux, count * sizeof(GPUInstanceAuxData), Usage::Storage, Memory::DeviceLocal);
-    frame.Write(InstanceSeeds, seeds.data(), count * sizeof(SceneMeshInstanceSeed));
+    if (count) {
+        frame.Reserve(InstanceSeeds, count * sizeof(SceneMeshInstanceSeed), Usage::Storage | Upload, Memory::Upload);
+        frame.Reserve(InstanceModels, count * sizeof(glm::mat4), Usage::Storage, Memory::DeviceLocal);
+        frame.Reserve(InstanceSkins, count * sizeof(GPUSkinInstanceData), Usage::Storage, Memory::DeviceLocal);
+        frame.Reserve(InstanceAux, count * sizeof(GPUInstanceAuxData), Usage::Storage, Memory::DeviceLocal);
+        frame.Write(InstanceSeeds, seeds.data(), count * sizeof(SceneMeshInstanceSeed));
+    }
+    ApplyPoseOffsets(view, poseOffsets);
     frame.Write(View, &view, sizeof(view));
     frame.Write(Candidates, candidates.data(), candidates.size() * sizeof(candidates.front()));
     frame.Write(Batches, frame.batchRecords.data(), frame.batchRecords.size() * sizeof(BatchRecord));
@@ -566,14 +616,14 @@ void SceneMeshVisibilityFrame::Record(SceneVisibilityStage stage, const rhi::Com
     if (size[0] == 0)
         return;
     const auto index = static_cast<size_t>(stage);
-    const auto pipeline = frame.program->m_impl->pipelines[index]->handle;
+    const auto pipeline = frame.program->m_impl->pipelines[index]->publication->Handle();
     if (stage != SceneVisibilityStage::Classify || frame.hasStaticTiles) {
         encoder.BindPipeline(pipeline);
         encoder.BindGroup(pipeline, 0, frame.groups[index]);
         encoder.Dispatch(size[0], size[1], 1);
     }
     if (stage == SceneVisibilityStage::Classify && !frame.poseBindings.empty()) {
-        const auto pose = frame.program->m_impl->pipelines[PosePipeline]->handle;
+        const auto pose = frame.program->m_impl->pipelines[PosePipeline]->publication->Handle();
         encoder.BindPipeline(pose);
         for (const auto &binding : frame.poseBindings) {
             encoder.BindGroup(pose, 0, binding.group);

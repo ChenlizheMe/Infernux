@@ -31,6 +31,16 @@ struct BodyModel
     uint4 dofs; // first dof, dof count, 1-based static pose row, static poses per world (world row only)
 };
 
+// Immutable physical parameters may vary by World while hierarchy/layout stay
+// common. Equal-world models retain one shared table and the same entrypoints.
+BodyModel worldBody(StructuredBuffer<BodyModel> source, uint world, uint row)
+{
+    uint rows, elementBytes;
+    source.GetDimensions(rows, elementBytes);
+    const uint count = source[0].subtree.y;
+    return source[(rows == count ? 0u : world * count) + row];
+}
+
 struct JointModel
 {
     uint4 indices; // type, qpos address, dof address, body
@@ -86,12 +96,14 @@ struct SpatialInertia
     float4 firstMomentMass;
 };
 
+[Differentiable]
 float4 mulQuat(float4 left, float4 right)
 {
     return float4(left.x * right.x - dot(left.yzw, right.yzw),
                   left.x * right.yzw + right.x * left.yzw + cross(left.yzw, right.yzw));
 }
 
+[Differentiable]
 float3 rotateVector(float3 vectorValue, float4 rotation)
 {
     const float s = rotation.x;
@@ -100,6 +112,7 @@ float3 rotateVector(float3 vectorValue, float4 rotation)
     return rotated + 2.0 * s * cross(u, vectorValue);
 }
 
+[Differentiable]
 float4 axisAngleQuat(float3 axis, float angle)
 {
     float sine, cosine;
@@ -118,11 +131,18 @@ float3 rotationVector(float4 rotation)
     return rotation.yzw * (angle / sine);
 }
 
+[Differentiable]
 float4 integrateQuat(float4 rotation, float3 velocity, float dt)
 {
+    const float4 unitRotation = normalize(rotation);
+    if (dot(velocity, velocity) == 0.0)
+    {
+        // The axis-angle limit has a nonzero derivative at rest.
+        const float4 delta = float4(1.0, (0.5 * dt) * velocity);
+        return normalize(mulQuat(unitRotation, delta));
+    }
     const float speed = length(velocity);
-    const float3 axis = speed > 0.0 ? velocity / speed : float3(0.0);
-    return normalize(mulQuat(normalize(rotation), axisAngleQuat(axis, dt * speed)));
+    return normalize(mulQuat(unitRotation, axisAngleQuat(velocity / speed, dt * speed)));
 }
 
 CartesianFrame cartesianFrame(float3 position, float4 rotation)

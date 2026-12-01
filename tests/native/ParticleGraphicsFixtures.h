@@ -112,7 +112,7 @@ struct ViewResources
         : device(owner), ownsLayout(!sharedLayout.IsValid())
     {
         UniformBufferObject camera{};
-        camera.model = camera.view = camera.proj = camera.previousViewProj = camera.inverseViewProj = glm::mat4(1.0f);
+        camera.viewProj = camera.view = camera.proj = camera.previousViewProj = camera.inverseViewProj = glm::mat4(1.0f);
         EngineGlobalsUBO frame{};
         const std::array<float, 8> shadow{0, 0, 1, 1, 0, 0, 0, 0};
         const auto upload = [&](const void *data, size_t bytes) {

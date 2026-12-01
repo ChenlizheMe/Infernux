@@ -205,7 +205,7 @@ bool ParticleGpuContactRuntime::CreateInternal(rhi::Device &device, uint32_t par
     }
 
     m_programCache = programCache ? programCache : std::make_shared<ParticleComputeProgramCache>(device);
-    m_layout = m_programCache->AcquireStorageLayout(9);
+    m_layout = m_programCache->AcquireStorageLayout(ParticleContactBindingCount);
     if (!m_layout.IsValid()) {
         Destroy();
         return false;

@@ -3,6 +3,7 @@
 #include "PhysicsDeviceQueryOutput.h"
 #include "PhysicsGpuPoseSource.h"
 #include "inxphygpu/render_pose_layout.slang"
+#include <array>
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/renderer/shader/ShaderProgramCode.h>
 
@@ -16,6 +17,8 @@ struct PhysicsGpuRenderPoseOutput
     /// Float32 buffers: four model columns and two world AABB records per mesh.
     std::shared_ptr<rhi::ComputeBuffer> models;
     std::shared_ptr<rhi::ComputeBuffer> bounds;
+    uint32_t firstOutput = 0;
+    std::shared_ptr<const void> sliceLease{};
 };
 
 struct PhysicsGpuRenderPoseBatch
@@ -50,8 +53,8 @@ class PhysicsGpuRenderPoses final
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     PrepareBoxes(const PhysicsGpuBoxExport &source, const std::vector<PhysicsDeviceQueryOutput> &outputs,
                  const std::vector<size_t> &scatter = {}) const;
-    void AppendMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
-                              uint32_t mask, uint32_t lanes, std::vector<rhi::ComputeBufferUpdate> &updates,
+    void AppendMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask,
+                              uint32_t lanes, std::vector<rhi::ComputeBufferUpdate> &updates,
                               std::vector<rhi::ComputeDispatchDesc> &dispatches,
                               std::vector<rhi::ComputeBufferRead> &reads,
                               const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus) const;
@@ -86,9 +89,17 @@ class PhysicsGpuRenderPoses final
     mutable Layout m_layout;
     mutable InputCache m_motionReadbackRows;
     mutable std::shared_ptr<rhi::ComputeBuffer> m_packedMotion;
+    struct OutputSlot
+    {
+        std::shared_ptr<rhi::ComputeBuffer> nodeModels;
+        InputCache meshParameters;
+        std::weak_ptr<const void> sliceLease;
+    };
+    static constexpr size_t kOutputRingSlots = 16;
     mutable std::vector<InputCache> m_levelParameters;
-    mutable std::shared_ptr<rhi::ComputeBuffer> m_nodeModels, m_models, m_bounds;
-    mutable std::weak_ptr<const PhysicsGpuRenderPoseOutput> m_pendingOutput;
+    mutable std::shared_ptr<rhi::ComputeBuffer> m_models, m_bounds;
+    mutable std::array<OutputSlot, kOutputRingSlots> m_outputSlots;
+    mutable size_t m_nextOutputSlot = 0;
 };
 
 } // namespace infernux

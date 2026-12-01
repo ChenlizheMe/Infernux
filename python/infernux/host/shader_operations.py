@@ -35,7 +35,7 @@ def build_shader_operations(project_path: str) -> tuple[Operation, ...]:
         ),
         operation(
             "infernux.shader.create", OperationKind.COMMAND,
-            "Create and import a static GPU asset with the Project creation service and shared Undo. Vertex, fragment/surface, shading-model and library templates use Python GPU types and portable filenames.",
+            "Register a static GPU asset with the Project creation service and shared Undo. The returned GUID identifies the registered source. Shader preparation runs in the editor queue and reports diagnostics in the Console.",
             lambda directory, name, stage="fragment": _create_shader(project_path, directory, name, stage),
             capability="asset.write",
             input_properties={"directory": {"type": "string"}, "name": {"type": "string"},

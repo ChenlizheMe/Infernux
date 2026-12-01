@@ -20,7 +20,7 @@ class VignetteEffect(FullScreenEffect):
         intensity: Vignette strength (0 = off, 1 = full black edges).
         smoothness: Falloff softness.
         roundness: Shape control (1 = circular, lower = squared).
-        rounded: Force perfectly circular regardless of aspect ratio.
+        rounded: Use a circular falloff at any aspect ratio.
     """
 
     name: ClassVar[str]

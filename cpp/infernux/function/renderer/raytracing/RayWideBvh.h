@@ -15,7 +15,10 @@ class RayWideBvhBuild
   public:
     RayWideBvhBuild(const RayMesh &mesh, uint32_t triangleBase, RayMeshPage &page);
     [[nodiscard]] bool Advance(uint32_t &budget);
-    [[nodiscard]] uint32_t Root() const noexcept { return m_root; }
+    [[nodiscard]] uint32_t Root() const noexcept
+    {
+        return m_root;
+    }
 
   private:
     void Encode(uint32_t source, uint32_t target);

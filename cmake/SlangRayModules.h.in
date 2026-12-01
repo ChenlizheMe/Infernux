@@ -30,15 +30,6 @@ inline const ShaderSourceModule &GetSlangRayTransportModule()
     return module;
 }
 
-inline const ShaderSourceModule &GetSlangRayScreenTraceModule()
-{
-    static const ShaderSourceModule module{"inx_ray_screen_trace", "<infernux/shader/ray_screen_trace.slang>", [] {
-            std::string source;
-@_ray_screen_trace_source@            return source;
-        }()};
-    return module;
-}
-
 inline const ShaderSourceModule &GetSlangRayBsdfModule()
 {
     static const ShaderSourceModule module{"inx_ray_bsdf", "<infernux/shader/ray_bsdf>", [] {

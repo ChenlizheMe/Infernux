@@ -7,6 +7,7 @@ add_library(InfernuxFoundation SHARED ${INFERNUX_FOUNDATION_SOURCES})
 add_library(InfernuxAudioRuntime SHARED ${INFERNUX_AUDIO_RUNTIME_SOURCES})
 add_library(InfernuxAssetRuntime SHARED ${INFERNUX_ASSET_RUNTIME_SOURCES})
 add_library(InfernuxParticleRuntime SHARED ${INFERNUX_PARTICLE_RUNTIME_SOURCES})
+add_library(InfernuxModelImport SHARED ${INFERNUX_MODEL_IMPORT_SOURCES})
 add_library(InfernuxShaderCompiler SHARED ${INFERNUX_SHADER_COMPILER_SOURCES})
 target_link_libraries(InfernuxShaderCompiler PRIVATE ${INFERNUX_SLANG_TARGET})
 infernux_add_rt_slang_module(InfernuxShaderCompiler)
@@ -56,6 +57,7 @@ set(INFERNUX_RUNTIME_DLL_TARGETS
     InfernuxAudioRuntime
     InfernuxAssetRuntime
     InfernuxParticleRuntime
+    InfernuxModelImport
     InfernuxShaderCompiler
     InfernuxRenderCore
     InfernuxRendererRuntime
@@ -67,6 +69,7 @@ set(INFERNUX_NATIVE_TARGETS
     InfernuxAudioRuntime
     InfernuxAssetRuntime
     InfernuxParticleRuntime
+    InfernuxModelImport
     InfernuxShaderCompiler
     InfernuxRenderCore
     InfernuxRendererRuntime
@@ -113,7 +116,16 @@ target_link_libraries(InfernuxAssetRuntime PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxAssetRuntime PRIVATE INFERNUX_ASSET_RUNTIME_EXPORTS=1)
 target_link_libraries(InfernuxParticleRuntime PUBLIC InfernuxRenderCore)
 target_compile_definitions(InfernuxParticleRuntime PRIVATE INFERNUX_PARTICLE_RUNTIME_EXPORTS=1)
-target_link_libraries(InfernuxShaderCompiler PUBLIC InfernuxFoundation Vulkan::Headers)
+target_link_libraries(InfernuxModelImport PRIVATE InfernuxFoundation assimp::assimp)
+if(WIN32)
+    add_custom_command(TARGET InfernuxModelImport POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:assimp>"
+            "$<TARGET_FILE_DIR:InfernuxModelImport>"
+        VERBATIM
+    )
+endif()
+target_link_libraries(InfernuxShaderCompiler PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxShaderCompiler PRIVATE INFERNUX_SHADER_COMPILER_EXPORTS=1)
 target_link_libraries(InfernuxRenderCore PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxRenderCore PRIVATE INFERNUX_RENDER_CORE_EXPORTS=1)
@@ -121,7 +133,7 @@ target_link_libraries(InfernuxRendererRuntime PUBLIC InfernuxFoundation)
 target_compile_definitions(InfernuxRendererRuntime PRIVATE INFERNUX_RENDERER_RUNTIME_EXPORTS=1)
 set_target_properties(
     InfernuxFoundation InfernuxAssetRuntime
-    InfernuxAudioRuntime InfernuxParticleRuntime InfernuxShaderCompiler
+    InfernuxAudioRuntime InfernuxParticleRuntime InfernuxModelImport InfernuxShaderCompiler
     InfernuxRenderCore InfernuxRendererRuntime InfernuxVulkanBackend
     PROPERTIES
     WINDOWS_EXPORT_ALL_SYMBOLS OFF
@@ -131,7 +143,7 @@ set_target_properties(
 set_target_properties(InfernuxAudioRuntime PROPERTIES C_VISIBILITY_PRESET hidden)
 if(UNIX AND NOT APPLE)
     # Keep linked archives local to the module or library that owns them.
-    foreach(_infernux_target IN ITEMS InfernuxFoundation InfernuxShaderCompiler _Infernux)
+    foreach(_infernux_target IN ITEMS InfernuxFoundation InfernuxModelImport InfernuxShaderCompiler _Infernux)
         target_link_options(${_infernux_target} PRIVATE "LINKER:--exclude-libs,ALL")
     endforeach()
 endif()
@@ -147,7 +159,10 @@ target_link_libraries(InfernuxRuntime PUBLIC
     InfernuxRendererRuntime
     InfernuxVulkanBackend
 )
-target_link_libraries(InfernuxRuntime PRIVATE lunasvg::lunasvg mikktspace stb)
+target_include_directories(InfernuxRuntime SYSTEM PUBLIC
+    $<TARGET_PROPERTY:assimp::assimp,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_link_libraries(InfernuxRuntime PRIVATE lunasvg::lunasvg mikktspace stb ${CMAKE_DL_LIBS})
 if(INFERNUX_USE_TARGET_PYTHON)
     target_link_libraries(InfernuxRuntime PRIVATE pybind11::headers InfernuxTargetPython)
 else()
@@ -159,6 +174,7 @@ else()
     target_link_libraries(InfernuxRuntime PRIVATE pybind11::headers Python3::Module)
 endif()
 target_link_libraries(_Infernux PRIVATE InfernuxRuntime)
+add_dependencies(_Infernux InfernuxModelImport)
 target_link_libraries(_InfernuxBootstrap PRIVATE InfernuxFoundation)
 if(WIN32)
     target_link_libraries(_InfernuxBootstrap PRIVATE user32)
@@ -227,9 +243,6 @@ if(INFERNUX_RELEASE_LTO)
     endif()
 endif()
 
-# The Vulkan layout projection needs headers; Slang owns target reflection.
-target_link_libraries(InfernuxShaderCompiler PRIVATE Vulkan::Headers)
-
 foreach(_infernux_target ${INFERNUX_NATIVE_TARGETS})
     # ProfileConfig.h is included by public renderer headers whose class
     # layouts contain profiling state in RelWithDebInfo.  Consumers must see
@@ -254,7 +267,6 @@ if(INFERNUX_FRAME_PROFILE_TERMINAL)
 endif()
 
 target_link_libraries(InfernuxRuntime PUBLIC
-    assimp::assimp
     SDL3::SDL3
     glm::glm
     imgui

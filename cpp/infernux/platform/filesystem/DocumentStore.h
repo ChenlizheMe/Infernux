@@ -6,6 +6,7 @@
 #include "PathWriteScope.h"
 #include <core/threading/JobSystem.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -170,6 +171,13 @@ class DocumentStore final
     INFERNUX_FOUNDATION_API bool Cancel(const std::shared_ptr<DocumentWriteTicket> &ticket);
     [[nodiscard]] INFERNUX_FOUNDATION_API DocumentPathMetrics GetMetrics(const std::string &path) const;
     [[nodiscard]] INFERNUX_FOUNDATION_API DocumentFileState CaptureFileState(const std::string &path) const;
+    /// Per-path 16-commit self-write fingerprint ring & in-flight write queries for zero-false-positive OS watcher echo suppression.
+    [[nodiscard]] INFERNUX_FOUNDATION_API bool MatchesRecentSelfWrite(const std::string &path,
+                                                                      const DocumentFileState &state) const;
+    [[nodiscard]] INFERNUX_FOUNDATION_API bool IsCurrentDiskSelfWrite(const std::string &path) const;
+    [[nodiscard]] INFERNUX_FOUNDATION_API bool HasInFlightWrite(const std::string &path) const;
+    INFERNUX_FOUNDATION_API void RecordSelfWriteState(const std::string &path, const DocumentFileState &state);
+    INFERNUX_FOUNDATION_API void ClearSelfWriteHistory(const std::string &path);
     /// True when no document write is queued or executing.  Editor-facing
     /// transactions use this to remain responsive while IO workers drain.
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsIdle() const;
@@ -258,12 +266,59 @@ class DocumentStore final
         DocumentFileState fileState;
     };
 
+    static constexpr size_t kSelfWriteRingCapacity = 16;
+
+    struct SelfWriteCommit
+    {
+        DocumentFileState fileState;
+        uint64_t sequence = 0;
+    };
+
     struct PathHistory
     {
         uint64_t submitted = 0;
         uint64_t succeeded = 0;
         uint64_t failed = 0;
         std::optional<CommittedChainState> committed;
+        std::array<SelfWriteCommit, kSelfWriteRingCapacity> recentSelfWrites{};
+        size_t selfWriteHead = 0;
+        size_t selfWriteCount = 0;
+
+        void PushSelfWrite(const DocumentFileState &state, uint64_t seq) noexcept
+        {
+            if (!state.exists)
+                return;
+            // Duplicate acknowledgements retain the same published revision.
+            if (selfWriteCount > 0) {
+                const size_t last = (selfWriteHead + kSelfWriteRingCapacity - 1) % kSelfWriteRingCapacity;
+                if (recentSelfWrites[last].fileState == state) {
+                    recentSelfWrites[last].sequence = seq;
+                    return;
+                }
+            }
+            recentSelfWrites[selfWriteHead] = {state, seq};
+            selfWriteHead = (selfWriteHead + 1) % kSelfWriteRingCapacity;
+            if (selfWriteCount < kSelfWriteRingCapacity)
+                ++selfWriteCount;
+        }
+
+        [[nodiscard]] bool ContainsSelfWrite(const DocumentFileState &state) const noexcept
+        {
+            if (!state.exists || selfWriteCount == 0)
+                return false;
+            for (size_t i = 0; i < selfWriteCount; ++i) {
+                const size_t idx = (selfWriteHead + kSelfWriteRingCapacity - 1 - i) % kSelfWriteRingCapacity;
+                if (recentSelfWrites[idx].fileState == state)
+                    return true;
+            }
+            return false;
+        }
+
+        void ClearSelfWrites() noexcept
+        {
+            selfWriteHead = 0;
+            selfWriteCount = 0;
+        }
     };
 
     static std::string ResolvePath(const std::string &path);

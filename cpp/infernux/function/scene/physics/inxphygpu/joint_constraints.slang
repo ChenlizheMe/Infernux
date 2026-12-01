@@ -30,7 +30,10 @@ void emit_joint_constraint_rows(uint3 id : SV_DispatchThreadID)
     const uint4 counts = jointConstraintDimensions[0];
     if (id.x >= counts.x)
         return;
-    const JointConstraintModel constraint = jointConstraints[id.x];
+    uint tableRows, elementBytes;
+    jointConstraints.GetDimensions(tableRows, elementBytes);
+    const uint tableBase = tableRows == counts.x ? 0u : id.y * counts.x;
+    const JointConstraintModel constraint = jointConstraints[tableBase + id.x];
     const uint4 source = constraint.source;
     const uint positionBase = id.y * counts.y;
     uint3 dof = uint3(source.y, 0, 0);

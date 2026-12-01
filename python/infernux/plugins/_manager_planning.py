@@ -346,7 +346,7 @@ class _InstallPlanningMixin:
         control_root = package_control_root(self.project_root, reference)
         control_path = os.path.join(control_root, PACKAGE_MANIFEST)
         control_guid = str(preview.metadata["control_guid"])
-        manifest_payload = (
+        (
             json.dumps(preview.metadata, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
         owned, actual_control = self._preflight_file(

@@ -2,19 +2,11 @@
 
 /**
  * @file EditorThemeRegistry.h
- * @brief Single source of truth + runtime theme manager for the editor.
+ * @brief Theme colors and metrics shared by native and Python panels.
  *
- * Token values live in EditorThemeTable.inl (X-macro base theme). At runtime
- * the registry holds an *active* theme (base + optional overrides) so the whole
- * editor can be re-skinned and switched from one place:
- *
- *   - C++ panels & ImGui global style read the ACTIVE theme via Colors()/Color().
- *   - Python's Theme class mirrors the active theme via the pybind getters.
- *   - ApplyImGuiColors() drives ImGui's global palette so EVERY built-in widget
- *     (C++ and Python) is themed from this one place.
- *
- * Switching is cheap: SetActiveTheme() swaps the active maps, bumps a generation
- * counter, and (via the binding) re-applies the ImGui palette once.
+ * EditorThemeTable.inl supplies the defaults. A theme switch replaces the
+ * active maps and advances their generation. The Python binding also applies
+ * the resulting palette to ImGui.
  */
 
 #include <functional>
@@ -52,7 +44,7 @@ class EditorThemeRegistry
     static const std::string &ActiveTheme();
     /// Switch the active theme. No-op (returns false) for unknown names.
     static bool SetActiveTheme(const std::string &name);
-    /// Bumped whenever the active theme changes — cheap change detection.
+    /// Advances when the active theme changes.
     static unsigned long Generation();
     static void Register(const std::string &name, const std::string &owner,
                          const std::unordered_map<std::string, ImVec4> &colors,
@@ -77,7 +69,7 @@ class EditorThemeRegistry
                               const std::string &base = "infernux");
 
     /// Push the active theme's palette into ImGui's global style colors.
-    /// Themes every built-in widget at once (C++ and Python). Cheap; call on
+    /// Apply the active palette to ImGui. Call on
     /// startup and once per theme switch.
     static void ApplyImGuiColors();
     static void ConfigureImGuiDimensions(ImGuiStyle &style, float scale = 1.0f);

@@ -7,7 +7,8 @@ from infernux.compute import Buffer
 from infernux.lib import PenetrationResult, RaycastHit
 from infernux.lib import PhysicsBackend as PhysicsBackend
 from infernux.components.builtin.collider import Collider
-from .joint_batch import HingeJointBatch as HingeJointBatch
+from infernux.nn import Tensor
+from ._rigid_adjoint import ConstraintGradients as ConstraintGradients, RecordedConstraintStep as RecordedConstraintStep
 from .participant import Participant as Participant, PhysicsBuildPlan as PhysicsBuildPlan
 
 
@@ -268,4 +269,15 @@ class Physics:
     def get_ignore_collision(collider1: Any, collider2: Any) -> bool: ...
 
 
-__all__ = ["Physics", "HingeJointBatch", "Participant", "PhysicsBuildPlan"]
+def differentiable_rigid_step(
+    qpos: Tensor, qvel: Tensor, solved_acceleration: Tensor, body_parameters: Tensor, frozen_axes: Tensor,
+) -> tuple[Tensor, Tensor]: ...
+def differentiable_contact_force(
+    residual: Tensor, diagonal: Tensor, coefficients: Tensor, *, mode: str,
+) -> Tensor: ...
+
+
+__all__ = [
+    "Physics", "Participant", "PhysicsBuildPlan", "ConstraintGradients", "RecordedConstraintStep",
+    "differentiable_rigid_step", "differentiable_contact_force",
+]

@@ -26,7 +26,7 @@ def test_editor_splash_does_not_force_global_topmost():
         splash.close()
 
 
-@pytest.mark.parametrize("preparation", ["absent", "ready", "pending"])
+@pytest.mark.parametrize("preparation", ["absent", "ready", "pending", "reuse_venv"])
 def test_hub_uses_the_installed_sdks_startup_entry_without_importing_unprovided_modules(tmp_path, preparation):
     site = tmp_path / 'installed-sdk'
     package = site / 'infernux'
@@ -46,8 +46,10 @@ def test_hub_uses_the_installed_sdks_startup_entry_without_importing_unprovided_
     files = ['infernux/__init__.py', 'infernux/version.py', 'infernux/engine.py', 'infernux/lib.py']
     if preparation != 'absent':
         files.append('infernux_editor.py')
+        guard = 'raise AssertionError("Existing venv entered dependency preparation")\n' if preparation == 'reuse_venv' else ''
         (site / 'infernux_editor.py').write_text(
             'import sys\nfrom pathlib import Path\n'
+            f'{guard}'
             f'def prepare(project):\n    assert "infernux" not in sys.modules\n    return {preparation == "pending"}\n'
             f'def launch_clean(project):\n    Path({str(report)!r}).write_text("fresh")\n    return 0\n',
             encoding='utf-8',
@@ -56,7 +58,8 @@ def test_hub_uses_the_installed_sdks_startup_entry_without_importing_unprovided_
     metadata.mkdir()
     (metadata / 'METADATA').write_text('Metadata-Version: 2.1\nName: infernux\nVersion: 0.4.3\n')
     (metadata / 'RECORD').write_text(''.join(name + ',,\n' for name in files))
-    bootstrap = f'import sys;sys.path.insert(0,{str(site)!r});exec({editor_launch_script(installed=True)!r})'
+    script = editor_launch_script(installed=True, prepare_dependencies=preparation != 'reuse_venv')
+    bootstrap = f'import sys;sys.path.insert(0,{str(site)!r});exec({script!r})'
     result = subprocess.run([sys.executable, '-I', '-S', '-c', bootstrap, str(tmp_path)], capture_output=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
     assert report.read_text() == ('fresh' if preparation == 'pending' else 'engine')

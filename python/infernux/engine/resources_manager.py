@@ -35,6 +35,7 @@ from infernux.engine.import_coordinator import (
     AssetFsEvent,
     AssetFsEventKind,
     ImportCoordinator,
+    ProjectSourceWrite,
     is_document_store_temporary_path,
 )
 from infernux.debug import Debug
@@ -270,6 +271,8 @@ class ResourceChangeHandler(FileSystemEventHandler):
         self._initial_scan_transaction_id: str | None = None
         self._coordinator = ImportCoordinator(max_attempts=8)
         self._active_watcher_import = None
+        self._watcher_shader_reloads = {}
+        self._registered_shader_imports = {}
         self._shader_cache_invalidation_callbacks = []
         self._asset_database = engine.get_asset_database()
         if self._asset_database is None:
@@ -373,20 +376,17 @@ class ResourceChangeHandler(FileSystemEventHandler):
             self._wake_editor()
         return processed
 
-    def publish_script_sources(self, paths, *, snapshots=None, timeout=180.0, rebuild_helpers=False) -> dict[str, bytes]:
-        """Publish one owner-side source snapshot through the normal script barrier."""
-        if not paths:
-            return {}
+    def begin_script_source_publication(self, paths, *, snapshots=None, rebuild_helpers=False):
+        """Submit a batch whose completion can be observed between editor frames."""
         if self._initial_scan_transaction_id is not None:
             raise RuntimeError("Finish the initial script publication first")
         transaction_id = self.begin_script_transaction(paths)
         state = self._script_transactions[transaction_id]
         state.rebuild_helpers = rebuild_helpers
-        if snapshots is not None:
-            # The caller staged the complete closure from these exact bytes.
-            state.closure_seeded = True
+        # A caller with snapshots already selected the complete closure.
+        state.closure_seeded = snapshots is not None
+        changes = []
         try:
-            changes = []
             for path in paths:
                 change = self._check_script(
                     path, catalog_event=None, origin="initial_scan",
@@ -396,34 +396,60 @@ class ResourceChangeHandler(FileSystemEventHandler):
                 if change is None:
                     raise RuntimeError(f"Could not capture script source: {path}")
                 changes.append(change)
+        except BaseException:
+            self._abort_initial_scan_transaction(state)
+            raise
+        return state, changes
+
+    def poll_script_source_publication(self, publication):
+        """Return the exact published source bytes, or None while pending."""
+        from infernux.components.script_loader import get_script_error_by_path
+
+        state, changes = publication
+        if state.transaction_id in self._script_transactions:
+            if state.durable_token is None:
+                for change in changes:
+                    if self._script_change_collector.latest(change.path) != change.revision:
+                        self._abort_initial_scan_transaction(state)
+                        raise _ScriptSourceChanged(f"Script source changed during publication: {change.path}")
+            return None
+        if state.error is not None:
+            if isinstance(state.error, (OSError, _ScriptSourceChanged)):
+                raise state.error
+            raise RuntimeError(f"Script publication failed: {state.error}") from state.error
+        for change in changes:
+            if self._script_change_collector.last_known_good(change.path) != change.revision:
+                if detail := get_script_error_by_path(change.path):
+                    raise RuntimeError(f"Script publication failed: {change.path}: {detail}")
+                raise RuntimeError(f"Script revision was not published: {change.path}")
+        return {change.path: change.source for change in changes}
+
+    def cancel_script_source_publication(self, publication):
+        state, _ = publication
+        if state.transaction_id in self._script_transactions and state.durable_token is None:
+            self._abort_initial_scan_transaction(state)
+
+    def publish_script_sources(self, paths, *, snapshots=None, timeout=180.0, rebuild_helpers=False) -> dict[str, bytes]:
+        """Drive the same source publication synchronously when there is no frame loop."""
+        if not paths:
+            return {}
+        publication = self.begin_script_source_publication(
+            paths, snapshots=snapshots, rebuild_helpers=rebuild_helpers,
+        )
+        state, _ = publication
+        try:
             deadline = time.monotonic() + timeout
-            while transaction_id in self._script_transactions:
+            while True:
                 self.process_pending_reloads(force=True)
-                if transaction_id not in self._script_transactions:
-                    break
+                sources = self.poll_script_source_publication(publication)
+                if sources is not None:
+                    return sources
                 now = time.monotonic()
                 if now >= deadline:
                     raise RuntimeError("Script publication did not finish")
                 time.sleep(max(0., min(state.read_retry_at, deadline) - now))
-            if state.error is not None:
-                if isinstance(state.error, (OSError, _ScriptSourceChanged)):
-                    raise state.error
-                raise RuntimeError(f"Script publication failed: {state.error}") from state.error
-            from infernux.components.script_loader import get_script_error_by_path
-
-            unpublished = [change for change in changes
-                           if self._script_change_collector.last_known_good(change.path) != change.revision]
-            for change in unpublished:
-                if detail := get_script_error_by_path(change.path):
-                    raise RuntimeError(f"Script publication failed: {change.path}: {detail}")
-            if unpublished:
-                raise RuntimeError(f"Script revision was not published: {unpublished[0].path}")
-            return {change.path: change.source for change in changes}
-
         except BaseException:
-            state = self._script_transactions.get(transaction_id)
-            if state is not None and state.durable_token is None:
-                self._abort_initial_scan_transaction(state)
+            self.cancel_script_source_publication(publication)
             raise
 
     def publish_saved_play_scripts(self, paths) -> None:
@@ -439,22 +465,66 @@ class ResourceChangeHandler(FileSystemEventHandler):
                     raise
                 time.sleep(0.01)
 
+    def prepare_saved_play_scripts(self, paths):
+        """Publish the saved snapshot between frames, without driving a nested loop."""
+        paths = tuple(paths)
+        retry_deadline = time.monotonic() + 0.5
+        while True:
+            publication = None
+            try:
+                snapshots, missing = {}, {}
+                slice_end = time.perf_counter() + 0.004
+                for path in paths:
+                    self._read_play_script_source(path, snapshots, missing)
+                    if time.perf_counter() >= slice_end:
+                        yield
+                        slice_end = time.perf_counter() + 0.004
+                batch = self._plan_play_snapshot_publication(snapshots, missing)
+                if not batch:
+                    return
+                publication = self.begin_script_source_publication(
+                    tuple(batch), snapshots=batch, rebuild_helpers=True,
+                )
+                deadline = time.monotonic() + 10.0
+                while self.poll_script_source_publication(publication) is None:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Script publication did not finish")
+                    yield
+                return
+            except (PermissionError, _ScriptSourceChanged):
+                if time.monotonic() >= retry_deadline:
+                    raise
+            finally:
+                if publication is not None:
+                    self.cancel_script_source_publication(publication)
+            yield
+
     def _publish_play_snapshot(self, paths) -> None:
+        batch = self._capture_play_snapshot(paths)
+        if batch:
+            self.publish_script_sources(tuple(batch), snapshots=batch, timeout=10., rebuild_helpers=True)
+
+    def _capture_play_snapshot(self, paths):
+        snapshots, missing = {}, {}
+        for path in paths:
+            self._read_play_script_source(path, snapshots, missing)
+        return self._plan_play_snapshot_publication(snapshots, missing)
+
+    @staticmethod
+    def _read_play_script_source(path, snapshots, missing):
+        key = path_key(path)
+        try:
+            with open(path, "rb") as stream:
+                snapshots[key] = (path, stream.read())
+        except FileNotFoundError:
+            missing[key] = path
+
+    def _plan_play_snapshot_publication(self, snapshots, missing):
         from infernux.components.script_loader import get_script_error_by_path
 
         graph = self._dependency_graph
-        snapshots = {}
         changed = {}
-        missing = {}
-        for path in paths:
-            key = path_key(path)
-            try:
-                with open(path, "rb") as stream:
-                    source = stream.read()
-            except FileNotFoundError:
-                missing[key] = path
-                continue
-            snapshots[key] = (path, source)
+        for path, source in snapshots.values():
             if graph.published_source(path) != source or get_script_error_by_path(path):
                 changed[path] = source
         # A replacement may briefly remove the file while opening the snapshot.
@@ -478,7 +548,8 @@ class ResourceChangeHandler(FileSystemEventHandler):
             current_dependents = graph.affected_closure(changed)
             keys = {path_key(path) for path in changed} | {module.path_key for module in (*affected, *current_dependents)}
             batch = dict(snapshots[key] for key in sorted(keys & snapshots.keys()))
-            self.publish_script_sources(tuple(batch), snapshots=batch, timeout=10., rebuild_helpers=True)
+            return batch
+        return {}
 
     @staticmethod
     def _is_meta_sidecar_path(file_path: str) -> bool:
@@ -625,6 +696,8 @@ class ResourceChangeHandler(FileSystemEventHandler):
         return (
             self._coordinator.pending_count
             + int(self._active_watcher_import is not None)
+            + len(self._watcher_shader_reloads)
+            + len(self._registered_shader_imports)
             + self._script_change_collector.pending_count
             + self._script_change_collector.completed_count
         )
@@ -642,9 +715,12 @@ class ResourceChangeHandler(FileSystemEventHandler):
 
         if force and self._active_watcher_import is not None:
             self._asset_database._complete_pending_watcher_import()
+        if self._active_watcher_import is None:
+            self._poll_watcher_shader_reloads(wait=force)
 
-        # The active source keeps its coordinator claim through native commit.
-        # Later notifications remain coalescible while its worker is running.
+        # The catalog has one writer. A shader that has finished its catalog
+        # transaction keeps only its coordinator claim while Slang is running.
+        # That claim orders edits to this source while unrelated assets proceed.
         events = (self._coordinator.drain(force=force, max_events=None if force else 1)
                   if self._active_watcher_import is None else ())
         if events:
@@ -668,6 +744,11 @@ class ResourceChangeHandler(FileSystemEventHandler):
                 retained = self._dispatch_event(event)
                 if retained and force:
                     self._asset_database._complete_pending_watcher_import()
+                    self._poll_watcher_shader_reloads(wait=True)
+                elif force and event.kind is AssetFsEventKind.MOVED and event.project_write is not None:
+                    relocated = self._coordinator.claim_relocated_project_write(event)
+                    if relocated is not None:
+                        events.append(relocated)
             except Exception as exc:
                 self._handle_asset_event_failure(event, exc)
             finally:
@@ -685,7 +766,141 @@ class ResourceChangeHandler(FileSystemEventHandler):
         if force or not self._frontend_worker_running:
             self.process_script_worker()
             processed += self._drain_script_results()
+        if self._registered_shader_imports:
+            self._poll_registered_shader_imports(wait=force)
         return processed + len(events)
+
+    def pending_refreshed_shader_sources(self) -> set[str]:
+        return {guid for _, _, _, _, _, sources in self._registered_shader_imports.values() for guid in sources}
+
+    def prepare_registered_shader(self, path, guid, *, previous_path="", removed_surface=False, refreshed_sources=()):
+        """Prepare the program changes from a committed catalog revision."""
+        from infernux.engine.interaction import current_action_origin
+
+        native = self._engine
+        if not native.has_renderer:
+            return
+        previous = self._registered_shader_imports.pop(guid, None)
+        if previous is not None:
+            previous[2].cancel()
+        if refreshed_sources:
+            sources = set(refreshed_sources)
+            for key, publication in tuple(self._registered_shader_imports.items()):
+                if key in sources or not sources.isdisjoint(publication[-1]):
+                    publication[2].cancel()
+                    del self._registered_shader_imports[key]
+        if previous_path:
+            self._rejected_compiled_assets.discard(path_key(previous_path))
+            # Relocation can overtake a queued save. Prepare the destination's
+            # metadata and program together from its current source revision.
+            if not refreshed_sources and self._coordinator.relocate_project_write(previous_path, path, guid):
+                self._wake_editor()
+                return
+        if refreshed_sources:
+            ticket = native._begin_shader_author_reload(path, refreshed_sources=refreshed_sources)
+        else:
+            ticket = (native._begin_shader_author_reload(path, guid) if removed_surface
+                      else native._begin_shader_author_reload(path))
+        self._registered_shader_imports[guid] = (path, native, ticket, current_action_origin(), removed_surface,
+                                                 refreshed_sources)
+        self._wake_editor()
+
+    def submit_project_shader_edit(self, path: str) -> None:
+        """Hand a committed Project source revision to the shared import queue."""
+        from infernux.core.assets import AssetManager
+        from infernux.engine.interaction import current_action_origin
+
+        fingerprint = AssetManager._capture_file_fingerprint(path)
+        authored = ProjectSourceWrite(current_action_origin().value, fingerprint)
+        guid = self._asset_database.get_guid_from_path(path)
+        self._coordinator.submit(AssetFsEventKind.MODIFIED, path, guid_hint=guid, debounce_seconds=0,
+                                 project_write=authored)
+        AssetManager._remember_watcher_echo("modified", path, "", fingerprint)
+        self._wake_editor()
+
+    def _watcher_has_successor(self, event: AssetFsEvent) -> bool:
+        if event.project_write is not None:
+            from infernux.core.assets import AssetManager
+
+            self._coordinator.acknowledge_project_write_echo(
+                event, lambda: AssetManager._capture_file_fingerprint(event.path) == event.project_write.fingerprint,
+            )
+        return self._coordinator.has_source_successor(event)
+
+    def _poll_registered_shader_imports(self, *, wait: bool) -> None:
+        from infernux.core.assets import AssetManager
+        from infernux.engine.interaction import action_origin_scope
+
+        for guid, (path, native, ticket, origin, removed_surface, refreshed_sources) in tuple(
+            self._registered_shader_imports.items()
+        ):
+            source_current = (not self._asset_database.get_path_from_guid(guid) if removed_surface
+                              else self._asset_database.get_guid_from_path(path) == guid)
+            if not source_current:
+                ticket.cancel()
+                del self._registered_shader_imports[guid]
+                continue
+            try:
+                error = native._try_commit_shader_author_reload(ticket, wait=wait)
+                while (removed_surface or refreshed_sources) and ticket.superseded:
+                    ticket = (native._begin_shader_author_reload(path, guid) if removed_surface else
+                              native._begin_shader_author_reload(path, refreshed_sources=refreshed_sources))
+                    self._registered_shader_imports[guid] = (path, native, ticket, origin, removed_surface,
+                                                             refreshed_sources)
+                    if not wait:
+                        error = None
+                        self._wake_editor()
+                        break
+                    error = native._try_commit_shader_author_reload(ticket, wait=True)
+            except Exception as exc:
+                ticket.cancel()
+                del self._registered_shader_imports[guid]
+                Debug.log_error(f"Shader publication failed: {path}: {exc}")
+                continue
+            if error is None:
+                continue
+            del self._registered_shader_imports[guid]
+            if not ticket.superseded:
+                with action_origin_scope(origin):
+                    if removed_surface:
+                        sources = native._shader_reload_sources
+                        if sources:
+                            AssetManager._publish_shader_compile_result(sources[0], error, native)
+                            if not error:
+                                self._notify_shader_reloaded(sources[0])
+                    else:
+                        if refreshed_sources:
+                            AssetManager._record_refreshed_shader_outcome(refreshed_sources, error)
+                        AssetManager._publish_shader_compile_result(path, error, native)
+                        if error:
+                            self._rejected_compiled_assets.add(path_key(path))
+                        else:
+                            self._rejected_compiled_assets.discard(path_key(path))
+                            AssetManager.note_imported_disk_change(path, capture_file_state=False)
+                            self._notify_shader_reloaded(path)
+                self._wake_editor()
+            if not wait:
+                break
+
+    def _poll_watcher_shader_reloads(self, *, wait: bool) -> None:
+        for event, (native, ticket, finish) in tuple(self._watcher_shader_reloads.items()):
+            try:
+                if self._watcher_has_successor(event):
+                    ticket.cancel()
+                    outcome, error = "superseded", ""
+                else:
+                    error = native._try_commit_shader_author_reload(ticket, wait=wait)
+                    if error is None:
+                        continue
+                    outcome = "superseded" if ticket.superseded else "published"
+            except Exception as exc:
+                ticket.cancel()
+                outcome = "failed"
+                error = exc
+            del self._watcher_shader_reloads[event]
+            finish(outcome, error)
+            if not wait and outcome != "superseded":
+                break
 
     def _handle_asset_event_failure(self, event: AssetFsEvent, exc: Exception) -> None:
         if isinstance(exc, _AssetLocalWritePending):
@@ -1249,25 +1464,51 @@ class ResourceChangeHandler(FileSystemEventHandler):
             resolve_script_from_guid,
         )
         from infernux.engine.play_mode import PlayModeManager
+        from infernux.engine.script_dependency_graph import DependencyKind
 
         graph = self._dependency_graph
         if graph is None or PlayModeManager.instance() is None:
             return None
         _, _, descriptors = _collect_scene_document_python_descriptors(document)
+        script_guids = {
+            _decode_python_component_record(descriptor, location)[0]
+            for _, location, descriptor in descriptors
+        }
         roots = set()
-        for _, location, descriptor in descriptors:
-            guid = _decode_python_component_record(descriptor, location)[0]
+        for guid in script_guids:
             path = resolve_script_from_guid(guid, self._asset_database)
             if path and graph.owns_path(path):
                 roots.add(path)
         if not roots:
             return None
 
-        # Reparse current files together: a component may start importing a
-        # helper in the same save, so the published edges alone are insufficient.
         python_catalog = {
             path for path in self._asset_database.get_all_asset_paths() if is_host_python_source(path)
         } | roots
+        # An unchanged, resolved closure only needs the published modules.
+        # A new catalog entry may resolve an import previously seen as external.
+        for path in roots.union(graph.dependency_paths(roots)):
+            record = graph.module_for_path(path)
+            if record is None or record.parse_error or any(
+                edge.target is None and edge.kind in (DependencyKind.UNRESOLVED, DependencyKind.DYNAMIC)
+                for edge in record.dependencies
+            ):
+                break
+            try:
+                with open(path, "rb") as stream:
+                    if graph.published_source(path) != stream.read():
+                        break
+            except FileNotFoundError:
+                break
+        else:
+            if all(
+                graph.module_for_path(path) is not None or not graph.owns_path(path)
+                for path in python_catalog
+            ):
+                return None
+
+        # Reparse changed files together so newly added imports and their
+        # providers can be published in the same transaction.
         sources = {}
         changed = {}
         for path in sorted(python_catalog):
@@ -1582,6 +1823,9 @@ class ResourceChangeHandler(FileSystemEventHandler):
 
     def _dispatch_event(self, event: AssetFsEvent) -> bool:
         from infernux.core.assets import AssetManager
+        if (event.kind is AssetFsEventKind.MODIFIED and event.project_write is not None
+                and self._asset_database.get_guid_from_path(event.path) != event.guid_hint):
+            return False
         if event.kind is AssetFsEventKind.META_DELETED:
             # META_DELETED is advisory: watchdog may deliver it after the
             # owning asset was renamed/deleted or after an atomic sidecar
@@ -1592,7 +1836,9 @@ class ResourceChangeHandler(FileSystemEventHandler):
             if (not os.path.isfile(event.path + ".meta")
                     and AssetManager.is_meta_watcher_suppressed(event.path)):
                 return False
-        elif event.kind is not AssetFsEventKind.META_MODIFIED and self._is_source_watcher_echo(event):
+        elif (event.kind is not AssetFsEventKind.META_MODIFIED
+              and (event.kind is not AssetFsEventKind.MODIFIED or event.project_write is None)
+              and self._is_source_watcher_echo(event)):
             return False
         if self._reload is not None and event.kind not in (
             AssetFsEventKind.META_DELETED, AssetFsEventKind.META_MODIFIED,
@@ -1629,12 +1875,14 @@ class ResourceChangeHandler(FileSystemEventHandler):
         return False
 
     def _begin_watcher_import(self, event: AssetFsEvent, *, metadata_only: bool = False) -> bool:
+        from infernux.core.asset_types import SHADER_DEPENDENCY_EXTENSIONS, SHADER_EXTENSIONS
         from infernux.core.assets import AssetManager
         from infernux.engine.interaction import ActionOrigin, action_origin_scope
 
         path = event.path
         if not self._source_ready_for_import(path):
             return False
+        prepare_first_shader = source_extension(path) in SHADER_EXTENSIONS | SHADER_DEPENDENCY_EXTENSIONS
         database = self._asset_database
         documents = None
         asset_guid = ""
@@ -1643,15 +1891,22 @@ class ResourceChangeHandler(FileSystemEventHandler):
         successor = False
         move_source = ""
         rejected = None
+        origin = ActionOrigin.EXTERNAL
+        committed_write = False
 
         def ready(result, before_write):
-            nonlocal documents, asset_guid, runtime, created, successor, move_source, rejected
-            successor = self._coordinator.has_source_successor(event)
-            if successor:
-                return False
-            with action_origin_scope(ActionOrigin.EXTERNAL):
-                try:
-                    if not metadata_only and self._is_source_watcher_echo(event):
+            nonlocal documents, asset_guid, runtime, created, successor, move_source, rejected, origin
+            nonlocal committed_write
+            try:
+                successor = self._watcher_has_successor(event)
+                if successor:
+                    return False
+                if before_write and event.project_write is not None and result.guid == event.guid_hint:
+                    committed_write = AssetManager._capture_file_fingerprint(path) == event.project_write.fingerprint
+                    if committed_write:
+                        origin = ActionOrigin(event.project_write.origin)
+                with action_origin_scope(origin):
+                    if not metadata_only and event.project_write is None and self._is_source_watcher_echo(event):
                         return False
                     created = event.kind is AssetFsEventKind.CREATED and result.operation == "import"
                     if created and result._authored_metadata_guid:
@@ -1665,33 +1920,45 @@ class ResourceChangeHandler(FileSystemEventHandler):
                         preflight = self._preflight_modified(
                             path, metadata_only=metadata_only,
                             metadata_file_state=result._observed_metadata if metadata_only else None,
+                            committed_write=committed_write,
                         )
                         if preflight is None:
                             return False
                         documents, asset_guid = preflight
                     if result.operation == "reimport":
                         runtime = AssetManager._reimport_shader_runtime(path, database.get_meta_by_guid(result.guid))
+                    elif prepare_first_shader:
+                        runtime = AssetManager._reimport_shader_runtime(path, None)
                     AssetManager._suppress_meta_watcher(path)
                     return True
-                except Exception as exc:
-                    rejected = exc
-                    return False
+            except Exception as exc:
+                rejected = exc
+                return False
 
-        def finished(outcome, result, old_version, old_scale):
-            self._active_watcher_import = None
-            with action_origin_scope(ActionOrigin.EXTERNAL):
+        def finished(outcome, result, old_version, old_scale, *, shader_error=None):
+            if self._active_watcher_import is event:
+                self._active_watcher_import = None
+            deferred = False
+            with action_origin_scope(origin):
                 try:
                     if rejected is not None:
                         raise rejected
+                    if isinstance(shader_error, Exception):
+                        raise shader_error
+                    if outcome == "retry_source":
+                        self._reschedule_asset_event(event, retry=True, authored_guid=result._authored_metadata_guid)
+                        return
                     has_successor = successor or (
-                        outcome in {"superseded", "busy"} and self._coordinator.has_source_successor(event)
+                        outcome in {"superseded", "busy"} and self._watcher_has_successor(event)
                     )
                     if has_successor or outcome in {"superseded", "busy"}:
                         if documents is not None:
                             documents._cancel_external_resource_change_preflight(path, guid=asset_guid)
                         # The queued source import reads the sidecar too. A
                         # deferred older sidecar event would block that source.
-                        if not (has_successor and metadata_only):
+                        relocated = (event.project_write is not None
+                                     and database.get_guid_from_path(path) != event.guid_hint)
+                        if not relocated and not (has_successor and metadata_only):
                             self._reschedule_asset_event(event, retry=False, authored_guid=result._authored_metadata_guid)
                         return
                     if outcome == "skipped":
@@ -1713,7 +1980,19 @@ class ResourceChangeHandler(FileSystemEventHandler):
                     if not result.database_committed:
                         AssetManager._meta_write_suppression.pop(AssetManager._normalize_asset_path(path), None)
                     if result:
+                        if shader_error is None and runtime.get("has_shader_runtime"):
+                            native = runtime["native"]
+                            ticket = native._begin_shader_author_reload(path)
+
+                            def resume(outcome, error):
+                                finished(outcome, result, old_version, old_scale, shader_error=error)
+
+                            self._watcher_shader_reloads[event] = (native, ticket, resume)
+                            deferred = True
+                            return
                         if result.operation == "reimport":
+                            if shader_error is not None:
+                                runtime["shader_reload_error"] = shader_error
                             result = AssetManager._publish_reimport_result(
                                 path, result, database=database, suppress_watcher_echo=False,
                                 model_baseline=(old_version, old_scale),
@@ -1723,8 +2002,11 @@ class ResourceChangeHandler(FileSystemEventHandler):
                         else:
                             result = AssetManager._publish_import_result(
                                 path, result, database=database, suppress_watcher_echo=False,
+                                shader_reload=(runtime["native"], shader_error) if shader_error is not None else None,
                             )
                     if not result:
+                        if AssetManager._publish_shader_import_failure(path, result):
+                            raise _AssetImportRejected(result.error, compiled=True)
                         _reject_failed_asset_import(path, result)
                         raise _AssetImportNotReady(f"{result.operation} failed: {path}: {result.error}")
                     if created:
@@ -1736,11 +2018,15 @@ class ResourceChangeHandler(FileSystemEventHandler):
                         documents.fail_external_resource_change(path, guid=asset_guid, message=str(exc))
                     self._handle_asset_event_failure(event, exc)
                 finally:
-                    self._coordinator.complete(event)
-                    self._wake_editor()
+                    if not deferred:
+                        self._coordinator.complete(event)
+                        self._wake_editor()
 
         try:
-            started = database._begin_watcher_import(path, ready, finished, metadata_only=metadata_only)
+            started = database._begin_watcher_import(
+                path, ready, finished, metadata_only=metadata_only,
+                retry_source_failure=self._coordinator.can_retry(event),
+            )
         except RuntimeError as exc:
             raise _AssetImportNotReady(str(exc)) from exc
         if not started:
@@ -1771,9 +2057,6 @@ class ResourceChangeHandler(FileSystemEventHandler):
         raise _AssetImportNotReady(f"asset file is not ready: {path}")
 
     def _publish_created(self, path, result) -> None:
-        from infernux.core.asset_types import SHADER_EXTENSIONS
-        from infernux.core.assets import AssetManager
-
         if is_host_python_source(path):
             if self._is_managed_script_source(path) or is_project_component_script(path, self._dependency_graph.project_root):
                 self._check_script(path, catalog_event="created")
@@ -1785,21 +2068,6 @@ class ResourceChangeHandler(FileSystemEventHandler):
             manager = ResourcesManager.instance()
             if manager is not None:
                 manager.notify_script_catalog_changed(path, "created")
-        elif source_extension(path) in SHADER_EXTENSIONS:
-            # First import only writes metadata. Shader GPU modules are
-            # published by reimport, the same edge effect dependencies use.
-            published = AssetManager.reimport_asset(
-                path,
-                database=self._asset_database,
-                suppress_watcher_echo=False,
-            )
-            if not published:
-                _reject_failed_asset_import(path, published)
-                detail = str(
-                    getattr(published, "error", "") or "unknown reimport error"
-                )
-                raise _AssetImportNotReady(f"shader publish failed: {path}: {detail}")
-            self._notify_shader_reloaded(path)
         elif is_gpu_source(path):
             self._notify_shader_reloaded(path)
         elif path.lower().endswith(".prefab"):
@@ -1822,7 +2090,8 @@ class ResourceChangeHandler(FileSystemEventHandler):
             return False
         return self._begin_watcher_import(event, metadata_only=True)
 
-    def _preflight_modified(self, path: str, *, metadata_only: bool = False, metadata_file_state=None):
+    def _preflight_modified(self, path: str, *, metadata_only: bool = False, metadata_file_state=None,
+                            committed_write: bool = False):
         from infernux.core.assets import AssetManager
         from infernux.engine.interaction import DocumentRegistry
 
@@ -1832,7 +2101,7 @@ class ResourceChangeHandler(FileSystemEventHandler):
         # its ticket. Acknowledge an exact committed fingerprint and defer an
         # incomplete write; neither path is an external edit.
         local_write_state = "" if metadata_only else AssetManager.local_write_event_state(path)
-        if local_write_state == "ack" and path_key(path) not in self._rejected_compiled_assets:
+        if local_write_state == "ack" and not committed_write and path_key(path) not in self._rejected_compiled_assets:
             return
         if local_write_state == "pending":
             raise _AssetLocalWritePending(
@@ -1840,14 +2109,14 @@ class ResourceChangeHandler(FileSystemEventHandler):
             )
         accepted = documents.preflight_external_resource_change(
             path, guid=asset_guid, metadata_only=metadata_only,
-            baseline_only=local_write_state == "ack",
+            baseline_only=local_write_state == "ack" and not committed_write,
             metadata_file_state=metadata_file_state,
         )
         if accepted is None:
             raise _AssetImportNotReady(
                 f"durable resource identity is not ready: {path}"
             )
-        if accepted:
+        if accepted or committed_write:
             return documents, asset_guid
 
     def _commit_modified(self, path: str, *, metadata_only: bool = False) -> None:
@@ -1988,14 +2257,15 @@ class ResourceChangeHandler(FileSystemEventHandler):
             if source_guid:
                 self._commit_deleted(old_path, guid_hint=source_guid)
             return
-        from infernux.core.asset_types import SHADER_EXTENSIONS
         from infernux.core.assets import AssetManager
-        result = AssetManager.move_asset(
+        shader_move = AssetManager._can_prepare_shader_move(old_path, new_path)
+        result = AssetManager._move_asset(
             old_path,
             new_path,
             database=self._asset_database,
             suppress_watcher_echo=False,
             origin="external",
+            shader_handler=self if shader_move else None,
         )
         if not result and not result.database_committed:
             raise RuntimeError(f"asset move failed: {old_path} -> {new_path}: {result.error}")
@@ -2041,18 +2311,7 @@ class ResourceChangeHandler(FileSystemEventHandler):
             manager = ResourcesManager.instance()
             if manager is not None:
                 manager.notify_script_catalog_changed(new_path, "moved")
-        elif source_extension(new_path) in SHADER_EXTENSIONS:
-            result = AssetManager.reimport_asset(
-                new_path,
-                database=self._asset_database,
-                suppress_watcher_echo=False,
-            )
-            if not result:
-                _reject_failed_asset_import(new_path, result)
-                raise RuntimeError(f"moved shader reimport failed: {new_path}")
-            self._notify_shader_reloaded(new_path)
-            self._rejected_compiled_assets.discard(path_key(new_path))
-        elif is_gpu_source(new_path):
+        elif is_gpu_source(new_path) and not shader_move:
             self._notify_shader_reloaded(new_path)
             self._rejected_compiled_assets.discard(path_key(new_path))
 
@@ -2295,6 +2554,12 @@ class ResourceChangeHandler(FileSystemEventHandler):
     def cleanup(self) -> None:
         """Release collector and event queues after the owner has drained them."""
         self._frontend_worker_running = False
+        for _, ticket, _ in self._watcher_shader_reloads.values():
+            ticket.cancel()
+        self._watcher_shader_reloads.clear()
+        for publication in self._registered_shader_imports.values():
+            publication[2].cancel()
+        self._registered_shader_imports.clear()
         self._script_change_collector.shutdown()
         self._coordinator.clear()
         self._stale_script_revisions.clear()
@@ -2333,6 +2598,9 @@ class ResourcesManager:
         self._script_reload_callbacks = {}  # file_path -> [callbacks]
         self._script_catalog_callbacks = []  # [callback(file_path, event_type)]
         self._script_catalog_publications = {}
+        self._catalog_refresh_result = None
+        self._project_asset_creations = []
+        self._player_catalog = None
         self._initial_scan_lock = threading.Lock()
         self._initial_scan_artifact = None
         self._startup_prepared = False
@@ -2426,6 +2694,10 @@ class ResourcesManager:
             )
         return self._event_handler
 
+    def _shader_import_handler(self, database):
+        handler = self._event_handler
+        return handler if handler is not None and handler._asset_database is database else None
+
     def _startup_work_pending(self) -> bool:
         handler = self._event_handler
         if handler is None:
@@ -2444,12 +2716,17 @@ class ResourcesManager:
     def _wait_for_startup_idle(self) -> None:
         deadline = time.monotonic() + 180.0
         idle_rounds = 0
+        database = self._engine.get_asset_database()
         while time.monotonic() < deadline:
             # The watcher owns syntax/AST work during startup.  The owner
             # thread only publishes completed revisions, preserving the same
             # transaction boundary as ordinary hot reload without compiling
             # every project script on the UI thread.
             processed = self.process_pending_reloads(force=False)
+            # The scene frame driver does not run before the editor opens.
+            # Finish the catalog transaction so it can hand off to shader preparation.
+            if getattr(database, "_watcher_import_pending", False):
+                database._complete_pending_watcher_import()
             if not self._startup_work_pending() and processed == 0:
                 idle_rounds += 1
                 if idle_rounds >= 2:
@@ -2545,7 +2822,11 @@ class ResourcesManager:
             while not self._stop_event.is_set():
                 self._frontend_wake_event.wait(timeout=1.0)
                 self._frontend_wake_event.clear()
-                handler.process_script_worker(max_items=32)
+                # One wake can represent the entire startup scan or an edit
+                # burst. Keep batches bounded, but do not spend one second
+                # between batches when the previous batch used the full quota.
+                if handler.process_script_worker(max_items=32) == 32:
+                    self._frontend_wake_event.set()
         finally:
             self._frontend_worker_running = False
             if self._event_handler is not None:
@@ -2591,8 +2872,109 @@ class ResourcesManager:
         if self._event_handler is not None:
             self._event_handler.publish_saved_play_scripts(self._gameplay_script_paths())
 
+    def prepare_play_scripts_deferred(self):
+        """Observe normal reload progress while the Enter task owns the request."""
+        self.process_pending_reloads()
+        handler = self._event_handler
+        if handler is None:
+            return
+        while handler._initial_scan_transaction_id is not None:
+            self._engine.request_full_speed_frame()
+            yield
+            self.process_pending_reloads()
+        preparation = handler.prepare_saved_play_scripts(self._gameplay_script_paths())
+        try:
+            while True:
+                try:
+                    next(preparation)
+                except StopIteration:
+                    return
+                self._engine.request_full_speed_frame()
+                yield
+                self.process_pending_reloads()
+        finally:
+            preparation.close()
+
+    def request_catalog_refresh(self):
+        """Start a frame-driven refresh and return its directory publication receipt."""
+        from concurrent.futures import Future
+
+        if self._catalog_refresh_result is not None:
+            raise RuntimeError("An editor asset refresh is already in progress")
+        self._engine.get_asset_database().begin_refresh()
+        self._catalog_refresh_result = Future()
+        self._engine.request_full_speed_frame()
+        return self._catalog_refresh_result
+
+    def request_player_asset_catalog(self):
+        """Prepare the next immutable Player snapshot between editor frames."""
+        from infernux.engine.player_build_preflight import _EditorPlayerCatalog
+
+        if self._player_catalog is not None and not self._player_catalog.result.done():
+            raise RuntimeError("Player asset catalog preparation is already in progress")
+        self._player_catalog = _EditorPlayerCatalog(self._project_path)
+        self._engine.request_full_speed_frame()
+        return self._player_catalog
+
+    def _finish_catalog_refresh(self, database, complete):
+        from infernux.core.assets import AssetManager
+
+        receipt = self._catalog_refresh_result
+        if receipt is None:
+            AssetManager._finish_editor_catalog_refresh(complete)
+            return
+        try:
+            if AssetManager._run_catalog_refresh(complete) is False:
+                return
+            counts = AssetManager._catalog_refresh_counts(database)
+        except Exception as error:
+            self._catalog_refresh_result = None
+            receipt.set_exception(error)
+        else:
+            self._catalog_refresh_result = None
+            receipt.set_result(counts)
+
+    @classmethod
+    def complete_refresh_before_asset_mutation(cls, database) -> None:
+        """Settle the catalog before a synchronous authoring operation writes files."""
+        if not getattr(database, "refresh_pending", False):
+            return
+        manager = cls.instance()
+        if manager is not None and manager._engine.get_asset_database() is database:
+            manager._finish_catalog_refresh(database, database.complete_pending_refresh)
+        else:
+            from infernux.core.assets import AssetManager
+
+            AssetManager._finish_editor_catalog_refresh(database.complete_pending_refresh)
+
+    def defer_project_asset_creation(self, create) -> bool:
+        """Hold a Project-panel creation request until the catalog is writable."""
+        database = self._engine.get_asset_database()
+        if not self._project_asset_creations and not database.refresh_pending:
+            return False
+        self._project_asset_creations.append(create)
+        self._engine.request_full_speed_frame()
+        return True
+
     def process_pending_reloads(self, *, force: bool = False) -> int:
         """Commit worker artifacts and asset events on the main thread."""
+        # Settle completed DocumentStore writes so `durable_file_state`
+        # and the self-write history are current before processing delayed
+        # OS file-watcher notification is evaluated (fixes frame-order inversion).
+        try:
+            from infernux.application import Application
+
+            if not Application.is_player():
+                from infernux.core.assets import AssetManager
+                from infernux.engine.interaction import DocumentRegistry, EditorInteractionCore
+
+                AssetManager.poll_pending_asset_writes()
+                if EditorInteractionCore.instance() is not None:
+                    DocumentRegistry.instance().process_pending_saves()
+        except Exception as exc:
+            from infernux.debug import Debug
+
+            Debug.log_suppressed("ResourcesManager.process_pending_reloads.saves", exc)
         if self._engine_source_scopes is not None:
             try:
                 self._engine_source_scopes.submit_pending()
@@ -2605,10 +2987,16 @@ class ResourcesManager:
 
                 Debug.log_warning(f"Engine source reload failed: {exc}")
         asset_database = self._engine.get_asset_database()
-        if self._startup_prepared and bool(
-            getattr(asset_database, "refresh_pending", False)
-        ):
-            asset_database.try_commit_refresh()
+        if self._startup_prepared or self._catalog_refresh_result is not None:
+            refresh_work = getattr(asset_database, "_has_editor_refresh_work", None)
+            if refresh_work is None:
+                refresh_work = getattr(asset_database, "refresh_pending", False)
+            if refresh_work or self._catalog_refresh_result is not None:
+                self._finish_catalog_refresh(asset_database, asset_database.try_commit_refresh)
+        if self._project_asset_creations and not asset_database.refresh_pending:
+            creations, self._project_asset_creations = self._project_asset_creations, []
+            for create in creations:
+                create()
         processed = 0
         if self._event_handler is not None:
             if force or not self._frontend_worker_running:
@@ -2618,6 +3006,10 @@ class ResourcesManager:
             publications, self._script_catalog_publications = self._script_catalog_publications, {}
             for callback, args in publications:
                 callback(*args)
+        if self._player_catalog is not None:
+            self._player_catalog.advance(asset_database, self)
+            if self._player_catalog.result.done():
+                self._player_catalog = None
         return processed
 
     def defer_script_catalog_publication(self, callback, *args) -> None:
@@ -2730,7 +3122,7 @@ class ResourcesManager:
         """Commit native refresh work, then drain the stopped observer once."""
         asset_database = self._engine.get_asset_database()
         if bool(asset_database.refresh_pending):
-            asset_database.complete_pending_refresh()
+            self._finish_catalog_refresh(asset_database, asset_database.complete_pending_refresh)
         if getattr(asset_database, "model_reimport_publishing", False):
             asset_database.complete_pending_model_reimport()
         processed = self.process_pending_reloads(force=True)
@@ -2838,6 +3230,9 @@ class ResourcesManager:
         Clean up all resources and stop monitoring.
         This method ensures complete cleanup of the ResourcesManager.
         """
+        if self._player_catalog is not None:
+            self._player_catalog.cancel()
+            self._player_catalog = None
         self.stop()
         self.drain_pending_events()
 

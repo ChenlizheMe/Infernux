@@ -7,6 +7,7 @@
 #include "RenderWorld.h"
 #include "RendererList.h"
 #include "gui/CompletedUISnapshot.h"
+#include "rhi/RhiBackendHost.h"
 #include <function/scene/Camera.h>
 #include <function/scene/PrimitiveMeshes.h>
 #include <function/scene/RuntimeWorld.h>
@@ -24,7 +25,6 @@ namespace infernux
 {
 
 // Forward declarations
-class InxVkCoreModular;
 class InxScreenUIRenderer;
 class SceneRenderGraph;
 class EditorGizmos;
@@ -87,6 +87,15 @@ struct RenderViewPlan
     RenderViewPlanState state = RenderViewPlanState::Pending;
     CompletedUIFrame ui;
     CompletedUIFrame worldUI;
+    // The native on-demand camera can cull its retained World when admitted.
+    std::optional<bool> deferredShadowCasters;
+    // A standalone graph with no Screen UI carries no snapshot to retain on refresh.
+    bool screenUIOmitted = false;
+
+    [[nodiscard]] bool HasCompletedScreenUI() const noexcept
+    {
+        return ui || screenUIOmitted;
+    }
 };
 
 // ============================================================================
@@ -123,6 +132,8 @@ struct RenderViewCaptureServices
     SceneRenderer *culler = nullptr;
     std::function<void(const std::shared_ptr<InxMaterial> &)> prepareMaterial;
     std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> acquireProgram;
+    std::function<bool(const RenderGraphDescription &)> prepareFullscreenShaders;
+    std::function<std::shared_ptr<const RenderViewPlan>(uint64_t cameraId)> retainedPlan;
     bool includeShadowCasters = true;
 };
 
@@ -194,10 +205,10 @@ class ScriptableRenderContext
     }
     void SetWorldUISnapshot(CompletedUIFrame snapshot);
 
-    ScriptableRenderContext(InxVkCoreModular *vkCore, SceneRenderGraph *graph, uint64_t draw,
+    ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph, uint64_t draw,
                             const EditorGizmosContext &gizmoCtx, std::shared_ptr<const RenderWorldFrame> world,
                             const RenderViewData &view, bool completedWorld = false);
-    ScriptableRenderContext(InxVkCoreModular *vkCore, SceneRenderGraph *graph, uint64_t draw,
+    ScriptableRenderContext(rhi::RendererBackendHost *vkCore, SceneRenderGraph *graph, uint64_t draw,
                             const EditorGizmosContext &gizmoCtx, const RenderViewPlan &plan);
 
     [[nodiscard]] const RenderViewData &GetView() const noexcept
@@ -256,6 +267,9 @@ class ScriptableRenderContext
     bool RenderWithGraph(const RenderGraphDescription &desc,
                          const std::vector<GraphParameterBlockUpdate> &updates = {});
 
+    /// Submit a selected graph after its screen UI has been prepared.
+    void SubmitPreparedGraph();
+
     /// Check whether the active SceneRenderGraph already owns an artifact.
     [[nodiscard]] bool IsGraphRevisionCurrent(uint64_t sourceRevision) const;
 
@@ -267,7 +281,7 @@ class ScriptableRenderContext
     /// Commands are buffered and actually executed during Submit().
     void ExecuteCommandBuffer(CommandBuffer &cmd);
 
-    /// @brief Static predicate: does the Vulkan backend currently honour @p type?
+    /// @brief Static predicate: does the render backend currently honour @p type?
     ///
     /// CommandBuffer rejects unsupported target setters and clears before
     /// recording. This native predicate describes the accepted command set;
@@ -290,11 +304,17 @@ class ScriptableRenderContext
         return m_recordedPlan;
     }
     bool ExecutePlan(const std::shared_ptr<const RenderViewPlan> &plan);
+    void SetInitialFullscreenPreparation(std::function<bool(const RenderGraphDescription &)> prepare)
+    {
+        m_captureServices.prepareFullscreenShaders = std::move(prepare);
+        m_prepareInitialFullscreen = true;
+    }
     [[nodiscard]] bool IsCapturingCompletedWorld() const noexcept
     {
         return m_captureCompletedWorld;
     }
     void SetScreenUISnapshot(CompletedUIFrame snapshot);
+    bool TryOmitScreenUI();
     bool CaptureScreenUI(InxScreenUIRenderer &renderer);
     [[nodiscard]] bool UsesSharedSceneUI() const noexcept
     {
@@ -308,6 +328,7 @@ class ScriptableRenderContext
 
   private:
     void MarkSubmitted(uint64_t objectBindingIdentity, bool reusesObjectBindings);
+    void RecordViewSubmission(const CullingResults *culling);
     void SetupCameraProperties();
 
     struct Execution
@@ -329,7 +350,7 @@ class ScriptableRenderContext
     void SubmitNativeCulling(CullingResults &culling);
     bool IsNativeGraphCurrent(uint64_t revision) const;
 
-    InxVkCoreModular *m_vkCore = nullptr;
+    rhi::RendererBackendHost *m_vkCore = nullptr;
     SceneRenderGraph *m_graph = nullptr;
     uint64_t m_draw = 0;
     EditorGizmosContext m_gizmoCtx;
@@ -346,8 +367,12 @@ class ScriptableRenderContext
     CullingResults m_cachedCullingResults; ///< Cached for repeated Cull() calls
     bool m_submitted = false;
     std::string m_graphRejection;
+    std::shared_ptr<const RenderViewPlan> m_retainedPlan;
     std::shared_ptr<RenderViewPlan> m_recordedPlan;
     bool m_captureCompletedWorld = false;
+    bool m_retainUnappliedParameters = false;
+    bool m_waitingForFullscreenShaders = false;
+    bool m_prepareInitialFullscreen = false;
     std::optional<WorldExecutionScope> m_captureWorldScope;
 
     // Deferred CommandBuffer execution state
@@ -399,7 +424,7 @@ class RenderPipelineCallback
     }
 
     /// Participation is selected once when the World frame is sealed.
-    virtual bool ShouldRenderView(const RenderViewData &view)
+    virtual bool ShouldRenderView(const RenderViewData &)
     {
         return true;
     }

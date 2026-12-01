@@ -196,9 +196,9 @@ def player_startup_warmup_records(project_path: str) -> tuple[dict, ...]:
         ),
     ))
 def _runtime_warmup_records(root: Path) -> tuple[dict, ...]:
-    registry_path = root / "Library" / "RuntimeTypeRegistry.json"
-    with registry_path.open("r", encoding="utf-8") as stream:
-        registry = json.load(stream)
+    from infernux.engine.platform_player_bootstrap import read_project_json
+
+    registry = read_project_json(root / "Library" / "RuntimeTypeRegistry.json")
     return tuple(
         record
         for record in registry["types"]

@@ -29,6 +29,23 @@ struct InxPhyGpuSceneCollider
     PhysicsMaterialCombine bounceCombine = PhysicsMaterialCombine::Average;
 };
 
+struct InxPhyGpuArticulationLink
+{
+    uint64_t parentObjectId = 0;
+    bool immovableRoot = false;
+    uint32_t jointKind = 0;
+    glm::vec3 anchor{0.0f};
+    glm::vec3 axis{1.0f, 0.0f, 0.0f};
+    float stiffness = 0.0f;
+    float damping = 0.0f;
+    float targetPosition = 0.0f;
+    float armature = 0.0f;
+    bool useLimits = false;
+    float lowerLimit = 0.0f;
+    float upperLimit = 0.0f;
+    PhysicsArticulationAuthoring::BindPose bind;
+};
+
 struct InxPhyGpuSceneActor
 {
     uint64_t objectId = 0;
@@ -45,6 +62,7 @@ struct InxPhyGpuSceneActor
     glm::vec3 scale{1.0f};
     uint32_t frozenAxes = 0; // World-space COM translation, then world-space rotation.
     uint32_t collisionDetectionMode = 0;
+    std::optional<InxPhyGpuArticulationLink> articulation{};
 };
 
 struct InxPhyGpuSceneSurfaceIdentity
@@ -159,12 +177,20 @@ struct InxPhyGpuJointPoseTarget
     std::optional<glm::quat> relative;
 };
 
+struct InxPhyGpuArticulationDrive
+{
+    float stiffness, damping, target;
+
+    [[nodiscard]] ModelWords Pack() const;
+};
+
 struct InxPhyGpuSceneJointUpdate
 {
     uint64_t worldId;
     uint64_t jointId;
     std::variant<InxPhyGpuJointLimits, InxPhyGpuHingeDrive, InxPhyGpuDistanceSpring, InxPhyGpuSwingTwistParameters,
-                 InxPhyGpuSwingTwistTargets, ModelSixDOFControls, InxPhyGpuJointPoseTarget>
+                  InxPhyGpuSwingTwistTargets, ModelSixDOFControls, InxPhyGpuJointPoseTarget,
+                  InxPhyGpuArticulationDrive>
         value;
 };
 
@@ -179,6 +205,10 @@ struct InxPhyGpuSceneJoint
     std::optional<InxPhyGpuSceneJointReference> reference{};
     glm::vec3 ownerLocalAnchor{0.0f};
     bool captureWorldAnchor = false;
+    float breakForce = 0.0f, breakTorque = 0.0f;
+    bool observeReaction = false;
+    bool retainBreakState = false;
+    bool startsBroken = false;
 };
 
 enum class InxPhyGpuSceneJointKind : uint32_t
@@ -212,6 +242,10 @@ struct InxPhyGpuSceneModel
     std::vector<InxPhyGpuSceneJointBinding> jointBindings; // Author joint order.
 
     [[nodiscard]] bool Matches(const InxPhyGpuSceneModel &other) const;
+    [[nodiscard]] bool MatchesForBatching(const InxPhyGpuSceneModel &other) const;
+
+  private:
+    [[nodiscard]] bool MatchesImpl(const InxPhyGpuSceneModel &other, bool perWorldParameters) const;
 };
 
 [[nodiscard]] InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author);
@@ -220,7 +254,6 @@ struct InxPhyGpuSceneModel
 [[nodiscard]] InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneActor> &actors,
                                                            const std::vector<InxPhyGpuSceneJoint> &joints,
                                                            const PhysicsColliderPairs &ignoredColliders,
-                                                           float contactDistance,
-                                                           InxPhyGpuWorldInitialState &initial);
+                                                           float contactDistance, InxPhyGpuWorldInitialState &initial);
 
 } // namespace infernux::physics::inxphygpu

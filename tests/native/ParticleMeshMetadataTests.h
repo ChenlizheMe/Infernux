@@ -76,12 +76,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         particle::ParticleGpuBounds bounds;
         if (!Require(bounds.Create(device, boundsDesc), "Mesh dependency bounds creation failed"))
             return false;
-        RenderGraph dependencies;
+        infernux::RhiRenderGraph dependenciesExecution;
+        infernux::test::PreparedVulkanGraph dependencies{dependenciesExecution};
         dependencies.Initialize(&resources.context);
-        particle::ParticleGpuGraphSpawnDomain::GraphResources spawnResources;
+        particle::ParticleSpawnGraphResources spawnResources;
         particle::ParticleRenderGraph emitter;
-        if (!Require(spawn.Attach(dependencies, "MeshDependencies/Spawn", spawnResources) &&
-                         emitter.Attach(dependencies, runtime, bounds, spawn, spawnResources, 0,
+        if (!Require(particle::AttachParticleSpawnDomain<vk::VulkanGraphBindings>(
+                         spawn, dependencies, "MeshDependencies/Spawn", spawnResources) &&
+                         emitter.Attach<vk::VulkanGraphBindings>(dependencies, runtime, bounds, spawn, spawnResources, 0,
                                         "MeshDependencies/Emitter") &&
                          dependencies.Compile(),
                      "Mesh dependency graph compilation failed"))
@@ -95,7 +97,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
                          "Mesh metadata, palette or geometry binding was omitted from the graph"))
                 return false;
     }
-    RenderGraph graph;
+    infernux::RhiRenderGraph graphExecution;
+    infernux::test::PreparedVulkanGraph graph{graphExecution};
     graph.Initialize(&resources.context);
     graph.AddComputePass("Metadata/ReadDescriptor", [&](PassBuilder &builder) {
         auto output = builder.ImportBuffer("State", runtime.StateBuffer(), 32 * 16);
@@ -167,7 +170,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         inputs.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &inputs, 0, nullptr, 0, nullptr);
-        graph.Execute(command);
+        infernux::test::RecordPreparedGraph(graphExecution, graph, command);
         VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;

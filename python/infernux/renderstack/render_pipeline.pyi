@@ -101,6 +101,8 @@ class RenderPipeline:
         """
         ...
 
+    def get_view_pipeline(self, view: Any) -> RenderPipeline | None: ...
+
     def render_view(self, context: Any, view: Any, culling: Any) -> None:
         """Per-view render hook.
 

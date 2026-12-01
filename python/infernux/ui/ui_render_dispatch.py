@@ -1,12 +1,6 @@
-"""Unified UI element rendering dispatch.
+"""Dispatch UI elements through registered backend renderers.
 
-Provides a registry-based pattern so that adding a new UI component type
-(e.g. UIButton) only requires registering one renderer per back-end,
-rather than scattering ``isinstance`` chains across multiple panels.
-
-Two back-ends:
-- **editor**: ImGui draw-list commands via ``InxGUIContext`` (UI Editor panel).
-- **runtime**: GPU ScreenUI renderer commands (Game View panel).
+The UI Editor records ImGui draw commands. Runtime UI uses the ScreenUI renderer.
 """
 
 from __future__ import annotations
@@ -15,6 +9,7 @@ from math import cos, radians, sin
 from typing import Callable, Dict, Optional
 
 from infernux.lib import _Infernux
+from infernux.ui import ui_font_asset
 from infernux.ui.enums import TextAlignH, TextAlignV, TextOverflow
 from infernux.ui.ui_render_revision import (
     get_runtime_ui_revision, mark_runtime_ui_dirty, _get_shared_visual_revision,
@@ -122,31 +117,27 @@ def material_visual_state(elem, slot: str = "material") -> dict:
     }
 
 
-def _ui_material_pipeline_key(native) -> str:
+def _ui_material_pipeline_key(native, state) -> str:
     """Return a diagnostic key; native UI pipeline selection uses shader artifacts."""
     shader = str(getattr(native, "shader_name", "") or "")
     vert = str(getattr(native, "vert_shader_name", "") or "")
     frag = str(getattr(native, "frag_shader_name", "") or "")
-    try:
-        state = native.get_render_state()
-        state_fields = (
-            int(getattr(state, "blend_enable", False)),
-            int(getattr(state, "src_color_blend_factor", 0)),
-            int(getattr(state, "dst_color_blend_factor", 0)),
-            int(getattr(state, "color_blend_op", 0)),
-            int(getattr(state, "depth_test_enable", False)),
-            int(getattr(state, "depth_write_enable", False)),
-            int(getattr(state, "depth_compare_op", 7)),
-            int(getattr(state, "alpha_clip_enabled", False)),
-        )
-    except (AttributeError, TypeError, RuntimeError):
-        state_fields = ()
+    state_fields = (
+        int(getattr(state, "blend_enable", False)),
+        int(getattr(state, "src_color_blend_factor", 0)),
+        int(getattr(state, "dst_color_blend_factor", 0)),
+        int(getattr(state, "color_blend_op", 0)),
+        int(getattr(state, "depth_test_enable", False)),
+        int(getattr(state, "depth_write_enable", False)),
+        int(getattr(state, "depth_compare_op", 7)),
+        int(getattr(state, "alpha_clip_enabled", False)),
+    )
     return "ui|shader=" + ":".join((shader, vert, frag)) + "|state=" + ",".join(
         str(value) for value in state_fields
     )
 
 
-def _bind_runtime_material(renderer, ui_list, material_state: dict) -> None:
+def _bind_runtime_material(renderer, ui_list, material_state: dict, *, clear_default=True) -> None:
     """Publish the GUID/generation contract before emitting UI geometry.
 
     A missing GUID denotes the engine-owned default UI material and therefore
@@ -157,16 +148,22 @@ def _bind_runtime_material(renderer, ui_list, material_state: dict) -> None:
     """
     native = material_state.get("_native")
     if native is None:
-        # A button may draw an authored background and a default text label
-        # inside one retained packet. Reset the command-local binding before
-        # the label so it cannot inherit the background material.
-        bind = getattr(renderer, "set_material_binding", None)
-        if callable(bind):
-            bind(ui_list, "", 0, "")
+        # A fresh element packet starts with the default binding.
+        if clear_default:
+            bind = getattr(renderer, "set_material_binding", None)
+            if callable(bind):
+                bind(ui_list, "", 0, "")
         return
     guid = str(getattr(native, "guid", "") or "").strip()
     if not guid:
-        return
+        # Runtime-created or cloned Materials have no asset GUID on disk, but DO carry
+        # a stable C++ runtime_key ("runtime-material:<id>").
+        is_builtin = bool(getattr(native, "is_builtin", False))
+        if is_builtin:
+            return
+        guid = str(getattr(native, "runtime_key", "") or f"runtime-material:{id(native)}").strip()
+        if not guid:
+            return
     generation = int(native.get_version())
     if generation <= 0:
         raise RuntimeError("UI material binding requires a positive material generation")
@@ -180,7 +177,7 @@ def _bind_runtime_material(renderer, ui_list, material_state: dict) -> None:
         ui_list,
         guid,
         generation,
-        _ui_material_pipeline_key(native),
+        _ui_material_pipeline_key(native, render_state),
         tuple(_pad_rgba(material_state.get("color"))),
         alpha_clip_enabled,
         alpha_clip_threshold,
@@ -203,27 +200,28 @@ def image_texture_source(elem, material_state):
     return source if source is not None else (material_state.get("texture") or "")
 
 
+def _element_opacity(element) -> float:
+    opacity = max(0.0, min(1.0, float(getattr(element, "opacity", 1.0))))
+    group_state = getattr(element, "get_effective_group_state", None)
+    return opacity * group_state()[0] if callable(group_state) else opacity
+
+
 def extract_common(
     elem,
     *,
     world_transform_owned: bool = False,
     material_state: dict | None = None,
     material_in_shader: bool = False,
-    defer_group_alpha: bool = False,
+    defer_opacity: bool = False,
 ) -> dict:
     """Extract shared visual attributes from any InxUIScreenComponent."""
     material_state = material_state or material_visual_state(elem)
     color = _pad_rgba(getattr(elem, "color", None))
     if not material_in_shader:
         color = _multiply_rgba(color, material_state["color"])
-    opacity = max(0.0, min(1.0, float(getattr(elem, "opacity", 1.0))))
-    if not defer_group_alpha:
-        group_state = getattr(elem, "get_effective_group_state", None)
-        if callable(group_state):
-            opacity *= group_state()[0]
     return {
         "color": color,
-        "opacity": opacity,
+        "opacity": 1.0 if defer_opacity else _element_opacity(elem),
         # Canvas-free UI is submitted as ordinary scene geometry: its full
         # rotation is already present in the element's world matrix.
         "rotation": 0.0 if world_transform_owned else float(elem.get_layout_rotation()),
@@ -244,9 +242,7 @@ def _extract_text_attrs(elem, scale: float = 1.0) -> dict:
     ah = getattr(elem, "text_align_h", TextAlignH.Left)
     av = getattr(elem, "text_align_v", TextAlignV.Top)
     ax, ay = text_align_to_float(ah, av)
-    from .ui_font_asset import ui_font_paths
-
-    font_path, fallback_font_paths = ui_font_paths(elem)
+    font_path, fallback_font_paths = ui_font_asset.ui_font_paths(elem)
     return {
         "font_path": font_path,
         "fallback_font_paths": fallback_font_paths,
@@ -356,6 +352,7 @@ class _UICommandDependencies:
         self.bindings_revision = None
         self.materials = ()
         self.images = ()
+        self.imported_textures = ()
         self.resource_states = None
         self.snapshot = None
         self.element_resources = {}
@@ -387,7 +384,7 @@ class _UICommandDependencies:
             self.geometry_revision = None
             self.bindings_revision = None
             if not self.elements:
-                self.materials = self.images = ()
+                self.materials = self.images = self.imported_textures = ()
                 self.element_resources.clear()
                 self.resource_states = None
                 self.snapshot = (self.generation, 0, (), ())
@@ -422,12 +419,13 @@ class _UICommandDependencies:
             self.geometry_revision = geometry_revision
         bindings_revision = _get_resource_binding_revision()
         if bindings_revision != self.bindings_revision:
-            from infernux.core.asset_ref import RenderTextureRef
+            from infernux.core.asset_ref import RenderTextureRef, TextureRef
             from .ui_button import UIButton
             from .ui_image import UIImage
 
             materials = []
             images = []
+            imported = {}
             for element in self.elements:
                 for slot in ("material", "text_material"):
                     field = getattr(type(element), slot, None)
@@ -442,15 +440,18 @@ class _UICommandDependencies:
                     if isinstance(element, UIButton)
                     else None
                 )
-                # Imported static textures publish through texture_generation.
-                # Only render targets can resize without another field write.
-                if texture is not None and (
-                    element.__dict__.get("_render_texture") is not None
-                    or isinstance(texture.get_raw(element), RenderTextureRef)
-                ):
+                if texture is None:
+                    continue
+                reference = texture.get_raw(element)
+                if (element.__dict__.get("_render_texture") is not None
+                        or element.__dict__.get("_tensor_source") is not None
+                        or isinstance(reference, RenderTextureRef)):
                     images.append(element)
+                elif isinstance(reference, TextureRef) and reference.guid:
+                    imported[str(reference.guid)] = None
             self.materials = tuple(materials)
             self.images = tuple(images)
+            self.imported_textures = tuple(imported)
             self.bindings_revision = bindings_revision
             self.resource_states = None
         image_revisions = []
@@ -582,17 +583,15 @@ def _resolve_renderer(elem_type: type, backend: str) -> Optional[Callable]:
 
 def _dispatch_font_failure(fn, elem, kwargs) -> bool:
     """Run one handler; a missing font identity stops only this element."""
-    from .ui_font_asset import FontAssetUnavailable, report_font_asset_error
-
     try:
         fn(elem, **kwargs)
         return True
-    except FontAssetUnavailable as error:
-        report_font_asset_error(error)
+    except ui_font_asset.FontAssetUnavailable as error:
+        ui_font_asset.report_font_asset_error(error)
         return False
 
 
-def dispatch(elem, backend: str, *, defer_group_alpha=False, **kwargs):
+def dispatch(elem, backend: str, *, retained_packet=False, **kwargs):
     """Dispatch rendering of *elem* to the registered handler.
 
     Returns True if a handler was found and called, False otherwise.
@@ -600,8 +599,8 @@ def dispatch(elem, backend: str, *, defer_group_alpha=False, **kwargs):
     fn = _resolve_renderer(type(elem), backend)
     if fn is None:
         return False
-    if defer_group_alpha:
-        kwargs["defer_group_alpha"] = True
+    if retained_packet:
+        kwargs["retained_packet"] = True
     if backend != 'editor':
         return _dispatch_font_failure(fn, elem, kwargs)
     from infernux.lib._Infernux import _ScreenRectGeometry
@@ -720,18 +719,19 @@ def _runtime_render_text(elem, renderer, ui_list, sx, sy, sw, sh,
     """Render a UIText element via the GPU ScreenUI renderer."""
     world_transform_owned = bool(_kw.get("world_transform_owned", False))
     material_state = material_visual_state(elem)
+    retained_packet = _kw.get("retained_packet", False)
 
     attrs = extract_common(
         elem,
         world_transform_owned=world_transform_owned,
         material_state=material_state,
         material_in_shader=True,
-        defer_group_alpha=_kw.get("defer_group_alpha", False),
+        defer_opacity=retained_packet,
     )
     color = attrs["color"]
     if elem.rich_text or elem.__dict__.get("_text_geometry") is not None:
         align_x, align_y = text_align_to_float(elem.text_align_h, elem.text_align_v)
-        _bind_runtime_material(renderer, ui_list, material_state)
+        _bind_runtime_material(renderer, ui_list, material_state, clear_default=not retained_packet)
         renderer.add_text_geometry(
             ui_list, sx, sy, sx + sw, sy + sh, elem._resolve_text_geometry(),
             color[0], color[1], color[2], color[3], align_x, align_y, text_scale,
@@ -760,7 +760,7 @@ def _runtime_render_text(elem, renderer, ui_list, sx, sy, sw, sh,
     )
     if ta["fallback_font_paths"]:
         arguments += (ta["fallback_font_paths"],)
-    _bind_runtime_material(renderer, ui_list, material_state)
+    _bind_runtime_material(renderer, ui_list, material_state, clear_default=not retained_packet)
     renderer.add_text(*arguments)
 
 
@@ -773,23 +773,24 @@ def _runtime_render_image(elem, renderer, ui_list, sx, sy, sw, sh,
     if tex_path and not tex_id:
         return
     world_transform_owned = bool(_kw.get("world_transform_owned", False))
+    retained_packet = _kw.get("retained_packet", False)
 
     attrs = extract_common(
         elem,
         world_transform_owned=world_transform_owned,
         material_state=material_state,
         material_in_shader=True,
-        defer_group_alpha=_kw.get("defer_group_alpha", False),
+        defer_opacity=retained_packet,
     )
     color = attrs["color"]
     cr, cg, cb = color[0], color[1], color[2]
     ca = color[3] * attrs["opacity"]
     rounding = attrs["corner_radius"] * min(scale_x, scale_y)
+    _bind_runtime_material(renderer, ui_list, material_state, clear_default=not retained_packet)
     if tex_id:
         kind = "image"
         uv = elem.uv_rect
         if elem.image_type == elem.Type.FILLED:
-            _bind_runtime_material(renderer,ui_list,material_state)
             renderer.add_filled_image(
                 ui_list,tex_id,sx,sy,sx+sw,sy+sh,uv.x,uv.y,uv.x+uv.z,uv.y+uv.w,
                 cr,cg,cb,ca,elem.fill_amount,int(elem.fill_method),elem.fill_origin,elem.fill_clockwise,
@@ -814,10 +815,8 @@ def _runtime_render_image(elem, renderer, ui_list, sx, sy, sw, sh,
             attrs["rotation"], attrs["mirror_h"], attrs["mirror_v"],
         )
     if kind == "image":
-        _bind_runtime_material(renderer, ui_list, material_state)
         renderer.add_image(*arguments)
     else:
-        _bind_runtime_material(renderer, ui_list, material_state)
         renderer.add_filled_rect(*arguments)
 
 
@@ -929,7 +928,7 @@ def _runtime_render_button(elem, renderer, ui_list, sx, sy, sw, sh,
         world_transform_owned=world_transform_owned,
         material_state=background_material,
         material_in_shader=True,
-        defer_group_alpha=_kw.get("defer_group_alpha", False),
+        defer_opacity=_kw.get("retained_packet", False),
     )
     bg = _get_button_bg(elem, background_material, apply_material=False)
     r, g, b = bg[0], bg[1], bg[2]
@@ -1047,7 +1046,7 @@ def _runtime_render_progress(elem, renderer, ui_list, sx, sy, sw, sh,
         world_transform_owned=bool(_kw.get("world_transform_owned", False)),
         material_state=material_state,
         material_in_shader=True,
-        defer_group_alpha=_kw.get("defer_group_alpha", False),
+        defer_opacity=_kw.get("retained_packet", False),
     )
     background = _multiply_rgba(_pad_rgba(elem.background_color), attrs["color"])
     fill = _multiply_rgba(_pad_rgba(elem.fill_color), attrs["color"])
@@ -1105,7 +1104,7 @@ def _runtime_render_slider(elem, renderer, ui_list, sx, sy, sw, sh,
         world_transform_owned=bool(kwargs.get("world_transform_owned", False)),
         material_state=material_state,
         material_in_shader=True,
-        defer_group_alpha=kwargs.get("defer_group_alpha", False),
+        defer_opacity=kwargs.get("retained_packet", False),
     )
     handle = _multiply_rgba(_pad_rgba(elem.handle_color), attrs["color"])
     x, y, width, height = _value_fill_rect(elem, sx, sy, sw, sh)

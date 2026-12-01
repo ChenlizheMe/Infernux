@@ -6,7 +6,62 @@ import pytest
 from infernux.engine.ui import _game_view_statistics as statistics
 from infernux.engine.ui.game_view_panel import GameViewPanel
 from infernux.lib import CameraClearFlags, InxMaterial, PrimitiveType, SceneManager, Vector3
-from infernux.renderstack import DefaultForwardPipeline
+from infernux.renderstack import DefaultDeferredPipeline, DefaultForwardPipeline
+
+
+def test_deferred_fallback_tracks_published_opaque_materials(engine, scene):
+    manager = SceneManager.instance()
+    world = manager._authoring_runtime_world_id
+    roots = [(obj, obj.active_self) for index in range(manager.scene_count)
+             for obj in manager.get_scene_at(index).get_root_objects()]
+    scene_view_visible = engine.renderer_frame_snapshot["scene_view_visible"]
+    pipeline = DefaultDeferredPipeline()
+    pipeline.global_illumination = False
+    pipeline.temporal_aa = False
+    fallback_pass = "DeferredForwardFallbackPass"
+
+    def wait_for_pass(expected):
+        sequence = engine._game_screen_status(world)["completed_sequence"]
+        deadline = monotonic() + 15.0
+        while monotonic() < deadline:
+            engine.request_full_speed_frame()
+            engine.tick(1 / 60)
+            screen = engine._game_screen_status(world)
+            passes = engine.renderer_frame_snapshot["game_render_graph_pass_names"]
+            if (screen["completed_sequence"] >= sequence + 4 and "DeferredLightingPass" in passes and
+                    (fallback_pass in passes) == expected):
+                return
+        pytest.fail(engine.renderer_frame_snapshot["game_render_graph_debug"])
+
+    try:
+        for root, _ in roots:
+            root.active = False
+        camera_object = scene.create_game_object("Deferred camera")
+        camera_object.transform.position = Vector3(0, 0, -5)
+        scene.main_camera = camera_object.add_component("Camera")
+        cube = scene.create_primitive(PrimitiveType.Cube, "Opaque material witness")
+        renderer = cube.get_component("MeshRenderer")
+        surface = InxMaterial.create_default_unlit()
+        forward_only = InxMaterial.create_default_unlit()
+        forward_only.frag_shader_name = "infernux/editor/gizmo"
+        renderer.set_material(0, surface)
+
+        engine.set_scene_view_visible(False)
+        engine.resize_game_render_target(128, 80)
+        engine.set_game_camera_enabled(True)
+        engine.set_render_pipeline(pipeline)
+        wait_for_pass(False)
+        renderer.set_material(0, forward_only)
+        wait_for_pass(True)
+        renderer.set_material(0, surface)
+        wait_for_pass(False)
+    finally:
+        engine.set_render_pipeline(None)
+        engine.set_game_camera_enabled(False)
+        engine.set_scene_view_visible(scene_view_visible)
+        pipeline.dispose()
+        for root, active in roots:
+            root.active = active
 
 
 def test_statistics_samples_every_quarter_second_and_resets_on_world_change(monkeypatch):
@@ -50,20 +105,22 @@ def test_statistics_preserve_fps_on_a_runtime_without_draw_counters(monkeypatch)
     assert model._sample is None
 
 
-@pytest.mark.parametrize(("fps", "sample", "expected"), (
-    (60, {"frame_interval_ms": 16, "frame_work_ms": 11, "vsync_wait_ms": 5}, "16ms(delay: 5ms)"),
-    (60, {"frame_interval_ms": 16.45, "vsync_wait_ms": 0}, "16.45ms(delay: 0ms)"),
-    (60, {"frame_interval_ms": 16, "frame_work_ms": 5}, "16ms"),
-    (60, {}, "16.67ms"),
-    (0, {}, "—"),
+@pytest.mark.parametrize(("fps", "wait", "expected"), (
+    (60, 5, "16.67ms(delay: 5ms)"),
+    (60, 0, "16.67ms(delay: 0ms)"),
+    (60, None, "16.67ms"),
+    (282, None, "3.55ms"),
+    (300, None, "3.33ms"),
+    (0, None, "—"),
 ))
-def test_frame_interval_displays_vsync_wait_only_if_measured(fps, sample, expected):
-    assert statistics._frame_interval(fps, sample) == expected
+def test_frame_interval_displays_vsync_wait_only_if_measured(fps, wait, expected):
+    assert statistics._frame_interval(fps, wait) == expected
 
 
 def test_statistics_value_column_fits_resolution(monkeypatch):
     now = iter((1.0, 1.25))
     sequence = iter((10, 25))
+    vsync_wait_totals = iter((900.0, 1063.35))
     monkeypatch.setattr(statistics, "perf_counter", lambda: next(now))
     text_calls = {}
     measure = lambda value: (9 * len(value), 13)
@@ -78,13 +135,14 @@ def test_statistics_value_column_fits_resolution(monkeypatch):
     )
     native = SimpleNamespace(_game_screen_statistics=lambda _world: {
         "generation": 1, "sequence": next(sequence), "draw_calls": 100, "width": 1920, "height": 1080, "samples": 1,
-        "logic_ms": 0.08, "frame_interval_ms": 16.77, "frame_work_ms": 5.88, "vsync_wait_ms": 10.89,
+        "logic_ms": 0.08, "frame_interval_ms": 16.77, "vsync_wait_ms": 12,
+        "vsync_wait_total_ms": next(vsync_wait_totals),
     })
     model = statistics.GameViewStatistics()
     model._sample_screen(native, 4)
     model.draw(ctx, native, 4, 1, 1.0, 630, 0, 640, 360)
     assert text_calls["1920 × 1080"] >= measure("1920 × 1080")[0]
-    assert "16.77ms(delay: 10.89ms)" in text_calls
+    assert "16.67ms(delay: 10.89ms)" in text_calls
     assert "0.08ms" in text_calls
     assert text_calls[statistics.t("game_view.stats.logic_ms")] > text_calls[statistics.t("game_view.stats.frame_time")]
 
@@ -96,6 +154,7 @@ def test_game_view_ends_its_child_when_statistics_drawing_raises():
     panel = SimpleNamespace(
         _world_view=SimpleNamespace(world_id=4, layout=0, ordinals={}),
         _play_presentation_samples=None,
+        _begin_single_world_handoff=lambda _world: None,
         _statistics=SimpleNamespace(visible=True, draw=fail),
         _engine=SimpleNamespace(get_native_engine=lambda: None),
     )
@@ -114,6 +173,133 @@ def test_game_view_ends_its_child_when_statistics_drawing_raises():
     with pytest.raises(RuntimeError, match="statistics draw failed"):
         GameViewPanel._render_game_viewport(panel, ctx, 640, 360, 1.0, world_rows=(), stats_right=630)
     assert ended == [True]
+
+
+def test_play_handoff_keeps_pending_scene_preview_until_camera_is_known():
+    world = 4
+    previous = SimpleNamespace(world_id=world, generation=1)
+    status = {'no_camera': False, 'retained_presentation': previous}
+    panel = SimpleNamespace(
+        _engine=SimpleNamespace(_acquire_game_screen=lambda _world: None,
+                                _game_screen_status=lambda _world: status),
+        _world_view=SimpleNamespace(world_id=world, layout=0, ordinals={world: 1}),
+        _screen_extents={}, _hidden_screen_sample=None, _play_presentation_samples=None,
+    )
+
+    GameViewPanel._begin_play_presentation(panel)
+    assert panel._play_presentation_samples == ((world, 1, previous),)
+    assert panel._play_preparing
+
+    status['no_camera'] = True
+    GameViewPanel._begin_play_presentation(panel)
+    assert panel._play_presentation_samples == ()
+
+
+@pytest.mark.parametrize("presentation", ["visible", "hidden", "hidden-resident", "without-scene-view-world"])
+def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene, presentation):
+    manager = SceneManager.instance()
+    world = manager._authoring_runtime_world_id
+    panel = SimpleNamespace(window_id="game_view", _engine=engine, _screen_consumers={}, _hidden_authoring_world=0,
+                            _render_output={"filter": "linear"})
+    pipeline = DefaultForwardPipeline()
+    pipeline.msaa_samples = 1
+    pipeline.shadows_enabled = False
+    engine.set_scene_view_visible(False)
+    engine.set_game_camera_enabled(False)
+    engine.set_render_pipeline(pipeline)
+
+    def add_camera(owner, name):
+        camera = owner.create_game_object(name).add_component("Camera")
+        camera.clear_flags = CameraClearFlags.SolidColor
+        owner.main_camera = camera
+        return camera
+
+    def wait_for_sample(camera, *, after_sequence=0):
+        deadline = monotonic() + 10
+        while True:
+            engine.tick(1 / 60)
+            sample = engine._acquire_game_screen(world)
+            if sample is not None and sample.sequence > after_sequence:
+                graph = engine.get_camera_render_graph(camera.component_id)
+                assert graph is not None and graph.execution_count > 0
+                return sample
+            assert monotonic() < deadline, engine._game_screen_status(world)
+
+    try:
+        first_camera = add_camera(scene, "Original Game camera")
+        GameViewPanel._request_screen(panel, world, 128, 80, set())
+        original = wait_for_sample(first_camera)
+        if presentation in ("hidden", "hidden-resident"):
+            consumer, _ = panel._screen_consumers[world]
+            engine._request_game_screen(consumer, world, 128, 80, hidden=True)
+
+        if presentation == "hidden-resident":
+            parked_sequence = engine._game_screen_status(world)["accepted_sequence"]
+            original = wait_for_sample(first_camera, after_sequence=parked_sequence - 1)
+            resident = manager.create_scene("Resident additive scene")
+            resident_camera = add_camera(resident, "Resident Game camera")
+            try:
+                manager.set_active_scene(resident)
+                assert engine._acquire_game_screen(world).sequence == original.sequence
+                replacement = wait_for_sample(resident_camera, after_sequence=original.sequence)
+                assert replacement.generation > original.generation
+                for _ in range(5):
+                    engine.tick(1 / 60)
+                assert engine._game_screen_status(world)["accepted_sequence"] == replacement.sequence
+            finally:
+                manager.set_active_scene(scene)
+                manager.unload_scene(resident)
+            return
+
+        engine._retire_active_scene_views()
+        assert engine._acquire_game_screen(world) is None
+        pending = engine._game_screen_status(world)
+        assert pending["consumers"] == 1
+        assert pending["retained_presentation"].sequence == original.sequence
+        replacement_scene = manager.create_scene("Replacement scene")
+        manager.set_active_scene(replacement_scene)
+        manager.unload_scene(scene)
+        if presentation == "without-scene-view-world":
+            def unselected_scene_view(_prepare):
+                nonlocal no_scene_view
+                no_scene_view = True
+                return 0
+
+            no_scene_view = False
+            engine._set_editor_view_world_provider(unselected_scene_view)
+            engine.request_full_speed_frame()
+            deadline = monotonic() + 5
+            while not no_scene_view:
+                engine.tick(1 / 60)
+                assert monotonic() < deadline
+
+        assert manager._authoring_runtime_world_id == world
+        replacement = wait_for_sample(add_camera(replacement_scene, "Replacement Game camera"))
+        assert replacement.generation > original.generation
+        assert (replacement.width, replacement.height) == (128, 80)
+        assert "retained_presentation" not in engine._game_screen_status(world)
+        if presentation == "hidden":
+            for _ in range(5):
+                engine.tick(1 / 60)
+            assert engine._game_screen_status(world)["accepted_sequence"] == replacement.sequence
+    finally:
+        if presentation == "without-scene-view-world":
+            def restore_scene_view(_prepare):
+                nonlocal restored
+                restored = True
+                return world
+
+            restored = False
+            engine._set_editor_view_world_provider(restore_scene_view)
+            engine.request_full_speed_frame()
+            deadline = monotonic() + 5
+            while not restored:
+                engine.tick(1 / 60)
+                assert monotonic() < deadline
+            engine._set_editor_view_world_provider(None)
+        for consumer, _ in panel._screen_consumers.values():
+            engine._release_game_screen(consumer)
+        engine.set_render_pipeline(None)
 
 
 def test_game_statistics_count_instanced_draws_from_completed_screen(engine, scene):

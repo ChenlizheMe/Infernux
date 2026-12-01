@@ -13,6 +13,7 @@ struct GameFrameInterval
 {
     double workSeconds = 0;
     double pacingSeconds = 0;
+    double vsyncWaitTotalSeconds = 0;
     bool verticalSync = false;
 };
 

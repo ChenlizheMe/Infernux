@@ -455,7 +455,7 @@ int main()
     assert(input.GetTouchCount() == 0);
 
     // SDL compatibility mouse events generated from touch must not create a
-    // second gameplay action beside the first-class touch stream.
+    // second gameplay action for the same touch.
     input.BeginFrame();
     auto compatibilityMouse = MouseButtonEvent(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT);
     compatibilityMouse.button.which = SDL_TOUCH_MOUSEID;

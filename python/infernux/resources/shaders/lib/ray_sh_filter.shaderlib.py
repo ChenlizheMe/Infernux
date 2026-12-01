@@ -43,20 +43,6 @@ def sh_clip_history(coefficients: shader.vec4) -> shader.vec4:
     return shader.vec4(shader.max(0.0, coefficients.x), shader.clamp(coefficients.yzw, -1024.0, 1024.0))
 
 
-def sh_lag_rate() -> float:
-    """Blend rate of a lag estimate: (age - 1) times each frame's change, averaged.
-
-    An average of age frames trails a moving signal by (age - 1) frames of change.
-    """
-    return 0.0625
-
-
-def sh_half(coefficients: shader.vec4) -> shader.vec4:
-    """Round to stored half precision, so a lag estimate sees exactly the stored change."""
-    return shader.vec4(shader.unpack_half_2x16(shader.pack_half_2x16(coefficients.xy)),
-                       shader.unpack_half_2x16(shader.pack_half_2x16(coefficients.zw)))
-
-
 def sh_guide_phase(index: shader.uint) -> shader.ivec2:
     phase = shader.int(index & shader.uint(3))
     return shader.ivec2(phase >> 1, (phase ^ (phase >> 1)) & 1)

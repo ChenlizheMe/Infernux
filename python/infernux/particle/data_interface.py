@@ -249,7 +249,56 @@ class MeshResourceBinding:
         }
 
 
-ParticleDataInterface: TypeAlias = VectorField | SdfVolume
+@dataclass(frozen=True)
+class ExternalTensorInterface:
+    """Descriptor binding a read-only StructuredBuffer<float4> on particle descriptor set 4."""
+
+    stable_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    name: str = "External Buffer"
+    binding_slot: int = 0
+    element_count: int = 0
+
+    kind = "external_tensor"
+
+    def __post_init__(self) -> None:
+        _validate_identity(self.stable_id, self.name, "external tensor interface")
+        object.__setattr__(self, "stable_id", self.stable_id.strip())
+        object.__setattr__(self, "name", self.name.strip())
+        if type(self.binding_slot) is not int or not 0 <= self.binding_slot < 8:
+            raise ParticleDataInterfaceError(
+                "ExternalTensorInterface set=4 binding_slot must be an int in [0, 7]"
+            )
+        if type(self.element_count) is not int or self.element_count < 0:
+            raise ParticleDataInterfaceError(
+                "ExternalTensorInterface element_count must be a non-negative int"
+            )
+
+    @property
+    def expected_float_count(self) -> int:
+        return int(self.element_count) * 4
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "stable_id": self.stable_id,
+            "name": self.name,
+            "binding_slot": int(self.binding_slot),
+            "element_count": int(self.element_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ExternalTensorInterface":
+        if not isinstance(data, dict):
+            raise ParticleDataInterfaceError("ExternalTensorInterface requires a dict")
+        return cls(
+            stable_id=str(data.get("stable_id") or uuid.uuid4().hex),
+            name=str(data.get("name") or "External Buffer"),
+            binding_slot=int(data.get("binding_slot", 0)),
+            element_count=int(data.get("element_count", 0)),
+        )
+
+
+ParticleDataInterface: TypeAlias = VectorField | SdfVolume | ExternalTensorInterface
 ParticleRuntimeResource: TypeAlias = ParticleDataInterface | MeshResourceBinding
 
 
@@ -305,6 +354,24 @@ def particle_data_interface_from_dict(
             distance_scale=value["distance_scale"],
             filtering=value["filtering"],
         )
+    if kind == ExternalTensorInterface.kind:
+        expected = {
+            "kind",
+            "stable_id",
+            "name",
+            "binding_slot",
+            "element_count",
+        }
+        if set(value) != expected:
+            raise ParticleDataInterfaceError(
+                f"{location} keys do not match ExternalTensorInterface"
+            )
+        return ExternalTensorInterface(
+            stable_id=value["stable_id"],
+            name=value["name"],
+            binding_slot=value["binding_slot"],
+            element_count=value["element_count"],
+        )
     raise ParticleDataInterfaceError(f"{location} kind {kind!r} is unsupported")
 
 
@@ -339,6 +406,7 @@ def particle_runtime_resource_from_dict(
 
 
 __all__ = [
+    "ExternalTensorInterface",
     "ParticleDataInterface",
     "ParticleDataInterfaceError",
     "MeshSampleMode",

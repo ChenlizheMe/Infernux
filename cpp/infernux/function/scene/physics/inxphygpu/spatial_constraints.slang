@@ -9,6 +9,7 @@
 #include "prescribed_motion.slang"
 #include "scene_motion.slang"
 #include "solver_worlds.slang"
+#include "scene_joint_state.slang"
 
 static const uint SpatialEqualityWords = 9;
 static const uint SceneHinge = 1;
@@ -523,7 +524,7 @@ void emitSceneAxisLocks<let Controlled : bool>(uint3 id)
     const uint bodyIndex = id.y * config.x + bodyRow;
     if (Controlled && sceneActivity[bodyIndex].group != NoIndex)
         return;
-    const BodyModel body = sceneBodies[bodyRow];
+    const BodyModel body = worldBody(sceneBodies, id.y, bodyRow);
     const uint mask = body.subtree.w;
     const uint width = body.dofs.y;
     const uint2 block = reserveConstraintBlock(id.y, countbits(mask), width);
@@ -582,13 +583,31 @@ void emit_controlled_scene_axis_locks(uint3 id : SV_DispatchThreadID)
         emitSceneAxisLocks<true>(id);
 }
 
-void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
+uint4 worldSceneJointWeights(uint world, uint row)
+{
+    const uint count = spatialModel[0].x;
+    const uint last = 1u + SceneJointWords * (count - 1u);
+    // The final support interval ends the immutable descriptor table.
+    const uint tableRows = spatialModel[last + 1u].z + spatialModel[last].w;
+    uint rows, elementBytes;
+    spatialModel.GetDimensions(rows, elementBytes);
+    return spatialModel[(rows == tableRows ? 0u : world * tableRows) + row];
+}
+
+void emitSpatialRows<let SceneJoint : bool, let Controlled : bool, let Reactions : bool>(uint3 id)
 {
     const uint4 model = spatialModel[0]; // Descriptor count, then parameter or equality activation stride.
     if (id.x >= model.x)
         return;
     const uint record = 1 + (SceneJoint ? SceneJointWords : SpatialEqualityWords) * id.x;
     const uint4 source = spatialModel[record]; // equality id, first body, second body, Jacobian width
+    const uint reactionIndex = id.y * model.x + source.x;
+    if (Reactions)
+    {
+        writeSceneJointSpan(reactionIndex, uint4(0u));
+        if (sceneJointState[reactionIndex].x != 0u)
+            return;
+    }
     if (Controlled && !jointHasAwakeEndpoint(id.y, source.yz))
         return;
     if (!SceneJoint && equalityActive[id.y * model.y + source.x] == 0)
@@ -606,7 +625,8 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
     const bool swingTwist = jointType == SceneSwingTwist;
     const uint linearRows = distance ? 0u : (slider ? 2u : 3u);
     const uint angularRows = span.w - linearRows;
-    const uint4 reference = spatialModel[record + 8]; // roots, inverse weights as float bits
+    const uint4 reference = SceneJoint ? worldSceneJointWeights(id.y, record + 8u)
+                                           : spatialModel[record + 8u]; // roots and inverse weights
     const float4 anchorA = asfloat(spatialModel[record + 4]);
     const float4 orientationA = asfloat(spatialModel[record + 6]);
     const uint parameterBase = id.y * model.y;
@@ -617,6 +637,8 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
                                                orientationA);
     const SpatialEndpoint b = equalityEndpoint(bodyBase, source.z, span.y, reference.y, frameB.position.xyz,
                                                frameB.rotation);
+    const SpatialMotion bodyVelA = SceneJoint ? bodyVelocity[bodyBase + source.y] : spatial(float3(0.0), float3(0.0));
+    const SpatialMotion bodyVelB = SceneJoint ? bodyVelocity[bodyBase + source.z] : spatial(float3(0.0), float3(0.0));
     const float4 orientationBInverse = conjugateQuaternion(b.orientation);
     const float4 relative = mulQuat(orientationBInverse, a.orientation);
     const float3 relativeVelocity = rotateVector(a.omega - b.omega, orientationBInverse);
@@ -689,8 +711,12 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
         const bool inB = (support.y & 2u) != 0;
         const uint index = dofBase + support.x;
         const SpatialMotion motion = centeredDof[index];
-        const SpatialMotion derivative = support.z == NoIndex ? centeredDofDerivative[index] :
-            motionCross(bodyVelocity[bodyBase + support.z], motion);
+        const SpatialMotion derivative =
+            support.z == NoIndex
+                ? (SceneJoint ? spatial(float3(0.0), float3(0.0)) : centeredDofDerivative[index])
+                : motionCross(SceneJoint ? (support.z == source.y ? bodyVelA : bodyVelB)
+                                         : bodyVelocity[bodyBase + support.z],
+                              motion);
         const float speed = qvel[index];
         const float3 linear = (inA ? pointJacobian(motion, a) : float3(0.0)) -
                               (inB ? pointJacobian(motion, b) : float3(0.0));
@@ -777,6 +803,39 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
     const bool unclamped = (config.w & (UnclampedReference | DiscreteConstraints)) != 0;
     const float3 kbi = impedanceParameters(parameters, impedancePosition, timestep, unclamped);
     const uint rowBase = id.y * limits.z + block.x;
+    if (Reactions)
+    {
+        writeSceneJointSpan(reactionIndex, uint4(block.x, totalRows, 0u, 0u));
+        for (uint axis = 0u; axis < linearRows; ++axis)
+        {
+            float3 direction = float3(0.0);
+            direction[axis] = 1.0;
+            writeSceneJointBasis(reactionIndex, axis,
+                slider ? rotateVector(direction, b.orientation) : direction, float3(0.0));
+        }
+        for (uint axis = 0u; axis < angularRows; ++axis)
+        {
+            float3 couple = float3(0.0);
+            for (uint component = 0u; component < 3u; ++component)
+            {
+                float3 omega = float3(0.0);
+                omega[component] = 1.0;
+                const float4 differential = mulQuat(mulQuat(orientationBInverse, float4(0.0, omega)), a.orientation);
+                couple[component] = 0.5 * torqueScale * differential[axis + 1u];
+            }
+            writeSceneJointBasis(reactionIndex, linearRows + axis, float3(0.0), couple);
+        }
+        for (uint extra = 0u; extra < axial.count; ++extra)
+        {
+            const float3 direction = axial.rows[extra].direction *
+                (hinge ? hingeAxis : (slider ? rotateVector(float3(0.0, 0.0, 1.0), b.orientation) : radial));
+            writeSceneJointBasis(reactionIndex, span.w + extra,
+                hinge ? float3(0.0) : direction, hinge ? direction : float3(0.0));
+        }
+        for (uint extra = 0u; extra < swing.count; ++extra)
+            writeSceneJointBasis(reactionIndex, span.w + extra, float3(0.0),
+                rotateVector(swing.rows[extra].axis, b.orientation));
+    }
     for (uint axis = 0; axis < linearRows; ++axis)
     {
         rows[rowBase + axis] = makeConstraintRow(uint4(block.y + axis * source.w, source.w, source.x, axis),
@@ -816,7 +875,7 @@ void emitSpatialRows<let SceneJoint : bool, let Controlled : bool>(uint3 id)
 [numthreads(64, 1, 1)]
 void emit_spatial_equality_rows(uint3 id : SV_DispatchThreadID)
 {
-    emitSpatialRows<false, false>(id);
+    emitSpatialRows<false, false, false>(id);
 }
 
 [shader("compute")]
@@ -826,7 +885,7 @@ void emit_scene_joint_rows(uint3 id : SV_DispatchThreadID)
     const uint4 model = spatialModel[0];
     if (id.x >= model.x - model.z)
         return;
-    emitSpatialRows<true, false>(id);
+    emitSpatialRows<true, false, false>(id);
 }
 
 [shader("compute")]
@@ -836,7 +895,16 @@ void emit_controlled_scene_joint_rows(uint3 id : SV_DispatchThreadID)
     id = solverDispatchId(id);
     const uint4 model = spatialModel[0];
     if (id.x < model.x - model.z && id.y != NoIndex)
-        emitSpatialRows<true, true>(id);
+        emitSpatialRows<true, true, false>(id);
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void emit_watched_scene_joint_rows(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    if (id.y != NoIndex && id.x < spatialModel[0].x - spatialModel[0].z)
+        emitSpatialRows<true, true, true>(id);
 }
 
 void appendSixAxisMotor(inout AngularRows result, float3 direction, float speed, float error, float targetSpeed,
@@ -964,17 +1032,24 @@ AngularRows sixAngularRows(uint record, float4 poseTarget, uint2 modes, float4 r
     return result;
 }
 
-void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
+void emitSceneSixDofRows<let Controlled : bool, let Reactions : bool>(uint3 id)
 {
     const uint4 model = spatialModel[0];
     if (id.x >= model.z)
         return;
     const uint record = 1 + SceneJointWords * (model.x - model.z + id.x);
     const uint4 source = spatialModel[record];
+    const uint reactionIndex = id.y * model.x + source.x;
+    if (Reactions)
+    {
+        writeSceneJointSpan(reactionIndex, uint4(0u));
+        if (sceneJointState[reactionIndex].x != 0u)
+            return;
+    }
     if (Controlled && !jointHasAwakeEndpoint(id.y, source.yz))
         return;
     const uint4 span = spatialModel[record + 1];
-    const uint4 reference = spatialModel[record + 8];
+    const uint4 reference = worldSceneJointWeights(id.y, record + 8u);
     const uint4 limits = settings[0];
     const uint4 config = settings[1];
     const uint bodyBase = id.y * config.x;
@@ -1011,6 +1086,8 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
     const uint columnBase = id.y * limits.w + block.y;
     float3 linearShift = float3(0.0);
     float3 angularShift = float3(0.0);
+    const SpatialMotion bodyVelA = bodyVelocity[bodyBase + source.y];
+    const SpatialMotion bodyVelB = bodyVelocity[bodyBase + source.z];
     for (uint column = 0; column < source.w; ++column)
     {
         const uint4 support = spatialModel[span.z + column];
@@ -1019,8 +1096,10 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
         const float direction = float(inA) - float(inB);
         const uint index = dofBase + support.x;
         const SpatialMotion motion = centeredDof[index];
-        const SpatialMotion derivative = support.z == NoIndex ? centeredDofDerivative[index] :
-            motionCross(bodyVelocity[bodyBase + support.z], motion);
+        const SpatialMotion derivative =
+            support.z == NoIndex
+                ? spatial(float3(0.0), float3(0.0))
+                : motionCross(support.z == source.y ? bodyVelA : bodyVelB, motion);
         const float3 linearColumn = rotateVector((inA ? pointJacobian(motion, a) : float3(0.0)) -
             (inB ? pointJacobian(motion, b) + cross(motion.angular.xyz, delta) : float3(0.0)), inverse);
         const float3 angularColumn = rotateVector(direction * motion.angular.xyz, inverse);
@@ -1042,6 +1121,13 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
     {
         const bool isLinear = ordinal < linear.count;
         const AngularRow row = isLinear ? linear.rows[ordinal] : angular.rows[ordinal - linear.count];
+        if (Reactions)
+        {
+            writeSceneJointSpan(reactionIndex, uint4(block.x, linear.count + angular.count, 0u, 0u));
+            const float3 direction = rotateVector(row.axis, b.orientation);
+            writeSceneJointBasis(reactionIndex, ordinal,
+                isLinear ? direction : float3(0.0), isLinear ? float3(0.0) : direction);
+        }
         const float speed = dot(row.axis, isLinear ? linearVelocity : angularVelocity);
         const float bias = dot(row.axis, isLinear ? linearBias : angularBias);
         rows[rowBase + ordinal] = {uint4(block.y + ordinal * source.w, source.w, source.x, ordinal),
@@ -1054,7 +1140,7 @@ void emitSceneSixDofRows<let Controlled : bool>(uint3 id)
 [numthreads(64, 1, 1)]
 void emit_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 {
-    emitSceneSixDofRows<false>(id);
+    emitSceneSixDofRows<false, false>(id);
 }
 
 [shader("compute")]
@@ -1063,7 +1149,16 @@ void emit_controlled_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     if (id.y != NoIndex)
-        emitSceneSixDofRows<true>(id);
+        emitSceneSixDofRows<true, false>(id);
+}
+
+[shader("compute")]
+INX_WORLD_ELEMENT_THREADS
+void emit_watched_scene_six_dof_rows(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    if (id.y != NoIndex)
+        emitSceneSixDofRows<true, true>(id);
 }
 
 [shader("compute")]
@@ -1074,7 +1169,7 @@ void write_scene_prescribed_velocities(uint3 id : SV_DispatchThreadID)
     const ModelDimensions size = sceneDimensions[0];
     if (id.x >= size.state.z || id.y == NoIndex)
         return;
-    const BodyModel body = sceneBodies[id.x];
+    const BodyModel body = worldBody(sceneBodies, id.y, id.x);
     const uint row = prescribedRow(body, size.layout.y);
     if (row == NoIndex)
         return;

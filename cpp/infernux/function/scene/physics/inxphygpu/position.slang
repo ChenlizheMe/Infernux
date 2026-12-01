@@ -4,6 +4,7 @@
 // Slang adaptation of MuJoCo Warp _src/smooth.py position kernels.
 
 #include "model.slang"
+#include "joint_kinematics.slang"
 #include "solver_worlds.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ModelDimensions> model;
@@ -44,7 +45,7 @@ void kinematics_branch(uint3 id : SV_DispatchThreadID)
     for (uint index = branches[id.x]; index < branches[id.x + 1]; ++index)
     {
         const uint bodyIndex = branches[branchCount + 1 + index];
-        const BodyModel body = bodies[bodyIndex];
+        const BodyModel body = worldBody(bodies, id.y, bodyIndex);
         const uint parent = body.hierarchy.x;
         const uint firstJoint = body.hierarchy.y;
         const uint jointCount = body.hierarchy.z;
@@ -88,23 +89,11 @@ void kinematics_branch(uint3 id : SV_DispatchThreadID)
             const JointModel joint = joints[jointIndex];
             const uint input = qposBase + joint.indices.y;
             const uint type = joint.indices.x;
-            JointPose frame;
-            frame.anchor = float4(pose.position.xyz + rotateVector(joint.anchor.xyz, pose.rotation), 0.0);
-            frame.axis = float4(rotateVector(joint.axis.xyz, pose.rotation), 0.0);
-            if (type == JointSlide)
-            {
-                pose.position.xyz += frame.axis.xyz * (qpos[input] - joint.axis.w);
-            }
-            else
-            {
-                float4 localRotation;
-                if (type == JointBall)
-                    localRotation = loadQuat(input);
-                else
-                    localRotation = axisAngleQuat(joint.axis.xyz, qpos[input] - joint.axis.w);
-                pose.rotation = mulQuat(pose.rotation, localRotation);
-                pose.position.xyz = frame.anchor.xyz - rotateVector(joint.anchor.xyz, pose.rotation);
-            }
+            const JointPose frame = worldJointFrame(pose, joint);
+            const float4 coordinates = type == JointBall
+                ? float4(qpos[input], qpos[input + 1], qpos[input + 2], qpos[input + 3])
+                : float4(qpos[input], 0.0, 0.0, 0.0);
+            applyJointCoordinates(pose, joint, frame, coordinates);
             if (publish)
                 jointPose[jointBase + jointIndex] = frame;
         }
@@ -116,14 +105,15 @@ void kinematics_branch(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void body_inertial_frames(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = model[0].state.z;
-    if (id.x >= count)
+    if (id.x >= count || id.y == NoIndex)
         return;
     const uint index = id.y * count + id.x;
-    inertialFrame[index] = bodyInertialFrame(bodies[id.x], bodyPose[index]);
+    inertialFrame[index] = bodyInertialFrame(worldBody(bodies, id.y, id.x), bodyPose[index]);
 }
 
 [shader("compute")]

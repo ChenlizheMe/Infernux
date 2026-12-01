@@ -18,6 +18,7 @@ from infernux.engine.interaction import (
     ensure_editable_resource_document,
 )
 from infernux.engine.resources_manager import ResourceChangeHandler
+from infernux.engine.interaction.material_authoring import dump_material_document
 from infernux.engine.ui import project_file_ops
 from infernux.engine.undo import UndoManager
 
@@ -69,6 +70,19 @@ def _rename(controller, name):
     _flush(controller)
 
 
+def _set_external_base_color(document):
+    # Standard lit keeps default shader values implicit until authored. An
+    # external edit adds the typed color override to the sparse .mat document.
+    document["properties"]["base_color"] = {"type": 7, "value": [0.125, 0.25, 0.5, 1.0]}
+
+
+def _assert_authored_document_matches(path, controller):
+    authored = json.loads(path.read_text(encoding="utf-8"))
+    # Inspector property ordering is transient and intentionally not persisted.
+    assert "_shader_property_order" not in authored
+    assert authored == json.loads(dump_material_document(controller.capture_document()))
+
+
 @pytest.mark.parametrize("direction", ["undo", "redo"])
 def test_accepted_external_material_revision_retires_old_document_history(material_editor, direction):
     controller, path, history, handler = material_editor
@@ -78,7 +92,7 @@ def test_accepted_external_material_revision_retires_old_document_history(materi
         history.undo()
         _flush(controller)
     external = json.loads(path.read_text(encoding="utf-8"))
-    external["properties"]["base_color"]["value"] = [0.125, 0.25, 0.5, 1.0]
+    _set_external_base_color(external)
     path.write_text(json.dumps(external), encoding="utf-8")
     expected_bytes = path.read_bytes()
     handler._commit_modified(str(path))
@@ -97,7 +111,7 @@ def test_new_material_edit_undo_uses_the_accepted_external_baseline(material_edi
     _rename(controller, "Before external")
     old_command = history.action_journal.peek_undo().action
     external = json.loads(path.read_text(encoding="utf-8"))
-    external["properties"]["base_color"]["value"] = [0.125, 0.25, 0.5, 1.0]
+    _set_external_base_color(external)
     path.write_text(json.dumps(external), encoding="utf-8")
     handler._commit_modified(str(path))
     _rename(controller, "After external")
@@ -108,7 +122,7 @@ def test_new_material_edit_undo_uses_the_accepted_external_baseline(material_edi
     _flush(controller)
     assert controller.capture_document()["name"] == "Before external"
     assert controller.capture_document()["properties"]["base_color"]["value"] == [0.125, 0.25, 0.5, 1.0]
-    assert json.loads(path.read_text(encoding="utf-8")) == controller.capture_document()
+    _assert_authored_document_matches(path, controller)
 
 
 def test_normal_material_autosaves_do_not_retire_undo_history(material_editor):
@@ -121,4 +135,4 @@ def test_normal_material_autosaves_do_not_retire_undo_history(material_editor):
     history.redo()
     _flush(controller)
     assert controller.capture_document()["name"] == "Owned save"
-    assert json.loads(path.read_text(encoding="utf-8")) == controller.capture_document()
+    _assert_authored_document_matches(path, controller)

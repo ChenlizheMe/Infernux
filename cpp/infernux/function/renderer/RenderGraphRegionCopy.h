@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RenderGraphDescription.h"
+#include "RenderGraphTransfer.h"
 #include "TextureRegionRenderer.h"
 #include "rhi/CameraViewportTarget.h"
 #include "rhi/RhiCommand.h"
@@ -8,6 +9,7 @@
 #include "rhi/RhiTexture.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -15,9 +17,48 @@
 namespace infernux
 {
 
+enum class GraphViewportCopyDirection { Restore, Publish };
+
+struct GraphViewportCopyPlan
+{
+    bool color = false;
+    bool multisampleColor = false;
+    bool depth = false;
+};
+
+[[nodiscard]] inline GraphViewportCopyPlan PlanGraphViewportCopies(const rhi::CameraViewportTarget &viewport,
+                                                                   GraphViewportCopyDirection direction,
+                                                                   bool clearColor = false, bool clearDepth = false)
+{
+    const auto &output = viewport.Output();
+    if (!output)
+        return {};
+    const bool partial = viewport.IsPartial();
+    if (direction == GraphViewportCopyDirection::Restore)
+        return {partial && !clearColor, false, partial && output->depth && !clearDepth};
+    return {true, partial && output->multisampleColor, partial && output->depth};
+}
+
+[[nodiscard]] inline rhi::TextureCopyRegion GraphViewportCopyRegion(const rhi::CameraViewportTarget &viewport,
+                                                                    rhi::TextureAspect aspect,
+                                                                    GraphViewportCopyDirection direction)
+{
+    if (aspect == rhi::TextureAspect::Depth && rhi::IsStencilFormat(viewport.Output()->description.depthFormat))
+        aspect = rhi::TextureAspect::DepthStencil;
+    rhi::TextureCopyRegion region{aspect, 0, 0, 0, 0, viewport.Width(), viewport.Height(), 1};
+    if (direction == GraphViewportCopyDirection::Restore) {
+        region.sourceX = viewport.X();
+        region.sourceY = viewport.Y();
+    } else {
+        region.destinationX = viewport.X();
+        region.destinationY = viewport.Y();
+    }
+    return region;
+}
+
 /// Backend-neutral region transfer and partial camera-viewport composition over
 /// `rhi::CommandEncoder`. Single-sample format-identical color regions use native
-/// texture transfer; depth and multisample regions route through `TextureRegionRenderer`.
+/// texture transfer. Depth and multisample regions route through `TextureRegionRenderer`.
 class RenderGraphRegionCopier final
 {
   public:
@@ -34,24 +75,8 @@ class RenderGraphRegionCopier final
 
     void PrepareRegionCopy(const Texture &source, const Texture &destination, rhi::SampleCount samples);
 
-    void PrepareViewportCopies(const rhi::CameraViewportTarget &viewport,
-                               const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget,
-                               const Texture &finalColor);
-
     void CopyRegion(const rhi::CommandEncoder &encoder, const Texture &source, const Texture &destination,
                     const rhi::TextureCopyRegion &region, rhi::SampleCount samples);
-
-    void CopyRegion(const rhi::CommandEncoder &encoder, const Texture &source, const Texture &destination,
-                    uint32_t sourceX, uint32_t sourceY, uint32_t destinationX, uint32_t destinationY,
-                    uint32_t copyWidth, uint32_t copyHeight, rhi::SampleCount samples);
-
-    void RestoreViewport(const rhi::CommandEncoder &encoder, const rhi::CameraViewportTarget &viewport,
-                         const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget,
-                         const std::optional<GraphPassDesc> &cameraClear, uint32_t width, uint32_t height);
-
-    void PublishOutput(const rhi::CommandEncoder &encoder, const rhi::CameraViewportTarget &viewport,
-                       const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget,
-                       const Texture &finalColor, uint32_t width, uint32_t height);
 
   private:
     [[nodiscard]] static uint32_t RegionPipelineKey(rhi::PixelFormat format, rhi::SampleCount samples) noexcept
@@ -62,5 +87,18 @@ class RenderGraphRegionCopier final
     rhi::Device *m_device = nullptr;
     std::unordered_map<uint32_t, std::unique_ptr<TextureRegionRenderer>> m_regionRenderers;
 };
+
+[[nodiscard]] inline GraphTransferPlan PrepareGraphViewportTransfer(const rhi::CameraViewportTarget &viewport,
+                                                                    rhi::TextureAspect aspect,
+                                                                    GraphViewportCopyDirection direction,
+                                                                    const rhi::TextureDesc &destination)
+{
+    const auto region = GraphViewportCopyRegion(viewport, aspect, direction);
+    const bool complete = region.destinationX == 0 && region.destinationY == 0 &&
+                          region.width == destination.width && region.height == destination.height &&
+                          !rhi::IsStencilFormat(destination.format);
+    return {GraphCommandType::CopyTexture, "CameraViewport", "CameraViewportDestination", region, complete,
+            destination.samples};
+}
 
 } // namespace infernux

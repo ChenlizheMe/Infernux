@@ -12,8 +12,10 @@
 #include <charconv>
 #include <cstring>
 #include <iterator>
+#include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -166,30 +168,115 @@ struct LoadedModule
     std::vector<ShaderDiagnostic> diagnostics;
 };
 
+struct SourceCapabilities
+{
+    bool float16 = false;
+    bool atomicFloat32 = false;
+    bool cooperativeMatrix = false;
+    bool cooperativeVector = false;
+};
+
+void ReadSourceCapabilities(std::string_view source, SourceCapabilities &capabilities)
+{
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const auto dimension = [](char c) { return c >= '1' && c <= '4'; };
+    for (size_t pos = 0; pos < source.size();) {
+        const auto remaining = source.substr(pos);
+        if (remaining.substr(0, 2) == "//" || remaining.substr(0, 2) == "/*") {
+            const bool line = remaining[1] == '/';
+            const auto end = remaining.find(line ? "\n" : "*/", 2);
+            pos = end == std::string_view::npos ? source.size() : pos + end + (line ? 1 : 2);
+        } else if (source[pos] == '"' || source[pos] == '\'') {
+            const char quote = source[pos++];
+            while (pos < source.size()) {
+                const char ch = source[pos++];
+                if (ch == quote)
+                    break;
+                if (ch == '\\' && pos < source.size())
+                    ++pos;
+            }
+        } else if (letter(source[pos])) {
+            const size_t start = pos++;
+            while (pos < source.size() && (letter(source[pos]) || digit(source[pos])))
+                ++pos;
+            const auto token = source.substr(start, pos - start);
+            if (token.substr(0, 4) == "half") {
+                const auto suffix = token.substr(4);
+                capabilities.float16 |= suffix.empty() || (suffix.size() == 1 && dimension(suffix[0])) ||
+                                        (suffix.size() == 3 && dimension(suffix[0]) && suffix[1] == 'x' &&
+                                         dimension(suffix[2]));
+            }
+            capabilities.float16 |= token == "float16_t";
+            capabilities.atomicFloat32 |= token == "spvAtomicFloat32AddEXT" || token == "INX_ENABLE_FLOAT32_ATOMIC_ADD";
+            capabilities.cooperativeMatrix |= token == "cooperative_matrix" || token == "CoopMat";
+            capabilities.cooperativeVector |= token == "cooperative_vector" || token == "CoopVec" ||
+                                              token == "inx_neural_coopvec";
+        } else {
+            ++pos;
+        }
+    }
+}
+
 LoadedModule LoadModule(slang::IGlobalSession *global, const ShaderSourceModule &source,
                         const std::vector<ShaderSourceModule> &libraries, const std::vector<ShaderCodeTarget> &targets,
                         bool precise, const SlangBuiltinModuleIR &builtinIR)
 {
     ShaderBuildTimer timer(ShaderBuildPhase::SlangModule);
-    // Diffuse candidates combine screen marching, world traversal and hit lighting.
-    // Normalize the resulting SPIR-V control flow before driver compilation.
+    // Normalize the diffuse shaders' SPIR-V control flow before driver compilation.
     const bool diffuseCandidates = source.source.find("inx_ray_diffuse_sample(") != std::string::npos;
-    slang::CompilerOptionEntry rayOptimization{};
-    rayOptimization.name = slang::CompilerOptionName::DownstreamArgs;
-    rayOptimization.value.kind = slang::CompilerOptionValueKind::String;
-    rayOptimization.value.stringValue0 = "spirv-opt";
-    rayOptimization.value.stringValue1 = "-O\n";
+    SourceCapabilities capabilities;
+    ReadSourceCapabilities(source.source, capabilities);
+    for (const auto &library : libraries)
+        ReadSourceCapabilities(library.source, capabilities);
+    const bool fastTensorCore = capabilities.cooperativeMatrix || capabilities.cooperativeVector;
+    std::vector<slang::CompilerOptionEntry> spirvTargetOptions;
+    const auto addCapabilityIfKnown = [&](const char *capName) {
+        const SlangCapabilityID capId = global->findCapability(capName);
+        if (capId != SLANG_CAPABILITY_UNKNOWN) {
+            slang::CompilerOptionEntry opt{};
+            opt.name = slang::CompilerOptionName::Capability;
+            opt.value.kind = slang::CompilerOptionValueKind::Int;
+            opt.value.intValue0 = capId;
+            spirvTargetOptions.push_back(opt);
+        }
+    };
+    if (diffuseCandidates) {
+        slang::CompilerOptionEntry rayOptimization{};
+        rayOptimization.name = slang::CompilerOptionName::DownstreamArgs;
+        rayOptimization.value.kind = slang::CompilerOptionValueKind::String;
+        rayOptimization.value.stringValue0 = "spirv-opt";
+        rayOptimization.value.stringValue1 = "-O\n";
+        spirvTargetOptions.push_back(rayOptimization);
+    }
+    if (capabilities.atomicFloat32) {
+        addCapabilityIfKnown("spvAtomicFloat32AddEXT");
+    }
+    if (capabilities.float16 || fastTensorCore) {
+        addCapabilityIfKnown("spvShaderFloat16");
+    }
+    if (capabilities.cooperativeMatrix) {
+        addCapabilityIfKnown("spvVulkanMemoryModelKHR");
+        addCapabilityIfKnown("spvCooperativeMatrixKHR");
+        addCapabilityIfKnown("cooperative_matrix");
+    }
+    if (capabilities.cooperativeVector) {
+        addCapabilityIfKnown("spvCooperativeVectorNV");
+        addCapabilityIfKnown("spvCooperativeVectorTrainingNV");
+        addCapabilityIfKnown("cooperative_vector");
+    }
     std::vector<slang::TargetDesc> targetDescriptions;
     targetDescriptions.reserve(targets.size());
     for (const auto target : targets) {
         slang::TargetDesc description;
-        description.floatingPointMode = precise ? SLANG_FLOATING_POINT_MODE_PRECISE : SLANG_FLOATING_POINT_MODE_DEFAULT;
+        description.floatingPointMode =
+            (precise && !fastTensorCore) ? SLANG_FLOATING_POINT_MODE_PRECISE : SLANG_FLOATING_POINT_MODE_DEFAULT;
         description.format = target == ShaderCodeTarget::SpirV ? SLANG_SPIRV : SLANG_WGSL;
         if (target == ShaderCodeTarget::SpirV) {
             description.profile = global->findProfile("spirv_1_5");
-            if (diffuseCandidates) {
-                description.compilerOptionEntries = &rayOptimization;
-                description.compilerOptionEntryCount = 1;
+            if (!spirvTargetOptions.empty()) {
+                description.compilerOptionEntries = spirvTargetOptions.data();
+                description.compilerOptionEntryCount = static_cast<uint32_t>(spirvTargetOptions.size());
             }
         }
         targetDescriptions.push_back(description);
@@ -255,23 +342,12 @@ bool SameSource(const ShaderSourceModule &left, const ShaderSourceModule &right)
     return left.name == right.name && left.path == right.path && left.source == right.source;
 }
 
-struct ComputeModule
+struct ProgramInputs
 {
-    // The Slang file system borrows the snapshot, so the module and session
-    // must be destroyed before the source strings and import closure.
-    const ShaderSourceModule source;
-    const std::vector<ShaderSourceModule> libraries;
-    const std::vector<ShaderCodeTarget> targets;
-    const bool precise;
-    const LoadedModule frontend;
-
-    ComputeModule(slang::IGlobalSession *global, const ShaderSourceModule &source,
-                  const std::vector<ShaderSourceModule> &libraries, const std::vector<ShaderCodeTarget> &targets,
-                  bool precise, const SlangBuiltinModuleIR &builtinIR)
-        : source(source), libraries(libraries), targets(targets), precise(precise),
-          frontend(LoadModule(global, this->source, this->libraries, this->targets, precise, builtinIR))
-    {
-    }
+    ShaderSourceModule source;
+    std::vector<ShaderSourceModule> libraries;
+    std::vector<ShaderCodeTarget> targets;
+    bool precise;
 
     bool Matches(const ShaderSourceModule &requestedSource, const std::vector<ShaderSourceModule> &requestedLibraries,
                  const std::vector<ShaderCodeTarget> &requestedTargets, bool requestedPrecision) const
@@ -282,21 +358,89 @@ struct ComputeModule
     }
 };
 
+struct ProgramArtifacts
+{
+    explicit ProgramArtifacts(std::shared_ptr<const ProgramInputs> inputs) : input(std::move(inputs)) {}
+
+    std::shared_ptr<const ProgramInputs> input;
+    std::mutex mutex;
+    std::list<std::pair<std::optional<std::string>, std::shared_ptr<const ShaderCompilation>>> programs;
+
+    std::shared_ptr<const ShaderCompilation> FindProgram(std::optional<std::string_view> entryPoint)
+    {
+        const auto match = std::find_if(programs.begin(), programs.end(), [&](const auto &program) {
+            return program.first == entryPoint;
+        });
+        if (match == programs.end())
+            return {};
+        programs.splice(programs.begin(), programs, match);
+        return programs.front().second;
+    }
+
+    void RememberProgram(std::optional<std::string_view> entryPoint, std::shared_ptr<const ShaderCompilation> result)
+    {
+        constexpr size_t ProgramCapacity = 4;
+        programs.emplace_front(entryPoint, std::move(result));
+        if (programs.size() > ProgramCapacity)
+            programs.pop_back();
+    }
+};
+
+struct ProgramModule
+{
+    // The live file system borrows the source snapshot and builtin IR.
+    std::shared_ptr<const ProgramInputs> input;
+    LoadedModule frontend;
+};
+
+static constexpr size_t ModuleCapacity = 4;
+
+struct WorkerCompiler
+{
+    // Destruction releases live modules and their IR before the global session.
+    Slang::ComPtr<slang::IGlobalSession> global;
+    std::map<std::pair<std::vector<ShaderCodeTarget>, bool>, SlangBuiltinModuleIR> builtinModules;
+    std::list<ProgramModule> modules;
+};
+
 } // namespace
 
 struct SlangCompiler::Impl
 {
-    Slang::ComPtr<slang::IGlobalSession> global;
     std::string version = SLANG_COMPILER_ID;
-    ShaderAuthorFrontend authorFrontend;
-    // Slang sessions that share a global session must be used serially. The
-    // Python caller releases the GIL before entering this compilation owner.
-    std::mutex mutex;
-    // The file system of a live session can reference this process-local IR.
-    // Only immutable engine imports are retained across source snapshots.
-    // A module can depend on the target and floating-point options. Keep authored modules in their own sessions.
-    std::map<std::pair<std::vector<ShaderCodeTarget>, bool>, SlangBuiltinModuleIR> builtinModules;
-    std::unique_ptr<ComputeModule> recentComputeModule;
+    std::mutex authorFrontendMutex;
+    std::shared_ptr<const ShaderAuthorFrontend> authorFrontend;
+    std::mutex programCacheMutex;
+    std::vector<std::weak_ptr<ProgramArtifacts>> requests;
+    std::list<std::shared_ptr<ProgramArtifacts>> cached;
+
+    std::shared_ptr<ProgramArtifacts> Acquire(const ShaderSourceModule &source,
+                                              const std::vector<ShaderSourceModule> &libraries,
+                                              const std::vector<ShaderCodeTarget> &targets, bool precise)
+    {
+        std::lock_guard lock(programCacheMutex);
+        requests.erase(std::remove_if(requests.begin(), requests.end(),
+                                      [](const auto &candidate) { return candidate.expired(); }), requests.end());
+        for (const auto &candidate : requests)
+            if (auto existing = candidate.lock(); existing && existing->input->Matches(source, libraries, targets, precise))
+                return existing;
+        auto input = std::make_shared<const ProgramInputs>(ProgramInputs{source, libraries, targets, precise});
+        auto request = std::make_shared<ProgramArtifacts>(std::move(input));
+        requests.push_back(request);
+        return request;
+    }
+
+    void Retain(const std::shared_ptr<ProgramArtifacts> &request)
+    {
+        std::lock_guard lock(programCacheMutex);
+        const auto found = std::find(cached.begin(), cached.end(), request);
+        if (found != cached.end())
+            cached.splice(cached.begin(), cached, found);
+        else
+            cached.push_front(request);
+        if (cached.size() > ModuleCapacity)
+            cached.pop_back();
+    }
 };
 
 SlangCompiler &SlangCompiler::Get()
@@ -322,24 +466,27 @@ std::string_view SlangCompiler::GetAuthorContract() noexcept
 
 void SlangCompiler::SetAuthorFrontend(ShaderAuthorFrontend frontend)
 {
-    std::lock_guard lock(impl->mutex);
-    impl->authorFrontend = std::move(frontend);
+    auto replacement = frontend ? std::make_shared<const ShaderAuthorFrontend>(std::move(frontend)) : nullptr;
+    std::lock_guard lock(impl->authorFrontendMutex);
+    impl->authorFrontend.swap(replacement);
 }
 
 ShaderAuthorSource SlangCompiler::PrepareAuthorSource(const ShaderSourceModule &source, const ShaderTextReader &reader,
                                                       ShaderAuthorPhase phase, const ShaderSourceModule &vertex,
-                                                      const ShaderAuthorSurfaceReader &raySurfaces)
+                                                      const ShaderAuthorSurfaceReader &raySurfaces,
+                                                      const ShaderAuthorIdResolver &resolveId)
 {
-    ShaderAuthorFrontend frontend;
+    std::shared_ptr<const ShaderAuthorFrontend> frontend;
     {
-        std::lock_guard lock(impl->mutex);
+        std::lock_guard lock(impl->authorFrontendMutex);
         frontend = impl->authorFrontend;
     }
     if (!frontend)
         throw std::logic_error("Static GPU authoring frontend is not registered");
     // Frontend work may acquire the host interpreter. Never hold a compiler
     // lock across that boundary; only the returned C++ snapshot enters Slang.
-    return frontend(source, reader, phase, vertex, raySurfaces);
+    const auto callback = *frontend;
+    return callback(source, reader, phase, vertex, raySurfaces, resolveId);
 }
 
 ShaderCompilation SlangCompiler::CompileRootProgram(ShaderSourceModule source,
@@ -374,7 +521,8 @@ void ApplyAuthorMetadata(ShaderCompilation &result, const nlohmann::json &schema
         if (parameter.at("kind") == "texture_2d")
             fields.emplace_back(parameter.at("name").get<std::string>(), "texture_2d");
         else if (parameter.at("kind") == "buffer")
-            fields.emplace_back(parameter.at("name").get<std::string>(), "buffer/" + parameter.at("default").get<std::string>());
+            fields.emplace_back(parameter.at("name").get<std::string>(),
+                                "buffer/" + parameter.at("default").get<std::string>());
     }
     ApplyShaderAuthorResources(result, fields);
     if (const auto warning = schema.find("ray_surface_diagnostic"); warning != schema.end() && warning->is_object())
@@ -423,6 +571,27 @@ ShaderCompilation SlangCompiler::CompileComputeEntry(const ShaderSourceModule &s
                                                      const std::vector<ShaderAuthorRange> &sourceRanges,
                                                      bool &frontendReused)
 {
+    if (source.source.find("INX_ROOT_CONSTANTS") != std::string::npos) {
+        ShaderCompilation result;
+        bool allReused = !targets.empty();
+        for (const auto target : targets) {
+            const auto declaration = target == ShaderCodeTarget::SpirV
+                                         ? "#define INX_ROOT_CONSTANTS [[vk::push_constant]]\n"
+                                         : "#define INX_ROOT_CONSTANTS [[vk::binding(" +
+                                               std::to_string(rhi::RootConstantBinding) + ", " +
+                                               std::to_string(rhi::RootConstantGroup) + ")]]\n";
+            const ShaderSourceModule prepared{source.name, source.path, declaration + "#line 1\n" + source.source};
+            bool targetReused = false;
+            auto compiled =
+                CompileProgram(prepared, libraries, {target}, precise, sourceRanges, &entryPoint, &targetReused);
+            allReused = allReused && targetReused;
+            result.targets.push_back(std::move(compiled.targets.front()));
+            result.diagnostics.insert(result.diagnostics.end(), std::make_move_iterator(compiled.diagnostics.begin()),
+                                      std::make_move_iterator(compiled.diagnostics.end()));
+        }
+        frontendReused = allReused;
+        return result;
+    }
     return CompileProgram(source, libraries, targets, precise, sourceRanges, &entryPoint, &frontendReused);
 }
 
@@ -432,23 +601,44 @@ ShaderCompilation SlangCompiler::CompileProgram(const ShaderSourceModule &source
                                                 const std::vector<ShaderAuthorRange> &sourceRanges,
                                                 const std::string *entryPoint, bool *frontendReused)
 try {
-    RecordShaderCompilationAttempt();
-    auto lock = MeasureShaderBuild(ShaderBuildPhase::SlangWait, [&] { return std::unique_lock(impl->mutex); });
-    if (!impl->global)
-        CheckCompilation(slang::createGlobalSession(impl->global.writeRef()), "initialize", nullptr);
-
-    auto &builtinIR = impl->builtinModules[{targets, precise}];
-    LoadedModule uncached;
-    const LoadedModule *frontend = &uncached;
-    if (entryPoint) {
-        auto &retained = impl->recentComputeModule;
-        *frontendReused = retained && retained->Matches(source, libraries, targets, precise);
-        if (!*frontendReused)
-            retained = std::make_unique<ComputeModule>(impl->global.get(), source, libraries, targets, precise, builtinIR);
-        frontend = &retained->frontend;
-    } else {
-        uncached = LoadModule(impl->global.get(), source, libraries, targets, precise, builtinIR);
+    const auto selection = entryPoint ? std::make_optional<std::string_view>(*entryPoint) : std::nullopt;
+    const auto reuse = [&](const ShaderCompilation &cached) {
+        if (frontendReused)
+            *frontendReused = true;
+        auto result = cached;
+        MapAuthorRanges(result.diagnostics, sourceRanges);
+        return result;
+    };
+    // Identical requests share immutable artifacts. Live Slang objects never
+    // leave their thread, and unrelated programs can compile concurrently.
+    const auto request = impl->Acquire(source, libraries, targets, precise);
+    std::unique_lock lock(request->mutex, std::defer_lock);
+    if (!lock.try_lock())
+        MeasureShaderBuild(ShaderBuildPhase::SlangWait, [&] { lock.lock(); });
+    thread_local WorkerCompiler worker;
+    const auto &input = request->input;
+    auto moduleIt = std::find_if(worker.modules.begin(), worker.modules.end(),
+                                 [&](const auto &module) { return module.input == input; });
+    const bool reused = moduleIt != worker.modules.end();
+    if (const auto cached = request->FindProgram(selection)) {
+        if (reused)
+            worker.modules.splice(worker.modules.begin(), worker.modules, moduleIt);
+        impl->Retain(request);
+        return reuse(*cached);
     }
+    if (frontendReused)
+        *frontendReused = reused;
+
+    RecordShaderCompilationAttempt();
+    if (!worker.global)
+        CheckCompilation(slang::createGlobalSession(worker.global.writeRef()), "initialize", nullptr);
+    auto &builtinIR = worker.builtinModules[{targets, precise}];
+    std::optional<ProgramModule> pending;
+    if (!reused) {
+        pending.emplace(ProgramModule{input, LoadModule(worker.global.get(), input->source, input->libraries,
+                                                       targets, precise, builtinIR)});
+    }
+    const auto *frontend = reused ? &moduleIt->frontend : &pending->frontend;
 
     ShaderCompilation result;
     result.diagnostics = frontend->diagnostics;
@@ -564,7 +754,10 @@ try {
             }
             const auto *bytes = static_cast<const char *>(code->getBufferPointer());
             artifact.code.assign(bytes, bytes + code->getBufferSize());
-            if (precise && target.target == ShaderCodeTarget::SpirV)
+            const bool isCoopKernel =
+                source.source.find("CoopMat<") != std::string::npos ||
+                source.source.find("CoopVec<") != std::string::npos;
+            if (precise && !isCoopKernel && target.target == ShaderCodeTarget::SpirV)
                 PreserveNumericalFloat32(artifact.code);
             target.entries.push_back(std::move(artifact));
         }
@@ -582,6 +775,16 @@ try {
     }
     if (frontend->diagnostics.empty())
         RememberBuiltinModules(*frontend->session.get(), builtinIR);
+    // The request's Python source ranges and author metadata are applied to a
+    // separate value so later requests can reuse the untranslated artifact.
+    request->RememberProgram(selection, std::make_shared<const ShaderCompilation>(result));
+    impl->Retain(request);
+    if (reused)
+        worker.modules.splice(worker.modules.begin(), worker.modules, moduleIt);
+    else
+        worker.modules.push_front(std::move(*pending));
+    if (worker.modules.size() > ModuleCapacity)
+        worker.modules.pop_back();
     MapAuthorRanges(result.diagnostics, sourceRanges);
     return result;
 } catch (const ShaderCompilationError &error) {

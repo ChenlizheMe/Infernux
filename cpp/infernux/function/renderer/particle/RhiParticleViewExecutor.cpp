@@ -6,6 +6,7 @@
 
 #include <function/renderer/Frustum.h>
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/RhiRenderGraph.h>
 
 #include <glm/glm.hpp>
 
@@ -23,6 +24,12 @@ namespace
 {
 
 bool g_reportedWebParticleDraw = false;
+
+bool DrawsParticle(const GpuParticleDrawEntry &entry, uint32_t layerMask, bool shadow)
+{
+    return entry.renderer && (entry.ownerLayerMask & layerMask) != 0 &&
+           (!shadow || (entry.semantics.castShadows && entry.renderer->CanCastShadows()));
+}
 
 std::array<float, ParticleGpuCuller::PlaneCount * 4> ExtractFrustumPlanes(const glm::mat4 &viewProjection)
 {
@@ -46,9 +53,8 @@ struct RhiParticleViewExecutor::Impl
     struct OutputWorkspace
     {
         std::shared_ptr<ParticleGpuOutputRenderer> renderer;
-        std::unique_ptr<ParticleGpuCuller> culler;
-        std::unique_ptr<ParticleGpuSorter> sorter;
-        ParticleSortMode sortMode = ParticleSortMode::None;
+        std::shared_ptr<ParticleGpuCuller> culler;
+        std::shared_ptr<ParticleGpuSorter> sorter;
 
         void ReleaseBindings() noexcept
         {
@@ -66,6 +72,8 @@ struct RhiParticleViewExecutor::Impl
     const RhiParticleSystemManager *manager = nullptr;
     bool isWebBackend = false;
     std::unordered_map<uint64_t, OutputWorkspace> workspaces;
+    ParticleGpuDrawRegistry::SnapshotHandle workEntries;
+    std::shared_ptr<const ParticleViewGraphEmitters> graphEmitters;
 
     Impl(rhi::Device &dev, const ParticleGpuDrawRegistry &reg, const RhiParticleSystemManager *mgr)
         : device(dev), registry(reg), manager(mgr), isWebBackend(dev.GetCapabilities().BackendName() == "webgpu")
@@ -79,6 +87,8 @@ struct RhiParticleViewExecutor::Impl
 
     void Clear() noexcept
     {
+        graphEmitters.reset();
+        workEntries.reset();
         for (auto &[_, workspace] : workspaces)
             workspace.ReleaseBindings();
         workspaces.clear();
@@ -103,7 +113,7 @@ struct RhiParticleViewExecutor::Impl
         if (!cullerMatches) {
             workspace.ReleaseBindings();
             workspace.sorter.reset();
-            workspace.culler = std::make_unique<ParticleGpuCuller>();
+            workspace.culler = std::make_shared<ParticleGpuCuller>();
             GpuParticleCullerDesc cullDesc;
             cullDesc.capacity = entry.capacity;
             cullDesc.vertexCount = vertexCount;
@@ -123,7 +133,6 @@ struct RhiParticleViewExecutor::Impl
         }
 
         workspace.renderer = entry.renderer;
-        workspace.sortMode = wantsSort ? entry.semantics.sortMode : ParticleSortMode::None;
         if (!wantsSort) {
             if (workspace.sorter) {
                 if (workspace.sorter->SortedIndices().IsValid())
@@ -142,7 +151,7 @@ struct RhiParticleViewExecutor::Impl
         if (!sorterMatches) {
             if (workspace.sorter && workspace.sorter->SortedIndices().IsValid())
                 entry.renderer->ReleaseViewBinding(workspace.sorter->SortedIndices());
-            workspace.sorter = std::make_unique<ParticleGpuSorter>();
+            workspace.sorter = std::make_shared<ParticleGpuSorter>();
             GpuParticleSorterDesc sortDesc;
             sortDesc.capacity = entry.capacity;
             sortDesc.visibility = entry.visibility;
@@ -151,10 +160,8 @@ struct RhiParticleViewExecutor::Impl
             sortDesc.dispatchArguments = workspace.culler->SortDispatchBuffer();
             sortDesc.program = entry.sortProgram->View();
             sortDesc.programCache = entry.computePrograms.get();
-            if (!workspace.sorter->Create(device, sortDesc)) {
+            if (!workspace.sorter->Create(device, sortDesc))
                 workspace.sorter.reset();
-                workspace.sortMode = ParticleSortMode::None;
-            }
         }
         return &workspace;
     }
@@ -168,80 +175,94 @@ RhiParticleViewExecutor::RhiParticleViewExecutor(rhi::Device &device, const Part
 
 RhiParticleViewExecutor::~RhiParticleViewExecutor() = default;
 
+bool RhiParticleViewExecutor::PreparePipelines(const RhiRenderGraph &graph, const RenderViewData &view,
+                                               rhi::BindingLayoutHandle viewLayout)
+{
+    if (m_impl->registry.Size() == 0)
+        return true;
+
+    bool ready = true;
+    for (const auto index : graph.ExecutionOrder()) {
+        const auto &target = graph.GetMaterialPass(index);
+        const bool color = target.target == ShaderCompileTarget::Forward || IsForwardPlusMaterialPass(target.target);
+        const bool motion = target.target == ShaderCompileTarget::Motion;
+        const bool shadow = target.target == ShaderCompileTarget::Shadow;
+        if (!color && !motion && !shadow)
+            continue;
+        const auto *depth = graph.GetParticleDepth(index);
+        const bool depthIsDepth = depth && rhi::IsDepthFormat(depth->GetFormat());
+        for (const auto &command : graph.Description().passes[index].commands) {
+            if (command.type != GraphCommandType::DrawShadowCasters &&
+                (command.type != GraphCommandType::DrawRenderers || command.rendererSelection ||
+                 command.overrideMaterialValue))
+                continue;
+            const auto entries = m_impl->registry.SnapshotShared(command.queueMin, command.queueMax);
+            if (!entries)
+                continue;
+            for (const auto &entry : *entries) {
+                if (DrawsParticle(entry, view.cullingMask, shadow) &&
+                    (!color || depth || !entry.renderer->RequiresSceneDepth()))
+                    ready &= entry.renderer->PrepareDrawPipeline(target, viewLayout, depthIsDepth);
+            }
+        }
+    }
+    return ready;
+}
+
 void RhiParticleViewExecutor::Clear() noexcept
 {
     m_impl->Clear();
 }
 
-void RhiParticleViewExecutor::RecordPreparation(const rhi::CommandEncoder &encoder, const RenderViewData &view)
+std::shared_ptr<const ParticleViewGraphEmitters> RhiParticleViewExecutor::PrepareGraphWork()
 {
-    if (!encoder.IsValid())
-        return;
+    auto &state = *m_impl;
     const auto entries =
-        m_impl->registry.SnapshotShared(std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max());
-    if (!entries || entries->empty()) {
-        m_impl->Clear();
-        return;
+        state.registry.SnapshotShared(std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max());
+    if (entries == state.workEntries)
+        return state.graphEmitters;
+    if (entries->empty()) {
+        state.Clear();
+        state.workEntries = entries;
+        return {};
     }
 
     std::unordered_set<uint64_t> liveIds;
     liveIds.reserve(entries->size());
     for (const auto &entry : *entries)
         liveIds.insert(entry.id);
-    for (auto it = m_impl->workspaces.begin(); it != m_impl->workspaces.end();) {
+    for (auto it = state.workspaces.begin(); it != state.workspaces.end();) {
         if (liveIds.count(it->first) == 0) {
             it->second.ReleaseBindings();
-            it = m_impl->workspaces.erase(it);
+            it = state.workspaces.erase(it);
         } else {
             ++it;
         }
     }
 
-    const auto frustumPlanes = ExtractFrustumPlanes(view.projection * view.view);
-    std::array<float, 16> viewMatrix{};
-    std::memcpy(viewMatrix.data(), &view.view[0][0], sizeof(viewMatrix));
-
+    auto work = std::make_shared<ParticleViewGraphEmitters>();
+    work->reserve(entries->size());
+    bool ready = true;
     for (const auto &entry : *entries) {
-        auto *workspace = m_impl->EnsureWorkspace(entry);
-        if (!workspace || !workspace->culler)
-            continue;
-        const bool viewEnabled = (entry.ownerLayerMask & view.cullingMask) != 0;
-        encoder.ComputePass("ParticleCullReset", [&](const rhi::ComputeCommandEncoder &commands) {
-            workspace->culler->RecordReset(commands, frustumPlanes, viewEnabled);
-        });
-        if (!viewEnabled)
-            continue;
-        encoder.ComputePass("ParticleCull", [&](const rhi::ComputeCommandEncoder &commands) {
-            workspace->culler->RecordCull(commands, frustumPlanes);
-        });
-        encoder.ComputePass(
-            "ParticleCullFinalize",
-            [&](const rhi::ComputeCommandEncoder &commands) { workspace->culler->RecordFinalize(commands); });
-
-        if (workspace->sorter && workspace->sortMode != ParticleSortMode::None) {
-            const auto mode = workspace->sortMode;
-            if (workspace->sorter->UsesSmallSort()) {
-                encoder.ComputePass("ParticleSortSmall", [&](const rhi::ComputeCommandEncoder &commands) {
-                    workspace->sorter->RecordSmall(commands, viewMatrix, mode);
-                });
-            } else {
-                encoder.ComputePass("ParticleSortGenerate", [&](const rhi::ComputeCommandEncoder &commands) {
-                    workspace->sorter->RecordGenerate(commands, viewMatrix, mode);
-                });
-                for (uint32_t pass = 0; pass < ParticleGpuSorter::PassCount; ++pass) {
-                    encoder.ComputePass("ParticleSortHistogram", [&](const rhi::ComputeCommandEncoder &commands) {
-                        workspace->sorter->RecordHistogram(commands, pass);
-                    });
-                    encoder.ComputePass("ParticleSortScan", [&](const rhi::ComputeCommandEncoder &commands) {
-                        workspace->sorter->RecordScan(commands, pass);
-                    });
-                    encoder.ComputePass("ParticleSortScatter", [&](const rhi::ComputeCommandEncoder &commands) {
-                        workspace->sorter->RecordScatter(commands, pass);
-                    });
-                }
-            }
-        }
+        const auto *workspace = state.EnsureWorkspace(entry);
+        ready &= (!entry.cullProgram || workspace) &&
+                 (!entry.sortProgram || entry.semantics.sortMode == ParticleSortMode::None ||
+                  (workspace && workspace->sorter));
+        work->push_back(MakeParticleViewGraphEmitter(entry, workspace ? workspace->culler : nullptr,
+                                                   workspace ? workspace->sorter : nullptr));
     }
+    state.workEntries = ready ? entries : nullptr;
+    state.graphEmitters = std::move(work);
+    return state.graphEmitters;
+}
+
+std::optional<ParticleViewFrame> RhiParticleViewExecutor::GraphFrame(const RenderViewData &view) const
+{
+    if (!m_impl->graphEmitters)
+        return std::nullopt;
+    ParticleViewFrame frame{ExtractFrustumPlanes(view.projection * view.view), {}, view.cullingMask};
+    std::memcpy(frame.view.data(), &view.view[0][0], sizeof(frame.view));
+    return frame;
 }
 
 bool RhiParticleViewExecutor::RecordDraw(const rhi::GraphicsCommandEncoder &encoder, const RenderViewData &view,
@@ -256,7 +277,7 @@ bool RhiParticleViewExecutor::RecordDraw(const rhi::GraphicsCommandEncoder &enco
     if (!encoder.IsValid() || (!color && !motion && !shadow))
         return false;
 
-    const auto entries = m_impl->registry.SnapshotShared(queueMin, queueMax);
+    const auto &entries = m_impl->graphEmitters;
     if (!entries || entries->empty())
         return false;
 
@@ -274,24 +295,20 @@ bool RhiParticleViewExecutor::RecordDraw(const rhi::GraphicsCommandEncoder &enco
 
     bool drew = false;
     std::unordered_set<uint64_t> activeEmitters;
-    for (const auto &entry : *entries) {
-        if ((entry.ownerLayerMask & view.cullingMask) == 0 || !entry.renderer)
-            continue;
-        if (shadow && (!entry.semantics.castShadows || !entry.renderer->CanCastShadows()))
+    const auto first = std::lower_bound(entries->begin(), entries->end(), queueMin,
+                                        [](const auto &emitter, int32_t queue) { return emitter.renderQueue < queue; });
+    for (auto current = first; current != entries->end() && current->renderQueue <= queueMax; ++current) {
+        const auto &emitter = *current;
+        const auto &entry = emitter.entry;
+        if (!DrawsParticle(entry, view.cullingMask, shadow))
             continue;
         constants.objectData[2] = entry.ownerLayerMask;
         constants.objectData[3] = baseMotionFlags;
         if (motion && m_impl->manager && !m_impl->manager->WasEmitterExportedThisFrame(entry.emitterId))
             constants.objectData[3] |= GpuParticleViewConstants::MotionUseCurrentPosition;
 
-        rhi::BufferHandle indirectBuffer = entry.indirectArguments;
-        rhi::BufferHandle renderIndices = entry.renderIndices;
-        if (const auto wsIt = m_impl->workspaces.find(entry.id); wsIt != m_impl->workspaces.end() && wsIt->second.culler) {
-            indirectBuffer = wsIt->second.culler->DrawIndirectBuffer();
-            renderIndices = wsIt->second.sorter && wsIt->second.sortMode != ParticleSortMode::None
-                                ? wsIt->second.sorter->SortedIndices()
-                                : wsIt->second.culler->VisibleIndexBuffer();
-        }
+        const auto indirectBuffer = emitter.buffers[static_cast<size_t>(emitter.IndirectArguments(!shadow))].handle;
+        const auto renderIndices = emitter.buffers[static_cast<size_t>(emitter.RenderIndices(!shadow))].handle;
         const auto depth = color && entry.renderer->RequiresSceneDepth() ? sceneDepth : rhi::TextureViewHandle{};
         if (entry.renderer->RecordDraw(encoder, target, indirectBuffer, constants, bindings, renderIndices, depth,
                                        sceneDepthIsDepth)) {

@@ -203,7 +203,8 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const uint32_t *spirvWords, size
 ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDesc, const std::string &entryPoint,
                              std::vector<ComputeBufferBinding> bufferBindings, uint32_t pushConstantBytes,
                              PipelineCreation creation, std::shared_ptr<const ShaderTargetCode> graphProgram)
-    : m_host(host), m_graphProgram(std::move(graphProgram)), m_pushConstantBytes(pushConstantBytes)
+    : m_host(host), m_graphProgram(std::move(graphProgram)), m_entryPoint(entryPoint),
+      m_pushConstantBytes(pushConstantBytes)
 {
     if (!m_host.IsAlive())
         throw std::runtime_error("Compute kernel device is retired");
@@ -264,12 +265,32 @@ ComputeKernel::ComputeKernel(ComputeHost &host, const ShaderModuleDesc &shaderDe
             return resource.binding.type != BindingType::StorageBuffer;
         }) > BindGroupDesc::MaxTextureBindings)
         throw std::invalid_argument("Graph compute exceeds the sampled descriptor capacity");
+    const auto &deviceCaps = host.device.GetCapabilities();
+    const uint32_t storageBufferCount =
+        static_cast<uint32_t>(std::count(m_bufferBindingTypes.begin(), m_bufferBindingTypes.end(),
+                                         BindingType::StorageBuffer)) +
+        static_cast<uint32_t>(std::count_if(m_graphReadBindings.begin(), m_graphReadBindings.end(),
+                                            [](const auto &resource) {
+                                                return resource.binding.type == BindingType::StorageBuffer;
+                                            }));
+    if (deviceCaps.limits.maxStorageBuffersPerStage > 0 &&
+        storageBufferCount > deviceCaps.limits.maxStorageBuffersPerStage) {
+        throw std::runtime_error("Compute kernel storage buffer bindings (" + std::to_string(storageBufferCount) +
+                                 ") exceed device stage limit (" +
+                                 std::to_string(deviceCaps.limits.maxStorageBuffersPerStage) + ")");
+    }
+    if (m_pushConstantBytes > 0 && deviceCaps.limits.maxPushConstantBytes > 0 &&
+        m_pushConstantBytes > deviceCaps.limits.maxPushConstantBytes) {
+        throw std::runtime_error("Compute kernel push-constant bytes (" + std::to_string(m_pushConstantBytes) +
+                                 ") exceed device limit (" +
+                                 std::to_string(deviceCaps.limits.maxPushConstantBytes) + ")");
+    }
     if (creation == PipelineCreation::FirstDispatch) {
         if (!shaderDesc.code || !shaderDesc.byteSize)
             throw std::invalid_argument("Compute kernel requires shader code");
         const auto words = shaderDesc.byteSize / sizeof(uint32_t) + (shaderDesc.byteSize % sizeof(uint32_t) != 0);
-        m_deferredPipeline.emplace(DeferredPipeline{std::vector<uint32_t>(words), shaderDesc.byteSize,
-                                                    shaderDesc.language, entryPoint});
+        m_deferredPipeline.emplace(
+            DeferredPipeline{std::vector<uint32_t>(words), shaderDesc.byteSize, shaderDesc.language, entryPoint});
         std::memcpy(m_deferredPipeline->code.data(), shaderDesc.code, shaderDesc.byteSize);
     }
     m_layout = host.device.CreateBindingLayout(layoutDesc);
@@ -308,29 +329,39 @@ bool ComputeKernel::TryPreparePipeline()
     return PreparePipeline(false);
 }
 
+void ComputeKernel::WaitForPipeline()
+{
+    m_host.RequireAlive();
+    (void)PreparePipeline(true);
+}
+
 bool ComputeKernel::PreparePipeline(bool wait)
 {
     if (!m_deferredPipeline)
         return true;
     const auto &source = *m_deferredPipeline;
     const ShaderModuleDesc shaderDesc{source.language, source.code.data(), source.byteSize};
-    if (!wait && !m_pendingPipeline && m_host.SupportsPipelinePreparation()) {
+    if (!wait && !m_pendingPipeline) {
         auto &pending = m_pendingPipeline.emplace();
         pending.shader = m_host.device.CreateShaderModule(shaderDesc);
         if (pending.shader.IsValid())
-            pending.preparation = m_host.PreparePipeline(DescribePipeline(pending.shader, source.entryPoint));
+            pending.preparation = m_host.device.PrepareComputePipeline(DescribePipeline(pending.shader, source.entryPoint));
     }
     if (m_pendingPipeline) {
         auto &pending = *m_pendingPipeline;
-        if (!pending.preparation.completion.IsComplete()) {
+        if (!pending.preparation.IsReady()) {
             if (!wait)
                 return false;
-            JobSystem::Get().WaitPassiveCompletion(pending.preparation.completion);
+            if (pending.preparation.wait)
+                pending.preparation.wait();
+            else
+                JobSystem::Get().WaitPassiveCompletion(pending.preparation.completion);
         }
-        if (pending.preparation.publish)
-            m_pipeline = pending.preparation.publish();
+        auto finished = std::move(pending.preparation);
         m_host.device.Release(pending.shader);
         m_pendingPipeline.reset();
+        if (finished.publish)
+            m_pipeline = finished.publish();
     } else {
         (void)BuildPipeline(shaderDesc, source.entryPoint);
     }
@@ -798,7 +829,7 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
     std::vector<std::pair<SubmissionTicket, bool>> observed;
     const auto isRetired = [&](const PendingDispatch &pending) {
         const auto found = std::find_if(observed.begin(), observed.end(),
-            [&](const auto &entry) { return entry.first == pending.ticket; });
+                                        [&](const auto &entry) { return entry.first == pending.ticket; });
         if (found != observed.end())
             return found->second;
         const bool complete = host.Queue().IsComplete(pending.ticket);
@@ -1069,9 +1100,9 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
     for (const auto &copy : batch.copies)
         requireCopy(copy);
     if (hasTransferPrefix)
-        context.PipelineBarrier(PipelineStage::AllCommands, Access::MemoryRead | Access::MemoryWrite,
-                                PipelineStage::Transfer,
-                                preservation.empty() ? Access::TransferWrite : Access::TransferRead | Access::TransferWrite);
+        context.PipelineBarrier(
+            PipelineStage::AllCommands, Access::MemoryRead | Access::MemoryWrite, PipelineStage::Transfer,
+            preservation.empty() ? Access::TransferWrite : Access::TransferRead | Access::TransferWrite);
     if (!preservation.empty()) {
         const auto encoder = context.Transfer();
         for (const auto &copy : preservation)
@@ -1113,6 +1144,7 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
                     barrier(recorder, dispatch.indirectBarrier);
                 if (!dispatch.work->RecordOne(encoder))
                     return false;
+                recorder.AfterDispatch(dispatch.work->kernel->GetEntryPoint());
             }
             return true;
         };
@@ -1222,24 +1254,28 @@ bool ComputeKernel::RecordBatch(ComputeRecordingContext &context, PreparedBatch 
 
 bool ComputeCompletion::IsComplete()
 {
-    if (m_receipt->complete)
-        return true;
-    if (!m_host.IsAlive())
-        throw std::runtime_error("Compute completion host is retired");
-    // IsComplete may retire queue-owned resources. Do not hold the device's
-    // lifetime gate across it: resource destructors acquire that same gate.
-    (void)m_host.Queue().IsComplete(m_ticket);
-    return m_receipt->complete;
+    return Observe(m_host, m_ticket, *m_receipt, false);
 }
 
 void ComputeCompletion::Wait()
 {
-    if (m_receipt->complete)
-        return;
-    if (!m_host.IsAlive())
-        throw std::runtime_error("Compute completion host is retired");
-    // Queue retirement releases resources that acquire the lifetime gate.
-    m_host.Queue().Wait(m_ticket);
+    (void)Observe(m_host, m_ticket, *m_receipt, true);
+}
+
+bool ComputeCompletion::Observe(const ComputeHost &host, SubmissionTicket ticket,
+                                const ComputeExecutionReceipt &receipt, bool wait)
+{
+    if (!receipt.IsSettled()) {
+        // Queue retirement can release resources that acquire the lifetime gate.
+        auto &queue = host.Queue();
+        if (wait)
+            queue.Wait(ticket);
+        else
+            (void)queue.IsComplete(ticket);
+    }
+    if (receipt.Failed())
+        throw std::runtime_error("Compute submission failed");
+    return receipt.Succeeded();
 }
 
 void ComputeKernel::AppendDispatchSignature(const PreparedDispatch &work, std::vector<uint64_t> &signature)
@@ -1388,6 +1424,8 @@ bool PreparedComputeBatch::RequiresPreparation() const
 {
     if (!m_batch)
         return false;
+    if (m_pipelinePrerequisitesPending)
+        return true;
     for (const auto &version : m_writeVersions)
         if (version.target->m_allocation != version.base)
             return true;
@@ -1396,7 +1434,7 @@ bool PreparedComputeBatch::RequiresPreparation() const
             if (version.target.get() == &state)
                 return allocation != version.candidate->m_state->m_allocation.get();
         const auto *current = state.m_allocation.get();
-        return current != allocation || (write && current->m_readers != 0);
+        return current != allocation || (write && current->m_readers != 0 && !state.m_disjointRingReuse);
     };
     for (const auto &update : m_batch->updates)
         if (changed(*update.state, update.allocation.get(), true))
@@ -1437,6 +1475,18 @@ bool PreparedComputeBatch::RequiresPreparation() const
     return false;
 }
 
+void PreparedComputeBatch::RequirePipelines(const std::vector<std::shared_ptr<ComputeKernel>> &kernels)
+{
+    for (const auto &kernel : kernels) {
+        if (!kernel || !kernel->m_deferredPipeline)
+            continue;
+        auto &preparation = m_batch->kernels;
+        if (std::find(preparation.begin(), preparation.end(), kernel) == preparation.end())
+            preparation.push_back(kernel);
+        m_pipelinePrerequisitesPending = true;
+    }
+}
+
 std::optional<bool> PreparedComputeBatch::WaitForPreparation(uint64_t maxWaitNanoseconds)
 {
     m_host.RequireAlive();
@@ -1445,11 +1495,13 @@ std::optional<bool> PreparedComputeBatch::WaitForPreparation(uint64_t maxWaitNan
     for (const auto &kernel : m_batch->kernels) {
         if (!kernel->m_pendingPipeline)
             continue;
+        if (kernel->m_pendingPipeline->preparation.wait)
+            return kernel->PreparePipeline(true);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(maxWaitNanoseconds);
-        if (!kernel->m_pendingPipeline->preparation.completion.WaitUntil(deadline))
+        const auto &completion = kernel->m_pendingPipeline->preparation.completion;
+        if (!completion.WaitUntil(deadline))
             return false;
-        (void)kernel->TryPreparePipeline();
-        return true;
+        return kernel->TryPreparePipeline();
     }
     return std::nullopt;
 }
@@ -1505,8 +1557,9 @@ uint64_t PreparedComputeBatch::GetPreparationBytes() const
     uint64_t bytes = 0;
     for (const auto &state : WriterStates()) {
         const auto current = state->GetAllocation();
-        if (current->m_readers && std::none_of(m_writeVersions.begin(), m_writeVersions.end(),
-                                               [&](const auto &version) { return version.target == state; }))
+        if (current->m_readers && !state->m_disjointRingReuse &&
+            std::none_of(m_writeVersions.begin(), m_writeVersions.end(),
+                         [&](const auto &version) { return version.target == state; }))
             bytes += current->GetByteSize();
     }
     return bytes;
@@ -1521,11 +1574,12 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         pipelinesReady &= kernel->PreparePipeline(!managed);
     if (!pipelinesReady)
         return false;
+    m_pipelinePrerequisitesPending = false;
     std::vector<WriteVersion> resolved;
     std::vector<std::shared_ptr<ComputeBufferAllocation>> invalidated;
     for (const auto &state : WriterStates()) {
         const auto base = state->GetAllocation();
-        if (!base->m_readers)
+        if (!base->m_readers || state->m_disjointRingReuse)
             continue;
         const auto previous = std::find_if(m_writeVersions.begin(), m_writeVersions.end(),
                                            [&](const auto &version) { return version.target == state; });
@@ -1539,9 +1593,9 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
             std::shared_ptr<ComputeBufferAllocation> allocation;
             // Any queued consumer or frozen view still owns its physical allocation.
             auto &spares = state->m_overwriteSpares;
-            const auto reusable = overwrites ? std::find_if(spares.begin(), spares.end(), [](const auto &spare) {
-                return spare.use_count() == 1;
-            }) : spares.end();
+            const auto reusable = overwrites ? std::find_if(spares.begin(), spares.end(),
+                                                            [](const auto &spare) { return spare.use_count() == 1; })
+                                             : spares.end();
             if (reusable != spares.end()) {
                 allocation = std::move(*reusable);
                 allocation->m_initialized.clear();
@@ -1639,8 +1693,7 @@ bool PreparedComputeBatch::ResolveStorage(bool managed)
         // An inline output can rotate without changing the compute block.
         // Check the compiled endpoints before walking individual dispatches.
         const auto &bindings = block.transfer->bindings;
-        if (!block.transfer->pendingPipeline &&
-            std::all_of(bindings.begin(), bindings.end(), [&](const auto &binding) {
+        if (!block.transfer->pendingPipeline && std::all_of(bindings.begin(), bindings.end(), [&](const auto &binding) {
                 return resolve(binding.state).get() == binding.allocation;
             })) {
             for (const auto &binding : bindings)
@@ -1707,8 +1760,12 @@ bool PreparedComputeBatch::InlinePreservation(uint64_t maxBytes)
         for (size_t index = version.region; index < version.preserve.size(); ++index) {
             const auto [begin, end] = version.preserve[index];
             const auto offset = index == version.region ? version.offset : begin;
-            prefix.push_back({version.base, version.candidate->GetAllocation(), version.source->m_state,
-                              version.candidate->m_state, {offset, offset, end - offset}, true});
+            prefix.push_back({version.base,
+                              version.candidate->GetAllocation(),
+                              version.source->m_state,
+                              version.candidate->m_state,
+                              {offset, offset, end - offset},
+                              true});
         }
     }
     m_batch->preservation = std::move(prefix);
@@ -1716,8 +1773,8 @@ bool PreparedComputeBatch::InlinePreservation(uint64_t maxBytes)
     return true;
 }
 
-PreparedComputeBatch::PreservationPreparation
-PreparedComputeBatch::PreparePreservation(uint64_t maxBytes, bool managed, bool inlineIfFits)
+PreparedComputeBatch::PreservationPreparation PreparedComputeBatch::PreparePreservation(uint64_t maxBytes, bool managed,
+                                                                                        bool inlineIfFits)
 {
     m_host.RequireAlive();
     if (!maxBytes)
@@ -1898,8 +1955,7 @@ bool PreparedComputeBatch::Record(ComputeRecordingContext &context)
     for (const auto &dispatch : m_batch->dispatches) {
         const auto &work = *dispatch.work;
         for (size_t index = 0; index < work.allocations.size(); ++index)
-            if (static_cast<uint8_t>(work.bufferAccesses[index]) &
-                static_cast<uint8_t>(ComputeBufferAccess::Read))
+            if (static_cast<uint8_t>(work.bufferAccesses[index]) & static_cast<uint8_t>(ComputeBufferAccess::Read))
                 retain(work.allocations[index], work.states[index]->GetDesc());
     }
     for (const auto &copy : m_batch->preservation)
@@ -2016,15 +2072,21 @@ void PreparedComputeBatch::Accepted(SubmissionTicket ticket)
         version.target->m_allocation = version.candidate->GetAllocation();
         if (version.target->m_reuseOverwrites) {
             auto &spares = version.target->m_overwriteSpares;
-            spares.back() = std::move(spares.front());
-            spares.front() = version.base;
+            auto emptySlot = std::find_if(spares.begin(), spares.end(), [](const auto &s) { return !s; });
+            if (emptySlot != spares.end()) {
+                *emptySlot = version.base;
+            } else {
+                for (size_t s = spares.size() - 1; s > 0; --s)
+                    spares[s] = std::move(spares[s - 1]);
+                spares[0] = version.base;
+            }
         }
     }
     uint64_t readbackBytes = 0;
     for (size_t index = 0; index < m_readbacks.size(); ++index) {
         // Stabilize each result ticket and its independent queue owner before
         // any kernel bookkeeping can throw after GPU acceptance.
-        m_batch->readOwners[index] = m_readbacks[index]->Attach(ticket);
+        m_batch->readOwners[index] = m_readbacks[index]->Attach(ticket, m_receipt);
         if (m_batch->readOwners[index])
             readbackBytes += m_readbacks[index]->GetByteSize();
     }
@@ -2382,10 +2444,11 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
 {
     if (!m_host.IsAlive())
         throw std::runtime_error("Compute work device is retired");
-    if (m_dispatches.empty())
-        throw std::invalid_argument("Compute work requires at least one dispatch");
-    if (m_slots.empty() && std::any_of(m_dispatches.begin(), m_dispatches.end(),
-                                      [](const auto &dispatch) { return dispatch.textureDomain.empty(); }))
+    // A native composite step may own persistent storage even when its
+    // current numerical stage contributes no dispatches.
+    if (m_slots.empty() &&
+        (m_dispatches.empty() || std::any_of(m_dispatches.begin(), m_dispatches.end(),
+                                             [](const auto &dispatch) { return dispatch.textureDomain.empty(); })))
         throw std::invalid_argument("Compute work requires buffer storage or a graph texture domain");
     std::vector<intervals::Set> initialized(m_slots.size());
     std::vector<uint64_t> identities(m_slots.size());
@@ -2552,6 +2615,60 @@ ComputeWorkRecipe::Instantiate(std::vector<ComputeWorkInput> inputs,
 }
 
 std::shared_ptr<ComputeWorkInstance>
+ComputeWorkRecipe::InstantiateIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                                      const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
+{
+    return BindIndexed(portInputs, {}, externalInputs);
+}
+
+std::shared_ptr<ComputeWorkInstance>
+ComputeWorkRecipe::BindIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                               const std::vector<std::shared_ptr<ComputeBuffer>> &retained,
+                               const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
+{
+    if (!m_host.IsAlive())
+        throw std::runtime_error("Compute work device is retired");
+    std::vector<std::shared_ptr<ComputeBuffer>> buffers;
+    buffers.reserve(m_slots.size());
+    for (size_t index = 0; index < m_slots.size(); ++index)
+        buffers.push_back(externalInputs.empty() ? m_slots[index].external : externalInputs[index]);
+    std::vector<bool> provided(m_ports.size(), false);
+    for (const auto &[portIndex, buffer] : portInputs) {
+        if (portIndex >= m_ports.size())
+            throw std::out_of_range("Compute work indexed input exceeds declared port count");
+        const auto &port = m_ports[portIndex];
+        if (provided[portIndex] || !buffer || !buffer->GetHost().SharesServicesWith(m_host) ||
+            !buffer->GetBuffer().IsValid() || !m_slots[port.range.slot].Accepts(buffer->GetDesc()))
+            throw std::invalid_argument(
+                "Compute work indexed input must bind one matching real owner to a declared port");
+        provided[portIndex] = true;
+        auto &target = buffers[port.range.slot];
+        if (target && target->GetBuffer() != buffer->GetBuffer())
+            throw std::invalid_argument("Compute work ports sharing one slot cannot bind different allocations");
+        target = buffer;
+    }
+    for (size_t index = 0; index < retained.size(); ++index)
+        if (!buffers[index] && !retained[index]->GetAllocation()->IsReadProtected())
+            buffers[index] = retained[index];
+    std::vector<uint64_t> identities;
+    identities.reserve(buffers.size());
+    for (const auto &buffer : buffers)
+        identities.push_back(buffer ? StorageIdentity(buffer->GetBuffer()) : 0);
+    ValidateStorageAliases(identities);
+    auto host = m_host;
+    for (size_t index = 0; index < buffers.size(); ++index) {
+        if (buffers[index])
+            continue;
+        const auto &slot = m_slots[index];
+        buffers[index] = slot.graphWritable ? ComputeBuffer::TryCreateGraphBuffer(host, slot.allocation)
+                                            : ComputeBuffer::TryCreatePrivate(host, slot.allocation);
+        if (!buffers[index])
+            return {};
+    }
+    return std::shared_ptr<ComputeWorkInstance>(new ComputeWorkInstance(shared_from_this(), std::move(buffers)));
+}
+
+std::shared_ptr<ComputeWorkInstance>
 ComputeWorkRecipe::Bind(std::vector<ComputeWorkInput> inputs,
                         const std::vector<std::shared_ptr<ComputeBuffer>> &retained,
                         const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
@@ -2644,6 +2761,13 @@ ComputeWorkInstance::Rebind(std::vector<ComputeWorkInput> inputs,
                             const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
 {
     return m_recipe->Bind(std::move(inputs), m_buffers, externalInputs);
+}
+
+std::shared_ptr<ComputeWorkInstance>
+ComputeWorkInstance::RebindIndexed(const std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> &portInputs,
+                                   const std::vector<std::shared_ptr<ComputeBuffer>> &externalInputs) const
+{
+    return m_recipe->BindIndexed(portInputs, m_buffers, externalInputs);
 }
 
 std::shared_ptr<ComputeWorkInstance>

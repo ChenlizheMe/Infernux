@@ -324,6 +324,152 @@ TextLayoutResult LayoutText(const TextLayoutParams &params)
     return result;
 }
 
+TextLayoutResult LayoutTextIncremental(const TextLayoutParams &params, const TextLayoutResult *previous)
+{
+    if (previous == nullptr || params.richText || (!previous->styles.empty() && previous->styles.size() > 1) ||
+        previous->text != previous->displayText || previous->lines.size() < 2 ||
+        params.text.size() < previous->text.size() ||
+        params.text.compare(0, previous->text.size(), previous->text) != 0) {
+        return LayoutText(params);
+    }
+
+    ImFont *resolvedFont = params.fontOverride != nullptr ? params.fontOverride : ResolveFont(params.fontPath);
+    if (resolvedFont == nullptr || resolvedFont != previous->font ||
+        params.fallbackFontPaths.size() != previous->fallbackFonts.size()) {
+        return LayoutText(params);
+    }
+    const float lineFontSize = ResolveFontSize(params.fontSize);
+    const float rasterScale = ResolveEmRasterScale(resolvedFont);
+    const float expectedFontSize = params.fontSize > 0.0f ? lineFontSize * rasterScale : lineFontSize;
+    const float expectedLineAdvance = lineFontSize * std::max(params.lineHeight, 0.1f);
+    if (std::abs(expectedFontSize - previous->fontSize) > 1e-4f ||
+        std::abs(expectedLineAdvance - previous->lineAdvance) > 1e-4f) {
+        return LayoutText(params);
+    }
+    if (params.text.size() == previous->text.size())
+        return *previous;
+
+    const size_t frozenLineCount = previous->lines.size() - 1;
+    const size_t tailByteOffset = previous->lines[frozenLineCount].startOffset;
+    if (tailByteOffset == 0 || tailByteOffset >= previous->text.size())
+        return LayoutText(params);
+    // Require an ASCII boundary before tailByteOffset so UTF-8 and NFC cannot merge across the seam.
+    if (static_cast<unsigned char>(params.text[tailByteOffset - 1]) >= 0x80u ||
+        (tailByteOffset < params.text.size() &&
+         (static_cast<unsigned char>(params.text[tailByteOffset]) & 0xC0u) == 0x80u)) {
+        return LayoutText(params);
+    }
+
+    const size_t frozenGlyphCount = GlyphIndexAt(*previous, tailByteOffset);
+    size_t frozenCharCount = 0;
+    while (frozenCharCount < previous->characters.size() &&
+           previous->characters[frozenCharCount].endOffset <= tailByteOffset) {
+        ++frozenCharCount;
+    }
+    if (frozenCharCount < previous->characters.size() &&
+        previous->characters[frozenCharCount].startOffset < tailByteOffset) {
+        return LayoutText(params);
+    }
+
+    TextLayoutParams tailParams = params;
+    tailParams.text = params.text.substr(tailByteOffset);
+    TextLayoutResult tail = LayoutText(tailParams);
+    if (tail.font == nullptr)
+        return tail;
+
+    TextLayoutResult merged{};
+    merged.text = params.text;
+    merged.displayText = params.text;
+    merged.styles.push_back({0, params.text.size(), previous->logicalFontSize});
+    merged.font = previous->font;
+    merged.fallbackFonts = previous->fallbackFonts;
+    merged.fallbackFontSizes = previous->fallbackFontSizes;
+    merged.logicalFontSize = previous->logicalFontSize;
+    merged.fontSize = previous->fontSize;
+    merged.lineAdvance = previous->lineAdvance;
+    merged.baseLineHeight = previous->baseLineHeight;
+
+    const float tailYOffset = previous->lines[frozenLineCount].y;
+    merged.inkMinY = FLT_MAX;
+    merged.inkMaxY = -FLT_MAX;
+    merged.totalWidth = 0.0f;
+
+    merged.lines.reserve(frozenLineCount + tail.lines.size());
+    for (size_t i = 0; i < frozenLineCount; ++i) {
+        const auto &ln = previous->lines[i];
+        merged.lines.push_back(ln);
+        merged.totalWidth = std::max(merged.totalWidth, ln.width);
+    }
+
+    merged.glyphs.reserve(frozenGlyphCount + tail.glyphs.size());
+    for (size_t i = 0; i < frozenGlyphCount; ++i) {
+        const auto &g = previous->glyphs[i];
+        merged.glyphs.push_back(g);
+        if (g.line < frozenLineCount) {
+            if (g.visible) {
+                merged.inkMinY = std::min(merged.inkMinY, g.originY + g.inkMinY);
+                merged.inkMaxY = std::max(merged.inkMaxY, g.originY + g.inkMaxY);
+            } else {
+                const auto &ln = merged.lines[g.line];
+                merged.inkMinY = std::min(merged.inkMinY, ln.y);
+                merged.inkMaxY = std::max(merged.inkMaxY, ln.y + ln.height);
+            }
+        }
+    }
+
+    merged.characters.reserve(frozenCharCount + tail.characters.size());
+    for (size_t i = 0; i < frozenCharCount; ++i)
+        merged.characters.push_back(previous->characters[i]);
+
+    for (auto ln : tail.lines) {
+        ln.startOffset += tailByteOffset;
+        ln.endOffset += tailByteOffset;
+        ln.glyphStart += frozenGlyphCount;
+        ln.glyphEnd += frozenGlyphCount;
+        ln.y += tailYOffset;
+        merged.totalWidth = std::max(merged.totalWidth, ln.width);
+        merged.lines.push_back(ln);
+    }
+
+    for (auto g : tail.glyphs) {
+        g.startOffset += tailByteOffset;
+        g.endOffset += tailByteOffset;
+        g.character += frozenCharCount;
+        if (g.line != text::NoWord) {
+            g.line += frozenLineCount;
+            g.originY += tailYOffset;
+            g.bounds[1] += tailYOffset;
+            g.bounds[3] += tailYOffset;
+        }
+        merged.glyphs.push_back(g);
+    }
+    if (!tail.lines.empty()) {
+        merged.inkMinY = std::min(merged.inkMinY, tail.inkMinY + tailYOffset);
+        merged.inkMaxY = std::max(merged.inkMaxY, tail.inkMaxY + tailYOffset);
+    }
+
+    const size_t wordOffset =
+        frozenCharCount > 0 && previous->characters[frozenCharCount - 1].word != text::NoWord
+            ? previous->characters[frozenCharCount - 1].word + 1
+            : 0;
+    for (auto ch : tail.characters) {
+        ch.startOffset += tailByteOffset;
+        ch.endOffset += tailByteOffset;
+        ch.glyphStart += frozenGlyphCount;
+        ch.glyphEnd += frozenGlyphCount;
+        ch.line += frozenLineCount;
+        if (ch.word != text::NoWord)
+            ch.word += wordOffset;
+        ch.bounds[1] += tailYOffset;
+        ch.bounds[3] += tailYOffset;
+        merged.characters.push_back(ch);
+    }
+
+    if (!merged.lines.empty())
+        merged.totalHeight = merged.lines.back().y + merged.lines.back().height;
+    return merged;
+}
+
 std::shared_ptr<TextLayoutResult> CreateTextLayout(const TextLayoutParams &params)
 {
     if (ImGui::GetCurrentContext() == nullptr)

@@ -505,7 +505,7 @@ def _strip_prefab_runtime_fields(obj_data: dict, *, next_local_id=1, instance_sn
             return remapped
         return {key: rewrite_references(item, f"{path}.{key}") for key, item in value.items()}
 
-    components = [component for node, _ in nodes for component in node["components"]]
+    [component for node, _ in nodes for component in node["components"]]
     component_ids = {} if runtime_to_local is not None else None
     transform_ids = {node["transform"].get("component_id") for node, _ in nodes}
     if component_ids is not None:
@@ -516,12 +516,12 @@ def _strip_prefab_runtime_fields(obj_data: dict, *, next_local_id=1, instance_sn
         if len(linked) != len(set(linked)):
             raise PrefabDocumentError("ObjectGraph contains duplicate component source identities")
         next_component_id = max(next_component_id, max(linked, default=0) + 1)
-    for node, location in nodes:
+    for node, _location in nodes:
         node.pop("id", None)
         transform = node.get("transform")
         if isinstance(transform, dict):
             transform.pop("component_id", None)
-        for index, component in enumerate(node.get("components", [])):
+        for component in node.get("components", []):
             if not isinstance(component, dict):
                 continue
             runtime_id = component["component_id"]

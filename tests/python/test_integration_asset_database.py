@@ -115,6 +115,52 @@ def test_new_invalid_assets_remain_visible_as_failed_catalog_entries(engine, tmp
         assets.rmdir()
 
 
+@pytest.mark.parametrize("suffix,valid,partial", [
+    (".obj", b"o Tri\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", b"o Tri\nv 0 0 0\n"),
+    (".ppm", b"P3\n1 1\n255\n255 0 0\n", b"P3\n1 1\n255\n"),
+])
+def test_watcher_keeps_published_geometry_and_textures_during_incomplete_write(engine, tmp_path, suffix, valid, partial):
+    database = engine.get_asset_database()
+    registry = AssetRegistry.instance()
+    path = tmp_path / ("Watch" + suffix)
+    path.write_bytes(valid)
+    original = database.import_asset(str(path))
+    assert original, original.error
+    guid = original.guid
+    load = registry.load_mesh_by_guid if suffix == ".obj" else registry.load_texture_by_guid
+
+    def watch(*, retry):
+        outcomes = []
+        assert database._begin_watcher_import(
+            str(path), lambda *_: True, lambda status, result, *_: outcomes.append((status, result)),
+            retry_source_failure=retry,
+        )
+        database._complete_pending_watcher_import()
+        [(status, result)] = outcomes
+        return status, result
+
+    try:
+        keep_alive = load(guid)
+        assert keep_alive is not None
+        version = registry.get_asset_version(guid)
+        path.write_bytes(partial)
+        status, _ = watch(retry=True)
+        assert status == "retry_source"
+        assert database.get_import_error(guid) == ""
+        assert registry.is_loaded(guid) and registry.get_asset_version(guid) == version
+
+        path.write_bytes(valid)
+        status, repaired = watch(retry=False)
+        assert status == "published" and repaired.guid == guid
+        assert load(guid) is not None and registry.get_asset_version(guid) > version
+
+        path.write_bytes(partial)
+        status, failed = watch(retry=False)
+        assert status == "failed" and failed.error
+    finally:
+        database.delete_asset(str(path))
+
+
 def test_mesh_position_publication_preserves_identity_and_source(engine, tmp_path: Path):
     from infernux.lib import AssetLoadSuperseded
 

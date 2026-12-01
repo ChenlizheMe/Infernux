@@ -5,9 +5,24 @@
 // kinematic and static boundary motion, sleep control, and collider pair filtering.
 
 #include "PhysicsWorldInternal.h"
+#include "../ArticulationBody.h"
+#include "../Joint.h"
 
 namespace infernux
 {
+namespace
+{
+void ValidateArticulationCartesianCommand(const PhysicsActorData &actor, bool poseOnly)
+{
+    const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
+    if (!body)
+        return;
+    if (body->FindParentArticulationBody())
+        throw std::invalid_argument("Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
+    if (!poseOnly && body->IsImmovable() && !body->IsKinematic())
+        throw std::invalid_argument("Rigidbody motion commands require a movable ArticulationBody root");
+}
+} // namespace
 
 PhysicsWorld::Backend PhysicsWorld::SelectBodyBackend(const PhysicsActorData &actor,
                                                       const BodyRegistration *existing) const
@@ -33,7 +48,7 @@ bool PhysicsWorld::NeedsBodyBindingChange(const PhysicsActorData &actor) const
 
 bool PhysicsWorld::EnsureStaticBoundary(PhysicsDomain &domain, uint32_t id)
 {
-    auto &entry = m_bodyActors.at(id);
+    auto &entry = domain.bodyActors.at(id);
     if (entry.backend != Backend::StaticBoundary)
         throw std::logic_error("Only a collider-only actor can supply a static boundary");
     if (entry.stagedOn) {
@@ -75,7 +90,7 @@ bool PhysicsWorld::EnsureStaticBoundaries(PhysicsDomain &domain)
     std::vector<uint32_t> residentIds;
     residentIds.reserve(pendingIds.size());
     for (const uint32_t id : pendingIds) {
-        auto &entry = m_bodyActors.at(id);
+        auto &entry = domain.bodyActors.at(id);
         if (entry.backend != Backend::StaticBoundary)
             throw std::logic_error("Only a collider-only actor can supply a static boundary");
         if (entry.stagedOn) {
@@ -100,7 +115,7 @@ uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorH
                                     bool resident)
 {
     auto &domain = DomainForActor(actor);
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *domain.owner.stores.physics;
     const bool boundary = backend == Backend::StaticBoundary;
     auto authoring = PhysicsActorAuthoring::Capture(actor);
     if (!authoring)
@@ -110,12 +125,14 @@ uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorH
         RegisterDomain(domain);
     else
         EnsureCpuReady(domain);
-    if (!domain.UsesGpu())
-        cpu = PrepareJoltCpuActor(std::move(*authoring));
+    if (!domain.UsesGpu()) {
+        cpu = PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+        cpu->reservedCreation = actor.reservedCpuCreation;
+    }
 
     const auto id = store.AllocateBodyIdentity();
     RegisterBodyIdentity(domain, id, handle, backend);
-    auto &entry = m_bodyActors.at(id);
+    auto &entry = domain.bodyActors.at(id);
     try {
         if (boundary) {
             entry.staticResident = resident;
@@ -140,12 +157,13 @@ uint32_t PhysicsWorld::StageNewBody(const PhysicsActorData &actor, PhysicsActorH
         UnregisterBodyIdentity(domain, id);
         throw;
     }
+    store.GetActor(handle).reservedCpuCreation.reset();
     return id;
 }
 uint32_t PhysicsWorld::CreateBody(PhysicsActorData &actor)
 {
     RequireOwnerThread();
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = actor.runtimeWorld ? *actor.runtimeWorld->stores.physics : PhysicsECSStore::Instance();
     const auto handle = store.FindActor(actor.owner);
     if (!store.IsValid(handle) || actor.bodyId != UINT32_MAX)
         throw std::logic_error("Physics body creation requires an ECS actor without a body");
@@ -164,23 +182,24 @@ void PhysicsWorld::RetireStagedBody(PhysicsDomain &domain, uint32_t id, const Bo
 void PhysicsWorld::DestroyBody(uint32_t id)
 {
     RequireOwnerThread();
-    const auto *registration = FindBodyRegistration(id);
-    if (!registration)
+    const auto [domainPtr, registration] = FindBodyEntry(id);
+    if (!domainPtr || !registration)
         return;
-    auto &domain = DomainForActor(PhysicsECSStore::Instance().GetActor(registration->actor));
+    auto &domain = *domainPtr;
     RetireStagedBody(domain, id, *registration);
     UnregisterBodyIdentity(domain, id);
     domain.requestedMotion.erase(id);
 }
 bool PhysicsWorld::RebindBody(PhysicsActorData &actor)
 {
-    auto &store = PhysicsECSStore::Instance();
     auto &domain = DomainForActor(actor);
+    auto &store = *domain.owner.stores.physics;
     const auto id = actor.bodyId;
-    auto &entry = m_bodyActors.at(id);
+    auto &entry = domain.bodyActors.at(id);
     // A sealed Fixed owns the old binding until publication finishes. A
     // capacity retry before solver admission may still stage the new binding.
-    if ((domain.stepPending && domain.solverStarted) || IsFixedPublicationHeld(domain)) {
+    if ((domain.stepPending && domain.solverStarted) ||
+        (IsFixedPublicationHeld(domain) && !domain.retainingSceneTopology)) {
         store.QueueBodyCreation(entry.actor);
         return false;
     }
@@ -191,9 +210,9 @@ bool PhysicsWorld::RebindBody(PhysicsActorData &actor)
                           ((actor.rigidbody && actor.rigidbody->IsEnabled()) || actor.primaryCollider);
     const auto rigidbody = boundary ? PhysicsECSStore::RigidbodyHandle{} : actor.rigidbody->GetECSHandle();
 
-    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
+    TransformECSStore::PhysicsPoseReadScope authored(*domain.owner.stores.transforms);
     const auto revision = entry.stagedShapeRevision + 1;
-    auto authoring = PhysicsActorAuthoring::Capture(actor);
+    auto authoring = PhysicsActorAuthoring::Capture(actor, entry.nativeAuthor.get());
     if (!authoring)
         return false;
     std::optional<PreparedCpuActor> cpu;
@@ -201,7 +220,7 @@ bool PhysicsWorld::RebindBody(PhysicsActorData &actor)
     if (domain.UsesGpu()) {
         native = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
     } else {
-        cpu = PrepareJoltCpuActor(std::move(*authoring));
+        cpu = PrepareJoltCpuActor(std::move(*authoring), SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
         cpu->publication.sharedGeometryRevision = revision;
         if (stage)
             EnsureCpuReady(domain);
@@ -267,7 +286,9 @@ void PhysicsWorld::UpdateBodyShape(Collider *collider, const Collider *exclude)
 {
     if (!collider)
         throw std::invalid_argument("Physics shape update requires a Collider");
-    auto &store = PhysicsECSStore::Instance();
+    const auto *obj = collider->GetGameObject();
+    auto *world = (obj && obj->GetScene()) ? obj->GetScene()->GetRuntimeWorld() : nullptr;
+    auto &store = world ? *world->stores.physics : PhysicsECSStore::Instance();
     const auto handle = store.GetCollider(collider->GetECSHandle()).actorHandle;
     if (store.IsValid(handle))
         UpdateBodyShape(store.GetActor(handle), exclude);
@@ -276,15 +297,15 @@ void PhysicsWorld::StageActorModel(PhysicsActorData &actor, const PhysicsActorDa
                                    const std::function<void(PhysicsActorAuthoring &)> &edit)
 {
     RequireOwnerThread();
+    auto &domain = DomainForActor(actor);
     if (NeedsBodyBindingChange(actor)) {
-        PhysicsECSStore::Instance().QueueBodyCreation(m_bodyActors.at(actor.bodyId).actor);
+        domain.owner.stores.physics->QueueBodyCreation(domain.bodyActors.at(actor.bodyId).actor);
         return;
     }
-    auto &domain = DomainForActor(actor);
     RequireHealthyStep(domain);
-    auto &entry = m_bodyActors.at(actor.bodyId);
+    auto &entry = domain.bodyActors.at(actor.bodyId);
     const auto revision = entry.stagedShapeRevision + 1;
-    auto authoring = PhysicsActorAuthoring::Capture(author);
+    auto authoring = PhysicsActorAuthoring::Capture(author, entry.nativeAuthor.get());
     if (!authoring)
         return;
     if (edit)
@@ -292,7 +313,8 @@ void PhysicsWorld::StageActorModel(PhysicsActorData &actor, const PhysicsActorDa
     if (domain.UsesGpu()) {
         entry.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(std::move(*authoring));
     } else {
-        auto prepared = PrepareJoltCpuActor(std::move(*authoring));
+        auto prepared = PrepareJoltCpuActor(std::move(*authoring),
+                                            SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
         prepared.publication.sharedGeometryRevision = revision;
         if (entry.staticModel)
             entry.staticModel->ApplyPose(prepared);
@@ -334,7 +356,7 @@ void PhysicsWorld::QueueBodyPose(uint32_t id, const glm::vec3 *position, const g
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    const auto &entry = m_bodyActors.at(id);
+    const auto &entry = domain.bodyActors.at(id);
     const auto p = position ? Vector(*position) : glm::vec4{};
     const auto q = rotation ? Rotation(*rotation) : glm::vec4{};
     RecordStaticPose(domain, id, position, rotation, cancelMove);
@@ -343,10 +365,10 @@ void PhysicsWorld::QueueBodyPose(uint32_t id, const glm::vec3 *position, const g
                                                           rotation ? std::make_optional(CpuRotation(q)) : std::nullopt,
                                                           cancelMove});
     if (entry.HasGpuBody()) {
+        const auto normRot = rotation ? std::make_optional(glm::quat(q.w, q.x, q.y, q.z)) : std::nullopt;
         QueueGpuBodyCommand(
-            domain, {id, PhysicsBodyCommand::Pose{
-                             position ? std::make_optional(*position) : std::nullopt,
-                             rotation ? std::make_optional(glm::quat(q.w, q.x, q.y, q.z)) : std::nullopt, cancelMove}});
+            domain, {id, PhysicsBodyCommand::Pose{position ? std::make_optional(*position) : std::nullopt, normRot,
+                                                  cancelMove}});
         domain.MarkGpuPoseDiscontinuity(id);
     }
 }
@@ -355,8 +377,10 @@ void PhysicsWorld::SetBodyPositionsBatch(const std::vector<PhysicsBodyPoseUpdate
     RequireOwnerThread();
     for (const auto &u : updates) {
         auto &domain = DomainForBody(u.bodyId);
-        if (m_bodyActors.at(u.bodyId).HasGpuBody())
+        if (domain.bodyActors.at(u.bodyId).HasGpuBody()) {
             RequireGpuCommandOwner(domain);
+            ValidateArticulationCartesianCommand(ActorForBody(u.bodyId), true);
+        }
         (void)Vector(u.position);
         (void)Rotation(u.rotation);
     }
@@ -369,15 +393,15 @@ void PhysicsWorld::AddBodiesBatch(const std::vector<uint32_t> &bodies)
     std::map<PhysicsDomain *, std::vector<uint32_t>> cpuBodies;
     for (const auto id : bodies) {
         auto &domain = DomainForBody(id);
-        const auto &entry = m_bodyActors.at(id);
+        const auto &entry = domain.bodyActors.at(id);
         if (entry.HasCpuBody())
             cpuBodies[&domain].push_back(id);
     }
     for (auto &[domain, ids] : cpuBodies)
         domain->cpuControl->AddBodies(std::move(ids));
     for (const auto id : bodies) {
-        auto &entry = m_bodyActors.at(id);
         auto &domain = DomainForBody(id);
+        auto &entry = domain.bodyActors.at(id);
         domain.MarkInxPhyGpuTopology();
         if (entry.backend == Backend::StaticBoundary)
             entry.staticResident = true;
@@ -397,7 +421,7 @@ void PhysicsWorld::RemoveBodyFromBroadphase(uint32_t id, bool preserveVelocity)
     if (entry->HasCpuBody() && domain.cpuControl)
         domain.cpuControl->Queue(id, JoltCpuControl::Remove{preserveVelocity});
     if (entry->backend == Backend::StaticBoundary) {
-        m_bodyActors.at(id).staticResident = false;
+        domain.bodyActors.at(id).staticResident = false;
         domain.pendingStaticMoves.erase(id);
     }
 }
@@ -407,7 +431,7 @@ bool PhysicsWorld::IsBodyInBroadphase(uint32_t id) const
     if (id == UINT32_MAX)
         return false;
     auto &domain = DomainForBody(id);
-    const auto &entry = m_bodyActors.at(id);
+    const auto &entry = domain.bodyActors.at(id);
     if (domain.UsesGpu()) {
         const auto &publication = ReadInxPhyGpuQueryPublication(domain);
         return publication.FindPoseBody(publication.WorldRow(domain.owner.id), entry.actor, id).has_value();
@@ -499,14 +523,16 @@ void PhysicsWorld::ValidateBodyMassProperties(const Rigidbody &body, float mass,
                                               const RigidbodyMassProperties *properties) const
 {
     RequireOwnerThread();
-    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
     auto *owner = body.GetGameObject();
+    auto *world = (owner && owner->GetScene()) ? owner->GetScene()->GetRuntimeWorld() : nullptr;
+    auto &tfStore = world ? *world->stores.transforms : TransformECSStore::Instance();
+    TransformECSStore::PhysicsPoseReadScope authored(tfStore);
     const auto scale = owner ? owner->GetTransform()->GetWorldScale() : glm::vec3(1);
     if (properties) {
         (void)PrepareBodyMass(nullptr, mass, properties, scale);
         return;
     }
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = world ? *world->stores.physics : PhysicsECSStore::Instance();
     const auto handle = store.FindActor(owner);
     if (!store.IsValid(handle))
         return;
@@ -526,7 +552,7 @@ void PhysicsWorld::QueueBodyVelocity(uint32_t id, const glm::vec3 &v, bool angul
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    const auto backend = m_bodyActors.at(id).backend;
+    const auto backend = domain.bodyActors.at(id).backend;
     if (backend == Backend::StaticBoundary)
         throw std::invalid_argument("Physics motion command requires a Rigidbody");
     const auto value = Vector(v);
@@ -544,7 +570,7 @@ void PhysicsWorld::QueueBodyForce(uint32_t id, int kind, int mode, const glm::ve
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    const auto backend = m_bodyActors.at(id).backend;
+    const auto backend = domain.bodyActors.at(id).backend;
     if (backend == Backend::StaticBoundary)
         throw std::invalid_argument("Physics motion command requires a Rigidbody");
     if (kind < 0 || kind > 2 || mode < 0 || mode > 3)
@@ -597,11 +623,13 @@ void PhysicsWorld::ResetBodyMotionStates(const std::vector<PhysicsBodyMotionStat
     RequireOwnerThread();
     for (const auto &s : states) {
         auto &domain = DomainForBody(s.bodyId);
-        const auto backend = m_bodyActors.at(s.bodyId).backend;
+        const auto backend = domain.bodyActors.at(s.bodyId).backend;
         if (backend == Backend::StaticBoundary)
             throw std::invalid_argument("Physics reset requires a Rigidbody");
-        if (backend == Backend::Gpu)
+        if (backend == Backend::Gpu) {
             RequireGpuCommandOwner(domain);
+            ValidateArticulationCartesianCommand(ActorForBody(s.bodyId), false);
+        }
         if (domain.stepPending || IsFixedPublicationHeld(domain))
             throw std::logic_error("Physics reset requires completed fixed steps");
         (void)Vector(s.position);
@@ -610,17 +638,17 @@ void PhysicsWorld::ResetBodyMotionStates(const std::vector<PhysicsBodyMotionStat
         (void)Vector(s.angularVelocity);
     }
     for (const auto &s : states) {
-        if (m_bodyActors.at(s.bodyId).backend == Backend::Cpu) {
-            auto &control = *DomainForBody(s.bodyId).cpuControl;
+        auto &domain = DomainForBody(s.bodyId);
+        if (domain.bodyActors.at(s.bodyId).backend == Backend::Cpu) {
+            auto &control = *domain.cpuControl;
             control.QueueMotionReset({s.bodyId, CpuPosition(Vector(s.position)), CpuRotation(Rotation(s.rotation)),
                                       CpuVector(Vector(s.linearVelocity)), CpuVector(Vector(s.angularVelocity))});
             continue;
         }
         const auto q = Rotation(s.rotation);
-        auto &domain = DomainForBody(s.bodyId);
-        QueueGpuBodyCommand(domain,
-                            {s.bodyId, PhysicsBodyCommand::ResetMotion{s.position, glm::quat(q.w, q.x, q.y, q.z),
-                                                                       s.linearVelocity, s.angularVelocity}});
+        const glm::quat normRot(q.w, q.x, q.y, q.z);
+        QueueGpuBodyCommand(
+            domain, {s.bodyId, PhysicsBodyCommand::ResetMotion{s.position, normRot, s.linearVelocity, s.angularVelocity}});
         domain.MarkGpuPoseDiscontinuity(s.bodyId);
     }
 }
@@ -638,108 +666,94 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain) const
     using namespace physics::inxphygpu;
     RequireOwnerThread();
     RequireHealthyStep(domain);
+    domain.ConsumeRestoredJointReactions();
     auto &world = domain.owner;
     const auto &clock = world.simulation;
     const auto *previous = domain.nativeFixedPublication.get();
     const auto lastPhysicalStep =
         previous ? previous->WorldState(world.id).identity.fixedStepIndex : clock.publishedFixedStepIndex;
     const ContactStreamIdentity identity{world.id, clock.simulationEpoch, lastPhysicalStep};
-    const auto accepted = previous ? previous->FindAcceptedWorld(identity) : std::nullopt;
-    if ((domain.stepPending &&
-         (domain.solverStarted || domain.fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Solver)) ||
-        (previous ? !accepted : identity.fixedStepIndex != 0))
-        throw std::logic_error("inxphygpu topology requires the pre-solver boundary and its last native publication");
+    if (domain.stepPending && (domain.solverStarted || domain.fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Solver))
+        throw std::logic_error("inxphygpu topology requires the pre-solver boundary");
 
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = *world.stores.physics;
     if (store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
         store.HasPendingBroadphaseAdds(world) || store.HasPendingBroadphaseRemoves(world) ||
         store.HasPendingJointDependencies(world))
         return nullptr;
 
-    auto setup = std::make_unique<InxPhyGpuSceneSetup>();
-    auto &registration = setup->world;
-    registration.worldId = world.id;
-    registration.simulationEpoch = world.simulation.simulationEpoch;
     std::vector<std::pair<uint64_t, uint32_t>> actorsByOwner;
     actorsByOwner.reserve(domain.bodyIds.size());
     for (const auto id : domain.bodyIds) {
-        const auto &actor = store.GetActor(m_bodyActors.at(id).actor);
-        if (actor.bodyInBroadphase)
+        const auto &actor = store.GetActor(domain.bodyActors.at(id).actor);
+        if (actor.bodyInBroadphase && !actor.sceneSuspended)
             actorsByOwner.emplace_back(actor.owner->GetID(), id);
     }
     // A mesh can finish cooking after other bodies are registered in its world.
     // Model rows follow scene identity independently of that completion order.
     std::sort(actorsByOwner.begin(), actorsByOwner.end());
 
-    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
+    TransformECSStore::PhysicsPoseReadScope authored(*world.stores.transforms);
     std::vector<InxPhyGpuSceneActor> actors;
-    std::unordered_map<uint32_t, uint32_t> rowById;
+    std::vector<InxPhyGpuRegisteredBody> bodies;
     actors.reserve(actorsByOwner.size());
-    registration.bodies.reserve(actorsByOwner.size());
-    rowById.reserve(actorsByOwner.size());
+    bodies.reserve(actorsByOwner.size());
     for (const auto &actorKey : actorsByOwner) {
         const auto id = actorKey.second;
-        const auto &binding = m_bodyActors.at(id);
+        auto &binding = domain.bodyActors.at(id);
         const auto &actor = store.GetActor(binding.actor);
         auto author = binding.nativeAuthor ? std::optional<PhysicsActorAuthoring>(*binding.nativeAuthor)
                                            : PhysicsActorAuthoring::Capture(actor);
         if (!author)
             return nullptr;
+        if (const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
+            body && author->body && author->body->articulation) {
+            auto &drive = *author->body->articulation;
+            drive.stiffness = body->GetStiffness();
+            drive.damping = body->GetDamping();
+            drive.targetPosition = body->GetTargetPosition();
+            if (drive.RefreshBind(*body))
+                binding.nativeAuthor = std::make_shared<PhysicsActorAuthoring>(*author);
+        }
         if (binding.staticModel) {
             author->position = binding.staticModel->position;
             author->rotation = binding.staticModel->rotation;
         }
         const auto bodyTarget = author->body ? author->body->target : PhysicsTargetReference{};
         auto prepared = PrepareInxPhyGpuSceneActor(std::move(*author));
-        rowById.emplace(id, static_cast<uint32_t>(actors.size()));
-        registration.bodies.push_back(
-            {id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), bodyTarget});
+        bodies.push_back({id, binding.stagedShapeRevision, binding.actor, std::move(prepared.surfaces), bodyTarget});
         actors.push_back(std::move(prepared.actor));
     }
 
-    std::vector<InxPhyGpuSceneJoint> joints;
-    std::vector<uint64_t> jointIds;
-    const auto bakeAnchor = [&](uint32_t body, const glm::vec3 &anchor) {
-        const auto *transform = store.GetActor(m_bodyActors.at(body).actor).owner->GetTransform();
+    std::vector<InxPhyGpuTopologyJoint> joints;
+    const auto residentTransform = [&](uint32_t body) -> const Transform * {
+        const auto binding = domain.bodyActors.find(body);
+        if (binding == domain.bodyActors.end())
+            return nullptr;
+        const auto &actor = store.GetActor(binding->second.actor);
+        return actor.bodyInBroadphase && !actor.sceneSuspended ? actor.owner->GetTransform() : nullptr;
+    };
+    const auto bakeAnchor = [](const Transform *transform, const glm::vec3 &anchor) {
         return glm::conjugate(transform->GetWorldRotation()) * transform->TransformVector(anchor);
     };
     joints.reserve(domain.gpuJointAuthors.size());
-    jointIds.reserve(domain.gpuJointAuthors.size());
     for (const auto &[id, joint] : domain.gpuJointAuthors) {
-        const auto ownerRow = rowById.find(joint.ownerBody);
-        const auto connectedRow = rowById.find(joint.connectedBody);
-        if (ownerRow == rowById.end() || (joint.connectedBody != UINT32_MAX && connectedRow == rowById.end()))
+        const auto *owner = residentTransform(joint.ownerBody);
+        const auto *connected = residentTransform(joint.connectedBody);
+        if (!owner || (joint.connectedBody != NoModelIndex && !connected))
             continue;
-        auto &model = joints.emplace_back(InxPhyGpuSceneJoint{
-            ownerRow->second, joint.connectedBody == UINT32_MAX ? NoModelIndex : connectedRow->second,
-            bakeAnchor(joint.ownerBody, joint.ownerLocalAnchor), joint.enableCollision, joint.settings});
-        model.ownerLocalAnchor = joint.ownerLocalAnchor;
-        if (accepted) {
-            model.reference = previous->FindJointReference(*accepted, id);
-            model.captureWorldAnchor = !model.reference && model.connectedActor == NoModelIndex &&
-                                       !std::holds_alternative<InxPhyGpuSceneDistance>(model.settings);
-        }
-        if (auto *distance = std::get_if<InxPhyGpuSceneDistance>(&model.settings);
-            distance && joint.connectedBody != UINT32_MAX)
-            distance->connectedAnchor = bakeAnchor(joint.connectedBody, distance->localAnchor);
-        jointIds.push_back(id);
+        auto &candidate = joints.emplace_back(InxPhyGpuTopologyJoint{
+            id, joint.ownerBody, joint.connectedBody, bakeAnchor(owner, joint.ownerLocalAnchor), joint.ownerLocalAnchor,
+            joint.enableCollision, joint.settings, joint.poseTarget, joint.reactionSettings.breakForce,
+            joint.reactionSettings.breakTorque, joint.reactionSettings.reportReaction,
+            joint.owner->OwningJoint().IsBroken()});
+        if (auto *distance = std::get_if<InxPhyGpuSceneDistance>(&candidate.settings); distance && connected)
+            distance->connectedAnchor = bakeAnchor(connected, distance->localAnchor);
     }
 
-    auto initial = std::make_shared<InxPhyGpuWorldInitialState>();
-    setup->model = std::make_shared<InxPhyGpuSceneModel>(
-        BuildInxPhyGpuSceneModel(actors, joints, *CaptureColliderPairs(domain, true),
-                                 EngineConfig::Get().physicsSpeculativeContactDistance, *initial));
-    registration.initial = std::move(initial);
-    for (uint32_t index = 0; index < jointIds.size(); ++index) {
-        const auto &joint = setup->model->jointBindings[index];
-        if (joint.row == NoModelIndex)
-            continue;
-        const auto id = jointIds[index];
-        auto &registered = registration.joints.emplace_back(InxPhyGpuRegisteredJoint{id, index});
-        if (joint.poseTargetOffset != NoModelIndex)
-            registered.authoredPose.emplace(InxPhyGpuJointPoseTarget{domain.gpuJointAuthors.at(id).poseTarget});
-    }
-    return setup;
+    return std::make_unique<InxPhyGpuSceneSetup>(BuildInxPhyGpuSceneSetup(
+        identity, std::move(bodies), actors, std::move(joints), *CaptureColliderPairs(domain, true),
+        EngineConfig::Get().physicsSpeculativeContactDistance, previous));
 }
 
 void PhysicsWorld::SetContactEventStreamEnabled(bool enabled, bool includeTriggers)
@@ -774,7 +788,11 @@ size_t PhysicsWorld::DispatchContactEvents()
 {
     RequireOwnerThread();
     auto &domain = CurrentDomain();
-    return domain.contacts.Dispatch(domain.owner);
+    const auto state = SceneManager::Instance().GetSimulationState();
+    const auto count = domain.contacts.Dispatch(domain.owner);
+    if (!domain.jointBreakDeliveries.empty() && SceneManager::Instance().GetSimulationState() == state)
+        domain.DispatchJointBreaks();
+    return count;
 }
 void PhysicsWorld::RefreshBodyTriggerState(uint32_t id)
 {
@@ -824,7 +842,7 @@ void PhysicsWorld::SetColliderPairIgnored(Collider *a, Collider *b, bool ignored
     const bool wasIgnored = policy.user || !policy.owners.empty();
     policy.user = ignored;
     if (ignored) {
-        auto &store = PhysicsECSStore::Instance();
+        auto &store = *domain.owner.stores.physics;
         store.GetCollider(a->GetECSHandle()).collisionPolicyWorld = &domain.owner;
         store.GetCollider(b->GetECSHandle()).collisionPolicyWorld = &domain.owner;
     }
@@ -833,6 +851,21 @@ void PhysicsWorld::SetColliderPairIgnored(Collider *a, Collider *b, bool ignored
         domain.colliderPairs.erase(key);
     if (wasIgnored != isIgnored)
         InvalidateColliderPairSnapshot(domain);
+    if (wasIgnored && !isIgnored && domain.UsesGpu()) {
+        const auto &store = *domain.owner.stores.physics;
+        const auto actorA = store.GetCollider(a->GetECSHandle()).actorHandle;
+        const auto actorB = store.GetCollider(b->GetECSHandle()).actorHandle;
+        const auto wake = [&](PhysicsActorHandle actor) {
+            if (store.IsValid(actor)) {
+                const auto id = store.GetActor(actor).bodyId;
+                if (id != UINT32_MAX)
+                    ActivateBody(id);
+            }
+        };
+        wake(actorA);
+        if (actorB != actorA)
+            wake(actorB);
+    }
 }
 void PhysicsWorld::AcquireColliderPairOwner(Collider *a, Collider *b, const Component &owner)
 {
@@ -854,7 +887,7 @@ void PhysicsWorld::AcquireColliderPairOwner(Collider *a, Collider *b, const Comp
     const bool wasIgnored = policy.user || !policy.owners.empty();
     if (!policy.owners.insert(token).second)
         return;
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *domain.owner.stores.physics;
     store.GetCollider(a->GetECSHandle()).collisionPolicyWorld = &domain.owner;
     store.GetCollider(b->GetECSHandle()).collisionPolicyWorld = &domain.owner;
     if (!wasIgnored)
@@ -901,7 +934,9 @@ void PhysicsWorld::RemoveIgnoredPairsForCollider(const Collider *collider)
     RequireOwnerThread();
     if (!collider)
         return;
-    auto &store = PhysicsECSStore::Instance();
+    const auto *obj = collider->GetGameObject();
+    auto *ownerWorld = (obj && obj->GetScene()) ? obj->GetScene()->GetRuntimeWorld() : nullptr;
+    auto &store = ownerWorld ? *ownerWorld->stores.physics : PhysicsECSStore::Instance();
     const auto handle = collider->GetECSHandle();
     if (!store.IsValid(handle))
         return;
@@ -952,6 +987,10 @@ PhysicsTargetSource PhysicsWorld::QueueGpuBodyCommand(PhysicsDomain &domain, con
                                                       const PhysicsTargetAuthor *author)
 {
     RequireGpuCommandOwner(domain);
+    const auto *move = std::get_if<PhysicsBodyCommand::KinematicMove>(&command.operation);
+    const bool poseOnly = std::holds_alternative<PhysicsBodyCommand::Pose>(command.operation) ||
+                          (move && move->temporaryStatic);
+    ValidateArticulationCartesianCommand(ActorForBody(command.bodyId), poseOnly);
     PhysicsTargetSource source;
     if (author) {
         auto &batch = domain.gpuTargetAuthors;
@@ -975,7 +1014,7 @@ PhysicsTargetSource PhysicsWorld::QueueKinematicBodyCommand(uint32_t id, const P
     if (!std::isfinite(move.duration) || move.duration <= 0 || !std::isfinite(move.maxSpeed) || move.maxSpeed < 0)
         throw std::invalid_argument("Physics movement requires a positive duration and nonnegative speed limit");
     auto &domain = DomainForBody(id);
-    const auto backend = m_bodyActors.at(id).backend;
+    const auto backend = domain.bodyActors.at(id).backend;
     if (backend == Backend::StaticBoundary)
         throw std::logic_error("Kinematic movement requires an admitted Rigidbody");
     (void)KinematicBody(ActorForBody(id));
@@ -1029,7 +1068,7 @@ PhysicsTargetSource PhysicsWorld::MoveBodyKinematicAuthored(uint32_t id, const g
 void PhysicsWorld::RecordStaticPose(PhysicsDomain &domain, uint32_t id, const glm::vec3 *position,
                                     const glm::quat *rotation, bool cancelMove)
 {
-    const auto &entry = m_bodyActors.at(id);
+    const auto &entry = domain.bodyActors.at(id);
     if (!entry.staticModel)
         return;
     auto &model = *entry.staticModel;
@@ -1049,7 +1088,7 @@ void PhysicsWorld::QueueStaticFixedMoves(PhysicsDomain &domain)
 {
     // The authored pose and temporary drive belong to the same fixed step.
     for (auto &[id, move] : domain.pendingStaticMoves) {
-        const auto &entry = m_bodyActors.at(id);
+        const auto &entry = domain.bodyActors.at(id);
         if (move.queued || !entry.stagedOn || !entry.staticResident || !entry.staticModel ||
             entry.staticModel != move.model.lock())
             continue;
@@ -1073,7 +1112,7 @@ void PhysicsWorld::SealStaticFixedMoves(PhysicsDomain &domain)
         const auto id = it->first;
         auto &move = it->second;
         const auto model = move.model.lock();
-        if (!model || m_bodyActors.at(id).staticModel != model) {
+        if (!model || domain.bodyActors.at(id).staticModel != model) {
             it = domain.pendingStaticMoves.erase(it);
             continue;
         }
@@ -1091,9 +1130,9 @@ void PhysicsWorld::SealStaticFixedMoves(PhysicsDomain &domain)
 void PhysicsWorld::AcceptStaticFixedMoves(PhysicsDomain &domain)
 {
     for (const auto &[id, move] : domain.admittedStaticMoves) {
-        const auto found = m_bodyActors.find(id);
+        const auto found = domain.bodyActors.find(id);
         const auto model = move.model.lock();
-        if (found == m_bodyActors.end() || !model || found->second.staticModel != model)
+        if (found == domain.bodyActors.end() || !model || found->second.staticModel != model)
             continue;
         // Full-duration, unconstrained static drives reach this ordered
         // endpoint. A newer queued teleport wins only the channels it wrote.
@@ -1118,7 +1157,7 @@ void PhysicsWorld::MoveStaticBodyWithVelocity(uint32_t id, const glm::vec3 &posi
     const auto p = Vector(position);
     const auto q = Rotation(rotation);
     const glm::quat targetRotation{q.w, q.x, q.y, q.z};
-    const auto &entry = m_bodyActors.at(id);
+    const auto &entry = domain.bodyActors.at(id);
     if (entry.staticModel) {
         domain.pendingStaticMoves.insert_or_assign(
             id, PhysicsDomain::StaticMove{position, targetRotation, entry.staticModel});
@@ -1135,7 +1174,7 @@ bool PhysicsWorld::IsBodySleeping(uint32_t id) const
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    if (m_bodyActors.at(id).backend == Backend::StaticBoundary)
+    if (domain.bodyActors.at(id).backend == Backend::StaticBoundary)
         return true;
     bool sleeping = false;
     (void)ReadMotionState(domain, id, PhysicsStateFields::None, &sleeping);
@@ -1145,7 +1184,7 @@ void PhysicsWorld::ActivateBody(uint32_t id)
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    const auto backend = m_bodyActors.at(id).backend;
+    const auto backend = domain.bodyActors.at(id).backend;
     if (backend == Backend::StaticBoundary)
         return;
     if (backend == Backend::Cpu) {
@@ -1158,7 +1197,7 @@ void PhysicsWorld::DeactivateBody(uint32_t id)
 {
     RequireOwnerThread();
     auto &domain = DomainForBody(id);
-    const auto backend = m_bodyActors.at(id).backend;
+    const auto backend = domain.bodyActors.at(id).backend;
     if (backend == Backend::StaticBoundary)
         return;
     if (backend == Backend::Cpu) {

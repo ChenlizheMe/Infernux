@@ -1,13 +1,19 @@
 #include <function/renderer/FullscreenRenderer.h>
 #include <function/renderer/GameScreenOutput.h>
 #include <function/renderer/RenderGraphFullscreen.h>
+#include <function/renderer/RenderGraphTemporalHistory.h>
 #include <function/renderer/RenderGraphTransfer.h>
+#include <function/renderer/RenderGraphWork.h>
 #include <function/renderer/RendererSelection.h>
+#include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/RhiRenderGraphProgram.h>
 #include <function/renderer/SceneDrawRouting.h>
 #include <function/renderer/SceneRenderGraph.h>
+#include <function/renderer/SceneShadowMeshDemand.h>
 #include <function/renderer/gui/WorldUIDepthReplay.h>
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/scene/Camera.h>
+#include <function/scene/Light.h>
 #include <function/scene/LightingData.h>
 
 #ifdef NDEBUG
@@ -24,6 +30,133 @@ using namespace infernux;
 
 namespace
 {
+
+void CheckComputeWorkDeclarations()
+{
+    using namespace rhi;
+    using Usage = GraphResourceUsage;
+    RhiRenderGraphProgram program;
+    const auto image = program.AddPreparedResource({"Image", GraphResourceType::Texture2D, 1});
+    const auto buffer = program.AddPreparedResource({"Arguments", GraphResourceType::Buffer, 1});
+    auto &versions = program.ResourceVersions();
+    const auto seed = program.AddPass({"Seed", GraphPassType::Raster, 1}).id;
+    program.Declarations()[seed].writes.push_back(versions.Advance(image));
+
+    const GraphWorkAccess uniform{"uniform", TextureLayout::Undefined, Access::UniformRead,
+                                  PipelineStage::ComputeShader, false};
+    const GraphWorkAccess indirect{"arguments", TextureLayout::Undefined, Access::IndirectRead,
+                                   PipelineStage::DrawIndirect, false};
+    const GraphWorkAccess output{"image", TextureLayout::General, Access::None, PipelineStage::None, true};
+    const GraphWorkAccess outputAlias{"image_alias", TextureLayout::General, Access::None, PipelineStage::None, true};
+    const auto resolve = [&](const GraphWorkAccess &use) {
+        return versions.Latest(use.IsTexture() ? image.id : buffer.id);
+    };
+    const auto declare = [&](const char *name, GraphWorkNode node) {
+        const auto pass = program.AddPass({name, GraphPassType::Compute, 1}).id;
+        GraphWorkPassPlan work{QueueRole::Compute, false, {}};
+        work.nodes.push_back(std::move(node));
+        DeclareGraphWorkNode(program, pass, work, 0, resolve);
+        return pass;
+    };
+    const auto partial = declare("Partial", {{{uniform, true}, {indirect, true}, {output, false}, {outputAlias, true}}});
+    const auto &declared = program.Declarations()[partial];
+    assert(declared.writes.size() == 1 && declared.writes.front().resource.version == 2);
+    assert(declared.reads.size() == 2);
+    assert(declared.reads[0].access == (Access::UniformRead | Access::IndirectRead));
+    assert(declared.reads[0].stages == (PipelineStage::ComputeShader | PipelineStage::DrawIndirect));
+    assert((declared.reads[0].usage & Usage::IndirectArgument) != Usage::None);
+    assert(declared.reads[1].retainProducer);
+    assert(program.PassQueue(partial) == QueueRole::Compute);
+    assert((program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order ==
+            std::vector<uint32_t>{seed, partial}));
+
+    const auto clear = declare("Overwrite", {{{output, false}}});
+    assert((program.Declarations()[clear].writes.front().usage & Usage::Discard) != Usage::None);
+    assert((program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order ==
+            std::vector<uint32_t>{clear}));
+
+    GraphPassDesc authored;
+    authored.name = "UserWork";
+    authored.type = GraphPassType::Compute;
+    authored.asyncCompute = true;
+    authored.sideEffect = true;
+    authored.commands.emplace_back().type = GraphCommandType::ComputeWork;
+    RenderGraphWorkStorage storage;
+    storage.passUses.emplace(authored.name, std::make_shared<const std::vector<GraphWorkDispatchUse>>(
+                                               std::vector<GraphWorkDispatchUse>{{uniform}, {uniform, indirect}}));
+    std::vector<uint32_t> dispatchNodes;
+    DeclareAuthoredGraphWork(program, {}, authored, {}, 8, {
+        [&](const std::string &name, uint32_t dispatch) {
+            assert(dispatch == dispatchNodes.size());
+            const auto id = program.AddPass({name, GraphPassType::Compute, 1}).id;
+            dispatchNodes.push_back(id);
+            return id;
+        },
+        resolve,
+        [&]() -> const RenderGraphWorkStorage & { return storage; },
+    });
+    assert(dispatchNodes.size() == 2);
+    for (uint32_t i = 0; i < dispatchNodes.size(); ++i) {
+        const auto id = dispatchNodes[i];
+        assert(program.Pass(id).name == "UserWork/" + std::to_string(i) && program.Pass(id).computeScope == 8);
+        assert(program.PassQueue(id) == QueueRole::Compute && program.Declarations()[id].sideEffect);
+        assert(std::holds_alternative<rhi::ComputePassExecuteCallback>(program.PassWork(id).commands));
+    }
+}
+
+void CheckGroupedShadowCulling()
+{
+    using lighting::ShadowViewType;
+    lighting::ShadowFrame frame;
+    auto &directional = frame.views.emplace_back();
+    directional.type = ShadowViewType::DirectionalCascade;
+    directional.cullingMask = 3;
+    directional.viewProjection = glm::mat4(1.0f);
+    auto &spot = frame.views.emplace_back();
+    spot.type = ShadowViewType::Spot;
+    spot.cullingMask = 1;
+    spot.viewProjection = glm::mat4(1.0f);
+
+    std::vector<DrawCall> draws(200);
+    for (size_t index = 0; index < draws.size(); ++index) {
+        auto &draw = draws[index];
+        const float x = index < 64 ? 0.25f : index < 128 ? 2.0f : 0.25f;
+        const float z = index < 128 ? 0.5f : 2.0f;
+        draw.castsShadows = true;
+        draw.layerMask = 1;
+        draw.worldBounds = {glm::vec3(x, 0.0f, z), glm::vec3(x + 0.1f, 0.1f, z + 0.1f)};
+    }
+    draws[129].castsShadows = false;
+    draws[130].layerMask = 4;
+    draws[131].worldBounds = {glm::vec3(1.0f), glm::vec3(-1.0f)};
+    draws[132].devicePose.value = std::make_shared<RenderPoseValue>();
+
+    SceneShadowMeshDemand demand;
+    SceneShadowCasterGroups groups;
+    std::vector<uint64_t> masks;
+    const auto compare = [&] {
+        demand.BuildViewMasks(draws, groups, masks);
+        for (size_t index = 0; index < draws.size(); ++index)
+            assert(masks[index] == demand.ViewMask(draws[index]));
+    };
+    assert(demand.Prepare(frame));
+    assert(!demand.Prepare(frame));
+    SceneShadowMeshDemand::PrepareGroups(draws, groups);
+    compare();
+    assert(masks[0] == 3 && masks[64] == 0 && masks[128] == 1);
+    assert(masks[129] == 0 && masks[130] == 0 && masks[131] == 3 && masks[132] == 3);
+
+    frame.views[0].cullingMask = 4;
+    frame.views[1].viewProjection[3].x = -2.0f;
+    assert(demand.Prepare(frame));
+    compare();
+    assert(masks[0] == 0 && masks[64] == 2 && masks[130] == 1);
+
+    draws[64].worldBounds = draws[0].worldBounds;
+    SceneShadowMeshDemand::PrepareGroups(draws, groups);
+    compare();
+    assert(masks[64] == 0);
+}
 
 rhi::RenderViewContext FixtureView(uint32_t samples, uint32_t width, uint32_t height)
 {
@@ -153,9 +286,42 @@ void CheckDisplayTailForwarding()
     assert(target.passes.size() == 2 && target.passes.back().name == "TAA_Commit");
     assert(target.outputTexture == "color" && !target.outputDisplayEncoded);
 
+    const auto simple = graph;
+    graph.passes.resize(2);
+    graph.textures.push_back({"graded", hdr});
+    fullscreen("effects/final/Grade", "infernux/post/color_adjustments", "color", "graded");
+    fullscreen("effects/final/Commit", "infernux/internal/fullscreen_copy", "graded", "color");
+    graph.linearOutputPassCount = 4;
+    graph.passes.insert(graph.passes.end(), simple.passes.begin() + 2, simple.passes.end());
+    const auto filtered = NormalizeRenderGraphForOutput(graph, false, one, hdr, program, true);
+    assert(filtered.passes.size() == 4 && filtered.linearOutputPassCount == 2);
+    assert(filtered.passes[0].WritesTexture("resolved_taa"));
+    assert(filtered.passes[1].ReadsTexture("resolved_taa") && !filtered.passes[1].ReadsTexture("color"));
+    assert(filtered.passes[1].PrimaryCommand()->inputBindings.front().second == "resolved_taa");
+    assert(filtered.passes[2].ReadsTexture("graded") && filtered.passes[2].WritesTexture("color"));
+    assert(graph.passes[2].ReadsTexture("color"));
+    graph.passes[2].name = "Independent custom reader";
+    const auto separate = NormalizeRenderGraphForOutput(graph, false, one, hdr, program, true);
+    assert(separate.passes[1].name == "TAA_Commit" && separate.passes[2].ReadsTexture("color"));
+    graph = simple;
+
+    graph.passes[0].name = "ToneMap_Apply";
+    graph.passes[0].commands.front().shaderName = "infernux/post/tonemapping";
+    graph.passes[1].name = "effects/final/Commit";
+    graph.textures[1].role = GraphTextureRole::Transient;
+    const auto post = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
+    assert(post.passes.size() == 3 && post.textures.size() == 2);
+    assert(post.passes[1].ReadsTexture("resolved_taa") && post.passes[1].WritesTexture("color"));
+    assert(post.linearOutputTexture == "resolved_taa" && post.linearOutputPassCount == 1);
+
     graph.passes.back().readTextures = {"encoded"};
     const auto shared = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
     assert(shared.passes.size() == graph.passes.size() && shared.textures.size() == graph.textures.size());
+
+    graph.passes.back().readTextures.clear();
+    graph.textures[1].sizeDivisor = 2;
+    const auto reduced = NormalizeRenderGraphForOutput(graph, false, one, hdr, program);
+    assert(reduced.passes.size() == graph.passes.size());
 }
 
 void CheckFullscreenSourceBindings()
@@ -252,6 +418,16 @@ void CheckFullscreenSampleAccess()
     };
     assert(rejects(1, true, depth));
     assert(rejects(4, false, ids));
+
+    ShaderResourceLayout shaderDepth;
+    shaderDepth.name = "depth";
+    const GraphFullscreenInput input{&shaderDepth, &texture};
+    const auto resolvedDepth = ResolveGraphFullscreenTexture(input, depth, 4);
+    assert(resolvedDepth.resolve == GraphSampleResolve::Depth);
+    assert(resolvedDepth.sampledFormat == rhi::PixelFormat::R32SFloat && resolvedDepth.sourceSamples == 4);
+    shaderDepth.binding.multisampled = true;
+    const auto rawDepth = ResolveGraphFullscreenTexture(input, depth, 4);
+    assert(rawDepth.resolve == GraphSampleResolve::None && rawDepth.sampledFormat == depth);
 }
 
 void CheckFullscreenTextureInput()
@@ -312,26 +488,34 @@ void CheckFullscreenBufferInput()
     command.inputBindings = {{"values", source.name}};
     auto code = std::make_shared<ShaderTargetCode>();
     code->resources.push_back(input);
+    ShaderResourceLayout parameters;
+    parameters.name = "inx_parameters";
+    parameters.binding.type = rhi::BindingType::UniformBuffer;
+    parameters.value.byteSize = 8;
+    parameters.value.fields = {
+        {"_inx_buffer_offset_values", ShaderValueKind::Scalar, ShaderScalarKind::UInt32, 0, 4},
+        {"_inx_buffer_count_values", ShaderValueKind::Scalar, ShaderScalarKind::UInt32, 4, 4},
+    };
+    code->resources.push_back(std::move(parameters));
     FullscreenProgram program;
     program.code = std::move(code);
-    program.schema = R"({"inputs":[{"name":"values","kind":"Buffer"}]})";
-    FullscreenParameters parameters;
-    parameters.buffers.push_back({0, 0, 4, *source.exportLayout});
+    program.schema = R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})";
     rhi::DeviceCaps capabilities;
     capabilities.limits.minStorageBufferOffsetAlignment = 256;
     capabilities.portable.maxStorageBufferBinding = 256;
 
-    const auto inputs = PrepareGraphFullscreenInputs(graph, pass, command, program, parameters);
+    const auto bindings = PrepareGraphFullscreenBindings(graph, pass, command, program);
+    const auto &inputs = bindings.inputs;
     assert(inputs.size() == 1 && inputs[0].buffer == &graph.buffers[0]);
     const auto &layout = inputs[0].bufferLayout;
     const auto range = layout.BindRange(source, source.byteSize, capabilities);
     assert(range.offset == 256 && range.size == 32 && range.dataOffset == 8);
     assert((range.size - range.dataOffset) / layout.stride == 2);
 
-    parameters.buffers[0].element.scalarType = rhi::ComputeScalarType::UInt32;
+    graph.buffers[0].exportLayout->scalarType = rhi::ComputeScalarType::UInt32;
     bool rejected = false;
     try {
-        (void)PrepareGraphFullscreenInputs(graph, pass, command, program, parameters);
+        (void)PrepareGraphFullscreenBindings(graph, pass, command, program);
     } catch (const std::invalid_argument &error) {
         rejected = std::string_view(error.what()).find("does not match the element type") != std::string_view::npos;
     }
@@ -356,6 +540,7 @@ void CheckGraphTransferPlan()
     graph.buffers.back().workBinding = "largerSharedAllocation";
     const auto subrange = PrepareGraphTransfer(graph, copy, view);
     assert(!subrange.overwritesDestination);
+    assert(subrange.source == source.name && subrange.destination == destination.name);
     assert(std::get<rhi::BufferCopyRegion>(subrange.region).byteSize == 32);
 
     GraphTextureDesc texture;
@@ -372,7 +557,27 @@ void CheckGraphTransferPlan()
     const auto download = PrepareGraphTransfer(graph, copy, view);
     const auto region = std::get<rhi::TextureBufferCopyRegion>(download.region);
     assert(download.ReadsTexture() && !download.WritesTexture() && !download.overwritesDestination);
+    assert(download.source == texture.name && download.destination == destination.name);
     assert(region.width == 3 && region.height == 2 && region.bufferOffset == 4 && region.bytesPerRow == 0);
+
+    RhiRenderGraphProgram program;
+    const auto input = program.AddPreparedResource({"Input", GraphResourceType::Buffer, 1});
+    const auto target = program.AddPreparedResource({"Target", GraphResourceType::Buffer, 1});
+    const auto seed = program.AddPass({"Seed", GraphPassType::Compute, 1}).id;
+    const auto initialized = program.ResourceVersions().Advance(target);
+    program.Declarations()[seed].writes.push_back(initialized);
+    const auto partial = program.AddPass({"Copy part", GraphPassType::Copy, 1}).id;
+    const auto modified = DeclareGraphTransfer(program, partial, subrange, input, initialized);
+    const auto &partialUse = program.Declarations()[partial];
+    assert(partialUse.reads.back().stages == rhi::PipelineStage::Transfer);
+    assert(partialUse.writes.front().layout == rhi::TextureLayout::Undefined);
+    assert((program.CompileDeclaredStructure(modified).schedule.order == std::vector<uint32_t>{seed, partial}));
+
+    auto full = subrange;
+    full.overwritesDestination = true;
+    const auto overwrite = program.AddPass({"Copy all", GraphPassType::Copy, 1}).id;
+    const auto copied = DeclareGraphTransfer(program, overwrite, full, input, modified);
+    assert((program.CompileDeclaredStructure(copied).schedule.order == std::vector<uint32_t>{overwrite}));
 }
 
 void CheckWorldUIDepthReplay()
@@ -752,9 +957,223 @@ void CheckSunShadowMaskInputs()
     explicitRead.readTextures = {"first/sun_shadow_mask"};
     graph.passes.push_back(explicitRead);
     graph.passes.push_back(implicit);
-    assert(ResolveGraphSunShadowMasks(graph) ==
+    const auto masks = ResolveGraphSunShadowMasks(graph);
+    assert(masks ==
            (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
                                      "second/sun_shadow_mask"}));
+    auto pass = graph.passes[5];
+    graph.textures.push_back({"first/sun_shadow_mask", rhi::PixelFormat::R16SFloat});
+    graph.textures.push_back({"color", rhi::PixelFormat::RGBA8UNorm});
+    graph.textures.back().sizeDivisor = 2;
+    graph.textures.push_back(CameraAttachment("depth", rhi::PixelFormat::D32SFloat));
+    graph.textures.push_back({"historyDepth", rhi::PixelFormat::D32SFloat});
+    pass.writeColors = {{0, "color"}};
+    pass.readTextures.insert(pass.readTextures.end(), {"depth", "color"});
+    pass.commands.front().inputBindings = {{"sampled_depth", "historyDepth"},
+                                           {"shadow", "first/sun_shadow_mask"}};
+    pass.commands.front().alphaBlend = true;
+    pass.bufferAccesses = {{"surfaceTable", GraphBufferAccessType::StorageRead},
+                           {"drawArguments", GraphBufferAccessType::IndirectRead},
+                           {"capture", GraphBufferAccessType::StorageWrite}};
+    const auto layout = RhiRenderGraph::PrepareRasterPass(graph, pass, 124, 74, nullptr, masks[5]);
+    assert(layout.sunShadowMask == "first/sun_shadow_mask");
+    assert(layout.textureReads.size() == 2);
+    assert(layout.textureReads[0].name == "first/sun_shadow_mask" && !layout.textureReads[0].depth);
+    assert(layout.textureReads[1].name == "historyDepth" && layout.textureReads[1].depth);
+    assert(layout.bufferAccesses.size() == 3);
+    assert(layout.bufferAccesses[0].access == rhi::Access::ShaderRead && !layout.bufferAccesses[0].write);
+    assert(layout.bufferAccesses[1].stages == rhi::PipelineStage::DrawIndirect && !layout.bufferAccesses[1].write);
+    assert(layout.bufferAccesses[2].access == rhi::Access::ShaderWrite && layout.bufferAccesses[2].write);
+    assert(layout.attachments.width == 62 && layout.attachments.height == 37);
+    assert(layout.attachments.colorCount == 1 && layout.colorOutputs[0] == "color");
+    assert(layout.attachments.colors[0].load == rhi::AttachmentLoad::Load);
+    assert(layout.attachments.depth.readOnly && layout.depth == "depth");
+}
+
+void CheckNeutralSunShadowElision()
+{
+    auto code = std::make_shared<ShaderTargetCode>();
+    ShaderEntryPointCode fragment;
+    fragment.bindings.push_back({1, kSunShadowMaskViewBinding});
+    code->entries.push_back(fragment);
+    auto lightingProgram = std::make_shared<FullscreenProgram>();
+    lightingProgram->code = code;
+    const auto fullscreen = [&](const char *shader, bool observesMask = false) {
+        GraphCommandDesc command;
+        command.type = GraphCommandType::FullscreenQuad;
+        command.shaderName = shader;
+        if (observesMask)
+            command.fullscreenProgram = lightingProgram;
+        return command;
+    };
+
+    RenderGraphDescription stock;
+    stock.textures.push_back({"sun/raw", rhi::PixelFormat::RGBA16SFloat});
+    stock.textures.push_back({"sun_shadow_mask", rhi::PixelFormat::RG16SFloat});
+    stock.textures.push_back({"sun/previous", rhi::PixelFormat::RGBA16SFloat});
+    stock.textures.back().role = GraphTextureRole::TemporalRead;
+    stock.textures.back().temporalKey = "sun/history";
+    stock.textures.push_back({"sun/current", rhi::PixelFormat::RGBA16SFloat});
+    stock.textures.back().role = GraphTextureRole::TemporalWrite;
+    stock.textures.back().temporalKey = "sun/history";
+    stock.textures.push_back({"color", rhi::PixelFormat::RGBA16SFloat});
+    stock.outputTexture = "color";
+    GraphPassDesc moments;
+    moments.name = "Sun moments";
+    moments.writeColors = {{0, "sun/raw"}};
+    moments.commands.push_back(fullscreen("infernux/internal/sun_shadow"));
+    stock.passes.push_back(moments);
+    GraphPassDesc temporal;
+    temporal.name = "Sun temporal";
+    temporal.readTextures = {"sun/raw", "sun/previous"};
+    temporal.writeColors = {{0, "sun_shadow_mask"}, {1, "sun/current"}};
+    temporal.commands.push_back(fullscreen("infernux/internal/sun_shadow_temporal"));
+    temporal.commands.front().inputBindings = {{"raw", "sun/raw"}, {"history", "sun/previous"}};
+    stock.passes.push_back(temporal);
+    GraphPassDesc lighting;
+    lighting.name = "Deferred lighting";
+    lighting.writeColors = {{0, "color"}};
+    lighting.commands.push_back(fullscreen("infernux/internal/deferred_lighting", true));
+    stock.passes.push_back(lighting);
+    GraphPassDesc renderers;
+    renderers.name = "Forward renderers";
+    renderers.readTextures = {"sun_shadow_mask"};
+    renderers.writeColors = {{0, "color"}};
+    renderers.commands.emplace_back().type = GraphCommandType::DrawRenderers;
+    stock.passes.push_back(renderers);
+    const auto selected = ResolveNeutralSunShadowElision(stock, ResolveGraphSunShadowMasks(stock));
+    assert(selected && selected->momentsPass == 0 && selected->temporalPass == 1);
+    assert(selected->mask == "sun_shadow_mask" && selected->historyKey == "sun/history");
+
+    RhiRenderGraph prepared;
+    auto &histories = prepared.TemporalHistories().Entries();
+    histories.emplace("sun/history", GraphTemporalHistory{});
+    prepared.PrepareResourceHandoffs(stock);
+    assert(prepared.ResourceHandoffs().textures.size() == 2);
+
+    prepared.ConfigureScreenDirectionalShadow(stock);
+    auto &history = histories.at("sun/history");
+    auto &unrelated = histories["gi/history"];
+    unrelated.Accept();
+    std::vector<CanonicalLightData> lights(3, CanonicalLightData{});
+    lights[1].metadata.z = static_cast<uint32_t>(LightShadows::Hard); // Has no atlas view.
+    auto &sun = lights[2];
+    sun.metadata.z = static_cast<uint32_t>(LightShadows::Soft);
+    sun.shadowAndInnerCos.x = 1.0f;
+    sun.identityAndShadow = {7, 1, 0, 4};
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 3);
+    history.Accept();
+    prepared.ConfigureScreenDirectionalShadow(stock);
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 3 && history.valid);
+    ++sun.identityAndShadow.y;
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 3 && !history.valid);
+    history.Accept();
+    sun.metadata.z = static_cast<uint32_t>(LightShadows::Hard);
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 3 && !history.valid);
+    history.Accept();
+    assert(prepared.UpdateScreenDirectionalShadow({}) == 0 && !history.valid && unrelated.valid);
+
+    auto mobile = stock;
+    mobile.passes.front().commands.front().parameters.emplace_back("mobile_fast", true);
+    history.Accept();
+    prepared.ConfigureScreenDirectionalShadow(mobile);
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 0 && !history.valid);
+    lights.front() = sun;
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 0);
+    history.Accept();
+    lights.front().metadata.z = static_cast<uint32_t>(LightShadows::None);
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 0 && !history.valid);
+
+    histories.clear();
+    prepared.PrepareResourceHandoffs(stock);
+    assert(prepared.ResourceHandoffs().textures.empty());
+
+    // Resolve implicit masks on the original graph: this unknown consumer sees
+    // only the earlier custom mask, not the later built-in candidate.
+    auto prefixed = stock;
+    prefixed.textures.push_back({"custom/sun_shadow_mask", rhi::PixelFormat::RG16SFloat});
+    GraphPassDesc custom;
+    custom.name = "Custom mask";
+    custom.writeColors = {{0, "custom/sun_shadow_mask"}};
+    auto customConsumer = lighting;
+    customConsumer.name = "Custom mask observer";
+    customConsumer.commands.front() = fullscreen("test/custom_mask_observer", true);
+    prefixed.passes.insert(prefixed.passes.begin(), {custom, customConsumer});
+    const auto originalMasks = ResolveGraphSunShadowMasks(prefixed);
+    assert(originalMasks[1] == "custom/sun_shadow_mask" && originalMasks[4] == "sun_shadow_mask");
+    const auto later = ResolveNeutralSunShadowElision(prefixed, originalMasks);
+    assert(later && later->momentsPass == 2 && later->temporalPass == 3 && later->mask == "sun_shadow_mask");
+    prepared.ConfigureScreenDirectionalShadow(prefixed);
+    assert(prepared.UpdateScreenDirectionalShadow(lights) == 0);
+
+    const auto rejects = [](const RenderGraphDescription &graph) {
+        assert(!ResolveNeutralSunShadowElision(graph, ResolveGraphSunShadowMasks(graph)));
+    };
+    auto changed = stock;
+    changed.passes[2].commands.front() = fullscreen("test/custom_implicit_observer", true);
+    rejects(changed);
+    changed = stock;
+    changed.passes[2].commands.front() = fullscreen("test/custom_explicit_observer");
+    changed.passes[2].readTextures = {"sun_shadow_mask"};
+    changed.passes[2].commands.front().inputBindings = {{"source", "sun_shadow_mask"}};
+    rejects(changed);
+    changed = stock;
+    changed.passes[2].commands.front().inputBindings = {{"source", "sun_shadow_mask"}};
+    rejects(changed); // Even a known lighting shader must not sample it as explicit data.
+    for (const auto *resource : {"sun/raw", "sun/previous", "sun/current"}) {
+        changed = stock;
+        changed.passes[2].readTextures.push_back(resource);
+        rejects(changed);
+    }
+    for (size_t producer = 0; producer < 2; ++producer) {
+        changed = stock;
+        changed.passes[producer].events.push_back({"sun producer observed"});
+        rejects(changed);
+        changed = stock;
+        changed.passes[producer].sideEffect = true;
+        rejects(changed);
+    }
+    for (const auto *resource : {"sun/raw", "sun_shadow_mask", "sun/current"}) {
+        changed = stock;
+        GraphPassDesc writer;
+        writer.name = "Second writer";
+        writer.writeColors = {{0, resource}};
+        changed.passes.push_back(writer);
+        rejects(changed);
+    }
+    changed = stock;
+    changed.textures[3].temporalKey = "other/history";
+    rejects(changed);
+    changed = stock;
+    changed.passes[0].writeColors[0].first = 1;
+    rejects(changed);
+    changed = stock;
+    changed.passes[1].writeColors[1].first = 2;
+    rejects(changed);
+}
+
+void CheckImplicitCameraColorPlan()
+{
+    RenderGraphDescription graph;
+    graph.textures.push_back(CameraAttachment("camera", rhi::PixelFormat::RGBA8UNorm));
+    graph.textures.push_back({"guide", rhi::PixelFormat::RGBA8UNorm});
+    auto &guide = graph.passes.emplace_back();
+    guide.name = "Guide";
+    guide.clearColor = true;
+    guide.writeColors = {{0, "guide"}};
+    auto &camera = graph.passes.emplace_back();
+    camera.name = "Camera";
+    camera.clearColor = true;
+    camera.commands.emplace_back().type = GraphCommandType::DrawRenderers;
+    const auto clear = ResolveGraphCameraClear(graph, CameraClearFlags::SolidColor, {0.25f, 0.5f, 0.75f, 1}, false);
+    assert(clear && clear->name == "Camera");
+    const auto raster = RhiRenderGraph::PrepareRasterPass(graph, *clear, 124, 74, nullptr, {});
+    assert(raster.implicitViewColor && raster.colorOutputs[0] == "camera" && raster.attachments.colorCount == 1);
+    assert(raster.attachments.colors[0].load == rhi::AttachmentLoad::Clear);
+    assert(raster.attachments.colors[0].clear[1] == 0.5f);
+    camera.commands.front().shaderTarget = ShaderCompileTarget::Depth;
+    const auto depthOnly = RhiRenderGraph::PrepareRasterPass(graph, camera, 124, 74, nullptr, {});
+    assert(!depthOnly.implicitViewColor && depthOnly.attachments.colorCount == 0);
 }
 
 void CheckGraphBufferValidation()
@@ -1212,6 +1631,7 @@ RenderGraphDescription MakeAttachmentGraph(int secondColorSlot, uint32_t readOnl
 
 int main(int argc, char **argv)
 {
+    CheckComputeWorkDeclarations();
     CheckCameraColorCommit();
     CheckScreenColorContract();
     CheckMaterialGraphPublication();
@@ -1229,6 +1649,9 @@ int main(int argc, char **argv)
     CheckFullscreenState();
     CheckFullscreenOutputs();
     CheckSunShadowMaskInputs();
+    CheckNeutralSunShadowElision();
+    CheckGroupedShadowCulling();
+    CheckImplicitCameraColorPlan();
     CheckGraphBufferValidation();
     CheckViewLightListValidation();
     CheckSampledAssetTextureValidation();

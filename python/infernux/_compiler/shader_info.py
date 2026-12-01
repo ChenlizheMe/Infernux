@@ -41,6 +41,7 @@ def read_shader_info(source, source_path):
         bases = classes[0].bases if classes else ()
         base = qualified(bases[0]).rsplit(".", 1)[-1] if len(bases) == 1 else ""
         result["domain"] = {"frag": "mesh", "surface": "mesh", "fullscreen": "fullscreen", "particle": "particle", "screen_ui": "screen_ui", "world_ui": "world_ui"}.get(base, "")
+        result["surface"] = base == "surface"
     ui_state = {}
     if result["domain"] in {"screen_ui", "world_ui"}:
         result.update(surface_type="transparent", render_queue=3000, cull_mode="none", depth_write=False,

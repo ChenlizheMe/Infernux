@@ -181,13 +181,10 @@ class PluginManager(_PackageSourceMixin, _InstallPlanningMixin, _PythonDependenc
                     "Official plugin catalog is unavailable; continuing with "
                     f"installed, local, Git, and pip sources: {exc}"
                 )
-            # An existing built-in package may be reloaded by
-            # install_bundled_packages(). Its Python dependencies therefore
-            # have to exist before that call; restoring them afterwards leaves
-            # the current Editor process with a failed preload even if pip later
-            # succeeds.
+            # Plugin preloads need the Python dependencies prepared by Hub
+            # before the first lifecycle runs.
             manager._reconcile_python_requirements_for_startup()
-            install_bundled_packages(normalized, manager=manager)
+            install_bundled_packages(normalized, manager=manager, publish_installed_candidates=False)
         # Bundled packages load their own lifecycle exactly once while being
         # synchronized.  Catch up the remaining project/plugin declarations
         # without unloading those live instances and importing them again.

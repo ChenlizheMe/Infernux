@@ -181,6 +181,18 @@ int main(int argc, char **argv)
                                                         infernux::AtomicWriteOptions{infernux::FileWriteMode::Replace, snapshot.state}),
                      "snapshot from old bytes allowed overwriting a newer document");
     passed &= Expect(ReadText(target) == "second", "rejected snapshot write changed disk content");
+    const auto sameBytesBaseline = infernux::CaptureAtomicFileState(target.u8string());
+    const auto savedModified = std::filesystem::last_write_time(target);
+    const auto replacement = directory / "external.txt";
+    { std::ofstream file(replacement); file << "second"; }
+    std::filesystem::last_write_time(replacement, savedModified);
+    std::filesystem::remove(target);
+    std::filesystem::rename(replacement, target);
+    passed &= Expect(!(sameBytesBaseline == infernux::CaptureAtomicFileState(target.u8string())),
+                     "same-byte replacement reused the previous file revision");
+    passed &= Expect(!infernux::WriteTextFileAtomically(target.u8string(), "stale", error,
+                        infernux::AtomicWriteOptions{infernux::FileWriteMode::Replace, sameBytesBaseline}),
+                     "same-byte external replacement allowed a stale conditional write");
     // Pinned inputs expose the previous complete generation across replacement.
     for (const auto &generations : {std::pair{"second", "third"}, std::pair{"third", "fourth"}}) {
         infernux::FileInput previous(target);

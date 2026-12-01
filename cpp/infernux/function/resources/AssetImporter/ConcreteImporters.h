@@ -23,8 +23,14 @@ namespace infernux
 class SceneImporter final : public AssetImporter
 {
   public:
-    [[nodiscard]] ResourceType GetResourceType() const override { return ResourceType::DefaultText; }
-    [[nodiscard]] std::vector<std::string> GetSupportedExtensions() const override { return {".scene"}; }
+    [[nodiscard]] ResourceType GetResourceType() const override
+    {
+        return ResourceType::DefaultText;
+    }
+    [[nodiscard]] std::vector<std::string> GetSupportedExtensions() const override
+    {
+        return {".scene"};
+    }
     [[nodiscard]] ImportArtifact Import(const ImportRequest &request) const override;
 };
 

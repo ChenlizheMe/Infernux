@@ -73,8 +73,8 @@ INFERNUX_FOUNDATION_API double NormalizeBvhCost(double cost, const std::vector<B
 /// Consume one parent-before-children node. Refit leaves first, then the
 /// internal levels from deepest to shallowest.
 INFERNUX_FOUNDATION_API void CollectBvhRefitNode(const BvhNode &node, uint32_t index, std::vector<uint32_t> &depths,
-                                               std::vector<uint32_t> &leaves,
-                                               std::vector<std::vector<uint32_t>> &levels);
+                                                 std::vector<uint32_t> &leaves,
+                                                 std::vector<std::vector<uint32_t>> &levels);
 
 /// Refit an immutable topology in reverse node order. Each visit touches at
 /// most one leaf's primitives or two already refitted child nodes.

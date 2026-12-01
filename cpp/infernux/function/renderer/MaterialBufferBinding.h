@@ -10,8 +10,8 @@
 namespace infernux
 {
 
-[[nodiscard]] inline std::shared_ptr<rhi::ComputeBuffer> ResolveMaterialBuffer(
-    const InxMaterial &material, const RendererParameterBlock *parameters, const std::string &name)
+[[nodiscard]] inline std::shared_ptr<rhi::ComputeBuffer>
+ResolveMaterialBuffer(const InxMaterial &material, const RendererParameterBlock *parameters, const std::string &name)
 {
     if (parameters) {
         const auto found = parameters->buffers.find(name);
@@ -27,9 +27,10 @@ inline void ValidateMaterialBufferBinding(const ShaderResourceLayout &resource, 
         throw std::invalid_argument("Material buffer '" + resource.name + "' requires one read-only storage binding");
     const auto &layout = buffer.GetDesc();
     const auto scalar = resource.value.scalar;
-    const bool mismatch = (scalar == ShaderScalarKind::Float32 && layout.scalarType != rhi::ComputeScalarType::Float32) ||
-                          (scalar == ShaderScalarKind::Int32 && layout.scalarType != rhi::ComputeScalarType::Int32) ||
-                          (scalar == ShaderScalarKind::UInt32 && layout.scalarType != rhi::ComputeScalarType::UInt32);
+    const bool mismatch =
+        (scalar == ShaderScalarKind::Float32 && layout.scalarType != rhi::ComputeScalarType::Float32) ||
+        (scalar == ShaderScalarKind::Int32 && layout.scalarType != rhi::ComputeScalarType::Int32) ||
+        (scalar == ShaderScalarKind::UInt32 && layout.scalarType != rhi::ComputeScalarType::UInt32);
     if (mismatch || (resource.elementStride && resource.elementStride != layout.GetElementStride()))
         throw std::invalid_argument("Material buffer '" + resource.name + "' does not match its shader element type");
 }
@@ -44,7 +45,8 @@ inline void ValidateMaterialBufferBinding(const InxMaterial &material, const std
     bool declared = false;
     for (const auto &pass : forward->outputs)
         for (const auto &resource : pass.module->resources)
-            if (resource.set == 0 && resource.name == name && resource.binding.type == rhi::BindingType::StorageBuffer) {
+            if (resource.set == 0 && resource.name == name &&
+                resource.binding.type == rhi::BindingType::StorageBuffer) {
                 ValidateMaterialBufferBinding(resource, buffer);
                 declared = true;
             }

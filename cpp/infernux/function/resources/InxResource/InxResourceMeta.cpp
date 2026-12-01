@@ -522,13 +522,13 @@ bool InxResourceMeta::SaveToFile(const std::string &metaFilePath, const std::str
 
 bool InxResourceMeta::LoadFromFile(const std::string &metaFilePath)
 {
-    std::ifstream file(ToFsPath(metaFilePath));
-    if (!file.is_open()) {
+    std::string content;
+    if (!ReadFileText(metaFilePath, content)) {
         return false;
     }
 
     try {
-        const nlohmann::json root = nlohmann::json::parse(file);
+        const nlohmann::json root = nlohmann::json::parse(content);
         DeserializeDocument(root);
         return true;
     } catch (const std::exception &e) {

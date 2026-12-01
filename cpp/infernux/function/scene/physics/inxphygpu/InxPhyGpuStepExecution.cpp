@@ -9,22 +9,20 @@ namespace infernux::physics::inxphygpu
 {
 using namespace detail;
 
-bool InxPhyGpuStep::PrepareSceneFixedPipelines()
+void InxPhyGpuStep::RequireSceneFixedPipelines(rhi::PreparedComputeBatch &initialization) const
 {
-    if (!m_unpreparedFixedPipelines) {
-        auto dispatches = m_substeps.begin;
-        AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
-        AppendBodyPublication(dispatches, true);
-        auto &pipelines = m_unpreparedFixedPipelines.emplace();
-        for (const auto &dispatch : dispatches)
-            if (std::find(pipelines.begin(), pipelines.end(), dispatch.kernel) == pipelines.end())
-                pipelines.push_back(dispatch.kernel);
-    }
-    auto &pipelines = *m_unpreparedFixedPipelines;
-    pipelines.erase(std::remove_if(pipelines.begin(), pipelines.end(),
-                                   [](const auto &kernel) { return kernel->TryPreparePipeline(); }),
-                    pipelines.end());
-    return pipelines.empty();
+    auto dispatches = m_substeps.begin;
+    dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
+    AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
+    AppendBodyPublication(dispatches, true);
+    std::vector<std::shared_ptr<rhi::ComputeKernel>> kernels{
+        m_controls.publish.kernel, m_controls.apply.kernel, m_controls.edit.kernel, m_controls.finish.kernel,
+        m_controls.clearResetWarmstart.kernel, m_controls.deviceMotion.kernel, m_controls.deviceImpulse.kernel,
+        m_controls.planWorlds.kernel, m_snapshot.kernel, m_sceneJoints.motionKernel};
+    kernels.reserve(kernels.size() + dispatches.size());
+    for (const auto &dispatch : dispatches)
+        kernels.push_back(dispatch.kernel);
+    initialization.RequirePipelines(kernels);
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
@@ -86,8 +84,10 @@ const std::shared_ptr<rhi::ComputeDispatchBlock> &InxPhyGpuStep::FixedBlock(Fixe
 {
     auto &block = cache.fixed[static_cast<size_t>(part)];
     if (!block) {
-        auto dispatches = part == FixedPart::Continuing ? m_substeps.continueWindow : m_substeps.begin;
-        AppendFixedWork(dispatches, 0, part == FixedPart::ContactReports, m_controls.streams, cache);
+        const bool continuing = part == FixedPart::Continuing || part == FixedPart::ContinuingContactReports;
+        const bool reporting = part == FixedPart::ContactReports || part == FixedPart::ContinuingContactReports;
+        auto dispatches = continuing ? m_substeps.continueWindow : m_substeps.begin;
+        AppendFixedWork(dispatches, 0, reporting, m_controls.streams, cache);
         LimitAdmittedDispatches(dispatches, 0, cache.worlds);
         auto host = m_work->GetRecipe().GetHost();
         block = rhi::PrepareComputeDispatchBlock(host, std::move(dispatches));
@@ -128,7 +128,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     const bool reporting = captureContacts && m_reports.records;
     const auto numericalDispatches = m_work->GetRecipe().GetDispatches().size();
     const bool sweptReporting = reporting && !m_reports.appendSwept.empty();
-    const bool advancing = driving || kinematics || reporting;
+    const bool advancing = driving || kinematics || reporting || bool(m_sceneJoints.state);
     const auto width =
         (blocks ? 0 : numericalDispatches) + driving + kinematics + reporting + sweptReporting + advancing;
     auto stepWidth = dispatches.size() + m_substeps.count * width + 4;
@@ -162,7 +162,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
             append(substep, Stage::Exchange);
             if (middle != numericalDispatches)
                 replay(SolverPart::Dynamics);
-        } else {
+        } else if (numericalDispatches != 0) {
             replay(SolverPart::Whole);
         }
         if (reporting)
@@ -174,6 +174,8 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
         if (advancing && substep + 1 < m_substeps.count)
             dispatches.push_back(m_substeps.advance);
     }
+    if (m_substeps.restoreJointReactions.kernel)
+        dispatches.push_back(m_substeps.restoreJointReactions);
     if (m_substeps.restore.kernel)
         dispatches.push_back(m_substeps.restore);
     if (m_substeps.restoreKinematics.kernel)
@@ -181,6 +183,89 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     if (m_substeps.clock.kernel)
         dispatches.push_back(m_substeps.clock);
 }
+
+namespace
+{
+void AppendDeviceBodyExchange(rhi::ComputeHost &host, uint32_t worldCount, const std::vector<uint8_t> &motionTypes,
+                              const rhi::ComputeDispatchDesc &deviceMotionTemplate,
+                              const rhi::ComputeDispatchDesc &deviceImpulseTemplate,
+                              const InxPhyGpuDeviceBodyExchange &batch, bool integrate,
+                              std::set<std::pair<uint32_t, uint32_t>> *savedBodies,
+                              std::vector<InxPhyGpuBodyCommand> *commands,
+                              std::vector<rhi::ComputeBufferUpdate> &uploads,
+                              std::vector<rhi::ComputeDispatchDesc> &phase,
+                              std::vector<rhi::ComputeDispatchDesc> &&stageDispatches)
+{
+    const auto portEnd = [&host](const PhysicsDeviceBufferRange &port, uint64_t minWords) {
+        const auto bytes = minWords * sizeof(float);
+        const auto end = port.buffer ? std::min(port.byteEnd, port.buffer->GetByteSize()) : 0u;
+        if (!port.buffer || !host.SharesServicesWith(port.buffer->GetHost()) ||
+            port.buffer->GetDesc().scalarType != rhi::ComputeScalarType::Float32 || port.buffer->GetDesc().lanes != 1 ||
+            port.byteOffset % sizeof(float) != 0 || port.byteOffset > end || bytes > end - port.byteOffset ||
+            end / sizeof(float) > UINT32_MAX)
+            throw std::invalid_argument("inxphygpu rigid exchange requires a scalar f32 port on the physics device");
+        return end;
+    };
+    if (batch.world >= worldCount || batch.bodies.empty())
+        throw std::invalid_argument("inxphygpu rigid exchange requires enrolled bodies");
+    if (!batch.impulseFloatOffsets.empty() && batch.impulseFloatOffsets.size() != batch.bodies.size())
+        throw std::invalid_argument("inxphygpu rigid exchange impulse offsets must match body count");
+    const auto &input = batch.impulses;
+    const auto &motion = batch.motion;
+    const auto inputEnd = portEnd(input, batch.impulseFloatOffsets.empty() ? batch.bodies.size() * uint64_t{6} : uint64_t{6});
+    const auto bytes = inputEnd - input.byteOffset;
+    const auto motionBytes =
+        motion.buffer ? (portEnd(motion, batch.bodies.size() * uint64_t{16}) - motion.byteOffset) : 0;
+    const uint32_t minFloatOffset = static_cast<uint32_t>(input.byteOffset / sizeof(float));
+    const uint32_t endFloatOffset = static_cast<uint32_t>(inputEnd / sizeof(float));
+    uint32_t first = minFloatOffset;
+    uint32_t firstMotion = static_cast<uint32_t>(motion.byteOffset / sizeof(float));
+    std::set<uint32_t> addressed;
+    std::vector<ModelWords> rows;
+    rows.reserve(batch.bodies.size());
+    for (size_t idx = 0; idx < batch.bodies.size(); ++idx) {
+        const auto body = batch.bodies[idx];
+        if (body >= motionTypes.size() || motionTypes[body] != DynamicControl || !addressed.insert(body).second)
+            throw std::invalid_argument("inxphygpu rigid exchange requires distinct dynamic bodies");
+        const uint32_t impOff = batch.impulseFloatOffsets.empty() ? first : batch.impulseFloatOffsets[idx];
+        if (impOff < minFloatOffset || impOff + 6u > endFloatOffset)
+            throw std::invalid_argument("inxphygpu rigid exchange impulse offset exceeds port bounds");
+        rows.push_back({batch.world, body, impOff, firstMotion});
+        first += 6;
+        firstMotion += 16;
+        if (integrate && savedBodies && commands && savedBodies->emplace(batch.world, body).second)
+            commands->push_back({batch.world, body, InxPhyGpuBodyCommandKind::ApplyPendingWrench});
+    }
+    using Usage = rhi::BufferUsageFlags;
+    auto indices = std::make_shared<rhi::ComputeBuffer>(
+        host, rhi::ComputeBufferDesc{rows.size() * 4, rhi::ComputeScalarType::UInt32, 1,
+                                     Usage::Storage | Usage::TransferDestination});
+    rhi::ComputeBufferUpdate upload{indices, 0, std::vector<uint8_t>(indices->GetByteSize())};
+    std::memcpy(upload.data.data(), rows.data(), upload.data.size());
+    uploads.push_back(std::move(upload));
+    const auto groups = (static_cast<uint32_t>(rows.size()) - 1) / 64 + 1;
+    if (motionBytes != 0) {
+        auto gather = deviceMotionTemplate;
+        gather.buffers[6] = indices;
+        gather.buffers[7] = motion.buffer;
+        gather.proof->reads[6] = {6, 0, indices->GetByteSize()};
+        gather.proof->writes.push_back({7, motion.byteOffset, motionBytes});
+        gather.groupCountX = groups;
+        LinearGrid(gather);
+        phase.push_back(std::move(gather));
+    }
+    phase.insert(phase.end(), std::make_move_iterator(stageDispatches.begin()),
+                 std::make_move_iterator(stageDispatches.end()));
+    auto dispatch = deviceImpulseTemplate;
+    dispatch.buffers[6] = std::move(indices);
+    dispatch.buffers[7] = input.buffer;
+    dispatch.proof->reads[6] = {6, 0, dispatch.buffers[6]->GetByteSize()};
+    dispatch.proof->reads[7] = {7, input.byteOffset, bytes};
+    dispatch.groupCountX = groups;
+    LinearGrid(dispatch);
+    phase.push_back(std::move(dispatch));
+}
+} // namespace
 
 std::vector<InxPhyGpuStep::SubstepStages>
 InxPhyGpuStep::PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork> stages,
@@ -194,16 +279,6 @@ InxPhyGpuStep::PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork> stages,
     for (const auto &command : commands)
         savedBodies.emplace(command.world, command.body);
     auto host = m_work->GetRecipe().GetHost();
-    const auto portBytes = [&host](const PhysicsDeviceBufferRange &port, uint64_t words) {
-        const auto bytes = words * sizeof(float);
-        const auto end = port.buffer ? std::min(port.byteEnd, port.buffer->GetByteSize()) : 0u;
-        if (!port.buffer || !host.SharesServicesWith(port.buffer->GetHost()) ||
-            port.buffer->GetDesc().scalarType != ComputeScalarType::Float32 || port.buffer->GetDesc().lanes != 1 ||
-            port.byteOffset % sizeof(float) != 0 || port.byteOffset > end || bytes > end - port.byteOffset ||
-            (port.byteOffset + bytes) / sizeof(float) > UINT32_MAX)
-            throw std::invalid_argument("inxphygpu rigid exchange requires a scalar f32 port on the physics device");
-        return bytes;
-    };
     std::vector<SubstepStages> work(m_substeps.count);
     for (auto &stage : stages) {
         auto &phase = work.at(stage.substep).at(static_cast<size_t>(stage.stage));
@@ -214,60 +289,92 @@ InxPhyGpuStep::PrepareFixedStages(std::vector<InxPhyGpuFixedStageWork> stages,
                          std::make_move_iterator(stage.dispatches.end()));
             continue;
         }
-
-        const auto &batch = *stage.bodies;
-        if (batch.world >= m_controls.worlds || batch.bodies.empty())
-            throw std::invalid_argument("inxphygpu rigid exchange requires enrolled bodies");
-        const auto &input = batch.impulses;
-        const auto &motion = batch.motion;
-        const auto bytes = portBytes(input, batch.bodies.size() * uint64_t{6});
-        const auto motionBytes = motion.buffer ? portBytes(motion, batch.bodies.size() * uint64_t{16}) : 0;
-        uint32_t first = static_cast<uint32_t>(input.byteOffset / sizeof(float));
-        uint32_t firstMotion = static_cast<uint32_t>(motion.byteOffset / sizeof(float));
-        std::set<uint32_t> addressed;
-        std::vector<ModelWords> rows;
-        rows.reserve(batch.bodies.size());
-        for (const auto body : batch.bodies) {
-            if (body >= m_controls.motion.size() || m_controls.motion[body] != DynamicControl ||
-                !addressed.insert(body).second)
-                throw std::invalid_argument("inxphygpu rigid exchange requires distinct dynamic bodies");
-            rows.push_back({batch.world, body, first, firstMotion});
-            first += 6;
-            firstMotion += 16;
-            // Record the original motion so a rejected step also rolls back impulse-only bodies.
-            if (savedBodies.emplace(batch.world, body).second)
-                commands.push_back({batch.world, body, InxPhyGpuBodyCommandKind::ApplyPendingWrench});
-        }
-        using Usage = rhi::BufferUsageFlags;
-        auto indices = std::make_shared<rhi::ComputeBuffer>(
-            host, rhi::ComputeBufferDesc{rows.size() * 4, ComputeScalarType::UInt32, 1,
-                                         Usage::Storage | Usage::TransferDestination});
-        rhi::ComputeBufferUpdate upload{indices, 0, std::vector<uint8_t>(indices->GetByteSize())};
-        std::memcpy(upload.data.data(), rows.data(), upload.data.size());
-        uploads.push_back(std::move(upload));
-        const auto groups = (static_cast<uint32_t>(rows.size()) - 1) / 64 + 1;
-        if (motionBytes != 0) {
-            auto gather = m_controls.deviceMotion;
-            gather.buffers[6] = indices;
-            gather.buffers[7] = motion.buffer;
-            gather.proof->reads[6] = {6, 0, indices->GetByteSize()};
-            gather.proof->writes.push_back({7, motion.byteOffset, motionBytes});
-            gather.groupCountX = groups;
-            LinearGrid(gather);
-            phase.push_back(std::move(gather));
-        }
-        phase.insert(phase.end(), std::make_move_iterator(stage.dispatches.begin()),
-                     std::make_move_iterator(stage.dispatches.end()));
-        auto dispatch = m_controls.deviceImpulse;
-        dispatch.buffers[6] = std::move(indices);
-        dispatch.buffers[7] = input.buffer;
-        dispatch.proof->reads[6] = {6, 0, dispatch.buffers[6]->GetByteSize()};
-        dispatch.proof->reads[7] = {7, input.byteOffset, bytes};
-        dispatch.groupCountX = groups;
-        LinearGrid(dispatch);
-        phase.push_back(std::move(dispatch));
+        AppendDeviceBodyExchange(host, m_controls.worlds, m_controls.motion, m_controls.deviceMotion,
+                                 m_controls.deviceImpulse, *stage.bodies, true, &savedBodies, &commands, uploads,
+                                 phase, std::move(stage.dispatches));
     }
     return work;
+}
+
+std::shared_ptr<InxPhyGpuConstraintTape>
+InxPhyGpuStep::RecordConstraints(std::vector<SubstepStages> &stages) const
+{
+    if (m_constraintRowCapacity == 0)
+        return {};
+    auto host = m_work->GetRecipe().GetHost();
+    StepBuilder builder(host, m_shaderTarget, 1);
+    const auto copy = builder.Kernel("constraint_adjoint", "capture_constraint_buffer", {16, 17});
+    const auto clear = builder.Kernel("contact_cg", "clear_tape_transpose", {0, 23, 24});
+    const auto count = builder.Kernel("contact_cg", "count_tape_transpose", {0, 2, 3, 4, 23});
+    const auto prefix = builder.Kernel("contact_cg", "prefix_tape_transpose", {0, 23});
+    const auto scatter = builder.Kernel("contact_cg", "scatter_tape_transpose", {0, 2, 3, 4, 23, 24});
+    const auto sort = builder.Kernel("contact_cg", "sort_tape_transpose", {0, 23, 24});
+    auto tape = std::make_shared<InxPhyGpuConstraintTape>();
+    tape->worlds = m_controls.worlds;
+    tape->dofs = m_dimensions.state[1];
+    tape->rowCapacity = m_constraintRowCapacity;
+    tape->columnCapacity = m_constraintColumnCapacity;
+    tape->substeps.resize(m_substeps.count);
+    stages.resize(m_substeps.count);
+    const auto allocate = [&host](uint64_t words) {
+        return std::make_shared<rhi::ComputeBuffer>(
+            host, rhi::ComputeBufferDesc{words, rhi::ComputeScalarType::UInt32, 1,
+                rhi::BufferUsageFlags::Storage | rhi::BufferUsageFlags::TransferSource});
+    };
+    const auto groups = [](uint64_t elements) { return static_cast<uint32_t>((elements - 1) / 64 + 1); };
+    const uint64_t rowItems = uint64_t{tape->worlds} * tape->rowCapacity;
+    const uint64_t columnItems = uint64_t{tape->worlds} * tape->columnCapacity;
+    const uint64_t dofItems = uint64_t{tape->worlds} * tape->dofs;
+    const uint64_t addressWords = 2 * dofItems + tape->worlds;
+    for (size_t substep = 0; substep < tape->substeps.size(); ++substep) {
+        auto &accept = stages[substep][static_cast<size_t>(PhysicsParticipantStage::Accept)];
+        auto &outputs = tape->substeps[substep];
+        using Binding = std::pair<std::shared_ptr<rhi::ComputeBuffer>, rhi::ComputeBufferAccess>;
+        const auto dispatch = [&accept](const std::shared_ptr<rhi::ComputeKernel> &kernel, uint32_t groups,
+                                       std::initializer_list<Binding> bindings) {
+            rhi::ComputeDispatchDesc desc;
+            desc.kernel = kernel;
+            desc.groupCountX = groups;
+            LinearGrid(desc);
+            desc.proof.emplace();
+            uint32_t index = 0;
+            for (const auto &[buffer, access] : bindings) {
+                desc.buffers.push_back(buffer);
+                desc.bufferAccesses.push_back(access);
+                const rhi::ComputeBindingRange range{index++, 0, buffer->GetByteSize()};
+                if (access != W)
+                    desc.proof->reads.push_back(range);
+                if (access != R)
+                    desc.proof->writes.push_back(range);
+            }
+            accept.push_back(std::move(desc));
+        };
+        for (size_t field = 0; field < m_constraintSources.size(); ++field) {
+            const auto &source = m_constraintSources[field];
+            if (field == static_cast<size_t>(ConstraintTapeBuffer::MassTopology)) {
+                // Mass topology is immutable for the lifetime of this numerical layout.
+                outputs[field] = source;
+                continue;
+            }
+            const auto words = source->GetByteSize() / sizeof(uint32_t);
+            outputs[field] = allocate(words);
+            dispatch(copy, groups(words), {{source, R}, {outputs[field], W}});
+        }
+        const auto get = [&outputs](ConstraintTapeBuffer field) -> auto & { return outputs[static_cast<size_t>(field)]; };
+        const auto &settings = get(ConstraintTapeBuffer::Settings);
+        const auto &counts = get(ConstraintTapeBuffer::Counts);
+        const auto &rows = get(ConstraintTapeBuffer::Rows);
+        const auto &columns = get(ConstraintTapeBuffer::Columns);
+        const auto &offsets = get(ConstraintTapeBuffer::TransposeOffsets) = allocate(addressWords);
+        const auto &entries = get(ConstraintTapeBuffer::TransposeEntries) = allocate(2 * columnItems);
+        dispatch(clear, groups(std::max(addressWords, columnItems)), {{settings, R}, {offsets, W}, {entries, W}});
+        dispatch(count, groups(rowItems), {{settings, R}, {counts, R}, {rows, R}, {columns, R}, {offsets, RW}});
+        dispatch(prefix, tape->worlds, {{settings, R}, {offsets, RW}});
+        dispatch(scatter, groups(rowItems),
+                 {{settings, R}, {counts, R}, {rows, R}, {columns, R}, {offsets, RW}, {entries, RW}});
+        dispatch(sort, groups(dofItems), {{settings, R}, {offsets, R}, {entries, RW}});
+    }
+    return tape;
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
@@ -276,7 +383,8 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
     std::vector<InxPhyGpuJointParameterUpdate> jointUpdates, const std::vector<InxPhyGpuFixedInputUpdate> &fixedInputs,
     std::vector<InxPhyGpuFixedStageWork> projectStages, std::vector<rhi::ComputeDispatchDesc> outputDispatches,
     uint32_t fixedTicks, std::vector<rhi::ComputeBufferRead> outputReads, const std::vector<uint32_t> &enabledWorlds,
-    uint32_t activeWorlds, bool statusPackedWithOutput) const
+    uint32_t activeWorlds, bool statusPackedWithOutput,
+    std::shared_ptr<InxPhyGpuConstraintTape> *constraintTape) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
@@ -293,12 +401,18 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
     m_fixedInputs.Append(updates, fixedInputs, m_substeps.count);
     AppendJointEdits(updates, std::move(jointUpdates));
     auto stageWork = PrepareFixedStages(std::move(projectStages), commands, updates);
+    if (constraintTape) {
+        if (fixedTicks != 1)
+            throw std::logic_error("inxphygpu constraint recording requires one admitted fixed tick");
+        *constraintTape = RecordConstraints(stageWork);
+    }
     if (publication == InxPhyGpuBodyPublication::None && !outputDispatches.empty())
         throw std::invalid_argument("inxphygpu fixed outputs require the final body-state writer");
     const bool replayFixed = commands.empty() && stageWork.empty();
     const bool reportContacts = captureContacts && m_reports.records;
-    if (fixedTicks == 0 || (fixedTicks > 1 && captureContacts))
-        throw std::logic_error("inxphygpu contact observations require a single fixed tick");
+    if (fixedTicks == 0)
+        throw std::logic_error("inxphygpu controlled step requires at least one fixed tick");
+    const bool reportOnFirstTick = reportContacts && fixedTicks == 1;
     auto &cache = BlocksForWorldCount(activeWorlds);
     if (replayFixed && !reportContacts && fixedTicks == 1 && publication == InxPhyGpuBodyPublication::None &&
         dispatches.empty() && cache.worlds == m_controls.worlds)
@@ -306,14 +420,14 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
     std::vector<rhi::ComputeDispatchBlockUse> blocks;
     if (replayFixed) {
         // Contact capture uses resident storage. Snapshot destinations attach afterwards and can rotate independently.
-        const auto part = reportContacts ? FixedPart::ContactReports : FixedPart::Initial;
+        const auto part = reportOnFirstTick ? FixedPart::ContactReports : FixedPart::Initial;
         blocks.push_back({FixedBlock(cache, part), 1, static_cast<uint32_t>(dispatches.size())});
     } else {
         const auto firstFixed = dispatches.size();
         dispatches.insert(dispatches.end(), m_substeps.begin.begin(), m_substeps.begin.end());
         const auto &streams = BodyCommandStorage(commands.size());
         const auto spanCount = AppendBodyCommands(std::move(commands), true, streams, updates, dispatches);
-        AppendFixedWork(dispatches, spanCount, captureContacts, streams, cache, std::move(stageWork), &blocks);
+        AppendFixedWork(dispatches, spanCount, reportOnFirstTick, streams, cache, std::move(stageWork), &blocks);
         if (spanCount != 0) {
             auto finish = m_controls.finish;
             BindBodyCommandStreams(finish, streams, 0, spanCount);
@@ -323,9 +437,18 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
         }
         LimitAdmittedDispatches(dispatches, firstFixed, cache.worlds);
     }
-    if (fixedTicks > 1)
-        blocks.push_back(
-            {FixedBlock(cache, FixedPart::Continuing), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
+    if (fixedTicks > 1) {
+        if (reportContacts) {
+            if (fixedTicks > 2)
+                blocks.push_back(
+                    {FixedBlock(cache, FixedPart::Continuing), fixedTicks - 2, static_cast<uint32_t>(dispatches.size())});
+            blocks.push_back(
+                {FixedBlock(cache, FixedPart::ContinuingContactReports), 1, static_cast<uint32_t>(dispatches.size())});
+        } else {
+            blocks.push_back(
+                {FixedBlock(cache, FixedPart::Continuing), fixedTicks - 1, static_cast<uint32_t>(dispatches.size())});
+        }
+    }
     if (publication != InxPhyGpuBodyPublication::None)
         AppendBodyPublication(dispatches, true);
     dispatches.insert(dispatches.end(), std::make_move_iterator(outputDispatches.begin()),
@@ -343,27 +466,48 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareFixedStatusDetails() const
 {
-    const auto headers = sizeof(ModelWords) * uint64_t{m_controls.worlds};
     auto host = m_work->GetRecipe().GetHost();
-    return rhi::PrepareComputeBatch(host, {}, {},
-                                    {{m_controls.states, m_controls.states->GetByteSize() - headers, headers}});
+    return rhi::PrepareComputeBatch(host, {}, {}, {WorldHeaders()});
+}
+
+rhi::ComputeBufferRead InxPhyGpuStep::WorldHeaders() const
+{
+    const auto bytes = sizeof(ModelWords) * uint64_t{m_controls.worlds};
+    return {m_controls.states, m_controls.states->GetByteSize() - bytes, bytes};
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch>
 InxPhyGpuStep::PrepareEdits(std::vector<InxPhyGpuBodyCommand> commands,
                             std::vector<InxPhyGpuJointParameterUpdate> jointUpdates,
-                            std::vector<rhi::ComputeBufferUpdate> updates) const
+                            std::vector<rhi::ComputeBufferUpdate> updates,
+                            std::vector<InxPhyGpuFixedStageWork> deviceStages) const
 {
     if (!m_controls.states)
         throw std::logic_error("inxphygpu step has no rigid body control layout");
     AppendJointEdits(updates, std::move(jointUpdates));
     std::vector<rhi::ComputeDispatchDesc> dispatches;
-    if (!commands.empty()) {
+    const bool hasCommands = !commands.empty();
+    if (hasCommands) {
         const auto &streams = BodyCommandStorage(commands.size());
         AppendBodyCommands(std::move(commands), false, streams, updates, dispatches);
-        AppendBodyPublication(dispatches, false);
     }
+    bool hasDeviceImpulses = false;
     auto host = m_work->GetRecipe().GetHost();
+    for (auto &stage : deviceStages) {
+        updates.insert(updates.end(), std::make_move_iterator(stage.updates.begin()),
+                       std::make_move_iterator(stage.updates.end()));
+        if (!stage.bodies) {
+            dispatches.insert(dispatches.end(), std::make_move_iterator(stage.dispatches.begin()),
+                              std::make_move_iterator(stage.dispatches.end()));
+            continue;
+        }
+        hasDeviceImpulses = true;
+        AppendDeviceBodyExchange(host, m_controls.worlds, m_controls.motion, m_controls.deviceMotion,
+                                 m_controls.deviceImpulse, *stage.bodies, false, nullptr, nullptr, updates,
+                                 dispatches, std::move(stage.dispatches));
+    }
+    if (hasCommands || hasDeviceImpulses)
+        AppendBodyPublication(dispatches, false);
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches));
 }
 
@@ -493,7 +637,8 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
             kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench;
         const auto drive =
             move && command.poseFlags == InxPhyGpuPoseCommandFlags::TemporaryStatic ? StaticControl : KinematicControl;
-        if (command.world >= m_controls.worlds || motion == Uncontrolled || (move && motion != drive) ||
+        if (command.world >= m_controls.worlds || motion == Uncontrolled || motion == ArticulatedControl ||
+            (move && motion != drive) ||
             (dynamic && motion != DynamicControl) ||
             (motion == StaticControl && !move && kind > InxPhyGpuBodyCommandKind::SetRotation))
             throw std::invalid_argument("inxphygpu body command does not match its world or motion type");
@@ -693,6 +838,55 @@ PhysicsGpuJointMotionRead InxPhyGpuStep::PrepareJointMotion(const PhysicsGpuPose
     return {std::move(packet), std::move(motion), count};
 }
 
+void InxPhyGpuStep::AppendFixedJointMotion(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
+                                           std::shared_ptr<rhi::ComputeBuffer> &requestCache,
+                                           std::shared_ptr<rhi::ComputeBuffer> &outputCache,
+                                           std::vector<rhi::ComputeBufferUpdate> &updates,
+                                           std::vector<rhi::ComputeDispatchDesc> &dispatches,
+                                           std::vector<rhi::ComputeBufferRead> &reads) const
+{
+    if (rows.empty() || !m_sceneJoints.motionKernel)
+        return;
+    constexpr auto bodyBytes = sizeof(InxPhyGpuBodyState);
+    const auto count = static_cast<uint32_t>(rows.size());
+    const auto requestWords = uint64_t{count} + 3;
+    const auto requestBytes = requestWords * sizeof(uint32_t);
+    const auto resultBytes = uint64_t{count} * sizeof(PhysicsGpuJointMotion);
+    auto host = m_work->GetRecipe().GetHost();
+    using Usage = rhi::BufferUsageFlags;
+    if (!requestCache || requestCache->GetByteSize() != requestBytes ||
+        !requestCache->HasInitializedRange(0, requestBytes)) {
+        requestCache = std::make_shared<rhi::ComputeBuffer>(
+            host, rhi::ComputeBufferDesc{requestWords, rhi::ComputeScalarType::UInt32, 1,
+                                         Usage::Storage | Usage::TransferDestination});
+        const uint32_t header[]{count, static_cast<uint32_t>(source.firstRow),
+                                static_cast<uint32_t>(source.firstRow / source.bodyCount)};
+        rhi::ComputeBufferUpdate upload{requestCache, 0, std::vector<uint8_t>(requestBytes)};
+        std::memcpy(upload.data.data(), header, sizeof(header));
+        std::memcpy(upload.data.data() + sizeof(header), rows.data(), uint64_t{count} * sizeof(uint32_t));
+        updates.push_back(std::move(upload));
+    }
+    if (!outputCache || outputCache->GetByteSize() < resultBytes) {
+        outputCache = std::make_shared<rhi::ComputeBuffer>(
+            host, rhi::ComputeBufferDesc{resultBytes / sizeof(float), rhi::ComputeScalarType::Float32, 1,
+                                         Usage::Storage | Usage::TransferSource});
+    }
+    rhi::ComputeDispatchDesc dispatch;
+    dispatch.kernel = m_sceneJoints.motionKernel;
+    dispatch.buffers = {m_sceneJoints.descriptors, m_sceneJoints.parameters, source.states, requestCache, outputCache};
+    dispatch.bufferAccesses = {R, R, R, R, W};
+    dispatch.groupCountX = (count - 1) / 64 + 1;
+    LinearGrid(dispatch);
+    dispatch.proof = rhi::ComputeDispatchProof{{{0, 0, m_sceneJoints.descriptors->GetByteSize()},
+                                                {1, 0, m_sceneJoints.parameters->GetByteSize()},
+                                                {2, source.firstRow * bodyBytes, source.bodyCount * bodyBytes},
+                                                {3, 0, requestBytes}},
+                                               {{4, 0, resultBytes}},
+                                               {}};
+    dispatches.push_back(std::move(dispatch));
+    reads.push_back({outputCache, 0, resultBytes});
+}
+
 const std::shared_ptr<rhi::ComputeBuffer> &InxPhyGpuStep::Positions() const noexcept
 {
     return m_work->GetBuffers()[m_positions];
@@ -706,6 +900,333 @@ const std::shared_ptr<rhi::ComputeBuffer> &InxPhyGpuStep::Velocities() const noe
 const std::shared_ptr<rhi::ComputeBuffer> &InxPhyGpuStep::AppliedForces() const noexcept
 {
     return m_work->GetBuffers()[m_appliedForces];
+}
+
+// Snapshot only state that survives a fixed boundary. Every range is one world
+// slice, including the separately packed publication header. Contact generation,
+// island graphs, constraint rows and CG scratch are reconstructed by fixed work.
+std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world, bool capacityHandoff) const
+{
+    if (world >= m_controls.worlds || !m_controls.states)
+        throw std::invalid_argument("GPU snapshot requires an enrolled controlled world");
+    std::vector<rhi::ComputeBufferRead> ranges;
+    const auto &buffers = m_work->GetBuffers();
+    for (const auto &port : m_work->GetRecipe().GetPorts()) {
+        const auto &name = port.name;
+        const bool persistent = name == "qpos" || name == "qvel" || name == "time" ||
+            name == "timestep" || name == "fixedTimestep" || name == "gravity" ||
+            name == "appliedForce" || name == "kinematicPoses" || name == "staticPoses" ||
+            name == "prescribedMotion" || name == "acceptedFixedSteps" || name == "bodyActivity" ||
+            name == "pendingWrenches" || name == "warmstartAcceleration" ||
+            name == "sceneSleepAnchors" || name == "sceneJointParameters" ||
+            name == "sceneJointState" || name == "sceneJointReaction";
+        if (!persistent)
+            continue;
+        if (capacityHandoff && (name == "time" || name == "acceptedFixedSteps"))
+            continue; // The predecessor publication transfers the numerical clock separately.
+        // Empty generalized arrays and absent pose tables have a shared, unused
+        // placeholder allocation. They carry no state for any world.
+        if ((name == "qpos" && !m_controls.hasPositions) ||
+            ((name == "qvel" || name == "appliedForce" || name == "warmstartAcceleration") &&
+             !m_controls.hasVelocities) ||
+            (name == "kinematicPoses" && !m_controls.hasKinematicPoses) ||
+            (name == "staticPoses" && !m_controls.hasStaticPoses))
+            continue;
+        auto bytes = port.range.byteSize;
+        if (name == "acceptedFixedSteps")
+            bytes = uint64_t{m_controls.worlds} * sizeof(uint32_t); // final word is substep scratch
+        if (bytes % m_controls.worlds != 0)
+            throw std::logic_error("GPU snapshot persistent state has an invalid world stride");
+        const auto stride = bytes / m_controls.worlds;
+        ranges.push_back({buffers[port.range.slot], port.range.offset + world * stride, stride});
+    }
+    const auto stride = uint64_t{m_controls.bodyCount} * sizeof(InxPhyGpuBodyState);
+    ranges.push_back({m_controls.states, world * stride, stride});
+    if (!capacityHandoff)
+        ranges.push_back({m_controls.states, m_controls.worlds * stride + world * sizeof(ModelWords), sizeof(ModelWords)});
+    return ranges;
+}
+
+std::vector<std::vector<uint8_t>> InxPhyGpuStep::CaptureWorldState(uint32_t world) const
+{
+    auto host = m_work->GetRecipe().GetHost();
+    return rhi::CaptureComputeRanges(host, SnapshotRanges(world));
+}
+
+void InxPhyGpuStep::ValidateWorldState(uint32_t world, const std::vector<std::vector<uint8_t>> &state) const
+{
+    const auto ranges = SnapshotRanges(world);
+    if (state.size() != ranges.size())
+        throw std::invalid_argument("GPU snapshot solver layout has changed");
+    for (size_t i = 0; i < ranges.size(); ++i)
+        if (state[i].size() != ranges[i].byteSize)
+            throw std::invalid_argument("GPU snapshot solver state size has changed");
+}
+
+const InxPhyGpuStep::VramSnapshotTemplate &
+InxPhyGpuStep::EnsureVramSnapshotTemplate(uint64_t snapshotId, const std::vector<std::vector<uint8_t>> &state,
+                                          std::vector<rhi::ComputeBufferUpdate> &uploads) const
+{
+    if (snapshotId != 0) {
+        const auto found = m_vramSnapshots.find(snapshotId);
+        if (found != m_vramSnapshots.end())
+            return found->second;
+    }
+    uint64_t totalBytes = 0;
+    std::vector<uint64_t> offsets;
+    offsets.reserve(state.size());
+    for (const auto &slice : state) {
+        offsets.push_back(totalBytes);
+        totalBytes += (slice.size() + 3u) & ~uint64_t{3u};
+    }
+    totalBytes = std::max<uint64_t>(4u, totalBytes);
+    auto host = m_work->GetRecipe().GetHost();
+    using Usage = rhi::BufferUsageFlags;
+    auto buffer = std::make_shared<rhi::ComputeBuffer>(
+        host, rhi::ComputeBufferDesc{totalBytes / sizeof(uint32_t), rhi::ComputeScalarType::UInt32, 1,
+                                     Usage::Storage | Usage::TransferSource | Usage::TransferDestination});
+    rhi::ComputeBufferUpdate upload{buffer, 0, std::vector<uint8_t>(totalBytes, 0)};
+    for (size_t i = 0; i < state.size(); ++i) {
+        if (!state[i].empty())
+            std::memcpy(upload.data.data() + offsets[i], state[i].data(), state[i].size());
+    }
+    uploads.push_back(std::move(upload));
+
+    const uint64_t key = snapshotId != 0 ? snapshotId : (++m_ephemeralSnapshotSeed | (uint64_t{1} << 63));
+    if (m_vramSnapshots.size() >= 64 && !m_vramSnapshotOrder.empty()) {
+        m_vramSnapshots.erase(m_vramSnapshotOrder.front());
+        m_vramSnapshotOrder.pop_front();
+    }
+    m_vramSnapshotOrder.push_back(key);
+    auto [it, _] = m_vramSnapshots.emplace(key, VramSnapshotTemplate{std::move(buffer), std::move(offsets)});
+    return it->second;
+}
+
+rhi::SubmissionTicket InxPhyGpuStep::RestoreWorldState(uint32_t world,
+                                                       const std::vector<std::vector<uint8_t>> &state,
+                                                       uint64_t snapshotId) const
+{
+    return RestoreWorldsBatch({SnapshotBatchEntry{world, 0, snapshotId, &state}});
+}
+
+rhi::SubmissionTicket InxPhyGpuStep::RestoreWorldsBatch(const std::vector<SnapshotBatchEntry> &entries) const
+{
+    if (entries.empty())
+        return {};
+    for (const auto &entry : entries) {
+        if (!entry.state)
+            throw std::invalid_argument("GPU snapshot batch entry has null state");
+        ValidateWorldState(entry.world, *entry.state);
+    }
+    std::vector<rhi::ComputeBufferUpdate> uploads;
+    std::vector<rhi::ComputeBufferCopy> copies;
+    for (const auto &entry : entries) {
+        const auto &tmpl = EnsureVramSnapshotTemplate(entry.snapshotId, *entry.state, uploads);
+        const auto ranges = SnapshotRanges(entry.world);
+        copies.reserve(copies.size() + ranges.size());
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (ranges[i].byteSize == 0)
+                continue;
+            copies.push_back({tmpl.buffer, ranges[i].buffer, {tmpl.sliceOffsets[i], ranges[i].offset, ranges[i].byteSize}});
+        }
+    }
+    auto host = m_work->GetRecipe().GetHost();
+    auto batch = rhi::PrepareComputeBatch(host, std::move(uploads), {}, {}, std::move(copies), {},
+                                          rhi::ComputeBatchSignature::Omit);
+    const auto ticket = batch->Submit();
+    batch->GetCompletion().Wait();
+    return ticket;
+}
+
+std::shared_ptr<rhi::ComputeKernel> InxPhyGpuStep::GetMaskedRestoreKernel() const
+{
+    if (!m_maskedRestoreKernel) {
+        auto host = m_work->GetRecipe().GetHost();
+        StepBuilder builder(host, m_shaderTarget, 1);
+        m_maskedRestoreKernel = builder.Kernel("state_snapshot", "restore_masked_world_slice", {7, 8, 9, 10});
+    }
+    return m_maskedRestoreKernel;
+}
+
+rhi::SubmissionTicket
+InxPhyGpuStep::RestoreWorldsDeviceMask(const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer, uint64_t maskByteOffset,
+                                       uint32_t maskMode, const std::vector<SnapshotBatchEntry> &entries,
+                                       std::vector<rhi::ComputeBufferUpdate> uploads) const
+{
+    if (entries.empty())
+        return {};
+    auto host = m_work->GetRecipe().GetHost();
+    if (!maskBuffer || !host.SharesServicesWith(maskBuffer->GetHost()))
+        throw std::invalid_argument("GPU masked world restore requires a mask buffer on the physics device");
+    for (const auto &entry : entries) {
+        if (!entry.state)
+            throw std::invalid_argument("GPU snapshot batch entry has null state");
+        ValidateWorldState(entry.world, *entry.state);
+    }
+    if (maskByteOffset > UINT32_MAX)
+        throw std::invalid_argument("GPU masked restore mask offset exceeds its shader address range");
+    for (const auto &entry : entries)
+        if (entry.additionalRanges)
+            for (const auto &range : *entry.additionalRanges) {
+                if (!range.buffer || !host.SharesServicesWith(range.buffer->GetHost()) ||
+                    range.offset > range.buffer->GetByteSize() ||
+                    range.data.size() > range.buffer->GetByteSize() - range.offset ||
+                    range.offset % sizeof(uint32_t) || range.data.size() % sizeof(uint32_t) ||
+                    range.buffer->GetByteSize() / sizeof(uint32_t) > UINT32_MAX)
+                    throw std::invalid_argument("GPU masked participant restore requires valid aligned device ranges");
+            }
+    (void)GetMaskedRestoreKernel();
+
+    // Build a single combined template buffer if entries use multiple distinct snapshots,
+    // or reuse the cached single-snapshot VRAM template when all entries share one snapshot.
+    const uint64_t firstSnapId = entries.front().snapshotId;
+    const bool sharedSnapshot =
+        firstSnapId != 0 && std::all_of(entries.begin(), entries.end(),
+                                        [firstSnapId](const auto &e) { return e.snapshotId == firstSnapId; });
+    std::shared_ptr<rhi::ComputeBuffer> templateBuf;
+    std::vector<std::vector<uint64_t>> entrySliceWordOffsets(entries.size());
+    if (sharedSnapshot) {
+        const auto &tmpl = EnsureVramSnapshotTemplate(firstSnapId, *entries.front().state, uploads);
+        templateBuf = tmpl.buffer;
+        for (size_t e = 0; e < entries.size(); ++e) {
+            entrySliceWordOffsets[e].resize(tmpl.sliceOffsets.size());
+            for (size_t s = 0; s < tmpl.sliceOffsets.size(); ++s)
+                entrySliceWordOffsets[e][s] = tmpl.sliceOffsets[s] / sizeof(uint32_t);
+        }
+    } else {
+        uint64_t totalWords = 0;
+        for (size_t e = 0; e < entries.size(); ++e) {
+            const auto &st = *entries[e].state;
+            entrySliceWordOffsets[e].reserve(st.size());
+            for (const auto &slice : st) {
+                entrySliceWordOffsets[e].push_back(totalWords);
+                totalWords += (slice.size() + 3u) / sizeof(uint32_t);
+            }
+        }
+        totalWords = std::max<uint64_t>(1u, totalWords);
+        using Usage = rhi::BufferUsageFlags;
+        templateBuf = std::make_shared<rhi::ComputeBuffer>(
+            host, rhi::ComputeBufferDesc{totalWords, rhi::ComputeScalarType::UInt32, 1,
+                                         Usage::Storage | Usage::TransferDestination});
+        rhi::ComputeBufferUpdate upload{templateBuf, 0, std::vector<uint8_t>(totalWords * sizeof(uint32_t), 0)};
+        for (size_t e = 0; e < entries.size(); ++e) {
+            const auto &st = *entries[e].state;
+            for (size_t s = 0; s < st.size(); ++s)
+                if (!st[s].empty())
+                    std::memcpy(upload.data.data() + entrySliceWordOffsets[e][s] * sizeof(uint32_t), st[s].data(),
+                                st[s].size());
+        }
+        uploads.push_back(std::move(upload));
+    }
+
+    struct AdditionalSlice
+    {
+        uint32_t maskIndex;
+        rhi::ComputeBufferRead target;
+        std::shared_ptr<rhi::ComputeBuffer> source;
+        uint32_t sourceWordOffset;
+    };
+    std::vector<AdditionalSlice> additional;
+    constexpr uint64_t maximumSliceBytes = 8u * 1024u * 1024u;
+    using Usage = rhi::BufferUsageFlags;
+    for (const auto &entry : entries)
+        if (entry.additionalRanges)
+            for (const auto &range : *entry.additionalRanges) {
+                if (range.data.empty())
+                    continue;
+                auto source = std::make_shared<rhi::ComputeBuffer>(
+                    host, rhi::ComputeBufferDesc{range.data.size() / sizeof(uint32_t),
+                                                 rhi::ComputeScalarType::UInt32, 1,
+                                                 Usage::Storage | Usage::TransferDestination});
+                for (uint64_t offset = 0; offset < range.data.size();) {
+                    const auto bytes = std::min<uint64_t>(maximumSliceBytes, range.data.size() - offset);
+                    const auto first = range.data.data() + offset;
+                    uploads.push_back({source, offset, {first, first + bytes}});
+                    additional.push_back({entry.maskIndex, {range.buffer, range.offset + offset, bytes}, source,
+                                          static_cast<uint32_t>(offset / sizeof(uint32_t))});
+                    offset += bytes;
+                }
+            }
+    const auto sampleRanges = SnapshotRanges(entries.front().world);
+    const size_t sliceCount = sampleRanges.size();
+    std::vector<std::vector<rhi::ComputeBufferRead>> allRanges;
+    allRanges.reserve(entries.size());
+    for (const auto &entry : entries)
+        allRanges.push_back(SnapshotRanges(entry.world));
+
+    const uint64_t sliceMetaBytes = 4u * (1u + entries.size()) * sizeof(uint32_t);
+    const uint64_t metaAlignment =
+        std::max<uint64_t>(sizeof(uint32_t), host.device.GetCapabilities().limits.minStorageBufferOffsetAlignment);
+    const uint64_t metaStride = ((sliceMetaBytes + metaAlignment - 1u) / metaAlignment) * metaAlignment;
+    auto metaBuf = std::make_shared<rhi::ComputeBuffer>(
+        host, rhi::ComputeBufferDesc{(sliceCount + additional.size()) * metaStride / sizeof(uint32_t),
+                                     rhi::ComputeScalarType::UInt32, 1, Usage::Storage | Usage::TransferDestination});
+    rhi::ComputeBufferUpdate metaUpload{metaBuf, 0, std::vector<uint8_t>(metaBuf->GetByteSize(), 0)};
+
+    std::vector<rhi::ComputeDispatchDesc> dispatches;
+    dispatches.reserve(sliceCount + additional.size());
+    for (size_t s = 0; s < sliceCount; ++s) {
+        const auto &dstBuf = sampleRanges[s].buffer;
+        // A physics-only reset keeps the world's currently authored fixed inputs.
+        if (dstBuf == m_fixedInputs.timestep || dstBuf == m_fixedInputs.substep || dstBuf == m_fixedInputs.gravity)
+            continue;
+        const uint64_t sliceBytes = sampleRanges[s].byteSize;
+        if (sliceBytes == 0 || sliceBytes % sizeof(uint32_t) != 0)
+            continue;
+        const uint32_t wordsPerWorld = static_cast<uint32_t>(sliceBytes / sizeof(uint32_t));
+        const uint64_t sliceMetaByteOffset = s * metaStride;
+        const uint32_t header[4]{wordsPerWorld, static_cast<uint32_t>(entries.size()),
+                                 static_cast<uint32_t>(maskByteOffset), maskMode};
+        std::memcpy(metaUpload.data.data() + sliceMetaByteOffset, header, sizeof(header));
+        for (size_t e = 0; e < entries.size(); ++e) {
+            const uint32_t row[4]{entries[e].maskIndex, static_cast<uint32_t>(entrySliceWordOffsets[e][s]),
+                                  static_cast<uint32_t>(allRanges[e][s].offset / sizeof(uint32_t)), 0u};
+            std::memcpy(metaUpload.data.data() + sliceMetaByteOffset + (1u + e) * sizeof(row), row, sizeof(row));
+        }
+
+        rhi::ComputeDispatchDesc dispatch;
+        dispatch.kernel = m_maskedRestoreKernel;
+        dispatch.buffers = {metaBuf, maskBuffer, templateBuf, dstBuf};
+        dispatch.bufferAccesses = {R, R, R, RW};
+        dispatch.bufferSlices = {{sliceMetaByteOffset, sliceMetaBytes}, {0, maskBuffer->GetByteSize()},
+                                 {0, templateBuf->GetByteSize()}, {0, dstBuf->GetByteSize()}};
+        dispatch.groupCountX = (wordsPerWorld + 63u) / 64u;
+        dispatch.groupCountY = static_cast<uint32_t>(entries.size());
+        dispatch.groupCountZ = 1u;
+        dispatch.proof = rhi::ComputeDispatchProof{{{0, sliceMetaByteOffset, sliceMetaBytes},
+                                                    {1, 0, maskBuffer->GetByteSize()},
+                                                    {2, 0, templateBuf->GetByteSize()},
+                                                    {3, 0, dstBuf->GetByteSize()}},
+                                                   {},
+                                                   {}};
+        dispatches.push_back(std::move(dispatch));
+    }
+    for (size_t i = 0; i < additional.size(); ++i) {
+        const auto &slice = additional[i];
+        const uint64_t metaOffset = (sliceCount + i) * metaStride;
+        constexpr uint64_t bytes = 8 * sizeof(uint32_t);
+        const uint32_t header[4]{static_cast<uint32_t>(slice.target.byteSize / sizeof(uint32_t)), 1,
+                                 static_cast<uint32_t>(maskByteOffset), maskMode};
+        const uint32_t row[4]{slice.maskIndex, slice.sourceWordOffset,
+                              static_cast<uint32_t>(slice.target.offset / sizeof(uint32_t)), 0};
+        std::memcpy(metaUpload.data.data() + metaOffset, header, sizeof(header));
+        std::memcpy(metaUpload.data.data() + metaOffset + sizeof(header), row, sizeof(row));
+        rhi::ComputeDispatchDesc dispatch;
+        dispatch.kernel = m_maskedRestoreKernel;
+        dispatch.buffers = {metaBuf, maskBuffer, slice.source, slice.target.buffer};
+        dispatch.bufferAccesses = {R, R, R, RW};
+        dispatch.bufferSlices = {{metaOffset, bytes}, {0, maskBuffer->GetByteSize()},
+                                 {0, slice.source->GetByteSize()}, {0, slice.target.buffer->GetByteSize()}};
+        dispatch.groupCountX = (header[0] + 63u) / 64u;
+        dispatch.proof = rhi::ComputeDispatchProof{
+            {{0, metaOffset, bytes}, {1, 0, maskBuffer->GetByteSize()}, {2, 0, slice.source->GetByteSize()},
+             {3, slice.target.offset, slice.target.byteSize}}, {}, {}};
+        dispatches.push_back(std::move(dispatch));
+    }
+    uploads.push_back(std::move(metaUpload));
+    auto batch = rhi::PrepareComputeBatch(host, std::move(uploads), std::move(dispatches), {}, {}, {},
+                                          rhi::ComputeBatchSignature::Omit);
+    return batch->Submit();
 }
 
 } // namespace infernux::physics::inxphygpu

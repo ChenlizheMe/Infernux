@@ -24,6 +24,7 @@ from hub_utils import (
 from hub_utils import remove_directory_tree as _remove_tree
 from hub_network import create_download_ssl_context
 from private_python_runtime import (
+    _replace_runtime_directory,
     extract_runtime_archive,
     has_runtime_build_support as _has_build_support,
     is_current_private_runtime_root,
@@ -178,7 +179,7 @@ def _copy_tree_fast(src: str, dest: str, *, exclude_runtime_artifacts: bool = Fa
     ]
     if exclude_runtime_artifacts:
         args.extend(["/XD", *_RUNTIME_COPY_EXCLUDED_DIRS, "/XF", "*.pyc", "*.pyo"])
-    args.extend(["/NFL", "/NDL", "/NJH", "/NJS", "/NP"])
+    args.extend(["/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"])
     completed = subprocess.run(
         args,
         stdout=subprocess.DEVNULL,
@@ -189,7 +190,7 @@ def _copy_tree_fast(src: str, dest: str, *, exclude_runtime_artifacts: bool = Fa
         creationflags=_NO_WINDOW,
         env=merge_child_env_utf8(),
     )
-    if completed.returncode < 8:
+    if 0 <= completed.returncode <= 7:
         return True
 
     raise PythonRuntimeError(
@@ -423,20 +424,48 @@ class PythonRuntimeManager:
                 f"Expected at: {source}"
             )
 
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        parent_dir = Path(dest_path).resolve().parent
         try:
             if os.path.exists(dest_path):
                 raise FileExistsError(dest_path)
             _emit_status(on_status, "Copying Python runtime into the project...")
-            with runtime_publication(dest_path, replace_existing=False) as candidate:
-                _copy_project_runtime_tree(source, str(candidate))
-                clear_windows_readonly_tree(candidate)
-                prepare_private_runtime_paths(candidate)
-                python = _find_python_in_root(str(candidate))
-                if not python or not _is_python_version(python, runtime_id):
-                    raise PythonRuntimeError("The copied project Python could not be started.")
-                final_python = os.path.join(dest_path, "python.exe" if sys.platform == "win32" else "bin/python")
-                self._relocate_runtime_scripts(python, final_python)
+            final_python = os.path.join(dest_path, "python.exe" if sys.platform == "win32" else "bin/python")
+            if parent_dir.name == ".runtime" and not parent_dir.exists():
+                parent_dir.parent.mkdir(parents=True, exist_ok=True)
+                staging_runtime = parent_dir.parent / f".runtime.provisioning_{os.getpid()}"
+                if staging_runtime.exists():
+                    _remove_tree(staging_runtime)
+                staging_runtime.mkdir(mode=0o777)
+                committed = False
+                try:
+                    candidate = staging_runtime / Path(dest_path).name
+                    _copy_project_runtime_tree(source, str(candidate))
+                    clear_windows_readonly_tree(candidate)
+                    prepare_private_runtime_paths(candidate)
+                    python = _find_python_in_root(str(candidate))
+                    if not python or not _is_python_version(python, runtime_id):
+                        raise PythonRuntimeError("The copied project Python could not be started.")
+                    self._relocate_runtime_scripts(python, final_python)
+                    if parent_dir.exists():
+                        raise FileExistsError(str(parent_dir))
+                    _replace_runtime_directory(staging_runtime, parent_dir)
+                    committed = True
+                finally:
+                    if not committed and staging_runtime.exists():
+                        try:
+                            _remove_tree(staging_runtime)
+                        except OSError:
+                            pass
+            else:
+                os.makedirs(parent_dir, exist_ok=True)
+                with runtime_publication(dest_path, replace_existing=False) as candidate:
+                    _copy_project_runtime_tree(source, str(candidate))
+                    clear_windows_readonly_tree(candidate)
+                    prepare_private_runtime_paths(candidate)
+                    python = _find_python_in_root(str(candidate))
+                    if not python or not _is_python_version(python, runtime_id):
+                        raise PythonRuntimeError("The copied project Python could not be started.")
+                    self._relocate_runtime_scripts(python, final_python)
         except OSError as exc:
             raise PythonRuntimeError(
                 f"Failed to copy the managed Python runtime to {dest_path}.\n{exc}"

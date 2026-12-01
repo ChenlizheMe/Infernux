@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from test_model_hierarchy_instances import descendants
-from infernux.lib import AssetRegistry, Vector3
+from infernux.lib import AssetRegistry, SceneManager, Vector3
 from infernux.lib._Infernux import make_model_mesh_reference, split_model_mesh_reference
 
 
@@ -56,6 +56,96 @@ def test_mesh_subresource_ids_survive_source_node_reorder(scene, hierarchy_asset
     assert {tuple(item["path"]): item["subresource_id"] for item in after} == ids
 
 
+def test_runtime_clone_and_scene_load_keep_removed_model_node_unresolved(scene, hierarchy_asset, engine, monkeypatch):
+    from infernux.core.assets import AssetManager
+
+    database, source, guid = hierarchy_asset
+    monkeypatch.setattr(AssetManager, "_engine", engine)
+    monkeypatch.setattr(AssetManager, "_asset_database", database)
+    metadata = database.get_meta_by_guid(guid)
+    upper = next(entry for entry in json.loads(metadata.get_string("model_meshes")) if entry["name"] == "Upper")
+    node = scene.create_from_model(make_model_mesh_reference(guid, upper["path"]))
+    renderer = node.get_component("MeshRenderer")
+    assert renderer.model_subresource_id == upper["subresource_id"]
+    renderer.set_parameter("base_color", (.2, .3, .4, 1.), persistent=True)
+    overrides = renderer.serialize_document()["parameterOverrides"]
+    document_before_reimport = scene.serialize_document()
+    snapshot = scene._capture_play_mode_snapshot()
+
+    original = source.read_bytes()
+    document = json.loads(original)
+    del document["nodes"][2]["mesh"]
+    source.write_text(json.dumps(document), encoding="utf-8")
+    assert AssetManager.reimport_asset(str(source), database=database)
+    assert renderer.model_node_missing
+    assert renderer.get_submesh_infos() == []
+    source.write_bytes(original)
+    assert AssetManager.reimport_asset(str(source), database=database)
+    manifest = json.loads(database.get_meta_by_guid(guid).get_string("model_meshes"))
+    replacement = next(entry for entry in manifest if entry["path"] == upper["path"])
+    assert replacement["subresource_id"] != upper["subresource_id"]
+    assert renderer.model_node_missing
+    assert renderer.model_subresource_id == upper["subresource_id"]
+    assert renderer.get_positions() == []
+    assert renderer.serialize_document()["parameterOverrides"] == overrides
+
+    manager = SceneManager.instance()
+    target = manager.create_scene("Reimport clone")
+    disk = manager.create_scene("Reimport cold load")
+    try:
+        token = target._commit_play_mode_snapshot_retaining_world(snapshot, new_instance_ids=True)
+        assert token is not None
+        token.finalize()
+        assert disk._commit_document(document_before_reimport)
+        for loaded in (target, disk):
+            clone = loaded.find("Upper").get_component("MeshRenderer")
+            assert clone.model_node_missing
+            assert clone.model_subresource_id == upper["subresource_id"]
+            assert clone.model_node_path == upper["path"]
+            assert clone.get_submesh_infos() == []
+            assert clone.serialize_document()["parameterOverrides"] == overrides
+            clone.set_model_mesh(guid, upper["path"])
+            assert not clone.model_node_missing
+            assert clone.model_subresource_id == replacement["subresource_id"]
+            assert len(clone.get_submesh_infos()) == 1
+    finally:
+        manager.unload_scene(disk)
+        manager.unload_scene(target)
+
+
+def test_play_mesh_binding_recovers_when_the_same_asset_is_republished(scene, hierarchy_asset, engine):
+    database, source, guid = hierarchy_asset
+    manifest = json.loads(database.get_meta_by_guid(guid).get_string("model_meshes"))
+    entry = next(item for item in manifest if item["name"] == "Upper")
+    obj = scene.create_from_model(make_model_mesh_reference(guid, entry["path"]))
+    renderer = obj.get_component("MeshRenderer")
+    renderer.set_parameter("base_color", (.2, .3, .4, 1.), persistent=True)
+    overrides = renderer.serialize_document()["parameterOverrides"]
+    snapshot = scene._capture_play_mode_snapshot()
+    manager = SceneManager.instance()
+    target = manager.create_scene("Clone during unavailable mesh")
+    try:
+        database.report_runtime_load_failure(guid, "Test mesh artifact is unavailable")
+        assert renderer.model_node_missing
+        token = target._commit_play_mode_snapshot_retaining_world(snapshot, new_instance_ids=True)
+        assert token is not None
+        token.finalize()
+        clone = target.find("Upper").get_component("MeshRenderer")
+        assert clone.model_node_missing
+        assert clone.get_submesh_infos() == []
+
+        assert database.clear_runtime_load_failure(guid)
+        engine.reload_mesh(str(source))
+        for restored in (renderer, clone):
+            assert not restored.model_node_missing
+            assert restored.model_subresource_id == entry["subresource_id"]
+            assert len(restored.get_submesh_infos()) == 1
+            assert restored.serialize_document()["parameterOverrides"] == overrides
+    finally:
+        database.clear_runtime_load_failure(guid)
+        manager.unload_scene(target)
+
+
 def test_mesh_subresource_id_survives_unique_parent_rename(scene, hierarchy_asset, engine, monkeypatch):
     """Renaming a DCC pivot must not orphan a child mesh reference."""
     from infernux.core.assets import AssetManager
@@ -99,6 +189,7 @@ def test_mesh_subresource_id_survives_rename_with_artwork_edits(scene, hierarchy
     before = json.loads(database.get_meta_by_guid(guid).get_string("model_meshes"))[0]
     assert before["topology_key"]
     root = scene.create_from_model(guid)
+    direct = scene.create_from_model(make_model_mesh_reference(guid, before["path"]), "Direct Upper")
     live = descendants(root)["Upper"]
     live_id = live.id
     live.transform.local_position = Vector3(7, 8, 9)
@@ -122,6 +213,10 @@ def test_mesh_subresource_id_survives_rename_with_artwork_edits(scene, hierarchy
     assert renamed.id == live_id
     assert tuple(renamed.transform.local_position) == (7, 8, 9)
     assert renamed.get_component("MeshRenderer").model_subresource_id == before["subresource_id"]
+    direct_renderer = direct.get_component("MeshRenderer")
+    assert not direct_renderer.model_node_missing
+    assert direct_renderer.model_node_path == after["path"]
+    assert direct_renderer.model_subresource_id == before["subresource_id"]
 
 
 def test_mesh_renderer_cold_load_resolves_stable_identity_after_cross_parent_move(
@@ -167,19 +262,22 @@ def test_mesh_renderer_cold_load_resolves_stable_identity_after_cross_parent_mov
     assert renderer.deserialize_document(old_document)
     assert renderer.serialize_document()["modelNodePath"] == current_path
 
-    # Once present, the stable identity is authoritative: a valid path cannot
-    # rescue a missing identity.
+    # An unresolved identity is kept for repair without drawing a different
+    # node that happens to occupy the old path.
     missing_identity = dict(old_document)
     missing_identity["modelNodePath"] = current_path
     missing_identity["modelSubresourceId"] = "missing-stable-model-mesh-id"
-    assert renderer.deserialize_document(missing_identity) is False
+    assert renderer.deserialize_document(missing_identity)
+    assert renderer.model_node_missing
+    assert renderer.get_positions() == []
+    assert renderer.serialize_document()["modelSubresourceId"] == missing_identity["modelSubresourceId"]
 
-    # Path-only references remain strict current references.  They neither
-    # perform identity migration nor accept a stale path.
+    # An older document can acquire a stable ID from its valid current path.
     path_only_current = dict(old_document)
     path_only_current.pop("modelSubresourceId")
     path_only_current["modelNodePath"] = current_path
     assert renderer.deserialize_document(path_only_current)
+    assert renderer.serialize_document()["modelSubresourceId"] == stable_id
     path_only_stale = dict(path_only_current)
     path_only_stale["modelNodePath"] = old_path
     assert renderer.deserialize_document(path_only_stale) is False

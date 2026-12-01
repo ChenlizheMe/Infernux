@@ -97,9 +97,12 @@ class ExecutionScope:
         self._resources = weakref.WeakSet()
         # Work created under an admitted source retires with that source even
         # when no simulation World is involved.
-        from infernux.engine.reload.owners import own_cleanup
+        from infernux.engine.reload.owners import owner_for
 
-        self._reload_owner = own_cleanup(None, self.close)
+        source = owner_for()
+        self._reload_owner = source.child() if source is not None else None
+        if self._reload_owner is not None:
+            self._reload_owner.add_cleanup(self.close)
 
     @property
     def state(self):
@@ -171,21 +174,80 @@ class ExecutionScope:
                     engine._wake_cpu_request(owner, request)
 
 
-@contextmanager
+_scene_manager_cls = None
+_infernux_mod = None
+_component_world_id_fn = None
+_decode_world_var = None
+_reload_current_var = None
+
+
+def _ensure_fast_execution_bindings():
+    global _scene_manager_cls, _infernux_mod, _component_world_id_fn, _decode_world_var, _reload_current_var
+    if _scene_manager_cls is None:
+        from infernux.lib import SceneManager, _Infernux
+        from infernux.components.value_ownership import _decode_world
+        from infernux.engine.reload.owners import _current as _reload_current
+        from infernux.engine.runtime_worlds import component_world_id
+
+        _scene_manager_cls = SceneManager
+        _infernux_mod = _Infernux
+        _decode_world_var = _decode_world
+        _reload_current_var = _reload_current
+        _component_world_id_fn = component_world_id
+
+
+class _ComponentExecutionGuard:
+    __slots__ = ("_component", "_owner_token", "_reload_token", "_decode_token", "_world_scope")
+
+    def __init__(self, component):
+        self._component = component
+        self._owner_token = None
+        self._reload_token = None
+        self._decode_token = None
+        self._world_scope = None
+
+    def __enter__(self):
+        if _scene_manager_cls is None:
+            _ensure_fast_execution_bindings()
+        component = self._component
+        identity = (
+            component._world_id
+            if isinstance(component, ExecutionScope)
+            else (_component_world_id_fn(component) if component is not None else None)
+        )
+        reload_owner = getattr(component, "_reload_owner", None)
+        if reload_owner is not None:
+            self._reload_token = _reload_current_var.set(reload_owner)
+        self._owner_token = _current_owner.set(component)
+        if identity:
+            self._decode_token = _decode_world_var.set(identity)
+            manager = _scene_manager_cls.instance()
+            if int(manager._current_runtime_world_id) != identity:
+                scope = _infernux_mod._RuntimeWorldScope(identity)
+                scope.__enter__()
+                self._world_scope = scope
+        return component
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._world_scope is not None:
+            try:
+                self._world_scope.__exit__(exc_type, exc, tb)
+            finally:
+                self._world_scope = None
+        if self._decode_token is not None:
+            _decode_world_var.reset(self._decode_token)
+            self._decode_token = None
+        if self._owner_token is not None:
+            _current_owner.reset(self._owner_token)
+            self._owner_token = None
+        if self._reload_token is not None:
+            _reload_current_var.reset(self._reload_token)
+            self._reload_token = None
+        return False
+
+
 def component_execution(component):
-    from contextlib import nullcontext
-    from infernux.components.value_ownership import value_world
-    from infernux.engine.runtime_worlds import component_world_id
-    identity = (component._world_id if isinstance(component, ExecutionScope)
-                else component_world_id(component) if component is not None else None)
-    reload_owner = getattr(component, "_reload_owner", None)
-    with reload_owner.enter() if reload_owner is not None else nullcontext():
-        token = _current_owner.set(component)
-        try:
-            with value_world(identity) if identity else nullcontext():
-                yield
-        finally:
-            _current_owner.reset(token)
+    return _ComponentExecutionGuard(component)
 
 
 def component_scope(component):
@@ -529,8 +591,12 @@ def close_component_execution(component):
 
 
 def simulation_state():
-    from infernux.lib import SceneManager
-    manager = SceneManager.instance()
+    if _scene_manager_cls is None:
+        _ensure_fast_execution_bindings()
+    manager = _scene_manager_cls.instance()
+    fast_state = getattr(manager, "_simulation_state", None)
+    if fast_state is not None:
+        return fast_state()
     return (int(manager.simulation_epoch), bool(manager.is_playing()), bool(manager.is_paused()),
             int(manager._runtime_frame_generation), int(manager._current_runtime_world_id))
 

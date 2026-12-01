@@ -611,7 +611,7 @@ def _mesh_asset_path(comp) -> str:
     path = _path_from_guid(guid)
     if path:
         node_path = getattr(comp, "model_node_path", [])
-        if node_path:
+        if node_path and not comp.model_node_missing:
             from infernux.lib._Infernux import make_model_mesh_reference
             return make_model_mesh_reference(path, node_path)
         return path
@@ -620,6 +620,9 @@ def _mesh_asset_path(comp) -> str:
 
 def _mesh_display_name(comp) -> str:
     node_path = getattr(comp, "model_node_path", [])
+    if comp.model_node_missing:
+        label = node_path[-1] if node_path else comp.model_subresource_id
+        return t("inspector.mesh_missing_node").format(name=label)
     if node_path:
         return node_path[-1]
     if comp.has_inline_mesh():

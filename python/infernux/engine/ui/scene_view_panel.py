@@ -297,6 +297,7 @@ class SceneViewPanel(
 
     def on_disable(self):
         """Panel closed — shrink render target to save GPU memory."""
+        self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
         selection = getattr(self, "_particle_preview_selection_service", None)
@@ -318,6 +319,8 @@ class SceneViewPanel(
 
     def _on_not_visible(self, ctx):
         """Window collapsed/tabbed out — mark invisible for C++ side."""
+        self._scene_viewport_presented = False
+        self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
         self._particle_preview_resize_drag = False
@@ -346,6 +349,10 @@ class SceneViewPanel(
             self._play_border_clr = Theme.BORDER_PAUSE if pm.state == PlayModeState.PAUSED else Theme.BORDER_PLAY
 
     def _on_visible_pre(self, ctx):
+        if not self._content_presented_this_frame:
+            if self._content_visible_previous_frame:
+                self._on_not_visible(ctx)
+            return
         self._update_visible_frame_state()
         # Activate C++ scene rendering and request full-speed frames only
         # when the Scene View panel is actually visible.  Previously these
@@ -354,8 +361,8 @@ class SceneViewPanel(
         # plus prevented idle-throttle even when only Game View was active.
         if self._engine:
             self._engine.set_scene_view_visible(True)
-            native = self._engine.get_native_engine()
-            if native:
+            native = self._native_scene_engine()
+            if native and hasattr(native, "request_full_speed_frame"):
                 native.request_full_speed_frame()
 
         # Track focus for view-owned interactions
@@ -377,6 +384,8 @@ class SceneViewPanel(
         return bool(registry is not None and registry.cancel_capture())
 
     def on_render_content(self, ctx: InxGUIContext):
+        if not self._content_presented_this_frame:
+            return
         delta_time = getattr(self, '_delta_time', 0.016)
         _play_border_clr = getattr(self, '_play_border_clr', None)
 
@@ -403,10 +412,8 @@ class SceneViewPanel(
             self._last_scene_height = scene_height
         
         # Get and display scene texture
-        scene_texture_id = 0
-        scene_interactive = False
-        if self._engine:
-            scene_texture_id, _pixel_world, scene_interactive, _ready_world = self._engine.get_native_engine()._editor_scene_presentation()
+        scene_texture_id, _pixel_world, scene_interactive, _ready_world = self._query_scene_presentation()
+        show_render_progress = self._should_show_scene_render_progress(scene_interactive)
         
         if scene_texture_id != 0:
             ctx.image(scene_texture_id, float(scene_width), float(scene_height), 0.0, 0.0, 1.0, 1.0)
@@ -422,6 +429,8 @@ class SceneViewPanel(
                 overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
                 self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
                 ctx.dummy(0.0, 0.0)  # Finish layout after the overlay restores the cursor.
+                if show_render_progress:
+                    self._draw_scene_render_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height)
                 return
 
             # Give the rendered image a real interaction item. This keeps
@@ -465,10 +474,19 @@ class SceneViewPanel(
             vp = capture_viewport_info(ctx)
             ctx.set_cursor_pos_x(cursor_start_x + 8)
             ctx.set_cursor_pos_y(cursor_start_y + 8)
-            ctx.label(t("scene_view.loading" if self.viewed_world_id else "game_view.no_worlds"))
+            from infernux.engine.scene_manager import SceneFileManager
+
+            scene_files = SceneFileManager.instance()
+            load = scene_files.last_scene_load if scene_files is not None else {}
+            error = load.get("error") if load.get("status") == "failed" else None
+            error = error or self._query_scene_view_error()
+            ctx.label(error or t("scene_view.loading" if self.viewed_world_id else "game_view.no_worlds"))
             overlay_hovered = self._draw_world_controls(ctx, vp, cursor_start_x, cursor_start_y, scene_height)
             self._process_camera_gesture(ctx, vp.is_hovered and not overlay_hovered)
             ctx.dummy(0.0, 0.0)
+
+        if show_render_progress:
+            self._draw_scene_render_progress(ctx, cursor_start_x, cursor_start_y, scene_width, scene_height)
 
     # ------------------------------------------------------------------
     # Orientation Gizmo  (Unity-style axis widget)

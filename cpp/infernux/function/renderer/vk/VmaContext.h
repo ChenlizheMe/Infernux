@@ -1,16 +1,9 @@
 /**
  * @file VmaContext.h
- * @brief Vulkan Memory Allocator (VMA) integration
+ * @brief Initialize and expose the Vulkan Memory Allocator.
  *
- * Provides initialization and access to the global VmaAllocator instance.
- * VMA replaces all manual vkAllocateMemory/vkFreeMemory calls with
- * suballocated, pooled memory management that avoids the driver's
- * per-process allocation limit (typically 4096 on Windows).
- *
- * AMD/Intel considerations:
- * - AMD discrete: VMA uses DEVICE_LOCAL heap for GPU-only resources
- * - Intel UMA/integrated: VMA's AUTO usage picks the optimal shared heap
- * - VMA_MEMORY_USAGE_AUTO handles both correctly
+ * VMA suballocates device memory and chooses heaps according to the requested
+ * memory usage and the device's available memory types.
  */
 
 #pragma once

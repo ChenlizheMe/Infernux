@@ -10,6 +10,7 @@ enum class AttachmentLoad : uint8_t
 {
     Load,
     Clear,
+    Discard,
 };
 
 enum class AttachmentStore : uint8_t

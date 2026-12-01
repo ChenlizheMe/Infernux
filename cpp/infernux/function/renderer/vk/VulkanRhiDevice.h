@@ -13,6 +13,7 @@
 #include "RhiVulkanTypes.h"
 #include "VkDescriptorManager.h"
 #include "VkHandle.h"
+#include "VkPipelinePreparation.h"
 #include "VulkanFeatureState.h"
 
 #include <array>
@@ -28,12 +29,6 @@
 #include <vector>
 #include <vk_mem_alloc.h>
 #include <vulkan/vulkan.h>
-
-namespace infernux::rhi
-{
-struct ComputePipelinePreparation;
-struct GraphicsPipelinePreparation;
-} // namespace infernux::rhi
 
 namespace infernux::vk
 {
@@ -123,14 +118,23 @@ struct VulkanCapabilityProbeData final
     uint32_t apiVersion = VK_API_VERSION_1_0;
     VkPhysicalDeviceFeatures coreFeatures{};
     VkPhysicalDeviceShaderDrawParametersFeatures shaderDrawParametersFeatures{};
+    VkPhysicalDevice16BitStorageFeatures storage16BitFeatures{};
     VkPhysicalDeviceVulkan12Features vulkan12Features{};
     VkPhysicalDeviceVulkan13Features vulkan13Features{};
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptorIndexingFeaturesEXT{};
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineSemaphoreFeaturesKHR{};
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeaturesKHR{};
     VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2FeaturesKHR{};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shaderAtomicFloatFeaturesEXT{};
+#if defined(VK_KHR_cooperative_matrix)
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cooperativeMatrixFeaturesKHR{};
+#endif
+#if defined(VK_NV_cooperative_vector)
+    VkPhysicalDeviceCooperativeVectorFeaturesNV cooperativeVectorFeaturesNV{};
+#endif
 
     VkPhysicalDeviceProperties properties{};
+    VkPhysicalDeviceSubgroupProperties subgroupProperties{};
     VkPhysicalDeviceVulkan12Properties vulkan12Properties{};
     VkPhysicalDeviceVulkan13Properties vulkan13Properties{};
 
@@ -138,6 +142,12 @@ struct VulkanCapabilityProbeData final
     bool timelineSemaphoreExtension = false;
     bool dynamicRenderingExtension = false;
     bool synchronization2Extension = false;
+    bool shaderAtomicFloatExtension = false;
+    bool cooperativeMatrixExtension = false;
+    bool cooperativeVectorExtension = false;
+    bool coopMatFp16AccFp32_16x16x16 = false;
+    bool coopMatFp16AccFp16_16x16x16 = false;
+    bool coopVecFp16 = false;
 };
 
 struct VulkanCapabilitySnapshot final
@@ -147,16 +157,21 @@ struct VulkanCapabilitySnapshot final
     /// without querying Vulkan again.
     uint32_t apiVersion = VK_API_VERSION_1_0;
     VkPhysicalDeviceProperties properties{};
+    VkPhysicalDeviceSubgroupProperties subgroupProperties{};
     VkPhysicalDeviceVulkan12Properties vulkan12Properties{};
     VkPhysicalDeviceVulkan13Properties vulkan13Properties{};
     bool descriptorIndexingExtension = false;
     bool timelineSemaphoreExtension = false;
     bool dynamicRenderingExtension = false;
     bool synchronization2Extension = false;
+    bool shaderAtomicFloatExtension = false;
+    bool cooperativeMatrixExtension = false;
+    bool cooperativeVectorExtension = false;
     vk::VulkanFeatureState supported;
 
     [[nodiscard]] static VulkanCapabilityProbeData QueryProbe(VkPhysicalDevice physicalDevice,
-                                                              uint32_t apiVersionLimit = UINT32_MAX);
+                                                              uint32_t apiVersionLimit = UINT32_MAX,
+                                                              VkInstance instance = VK_NULL_HANDLE);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static VulkanCapabilitySnapshot
     FromProbe(const VulkanCapabilityProbeData &probe) noexcept;
 };
@@ -221,12 +236,20 @@ class VulkanDeviceFeatureChain final
     vk::DeviceCapabilityCheck m_failure{};
     VkPhysicalDeviceFeatures2 m_features2{};
     VkPhysicalDeviceShaderDrawParametersFeatures m_shaderDrawParameters{};
+    VkPhysicalDevice16BitStorageFeatures m_storage16Bit{};
     VkPhysicalDeviceVulkan12Features m_vulkan12{};
     VkPhysicalDeviceVulkan13Features m_vulkan13{};
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT m_descriptorIndexingEXT{};
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR m_timelineSemaphoreKHR{};
     VkPhysicalDeviceDynamicRenderingFeaturesKHR m_dynamicRenderingKHR{};
     VkPhysicalDeviceSynchronization2FeaturesKHR m_synchronization2KHR{};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT m_shaderAtomicFloatEXT{};
+#if defined(VK_KHR_cooperative_matrix)
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR m_cooperativeMatrixKHR{};
+#endif
+#if defined(VK_NV_cooperative_vector)
+    VkPhysicalDeviceCooperativeVectorFeaturesNV m_cooperativeVectorNV{};
+#endif
     void *m_lastFeature = nullptr;
     bool m_vulkan12Linked = false;
     bool m_vulkan13Linked = false;
@@ -236,7 +259,7 @@ class VulkanDeviceFeatureChain final
     bool m_synchronization2KHRLinked = false;
 };
 
-class VulkanRhiDevice final : public rhi::Device
+class INFERNUX_VULKAN_BACKEND_TYPE_API VulkanRhiDevice final : public rhi::Device
 {
   public:
     INFERNUX_VULKAN_BACKEND_API VulkanRhiDevice();
@@ -265,6 +288,12 @@ class VulkanRhiDevice final : public rhi::Device
     {
         return m_capabilities;
     }
+    [[nodiscard]] bool SupportsExplicitResourceBarriers() const noexcept { return m_cmdPipelineBarrier2 != nullptr; }
+    [[nodiscard]] bool SupportsDynamicRendering() const noexcept
+    {
+        return m_capabilityState.dynamicRendering.IsEnabled() && m_dynamicRenderingCommands.IsValid();
+    }
+
     [[nodiscard]] const vk::VulkanFeatureState &GetVulkanFeatures() const noexcept
     {
         return m_capabilityState;
@@ -326,15 +355,12 @@ class VulkanRhiDevice final : public rhi::Device
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::BufferHandle CreateBuffer(const rhi::BufferDesc &desc) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TextureHandle CreateTexture(const rhi::TextureDesc &desc) override;
     [[nodiscard]] std::optional<rhi::TextureHandle> CreateUploadTexture(const rhi::TextureDesc &desc, bool managed);
-    struct TextureAllocation
-    {
-        rhi::TextureHandle texture;
-        rhi::TextureViewHandle view;
-    };
-    // The graph supplies its exact Vulkan format, sample count and queue sharing.
-    [[nodiscard]] TextureAllocation CreateTransientTexture2D(const VkImageCreateInfo &info);
-    void SetUploadSubmission(rhi::BufferHandle buffer, rhi::SubmissionTicket ticket) noexcept;
-    void SetUploadSubmission(rhi::TextureHandle texture, rhi::SubmissionTicket ticket) noexcept;
+    // The graph's queue ownership plan controls exclusive images.
+    [[nodiscard]] rhi::TextureHandle CreateExclusiveGraphTexture(const rhi::TextureDesc &desc);
+    INFERNUX_VULKAN_BACKEND_API void SetUploadSubmission(rhi::BufferHandle buffer,
+                                                         rhi::SubmissionTicket ticket) noexcept;
+    INFERNUX_VULKAN_BACKEND_API void SetUploadSubmission(rhi::TextureHandle texture,
+                                                         rhi::SubmissionTicket ticket) noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionTicket
     GetUploadSubmission(rhi::BufferHandle buffer) const noexcept;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::SubmissionTicket
@@ -342,12 +368,12 @@ class VulkanRhiDevice final : public rhi::Device
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::optional<rhi::BufferHandle>
     CreatePrivateBuffer(const rhi::BufferDesc &desc, bool managed) override;
     void PublishPrivateBuffer(rhi::BufferHandle handle) noexcept override;
-    void SetManagedHeapLimits(std::function<VkDeviceSize()> deviceLocal, VkDeviceSize otherHeap = 0)
+    void SetManagedHeapLimits(std::function<VkDeviceSize()> deviceLocal, VkDeviceSize otherHeap = 0) override
     {
         m_managedDeviceLocalLimit = std::move(deviceLocal);
         m_managedOtherHeapLimit = otherHeap;
     }
-    [[nodiscard]] bool HasDeviceLocalAllocationPressure() const noexcept
+    [[nodiscard]] bool HasDeviceLocalAllocationPressure() const noexcept override
     {
         return m_deviceLocalAllocationPressure != 0;
     }
@@ -355,7 +381,7 @@ class VulkanRhiDevice final : public rhi::Device
     {
         return m_managedDeviceLocalPressure;
     }
-    [[nodiscard]] VkDeviceSize TakeDeviceLocalAllocationPressure() noexcept
+    [[nodiscard]] VkDeviceSize TakeDeviceLocalAllocationPressure() noexcept override
     {
         const auto bytes = m_deviceLocalAllocationPressure;
         m_deviceLocalAllocationPressure = 0;
@@ -405,11 +431,14 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API bool CreateNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc,
                                                                   VkShaderModule vertex, VkShaderModule fragment,
                                                                   VkPipelineLayout layout, VkPipeline &pipeline) const;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API NativeGraphicsPipelinePreparation
+    PrepareNativeGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc, VkShaderModule vertex, VkShaderModule fragment,
+                                  VkPipelineLayout layout, std::shared_ptr<const void> program);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::ComputePipelineHandle
     CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
-    [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc);
+    [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::GraphicsPipelinePreparation
-    PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc);
+    PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
     INFERNUX_VULKAN_BACKEND_API bool WriteBuffer(rhi::BufferHandle handle, uint64_t offset, const void *data,
                                                  uint64_t byteSize) override;
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API void *MapBuffer(rhi::BufferHandle handle, uint64_t offset,
@@ -452,7 +481,7 @@ class VulkanRhiDevice final : public rhi::Device
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::BufferHandle handle, GpuRetirementQueue *completionDomain) noexcept;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::TextureHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::TextureViewHandle handle) noexcept override;
-    INFERNUX_VULKAN_BACKEND_API void Release(TextureAllocation allocation, GpuRetirementQueue *completionDomain,
+    INFERNUX_VULKAN_BACKEND_API void Release(rhi::TextureAllocation allocation, GpuRetirementQueue *completionDomain,
                                              bool deviceIdle = false) noexcept;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::SamplerHandle handle) noexcept override;
     INFERNUX_VULKAN_BACKEND_API void Release(rhi::ShaderModuleHandle handle) noexcept override;
@@ -487,6 +516,10 @@ class VulkanRhiDevice final : public rhi::Device
     {
         VulkanRhiDevice *device = nullptr;
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+        bool graphResourceTransitions = false;
+        const VulkanRasterPass *preparedRaster = nullptr;
+        VulkanGraphicsCommandContext *rasterCommands = nullptr;
+        VulkanComputeCommandContext *computeCommands = nullptr;
     };
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::CommandEncoder
     MakeCommandEncoder(CommandEncoderContext &context, VkCommandBuffer commandBuffer) noexcept;
@@ -590,12 +623,68 @@ class VulkanRhiDevice final : public rhi::Device
     };
 
     template <typename HandleType, typename Payload>
-    [[nodiscard]] HandleType Register(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, const Payload &payload);
+    [[nodiscard]] HandleType Register(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, const Payload &payload)
+    {
+        if (freeHead != UINT32_MAX) {
+            const uint32_t index = freeHead;
+            auto &slot = slots[index];
+            freeHead = slot.nextFree;
+            slot.nextFree = UINT32_MAX;
+            slot.payload = payload;
+            slot.occupied = true;
+            return {index, rhi::ComposeHandleGeneration(m_deviceId, slot.generation)};
+        }
+
+        const uint32_t index = static_cast<uint32_t>(slots.size());
+        slots.push_back({payload, 1, UINT32_MAX, true});
+        return {index, rhi::ComposeHandleGeneration(m_deviceId, 1)};
+    }
+
     template <typename HandleType, typename Payload>
-    void Release(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, HandleType handle) noexcept;
-    template <typename Payload> static void ResetSlots(std::vector<Slot<Payload>> &slots, uint32_t &freeHead) noexcept;
+    void Release(std::vector<Slot<Payload>> &slots, uint32_t &freeHead, HandleType handle) noexcept
+    {
+        if (!handle.IsValid() || handle.Device() != m_deviceId || handle.index >= slots.size())
+            return;
+
+        auto &slot = slots[handle.index];
+        if (!slot.occupied || slot.generation != handle.Version())
+            return;
+
+        slot.payload = {};
+        slot.occupied = false;
+        if (!rhi::AdvanceHandleVersion(slot.generation)) {
+            slot.nextFree = UINT32_MAX;
+            return;
+        }
+        slot.nextFree = freeHead;
+        freeHead = handle.index;
+    }
+
+    template <typename Payload> static void ResetSlots(std::vector<Slot<Payload>> &slots, uint32_t &freeHead) noexcept
+    {
+        freeHead = UINT32_MAX;
+        for (size_t i = slots.size(); i > 0; --i) {
+            auto &slot = slots[i - 1];
+            slot.payload = {};
+            if (slot.occupied)
+                (void)rhi::AdvanceHandleVersion(slot.generation);
+            slot.occupied = false;
+            slot.nextFree = UINT32_MAX;
+            if (slot.generation == 0)
+                continue;
+            slot.nextFree = freeHead;
+            freeHead = static_cast<uint32_t>(i - 1);
+        }
+    }
+
     template <typename HandleType, typename Payload>
-    [[nodiscard]] const Payload *Resolve(const std::vector<Slot<Payload>> &slots, HandleType handle) const noexcept;
+    [[nodiscard]] const Payload *Resolve(const std::vector<Slot<Payload>> &slots, HandleType handle) const noexcept
+    {
+        if (!handle.IsValid() || handle.Device() != m_deviceId || handle.index >= slots.size())
+            return nullptr;
+        const auto &slot = slots[handle.index];
+        return slot.occupied && slot.generation == handle.Version() ? &slot.payload : nullptr;
+    }
 
     [[nodiscard]] const GraphicsPipelinePayload *ResolvePipeline(rhi::GraphicsPipelineHandle handle) const noexcept;
     [[nodiscard]] const GraphicsPipelinePayload *ResolvePipeline(rhi::ComputePipelineHandle handle) const noexcept;
@@ -637,6 +726,11 @@ class VulkanRhiDevice final : public rhi::Device
     static void BeginComputePass(void *context, const char *label, void *callbackContext,
                                  rhi::CommandEncoder::ComputeCallback callback);
     static void RecordTransfer(void *context, void *callbackContext, rhi::CommandEncoder::TransferCallback callback);
+    static void TransitionTextures(void *context, const rhi::TextureBarrier *barriers, uint32_t count);
+    static void TransitionBuffers(void *context, const rhi::BufferBarrier *barriers, uint32_t count);
+    static void TransitionResources(void *context, const rhi::ResourceBarrierBatch &barriers);
+    static void RequireBufferUpload(void *context, rhi::BufferHandle buffer, rhi::PipelineStage stages);
+    static void RequireTextureUpload(void *context, rhi::TextureHandle texture);
 
     static bool CanRecordCompute(void *context, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group);
     static void BindComputePipeline(void *context, rhi::ComputePipelineHandle pipeline);
@@ -691,6 +785,7 @@ class VulkanRhiDevice final : public rhi::Device
     rhi::DeviceCaps m_capabilities{};
     vk::VulkanFeatureState m_capabilityState{};
     rhi::DynamicRenderingCommands m_dynamicRenderingCommands{};
+    PFN_vkCmdPipelineBarrier2 m_cmdPipelineBarrier2 = nullptr;
     uint32_t m_graphicsQueueFamily = 0;
     uint32_t m_computeQueueFamily = 0;
     uint32_t m_transferQueueFamily = 0;

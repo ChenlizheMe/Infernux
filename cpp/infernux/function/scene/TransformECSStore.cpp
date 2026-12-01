@@ -2,8 +2,10 @@
 #include "GameObject.h"
 #include "Scene.h"
 #include "Transform.h"
+#include "WorldStoreBundle.h"
 #include "infernux/core/math/QuaternionEuler.h"
 #include "infernux/core/math/RectLayoutTypes.h"
+#include <core/threading/JobSystem.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -63,21 +65,22 @@ template <typename Apply>
 void ApplyWorldBatchInHierarchyOrder(Transform *const *transforms, size_t count, const Apply &apply)
 {
     // Independent roots retain the allocation-free linear path. Nested rows
-    // use the full ancestor depth, including parents absent from the batch.
+    // use the flat SoA ancestor depth maintained in TransformECSStore.
     // The input row breaks depth ties, so duplicate targets keep last-row wins
     // without reordering or modifying the caller's value array.
     std::vector<std::pair<size_t, size_t>> nested;
     for (size_t row = 0; row < count; ++row) {
-        size_t depth = 0;
-        for (const Transform *parent = transforms[row]->GetParent(); parent; parent = parent->GetParent())
-            ++depth;
+        const Transform *tf = transforms[row];
+        const size_t depth = tf->Store().GetHierarchyDepth(tf->GetECSHandle());
         if (depth != 0)
             nested.emplace_back(depth, row);
     }
     std::sort(nested.begin(), nested.end());
-    for (size_t row = 0; row < count; ++row)
-        if (!transforms[row]->GetParent())
+    for (size_t row = 0; row < count; ++row) {
+        const Transform *tf = transforms[row];
+        if (tf->Store().GetHierarchyDepth(tf->GetECSHandle()) == 0)
             apply(row);
+    }
     for (const auto &[depth, row] : nested)
         apply(row);
 }
@@ -86,13 +89,116 @@ void ApplyWorldBatchInHierarchyOrder(Transform *const *transforms, size_t count,
 TransformECSStore::TransformECSStore() = default;
 TransformECSStore::~TransformECSStore() = default;
 
+void TransformECSStore::UnlinkFromParentSlot(uint32_t childSlot) noexcept
+{
+    if (childSlot >= m_parentIndex.size())
+        return;
+    const uint32_t parentSlot = m_parentIndex[childSlot];
+    if (parentSlot == UINT32_MAX)
+        return;
+    const uint32_t prevSib = m_prevSiblingIndex[childSlot];
+    const uint32_t nextSib = m_nextSiblingIndex[childSlot];
+    if (prevSib != UINT32_MAX && prevSib < m_nextSiblingIndex.size())
+        m_nextSiblingIndex[prevSib] = nextSib;
+    else if (parentSlot < m_firstChildIndex.size() && m_firstChildIndex[parentSlot] == childSlot)
+        m_firstChildIndex[parentSlot] = nextSib;
+    if (nextSib != UINT32_MAX && nextSib < m_prevSiblingIndex.size())
+        m_prevSiblingIndex[nextSib] = prevSib;
+    m_parentIndex[childSlot] = UINT32_MAX;
+    m_prevSiblingIndex[childSlot] = UINT32_MAX;
+    m_nextSiblingIndex[childSlot] = UINT32_MAX;
+}
+
+void TransformECSStore::RefreshSubtreeDepths(uint32_t rootSlot) noexcept
+{
+    if (rootSlot >= m_hierarchyDepth.size())
+        return;
+    const uint32_t rootParent = m_parentIndex[rootSlot];
+    const uint16_t baseDepth =
+        (rootParent != UINT32_MAX && rootParent < m_hierarchyDepth.size())
+            ? static_cast<uint16_t>(std::min<uint32_t>(UINT16_MAX, uint32_t{m_hierarchyDepth[rootParent]} + 1u))
+            : uint16_t{0};
+    m_hierarchyDepth[rootSlot] = baseDepth;
+
+    uint32_t cur = m_firstChildIndex[rootSlot];
+    while (cur != UINT32_MAX) {
+        const uint32_t p = m_parentIndex[cur];
+        m_hierarchyDepth[cur] =
+            (p != UINT32_MAX && p < m_hierarchyDepth.size())
+                ? static_cast<uint16_t>(std::min<uint32_t>(UINT16_MAX, uint32_t{m_hierarchyDepth[p]} + 1u))
+                : uint16_t{0};
+        uint32_t next = m_firstChildIndex[cur];
+        if (next == UINT32_MAX) {
+            uint32_t climb = cur;
+            while (climb != rootSlot && climb != UINT32_MAX) {
+                const uint32_t sib = m_nextSiblingIndex[climb];
+                if (sib != UINT32_MAX) {
+                    next = sib;
+                    break;
+                }
+                climb = m_parentIndex[climb];
+            }
+        }
+        cur = next;
+    }
+}
+
+void TransformECSStore::SetParentLink(Handle child, Handle newParent)
+{
+    if (!IsValid(child))
+        return;
+    const uint32_t childSlot = child.index;
+    const uint32_t newParentSlot = IsValid(newParent) ? newParent.index : UINT32_MAX;
+    if (newParentSlot == childSlot)
+        return;
+    if (m_parentIndex[childSlot] == newParentSlot)
+        return;
+
+    // Guard against accidental cycles in flat links
+    for (uint32_t anc = newParentSlot; anc != UINT32_MAX;) {
+        if (anc == childSlot)
+            return;
+        anc = anc < m_parentIndex.size() ? m_parentIndex[anc] : UINT32_MAX;
+    }
+
+    UnlinkFromParentSlot(childSlot);
+    if (newParentSlot != UINT32_MAX) {
+        m_parentIndex[childSlot] = newParentSlot;
+        const uint32_t head = m_firstChildIndex[newParentSlot];
+        if (head == UINT32_MAX) {
+            m_firstChildIndex[newParentSlot] = childSlot;
+        } else {
+            uint32_t tail = head;
+            while (m_nextSiblingIndex[tail] != UINT32_MAX)
+                tail = m_nextSiblingIndex[tail];
+            m_nextSiblingIndex[tail] = childSlot;
+            m_prevSiblingIndex[childSlot] = tail;
+        }
+    }
+    RefreshSubtreeDepths(childSlot);
+    ++m_structuralVersion;
+}
+
 void TransformECSStore::UpdateRectLocalPosition(Handle h, ui::RectTransformState &layout, glm::vec2 value)
 {
     if (layout.drive && layout.drive->position)
-        MarkRectLayoutInputChanged();
+        MarkRectLayoutInputChanged(h);
     const auto position = layout.SetLocalPosition({value.x, value.y});
     m_localPositions[h.index].x = position[0];
     m_localPositions[h.index].y = position[1];
+}
+
+uint64_t TransformECSStore::RectLayoutInputRevision(Handle h) const noexcept
+{
+    const auto &layout = m_rectLayouts[h.index];
+    return layout ? layout->inputRevision : 0;
+}
+
+void TransformECSStore::MarkRectLayoutInputChanged(Handle h) noexcept
+{
+    const auto revision = ++m_rectLayoutInputRevision;
+    if (auto &layout = m_rectLayouts[h.index])
+        layout->inputRevision = revision;
 }
 
 void TransformECSStore::DisableRectLayout(Handle h)
@@ -100,25 +206,42 @@ void TransformECSStore::DisableRectLayout(Handle h)
     if (!m_rectLayouts[h.index])
         return;
     m_rectLayouts[h.index].reset();
-    MarkRectLayoutInputChanged();
+    MarkRectLayoutInputChanged(h);
 }
 
 TransformECSStore &TransformECSStore::Instance()
 {
-    // Intentionally leaked (see SceneManager::Instance) — Transform
-    // destructors run during explicit Cleanup, never after static teardown.
-    static TransformECSStore *instance = new TransformECSStore();
-    return *instance;
+    return *WorldStoreBundle::Active().transforms;
 }
 
 ui::RectTransformState &TransformECSStore::EnableRectLayout(Handle h)
 {
     auto &layout = m_rectLayouts[h.index];
     if (!layout) {
-        layout = std::make_unique<ui::RectTransformState>();
-        MarkRectLayoutInputChanged();
+        layout = std::make_unique<RectLayoutEntry>();
+        MarkRectLayoutInputChanged(h);
     }
     return *layout;
+}
+
+std::weak_ptr<const RectTransformOwner> TransformECSStore::BindRectLayoutOwner(Handle h)
+{
+    auto &layout = *m_rectLayouts[h.index];
+    if (!layout.owner)
+        layout.owner = std::make_shared<const RectTransformOwner>(RectTransformOwner{m_owners[h.index]});
+    return layout.owner;
+}
+
+void TransformECSStore::MoveRectLayoutTo(Handle h, TransformECSStore &target, Handle targetHandle)
+{
+    auto &layout = m_rectLayouts[h.index];
+    if (!layout)
+        return;
+    layout->spec = layout->AuthoringSpec();
+    layout->drive.reset();
+    target.m_rectLayouts[targetHandle.index] = std::move(layout);
+    MarkRectLayoutInputChanged(h);
+    target.MarkRectLayoutInputChanged(targetHandle);
 }
 
 void TransformECSStore::ApplyRectLayout(Handle h, bool authored)
@@ -176,10 +299,16 @@ TransformECSStore::Handle TransformECSStore::Allocate(Transform *owner)
         m_localScales.emplace_back(1.0f, 1.0f, 1.0f);
         m_dirty.push_back(1);
         m_cachedWorldMatrices.emplace_back(1.0f);
+        m_worldMatrixSerials.push_back(1);
         m_worldMatrixDirty.push_back(0);
         m_worldMatrixDirtyListed.push_back(0);
         m_owners.push_back(nullptr);
         m_authoredPoseRevisions.push_back({0, 0});
+        m_parentIndex.push_back(UINT32_MAX);
+        m_firstChildIndex.push_back(UINT32_MAX);
+        m_nextSiblingIndex.push_back(UINT32_MAX);
+        m_prevSiblingIndex.push_back(UINT32_MAX);
+        m_hierarchyDepth.push_back(0);
         m_generations.push_back(1);
         m_alive.push_back(1);
         m_nextFree.push_back(UINT32_MAX);
@@ -207,6 +336,8 @@ TransformECSStore::Handle TransformECSStore::Allocate(Transform *owner)
     m_localScales[index] = glm::vec3(1.0f);
     m_dirty[index] = 1;
     m_cachedWorldMatrices[index] = glm::mat4(1.0f);
+    if (++m_worldMatrixSerials[index] == 0)
+        m_worldMatrixSerials[index] = 1;
     MarkWorldMatrixDirty(index);
     m_fcRotationValid[index] = 0;
     m_fcDerivedLocalValid[index] = 0;
@@ -214,6 +345,11 @@ TransformECSStore::Handle TransformECSStore::Allocate(Transform *owner)
     m_fcStamp[index] = 0;
     m_owners[index] = owner;
     m_authoredPoseRevisions[index] = {0, 0};
+    m_parentIndex[index] = UINT32_MAX;
+    m_firstChildIndex[index] = UINT32_MAX;
+    m_nextSiblingIndex[index] = UINT32_MAX;
+    m_prevSiblingIndex[index] = UINT32_MAX;
+    m_hierarchyDepth[index] = 0;
 
     ++m_aliveCount;
     ++m_structuralVersion;
@@ -226,6 +362,18 @@ void TransformECSStore::Release(Handle handle)
         return;
     }
     uint32_t idx = handle.index;
+    UnlinkFromParentSlot(idx);
+    uint32_t child = m_firstChildIndex[idx];
+    m_firstChildIndex[idx] = UINT32_MAX;
+    while (child != UINT32_MAX) {
+        const uint32_t nextSib = m_nextSiblingIndex[child];
+        m_parentIndex[child] = UINT32_MAX;
+        m_prevSiblingIndex[child] = UINT32_MAX;
+        m_nextSiblingIndex[child] = UINT32_MAX;
+        RefreshSubtreeDepths(child);
+        child = nextSib;
+    }
+    m_hierarchyDepth[idx] = 0;
     m_rectLayouts[idx].reset();
     m_owners[idx] = nullptr;
     m_alive[idx] = 0;
@@ -252,6 +400,8 @@ void TransformECSStore::RebindOwner(Handle handle, Transform *owner)
         return;
     }
     if (m_owners[handle.index] != owner) {
+        if (auto &layout = m_rectLayouts[handle.index])
+            layout->owner.reset();
         m_owners[handle.index] = owner;
         InvalidateWorldMatrixCache(handle.index);
         InvalidateFrameCacheDescendants(owner, true);
@@ -280,6 +430,7 @@ void TransformECSStore::Reserve(size_t capacity)
     m_localScales.reserve(capacity);
     m_dirty.reserve(capacity);
     m_cachedWorldMatrices.reserve(capacity);
+    m_worldMatrixSerials.reserve(capacity);
     m_worldMatrixDirty.reserve(capacity);
     m_worldMatrixDirtyListed.reserve(capacity);
     m_worldMatrixDirtyIndices.reserve(capacity);
@@ -333,6 +484,8 @@ void TransformECSStore::SetSnapshot(Handle h, const TransformECSData &d)
     m_localScales[i] = d.localScale;
     m_dirty[i] = d.dirty ? 1 : 0;
     m_cachedWorldMatrices[i] = d.cachedWorldMatrix;
+    if (++m_worldMatrixSerials[i] == 0)
+        m_worldMatrixSerials[i] = 1;
     m_worldMatrixDirty[i] = 0;
     m_fcRotationValid[i] = 0;
     m_fcDerivedLocalValid[i] = 0;
@@ -361,34 +514,39 @@ void TransformECSStore::InvalidateSubtreeFrom(Transform *root, bool clearWorldEu
         return;
     }
 
-    uint32_t idx = handle.index;
-    // const_cast: cache invalidation is logically const — it only marks
-    // cached data as stale.
+    // Cache invalidation is logically const — it only marks cached data stale.
     auto &self = const_cast<TransformECSStore &>(*this);
-    self.MarkWorldMatrixDirty(idx);
-    // A cached world rotation pins this node independently of an ancestor's
-    // local rotation. Local writes clear their own override before reaching
-    // this invalidation, so only still-authoritative world channels survive.
-    if (clearWorldEulerExact && !(m_frameCacheActive && HasFrameCacheWorldRotationOverride(handle))) {
-        self.m_worldEulerExact[idx] = 0;
-        self.m_fcRotationValid[idx] = 0;
-    }
+    const uint32_t rootSlot = handle.index;
+    const bool hasObserver = static_cast<bool>(m_invalidationObserver);
 
-    if (m_invalidationObserver && root != skipObserverFor) {
-        m_invalidationObserver(root, skipObserverFor, authoredSource, rotationAuthored);
-    }
-
-    GameObject *go = root->GetGameObject();
-    if (!go) {
-        return;
-    }
-
-    for (size_t i = 0; i < go->GetChildCount(); ++i) {
-        GameObject *child = go->GetChild(i);
-        if (child) {
-            InvalidateSubtreeFrom(child->GetTransform(), clearWorldEulerExact, skipObserverFor, authoredSource,
-                                  rotationAuthored);
+    uint32_t cur = rootSlot;
+    while (cur != UINT32_MAX) {
+        if (cur < m_alive.size() && m_alive[cur]) {
+            self.MarkWorldMatrixDirty(cur);
+            if (clearWorldEulerExact &&
+                !(m_frameCacheActive && HasFrameCacheWorldRotationOverride({cur, m_generations[cur]}))) {
+                self.m_worldEulerExact[cur] = 0;
+                self.m_fcRotationValid[cur] = 0;
+            }
+            if (hasObserver) {
+                if (Transform *curOwner = m_owners[cur]; curOwner && curOwner != skipObserverFor) {
+                    m_invalidationObserver(curOwner, skipObserverFor, authoredSource, rotationAuthored);
+                }
+            }
         }
+        uint32_t next = (cur < m_firstChildIndex.size()) ? m_firstChildIndex[cur] : UINT32_MAX;
+        if (next == UINT32_MAX) {
+            uint32_t climb = cur;
+            while (climb != rootSlot && climb != UINT32_MAX) {
+                const uint32_t sib = m_nextSiblingIndex[climb];
+                if (sib != UINT32_MAX) {
+                    next = sib;
+                    break;
+                }
+                climb = m_parentIndex[climb];
+            }
+        }
+        cur = next;
     }
 }
 
@@ -411,7 +569,11 @@ void TransformECSStore::SyncSceneWorldMatrices(Scene *scene)
         return;
     }
 
+    static thread_local std::vector<std::pair<uint32_t, uint32_t>> sceneDirtyRanked;
+    sceneDirtyRanked.clear();
+
     size_t retained = 0;
+    uint32_t maxDepth = 0;
     for (uint32_t index : m_worldMatrixDirtyIndices) {
         if (index >= m_alive.size() || !m_alive[index] || !m_worldMatrixDirty[index]) {
             if (index < m_worldMatrixDirtyListed.size())
@@ -426,14 +588,40 @@ void TransformECSStore::SyncSceneWorldMatrices(Scene *scene)
             continue;
         }
 
-        // Parents are resolved recursively by GetWorldMatrix. Descendants
-        // invalidated by a parent change have their own sparse entries, so no
-        // root-list traversal is needed for an otherwise static large scene.
-        (void)owner->GetWorldMatrix();
+        const uint32_t depth = m_hierarchyDepth[index];
+        if (depth > maxDepth)
+            maxDepth = depth;
+        sceneDirtyRanked.emplace_back(depth, index);
         m_worldMatrixDirtyListed[index] = 0;
     }
     m_worldMatrixDirtyIndices.resize(retained);
     m_anyWorldMatrixDirty = !m_worldMatrixDirtyIndices.empty();
+
+    if (sceneDirtyRanked.size() > 1 && maxDepth > 0) {
+        if (maxDepth < 64u) {
+            std::array<uint32_t, 65> counts{};
+            for (const auto &[depth, _] : sceneDirtyRanked)
+                ++counts[depth + 1u];
+            for (uint32_t d = 1; d <= maxDepth + 1u; ++d)
+                counts[d] += counts[d - 1u];
+            static thread_local std::vector<uint32_t> orderedIndices;
+            orderedIndices.resize(sceneDirtyRanked.size());
+            for (const auto &[depth, idx] : sceneDirtyRanked)
+                orderedIndices[counts[depth]++] = idx;
+            for (uint32_t idx : orderedIndices) {
+                if (idx < m_alive.size() && m_alive[idx] && m_worldMatrixDirty[idx] && m_owners[idx])
+                    (void)m_owners[idx]->GetWorldMatrix();
+            }
+            return;
+        }
+        std::sort(sceneDirtyRanked.begin(), sceneDirtyRanked.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+    }
+
+    for (const auto &[_, idx] : sceneDirtyRanked) {
+        if (idx < m_alive.size() && m_alive[idx] && m_worldMatrixDirty[idx] && m_owners[idx])
+            (void)m_owners[idx]->GetWorldMatrix();
+    }
 }
 
 bool TransformECSStore::IsFrameCacheActiveFor(Handle h) const
@@ -629,6 +817,8 @@ void TransformECSStore::ScatterWorldPositions(Transform *const *transforms, cons
         if (!parent && !hasChildren) {
             m_localPositions[idx] = wp;
             m_cachedWorldMatrices[idx][3] = glm::vec4(wp, 1.0f);
+            if (++m_worldMatrixSerials[idx] == 0)
+                m_worldMatrixSerials[idx] = 1;
             m_worldMatrixDirty[idx] = 0;
             if (m_invalidationObserver)
                 m_invalidationObserver(t, nullptr, t, false);
@@ -746,7 +936,7 @@ bool TransformECSStore::EndFrameCache()
             m_fcExactEulerCommits.emplace_back(Handle{i, m_generations[i]}, m_cachedWorldEulerAngles[i]);
     }
 
-    const auto commitSlot = [&](uint32_t i) {
+    const auto commitSlot = [&](uint32_t i, Transform *parent) {
         const uint8_t d = m_fcDirty[i];
         m_fcDirty[i] = 0;
         m_fcDerivedLocalValid[i] = 0;
@@ -759,7 +949,6 @@ bool TransformECSStore::EndFrameCache()
             return;
         }
 
-        Transform *parent = owner->GetParent();
         GameObject *go = owner->GetGameObject();
         const bool hasChildren = (go && go->GetChildCount() > 0);
 
@@ -767,21 +956,26 @@ bool TransformECSStore::EndFrameCache()
         bool changed = (d & 0x3C) != 0;
 
         const bool leafNonRect = !parent && !hasChildren && !m_rectLayouts[i];
+        bool physicsPoseChanged = false;
 
-        // Physics world position dirty → resolve against the committed parent.
+        // Physics world position dirty -> resolve against the committed parent.
         if (d & 0x01) {
             const glm::vec3 local =
                 parent ? parent->InverseTransformPoint(m_fcWorldPositions[i]) : m_fcWorldPositions[i];
             if (m_localPositions[i] != local) {
-                SetLocalPosition({i, m_generations[i]}, local);
+                if (leafNonRect)
+                    m_localPositions[i] = local;
+                else
+                    SetLocalPosition({i, m_generations[i]}, local);
                 m_dirty[i] = 1;
                 if (!leafNonRect)
                     MarkWorldMatrixDirty(i);
                 changed = true;
+                physicsPoseChanged = true;
             }
         }
 
-        // World rotation dirty → compute local rotation from inverse parent.
+        // World rotation dirty -> compute local rotation from inverse parent.
         if (d & 0x02) {
             const glm::quat local = parent ? owner->WorldRotationToLocal(m_fcWorldRotations[i]) : m_fcWorldRotations[i];
             if (m_localRotations[i] != local) {
@@ -793,8 +987,11 @@ bool TransformECSStore::EndFrameCache()
                 if (!leafNonRect)
                     MarkWorldMatrixDirty(i);
                 changed = true;
+                physicsPoseChanged = true;
             }
         }
+        if (physicsPoseChanged)
+            m_fcPublishedPhysicsPose = true;
 
         // Compare after parent publication: an unchanged world target may
         // still need a new local pose when its parent moved this frame.
@@ -825,12 +1022,16 @@ bool TransformECSStore::EndFrameCache()
                                                      glm::vec4(r[2] * s.z, 0.0f), glm::vec4(m_localPositions[i], 1.0f));
                 m_worldMatrixDirty[i] = 0;
             }
+            if (++m_worldMatrixSerials[i] == 0)
+                m_worldMatrixSerials[i] = 1;
             if (notifyOwner && m_invalidationObserver)
                 m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
             return;
         }
         if (positionOnlyDirty && !parent && !hasChildren) {
             m_cachedWorldMatrices[i][3] = glm::vec4(m_localPositions[i], 1.0f);
+            if (++m_worldMatrixSerials[i] == 0)
+                m_worldMatrixSerials[i] = 1;
             m_worldMatrixDirty[i] = 0;
             if (notifyOwner && m_invalidationObserver)
                 m_invalidationObserver(owner, nullptr, owner, (d & 0x30) != 0);
@@ -854,20 +1055,93 @@ bool TransformECSStore::EndFrameCache()
     // Body allocation / write order is not hierarchy order. Keep independent
     // roots on the existing linear fast path; sort only nested dirty entries.
     m_fcChildCommits.clear();
-    for (const uint32_t i : m_fcDirtyIndices) {
-        if (i >= m_alive.size() || !m_alive[i] || !m_owners[i])
-            continue;
-        uint32_t depth = 0;
-        for (auto *parent = m_owners[i]->GetParent(); parent; parent = parent->GetParent())
-            ++depth;
-        if (depth == 0)
-            commitSlot(i);
-        else
-            m_fcChildCommits.emplace_back(depth, i);
+    bool canParallelizeRoots = m_fcDirtyIndices.size() >= 1024 && JobSystem::IsAvailable() && !JobSystem::Get().IsInline();
+    if (canParallelizeRoots) {
+        for (const uint32_t i : m_fcDirtyIndices) {
+            if (i >= m_alive.size() || !m_alive[i] || !m_owners[i])
+                continue;
+            if ((m_fcDirty[i] & ~static_cast<uint8_t>(0x03)) != 0 || m_parentIndex[i] != UINT32_MAX ||
+                m_rectLayouts[i] != nullptr || m_firstChildIndex[i] != UINT32_MAX) {
+                canParallelizeRoots = false;
+                break;
+            }
+        }
     }
-    std::sort(m_fcChildCommits.begin(), m_fcChildCommits.end());
-    for (const auto &[depth, i] : m_fcChildCommits)
-        commitSlot(i);
+    if (canParallelizeRoots) {
+        std::atomic<uint64_t> serialBump{0};
+        const uint32_t dirtyCount = static_cast<uint32_t>(m_fcDirtyIndices.size());
+        JobSystem::Get().ParallelForChunks(
+            dirtyCount, 512u,
+            [&](uint32_t begin, uint32_t end) {
+                uint64_t localBump = 0;
+                for (uint32_t idx = begin; idx < end; ++idx) {
+                    const uint32_t i = m_fcDirtyIndices[idx];
+                    if (i >= m_alive.size() || !m_alive[i] || !m_owners[i])
+                        continue;
+                    const uint8_t d = m_fcDirty[i];
+                    m_fcDirty[i] = 0;
+                    m_fcDerivedLocalValid[i] = 0;
+                    if (d == 0)
+                        continue;
+                    bool changed = false;
+                    if ((d & 0x01) != 0 && m_localPositions[i] != m_fcWorldPositions[i]) {
+                        m_localPositions[i] = m_fcWorldPositions[i];
+                        m_dirty[i] = 1;
+                        changed = true;
+                    }
+                    if ((d & 0x02) != 0 && m_localRotations[i] != m_fcWorldRotations[i]) {
+                        m_localRotations[i] = m_fcWorldRotations[i];
+                        m_localEulerFromRotation[i] = 1;
+                        m_hasCachedWorldEulerAngles[i] = 0;
+                        m_fcRotationValid[i] = 1;
+                        m_dirty[i] = 1;
+                        changed = true;
+                    }
+                    if (!changed)
+                        continue;
+                    ++localBump;
+                    const bool positionOnly = ((d & ~static_cast<uint8_t>(0x01)) == 0);
+                    if (positionOnly && !m_worldMatrixDirty[i]) {
+                        m_cachedWorldMatrices[i][3] = glm::vec4(m_localPositions[i], 1.0f);
+                    } else {
+                        const glm::mat3 r = glm::mat3_cast(m_localRotations[i]);
+                        const glm::vec3 &s = m_localScales[i];
+                        m_cachedWorldMatrices[i] =
+                            glm::mat4(glm::vec4(r[0] * s.x, 0.0f), glm::vec4(r[1] * s.y, 0.0f),
+                                      glm::vec4(r[2] * s.z, 0.0f), glm::vec4(m_localPositions[i], 1.0f));
+                        m_worldMatrixDirty[i] = 0;
+                    }
+                    if (++m_worldMatrixSerials[i] == 0)
+                        m_worldMatrixSerials[i] = 1;
+                }
+                if (localBump != 0)
+                    serialBump.fetch_add(localBump, std::memory_order_relaxed);
+            },
+            JobDomain::Physics, JobPriority::High);
+        const uint64_t totalBump = serialBump.load(std::memory_order_relaxed);
+        if (totalBump != 0) {
+            m_globalTransformSerial += totalBump;
+            m_fcPublishedPhysicsPose = true;
+        }
+    } else {
+        for (const uint32_t i : m_fcDirtyIndices) {
+            if (i >= m_alive.size() || !m_alive[i] || !m_owners[i])
+                continue;
+            const uint32_t parentSlot = m_parentIndex[i];
+            if (parentSlot == UINT32_MAX) {
+                commitSlot(i, nullptr);
+            } else {
+                m_fcChildCommits.emplace_back(uint32_t{m_hierarchyDepth[i]}, i);
+            }
+        }
+        std::sort(m_fcChildCommits.begin(), m_fcChildCommits.end());
+        for (const auto &[depth, i] : m_fcChildCommits) {
+            (void)depth;
+            const uint32_t pSlot = m_parentIndex[i];
+            Transform *parentTf = (pSlot != UINT32_MAX && pSlot < m_owners.size()) ? m_owners[pSlot] : nullptr;
+            commitSlot(i, parentTf);
+        }
+    }
 
     for (const auto &[handle, euler] : m_fcExactEulerCommits) {
         if (IsValid(handle)) {
@@ -1050,24 +1324,46 @@ void TransformECSStore::SetCachedWorldPoseFromPhysics(uint32_t slotIndex, const 
     // Once GetWorldMatrix can reuse override matrices, every replacement
     // must invalidate the source slot as well as dependent descendants.
     InvalidateWorldMatrixCache(slotIndex);
-    InvalidateFrameCacheDescendants(m_owners[slotIndex], applyRotation);
+    InvalidateFrameCacheDescendantsBySlot(slotIndex, applyRotation);
+}
+
+void TransformECSStore::InvalidateFrameCacheDescendantsBySlot(uint32_t rootSlot, bool rotation)
+{
+    if (rootSlot >= m_firstChildIndex.size())
+        return;
+    uint32_t cur = m_firstChildIndex[rootSlot];
+    while (cur != UINT32_MAX) {
+        if (cur < m_alive.size() && m_alive[cur]) {
+            InvalidateWorldMatrixCache(cur);
+            if (rotation && !HasFrameCacheWorldRotationOverride({cur, m_generations[cur]})) {
+                m_worldEulerExact[cur] = 0;
+                m_fcRotationValid[cur] = 0;
+            }
+        }
+        uint32_t next = m_firstChildIndex[cur];
+        if (next == UINT32_MAX) {
+            uint32_t climb = cur;
+            while (climb != rootSlot && climb != UINT32_MAX) {
+                const uint32_t sib = m_nextSiblingIndex[climb];
+                if (sib != UINT32_MAX) {
+                    next = sib;
+                    break;
+                }
+                climb = m_parentIndex[climb];
+            }
+        }
+        cur = next;
+    }
 }
 
 void TransformECSStore::InvalidateFrameCacheDescendants(Transform *root, bool rotation)
 {
-    GameObject *owner = root ? root->GetGameObject() : nullptr;
-    if (!owner)
+    if (!root)
         return;
-    for (const auto &child : owner->GetChildren()) {
-        Transform *transform = child->GetTransform();
-        const Handle handle = transform->GetECSHandle();
-        InvalidateWorldMatrixCache(handle.index);
-        if (rotation && !HasFrameCacheWorldRotationOverride(handle)) {
-            m_worldEulerExact[handle.index] = 0;
-            m_fcRotationValid[handle.index] = 0;
-        }
-        InvalidateFrameCacheDescendants(transform, rotation);
-    }
+    const Handle h = root->GetECSHandle();
+    if (!IsValid(h))
+        return;
+    InvalidateFrameCacheDescendantsBySlot(h.index, rotation);
 }
 
 void TransformECSStore::SetCachedLocalPosition(uint32_t slotIndex, const glm::vec3 &v)
@@ -1077,7 +1373,7 @@ void TransformECSStore::SetCachedLocalPosition(uint32_t slotIndex, const glm::ve
     MarkFrameCacheDirty(slotIndex, 0x44);
     m_fcDirty[slotIndex] &= static_cast<uint8_t>(~0x01);
     MarkWorldMatrixDirty(slotIndex);
-    InvalidateFrameCacheDescendants(m_owners[slotIndex], false);
+    InvalidateFrameCacheDescendantsBySlot(slotIndex, false);
 }
 
 void TransformECSStore::SetCachedLocalScale(uint32_t slotIndex, const glm::vec3 &v)
@@ -1085,7 +1381,7 @@ void TransformECSStore::SetCachedLocalScale(uint32_t slotIndex, const glm::vec3 
     m_localScales[slotIndex] = v;
     MarkFrameCacheDirty(slotIndex, 0x48);
     MarkWorldMatrixDirty(slotIndex);
-    InvalidateFrameCacheDescendants(m_owners[slotIndex], false);
+    InvalidateFrameCacheDescendantsBySlot(slotIndex, false);
 }
 
 void TransformECSStore::SetCachedLocalRotation(uint32_t slotIndex, const glm::quat &q)

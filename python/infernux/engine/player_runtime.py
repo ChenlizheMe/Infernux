@@ -253,7 +253,7 @@ class PlayerRuntimeSession(WorkRuntime):
         if self._pending_content is None:
             return
         from infernux.engine.player_service_graph import PlayerRuntimeAssetCatalog
-        from infernux.engine.platform_player_bootstrap import _parse_package_index
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, _parse_package_index
         from infernux.engine.project_context import (
             get_script_module_name,
             set_runtime_content_roots,
@@ -297,6 +297,7 @@ class PlayerRuntimeSession(WorkRuntime):
             asset_guids = tuple(sorted(guids))
             scene_guids = tuple(guid for guid in asset_guids if incoming.resolve_scene(guid) is not None)
             roots = (*self._content_roots, incoming.project_root)
+            _materialize_project_files(modules.values())
 
             # Both candidates have been validated. Commit the catalogs on the
             # same owner boundary before dispatching any scene or script work.
@@ -431,7 +432,7 @@ class PlayerRuntimeSession(WorkRuntime):
                 yield
             if not session.initialization_current(handle):
                 raise RuntimeWorldInitializationCancelled(handle.error or 'World preparation cancelled')
-            domain = engine._world_runtimes[identity]
+            _ = engine._world_runtimes[identity]
             self._scene_service_installed = True
             with native_module._RuntimeWorldScope(identity):
                 scene = SceneManager.instance().get_active_scene()
@@ -489,6 +490,7 @@ class PlayerRuntimeSession(WorkRuntime):
         """Retire Player scenes while their resource catalog is still bound."""
         from infernux.lib import SceneManager
 
+        was_playing = self._state == "playing"
         self._state = "stopping"
         activation, self._activation = self._activation, None
         if activation is not None:
@@ -504,6 +506,12 @@ class PlayerRuntimeSession(WorkRuntime):
             from infernux.lib import _Infernux
             with _Infernux._RuntimeWorldScope(native._authoring_runtime_world_id):
                 self._scene_service.cancel_pending_load()
+        if was_playing:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+            dispatch_application_lifecycle(
+                "on_application_quit",
+                world_ids=native._runtime_world_ids,
+            )
         native.stop()
         if self._runtime_world_session is not None:
             self._runtime_world_session.close()

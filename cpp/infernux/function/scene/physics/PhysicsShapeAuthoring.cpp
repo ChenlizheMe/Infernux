@@ -4,17 +4,29 @@
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 
+#include "../ArticulationBody.h"
 #include "../Collider.h"
 #include "../GameObject.h"
 #include "../MeshCollider.h"
 #include "../Rigidbody.h"
+#include "../RuntimeWorld.h"
+#include "../SceneManager.h"
 #include "../TagLayerManager.h"
 #include "../Transform.h"
 #include "../TransformECSStore.h"
+#include "JoltCpuScene.h"
+#include "PhysicsDomain.h"
 #include "PhysicsECSStore.h"
 #include "PhysicsShapeAuthoring.h"
+#include "inxphygpu/InxPhyGpuSceneModel.h"
+#include "core/config/EngineConfig.h"
 
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace infernux
 {
@@ -178,11 +190,80 @@ JPH::RefConst<JPH::Shape> BuildActorShape(const PhysicsActorData &actor)
                       transform->GetWorldScale(), nullptr);
 }
 
-std::optional<PhysicsActorAuthoring> PhysicsActorAuthoring::Capture(const PhysicsActorData &actor)
+bool PhysicsArticulationAuthoring::RefreshBind(const ArticulationBody &body)
 {
-    TransformECSStore::PhysicsPoseReadScope authoring(TransformECSStore::Instance());
-    PhysicsActorAuthoring result{};
+    const auto *parentBody = body.FindParentArticulationBody();
+    const auto *parent = parentBody ? parentBody->GetGameObject() : nullptr;
+    const auto parentId = parent ? parent->GetID() : 0u;
+    const bool immovable = !parent && body.IsImmovable();
+    bool changed = parentObjectId != parentId || immovableRoot != immovable;
+    parentObjectId = parentId;
+    immovableRoot = immovable;
+    if (!parent) {
+        m_bindFrames.reset();
+        bind = {};
+        return changed;
+    }
+
+    const auto *previous = m_bindFrames.get();
+    std::vector<BindFrame> frames;
+    if (previous)
+        frames.reserve(previous->size());
+    glm::vec3 offset(0.0f);
+    glm::quat parentRotation(1.0f, 0.0f, 0.0f, 0.0f), localRotation = parentRotation;
+    bool reachedParent = false;
+    for (const auto *node = body.GetGameObject(); node; node = node->GetParent()) {
+        const auto *transform = node->GetTransform();
+        const auto id = transform->GetComponentID();
+        const auto generation = transform->GetLifetimeGeneration();
+        const auto revision = transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle());
+        const auto scale = transform->GetLocalScale();
+        const BindFrame *old = nullptr;
+        if (previous) {
+            const auto index = frames.size();
+            if (index < previous->size() && (*previous)[index].Matches(id, generation)) {
+                old = &(*previous)[index];
+            } else {
+                changed = true;
+                const auto found = std::find_if(previous->begin(), previous->end(), [&](const BindFrame &frame) {
+                    return frame.Matches(id, generation);
+                });
+                if (found != previous->end())
+                    old = &*found;
+            }
+        }
+        // Reading a solver pose can overwrite local Transform channels without authoring them.
+        const bool samePosition = old && old->revision[0] == revision[0];
+        const bool sameRotation = old && old->revision[1] == revision[1];
+        const auto position = samePosition ? old->position : transform->GetLocalPosition();
+        const auto rotation = sameRotation ? old->rotation : transform->GetLocalRotation();
+        const bool sameScale = old && old->scale == scale;
+        changed = changed || !samePosition || !sameRotation || !sameScale;
+        frames.push_back({id, generation, revision, position, scale, rotation});
+
+        reachedParent = reachedParent || node == parent;
+        offset = rotation * (offset * scale);
+        if (reachedParent) {
+            parentRotation = rotation * parentRotation;
+        } else {
+            offset += position;
+            localRotation = rotation * localRotation;
+        }
+    }
+    if (previous && !changed && frames.size() == previous->size())
+        return false;
+
+    bind = {glm::conjugate(glm::normalize(parentRotation)) * offset, glm::normalize(localRotation)};
+    m_bindFrames = std::make_shared<const std::vector<BindFrame>>(std::move(frames));
+    return true;
+}
+
+std::optional<PhysicsActorAuthoring> PhysicsActorAuthoring::Capture(const PhysicsActorData &actor,
+                                                                  const PhysicsActorAuthoring *previous)
+{
     const auto *transform = actor.owner->GetTransform();
+    TransformECSStore::PhysicsPoseReadScope authoring(transform->Store());
+    PhysicsActorAuthoring result{};
     result.position = transform->GetPosition();
     result.rotation = transform->GetWorldRotation();
     result.scale = transform->GetWorldScale();
@@ -222,9 +303,149 @@ std::optional<PhysicsActorAuthoring> PhysicsActorAuthoring::Capture(const Physic
         if (!result.body->kinematic || properties || !result.shape->MustBeStatic())
             result.body->mass = PrepareBodyMass(result.shape.GetPtr(), body->GetMass(),
                                                 properties ? &*properties : nullptr, result.scale);
+        if (const auto *art = dynamic_cast<const ArticulationBody *>(body)) {
+            PhysicsArticulationAuthoring link{};
+            if (previous && previous->body && previous->body->articulation &&
+                previous->body->target.GetComponent() == body)
+                link = *previous->body->articulation;
+            link.RefreshBind(*art);
+            link.jointKind = static_cast<uint32_t>(art->GetJointType());
+            link.anchor = art->GetAnchorPosition();
+            link.axis = art->GetJointAxis();
+            link.stiffness = art->GetStiffness();
+            link.damping = art->GetDamping();
+            link.targetPosition = art->GetTargetPosition();
+            link.armature = art->GetArmature();
+            link.useLimits = art->GetUseLimits();
+            link.lowerLimit = art->GetLowerLimit();
+            link.upperLimit = art->GetUpperLimit();
+            result.body->articulation = link;
+        }
     }
     result.publication = PhysicsActorPublication::Capture(actor, members, body);
     return result;
+}
+
+PreparedObjectGraphPhysics PrepareDetachedPhysicsActors(const RuntimeWorld &world,
+                                                          const std::vector<GameObject *> &roots,
+                                                          const std::vector<GameObject *> &replaced)
+{
+    const auto &store = *world.stores.physics;
+    const std::unordered_set<const GameObject *> retiring(replaced.begin(), replaced.end());
+    std::unordered_map<GameObject *, PhysicsActorData> actors;
+    const auto includesRetiringCollider = [&](const Collider *collider) {
+        return retiring.find(collider->GetGameObject()) != retiring.end();
+    };
+    const auto actorFor = [&](GameObject *object, Rigidbody *body, bool published = false) -> PhysicsActorData & {
+        auto [it, added] = actors.try_emplace(object);
+        auto &actor = it->second;
+        if (added) {
+            actor.owner = object;
+            actor.rigidbody = body;
+            const auto handle = published ? store.FindActor(object) : PhysicsActorHandle{};
+            if (store.IsValid(handle)) {
+                const auto &existing = store.GetActor(handle).colliders;
+                std::copy_if(existing.begin(), existing.end(), std::back_inserter(actor.colliders),
+                             [&](const Collider *collider) { return !includesRetiringCollider(collider); });
+            }
+        }
+        return actor;
+    };
+    const auto visit = [&](const auto &self, GameObject *object, Rigidbody *inherited, Rigidbody *external) -> void {
+        if (!object->IsActive())
+            return;
+        auto *body = object->GetComponent<Rigidbody>();
+        auto *compound = body ? body : inherited;
+        if (body && body->IsEnabled())
+            (void)actorFor(object, body);
+        for (const auto &component : object->GetAllComponents()) {
+            auto *collider = dynamic_cast<Collider *>(component.get());
+            if (collider && collider->IsEnabled()) {
+                auto &actor = actorFor(compound ? compound->GetGameObject() : object, compound,
+                                       compound && compound == external);
+                actor.colliders.push_back(collider);
+            }
+        }
+        for (const auto &child : object->GetChildren())
+            self(self, child.get(), compound, external);
+    };
+    for (auto *root : roots) {
+        auto *inherited = PhysicsECSStore::FindAttachedRigidbody(root->GetParent());
+        if (inherited && !retiring.empty()) {
+            const auto handle = store.FindActor(inherited->GetGameObject());
+            if (store.IsValid(handle)) {
+                const auto &existing = store.GetActor(handle).colliders;
+                if (std::any_of(existing.begin(), existing.end(), includesRetiringCollider))
+                    (void)actorFor(inherited->GetGameObject(), inherited, true);
+            }
+        }
+        if (root->IsActiveInHierarchy())
+            visit(visit, root, inherited, inherited);
+    }
+
+    auto &domain = *world.physics;
+    if (!domain.UsesGpu() && !actors.empty()) {
+        std::unordered_set<GameObject *> additional;
+        store.CollectPendingNewBodyOwners(world, additional);
+        for (const auto &entry : actors) {
+            auto *owner = entry.first;
+            const auto handle = store.FindActor(owner);
+            if (!store.IsValid(handle) || store.GetActor(handle).bodyId == UINT32_MAX)
+                additional.insert(owner);
+        }
+        auto resident = domain.bodyIds.size();
+        for (auto *object : replaced) {
+            additional.erase(object);
+            const auto handle = store.FindActor(object);
+            if (store.IsValid(handle) && store.GetActor(handle).bodyId != UINT32_MAX)
+                --resident;
+        }
+        const auto limit = domain.cpuScene ? domain.cpuScene->BodyLimit()
+                                           : JoltCpuScene::ResolveBodyLimit(EngineConfig::Get());
+        if (additional.size() > limit || resident > limit - additional.size())
+            throw std::length_error("ObjectGraph batch exceeds CPU physics body capacity limit");
+    }
+
+    using namespace physics::inxphygpu;
+    PreparedObjectGraphPhysics prepared;
+    prepared.preparesGpuActors = domain.UsesGpu() &&
+        (!actors.empty() || std::any_of(replaced.begin(), replaced.end(), [&](const auto *object) {
+            return store.IsValid(store.FindActor(object));
+        }));
+    std::vector<InxPhyGpuSceneActor> gpuActors;
+    for (const auto &[owner, candidate] : actors) {
+        auto author = PhysicsActorAuthoring::Capture(candidate);
+        if (!author) {
+            bool cooking = false;
+            for (const auto *collider : candidate.colliders) {
+                if (!collider->IsEnabled() || !collider->GetGameObject()->IsActiveInHierarchy())
+                    continue;
+                if (const auto *mesh = dynamic_cast<const MeshCollider *>(collider)) {
+                    if (!mesh->GetShapeError().empty())
+                        throw std::invalid_argument(mesh->GetShapeError());
+                    cooking |= mesh->IsCooking();
+                }
+            }
+            if (!cooking || !replaced.empty())
+                throw std::runtime_error("ObjectGraph physics geometry is not ready for " + owner->GetName());
+        } else if (domain.UsesGpu()) {
+            gpuActors.push_back(PrepareInxPhyGpuSceneActor(std::move(*author)).actor);
+        } else {
+            const auto handle = store.FindActor(owner);
+            if (store.IsValid(handle) && store.GetActor(handle).bodyId != UINT32_MAX)
+                continue;
+            if (!domain.cpuScene)
+                PhysicsWorld::Instance().EnsureCpuReady(domain);
+            const auto model = PrepareJoltCpuActor(std::move(*author),
+                                                  SceneManager::Instance().IsPhysicsAuthoringWorld(domain.owner));
+            prepared.allocations.emplace(owner, JoltCpuScene::ReserveBodyCreation(domain.cpuScene, model));
+        }
+    }
+    if (!gpuActors.empty()) {
+        InxPhyGpuWorldInitialState initial;
+        (void)BuildInxPhyGpuSceneModel(gpuActors, {}, {}, EngineConfig::Get().physicsSpeculativeContactDistance, initial);
+    }
+    return prepared;
 }
 
 } // namespace infernux

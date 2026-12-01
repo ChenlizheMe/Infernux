@@ -88,6 +88,7 @@ void PhysicsWorld::DriveRagdollPose(uint64_t id, const std::vector<glm::quat> &w
 
 void PhysicsWorld::QueueRagdollRebuild(Ragdoll &owner) noexcept
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     if (owner.IsDestroyed() || owner.IsBeingDestroyed() ||
         Component::FindByComponentId(owner.GetComponentID()) != &owner)
         return;
@@ -115,6 +116,7 @@ void PhysicsWorld::QueueRagdollRebuild(Ragdoll &owner) noexcept
 
 void PhysicsWorld::CancelRagdollRebuild(Ragdoll &owner) noexcept
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     auto *domain = owner.m_pendingDomain;
     if (domain) {
         if (owner.m_pendingPrevious)
@@ -133,6 +135,7 @@ void PhysicsWorld::CancelRagdollRebuild(Ragdoll &owner) noexcept
 
 bool PhysicsWorld::HasRagdollAssembly(uint64_t id) const
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     const auto found = m_ragdolls.find(id);
     if (found == m_ragdolls.end())
         return false;
@@ -152,7 +155,7 @@ bool PhysicsWorld::HasRagdollAssembly(uint64_t id) const
             return false;
         if (member.jointId) {
             auto *joint = dynamic_cast<Joint *>(member.joint.GetComponent());
-            if (!joint || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed() ||
+            if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed() ||
                 joint->GetPhysicsConstraintId() != member.jointId)
                 return false;
         }
@@ -162,6 +165,9 @@ bool PhysicsWorld::HasRagdollAssembly(uint64_t id) const
 
 void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
 {
+    if (domain.retiring || domain.reconcilingRagdolls || !domain.pendingRagdollHead)
+        return;
+    std::lock_guard ragdollLock(m_ragdollMutex);
     if (domain.retiring || domain.reconcilingRagdolls || !domain.pendingRagdollHead)
         return;
     struct Guard
@@ -188,7 +194,7 @@ void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
     };
     std::vector<Draft> drafts;
     std::unordered_set<uint64_t> affected;
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *domain.owner.stores.physics;
     // Capture the entire affected batch before changing any ownership claims.
     while (domain.pendingRagdollHead) {
         auto *owner = domain.pendingRagdollHead;
@@ -257,7 +263,7 @@ void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
                 if (!registered)
                     view.ready = false;
                 auto *joint = body->GetGameObject()->GetComponent<Joint>();
-                if (!joint || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed())
+                if (!joint || joint->IsBroken() || !joint->IsEnabled() || joint->IsDestroyed() || joint->IsBeingDestroyed())
                     continue;
                 auto *parent = joint->GetConnectedBody();
                 const auto parentIndex = indices.find(parent);
@@ -426,6 +432,7 @@ void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
             for (const auto &pair : draft.pairs)
                 AcquireColliderPairOwner(pair[0], pair[1], owner);
     }
+    m_activeRagdollCount.store(m_ragdolls.size(), std::memory_order_release);
     // Only after the complete commit may normal setters/drive queue further groups.
     for (auto &draft : drafts)
         if (draft.owner->m_driveAnimation && m_ragdolls.count(draft.owner->m_assemblyId)) {
@@ -440,12 +447,15 @@ void PhysicsWorld::ReconcileRagdolls(PhysicsDomain &domain)
 
 bool PhysicsWorld::ShouldResetRagdollTarget(uint32_t bodyId) const
 {
+    if (m_activeRagdollCount.load(std::memory_order_acquire) == 0)
+        return false;
+    std::lock_guard ragdollLock(m_ragdollMutex);
     auto *body = FindRigidbodyByBodyId(bodyId);
     if (!body)
         return false;
     const auto owner = m_ragdollBodyOwners.find(Identity(*body));
     auto *joint = body->GetGameObject()->GetComponent<Joint>();
-    auto *parent = joint ? joint->GetConnectedBody() : nullptr;
+    auto *parent = joint && !joint->IsBroken() ? joint->GetConnectedBody() : nullptr;
     if (owner == m_ragdollBodyOwners.end() || !parent)
         return false;
     const auto parentOwner = m_ragdollBodyOwners.find(Identity(*parent));
@@ -454,6 +464,13 @@ bool PhysicsWorld::ShouldResetRagdollTarget(uint32_t bodyId) const
 
 void PhysicsWorld::PrepareRagdollControl(const Joint &joint)
 {
+    if (m_activeRagdollCount.load(std::memory_order_acquire) == 0) {
+        auto *obj = joint.GetGameObject();
+        auto *world = (obj && obj->GetScene()) ? obj->GetScene()->GetRuntimeWorld() : nullptr;
+        if (!world || !world->physics || !world->physics->pendingRagdollHead)
+            return;
+    }
+    std::lock_guard ragdollLock(m_ragdollMutex);
     auto *owner = Ragdoll::FindOwner(joint.GetGameObject());
     if (!owner || !owner->m_driveAnimation || owner->m_initializingAnimationDrive)
         return;
@@ -471,6 +488,9 @@ void PhysicsWorld::PrepareRagdollControl(const Joint &joint)
 
 void PhysicsWorld::ClaimRagdollTarget(const Joint &joint) noexcept
 {
+    if (m_activeRagdollCount.load(std::memory_order_acquire) == 0)
+        return;
+    std::lock_guard ragdollLock(m_ragdollMutex);
     auto *owner = Ragdoll::FindOwner(joint.GetGameObject());
     if (!owner)
         return;
@@ -509,6 +529,7 @@ void PhysicsWorld::QueueRagdollPoseDrives(PhysicsDomain &domain, const std::vect
 
 void PhysicsWorld::ClearRagdollDrive(uint64_t id)
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     const auto found = m_ragdolls.find(id);
     if (found == m_ragdolls.end())
         return;
@@ -526,6 +547,7 @@ void PhysicsWorld::ClearRagdollDrive(uint64_t id)
 
 void PhysicsWorld::DestroyRagdollAssembly(uint64_t id)
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     const auto found = m_ragdolls.find(id);
     if (found == m_ragdolls.end())
         return;
@@ -538,10 +560,12 @@ void PhysicsWorld::DestroyRagdollAssembly(uint64_t id)
             m_ragdollBodyOwners.erase(claim);
     }
     m_ragdolls.erase(found);
+    m_activeRagdollCount.store(m_ragdolls.size(), std::memory_order_release);
 }
 
 void PhysicsWorld::SuspendRagdolls(PhysicsDomain &domain) noexcept
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     for (auto &[id, view] : m_ragdolls)
         if (view.domain == &domain) {
             view.ready = false;
@@ -552,6 +576,7 @@ void PhysicsWorld::SuspendRagdolls(PhysicsDomain &domain) noexcept
 
 void PhysicsWorld::RetireRagdolls(PhysicsDomain &domain) noexcept
 {
+    std::lock_guard ragdollLock(m_ragdollMutex);
     while (domain.pendingRagdollHead)
         CancelRagdollRebuild(*domain.pendingRagdollHead);
     for (auto it = m_ragdolls.begin(); it != m_ragdolls.end();) {
@@ -568,12 +593,14 @@ void PhysicsWorld::RetireRagdolls(PhysicsDomain &domain) noexcept
         }
         it = m_ragdolls.erase(it);
     }
+    m_activeRagdollCount.store(m_ragdolls.size(), std::memory_order_release);
 }
 
 void PhysicsWorld::DriveRagdollPoseImpl(uint64_t id, const std::vector<glm::quat> &worldRotations, bool enableMotors,
                                         bool animationController, bool deferred)
 {
     RequireOwnerThread();
+    std::lock_guard ragdollLock(m_ragdollMutex);
     if (!HasRagdollAssembly(id))
         throw std::runtime_error("Ragdoll members have not been published");
     auto &view = m_ragdolls.at(id);

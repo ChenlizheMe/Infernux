@@ -6,12 +6,13 @@ StructuredBuffer<uint> vertex_source;
 StructuredBuffer<uint> deformation_plan;
 StructuredBuffer<uint4> mesh_page;
 RWStructuredBuffer<uint4> geometry_page;
+StructuredBuffer<float4> skin_palette;
 
 struct RefitParameters
 {
-    uint4 work; // mode, count, compact-to-source offset, node-list offset
+    uint4 work; // mode, count, compact-to-source offset, node-list or palette offset
     uint4 destination; // nodes, positions, attributes, mesh vertex base
-    uint4 mesh; // static BLAS root, TLAS node offset, TLAS instance offset, reserved
+    uint4 mesh; // static BLAS root, TLAS node offset or bone count, TLAS instance offset, first invocation
 };
 
 INX_ROOT_CONSTANTS ConstantBuffer<RefitParameters> pc;
@@ -53,6 +54,14 @@ void merge_children(uint nodes, uint index, bool instance_tree)
     write_bounds(offset, low, high);
 }
 
+float3 skin_column(uint4 offsets, float4 weights, uint column)
+{
+    return weights.x * skin_palette[offsets.x + column].xyz +
+           weights.y * skin_palette[offsets.y + column].xyz +
+           weights.z * skin_palette[offsets.z + column].xyz +
+           weights.w * skin_palette[offsets.w + column].xyz;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void refit_geometry(uint3 thread : SV_DispatchThreadID)
@@ -61,18 +70,36 @@ void refit_geometry(uint3 thread : SV_DispatchThreadID)
     if (row >= pc.work.y)
         return;
     uint mode = pc.work.x;
-    if (mode == 0u)
+    if (mode == 0u || mode == 5u)
     {
         uint source = 25u * deformation_plan[pc.work.z + row];
         float3 position = asfloat(uint3(vertex_source[source], vertex_source[source + 1u], vertex_source[source + 2u]));
+        float3 normal = asfloat(uint3(vertex_source[source + 3u], vertex_source[source + 4u], vertex_source[source + 5u]));
+        float4 tangent = asfloat(uint4(vertex_source[source + 6u], vertex_source[source + 7u],
+                                       vertex_source[source + 8u], vertex_source[source + 9u]));
+        if (mode == 5u && vertex_source[source + 20u] != 0x4C494E45u)
+        {
+            uint4 bones = uint4(vertex_source[source + 17u], vertex_source[source + 18u],
+                               vertex_source[source + 19u], vertex_source[source + 20u]);
+            uint4 offsets = 4u * (pc.work.w + min(bones, pc.mesh.y - 1u));
+            float4 weights = asfloat(uint4(vertex_source[source + 21u], vertex_source[source + 22u],
+                                           vertex_source[source + 23u], vertex_source[source + 24u]));
+            float3 a = skin_column(offsets, weights, 0u);
+            float3 b = skin_column(offsets, weights, 1u);
+            float3 c = skin_column(offsets, weights, 2u);
+            float3 n0 = cross(b, c), n1 = cross(c, a), n2 = cross(a, b);
+            float orientation = sign(dot(a, n0));
+            position = a * position.x + b * position.y + c * position.z + skin_column(offsets, weights, 3u);
+            normal = normalize((n0 * normal.x + n1 * normal.y + n2 * normal.z) * orientation);
+            tangent.xyz = normalize(a * tangent.x + b * tangent.y + c * tangent.z);
+            tangent.w *= orientation;
+        }
         geometry_page[pc.destination.y + row] = uint4(asuint(position), 0u);
         uint attributes = pc.destination.z + 4u * row;
         geometry_page[attributes] = uint4(vertex_source[source + 13u], vertex_source[source + 14u],
                                          vertex_source[source + 15u], vertex_source[source + 16u]);
-        geometry_page[attributes + 1u] = uint4(vertex_source[source + 3u], vertex_source[source + 4u],
-                                              vertex_source[source + 5u], 0u);
-        geometry_page[attributes + 2u] = uint4(vertex_source[source + 6u], vertex_source[source + 7u],
-                                              vertex_source[source + 8u], vertex_source[source + 9u]);
+        geometry_page[attributes + 1u] = uint4(asuint(normal), 0u);
+        geometry_page[attributes + 2u] = asuint(tangent);
         geometry_page[attributes + 3u] = uint4(vertex_source[source + 10u], vertex_source[source + 11u],
                                               vertex_source[source + 12u], asuint(1.0f));
         return;

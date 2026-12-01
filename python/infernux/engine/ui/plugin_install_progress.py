@@ -13,7 +13,13 @@ from infernux.engine.i18n import t
 from infernux.host.commands import CommandOwner, command_owner_scope
 
 from .editor_modal import (
-    EditorModalAction, begin_editor_modal, end_editor_modal, render_editor_modal_actions,
+    EditorModalAction,
+    PROGRESS_MODAL_WIDTH,
+    begin_editor_modal,
+    end_editor_modal,
+    render_editor_activity_progress,
+    render_editor_activity_status,
+    render_editor_modal_actions,
 )
 
 
@@ -354,7 +360,7 @@ class PluginInstallProgressService:
             title=title,
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=560.0,
+            width=PROGRESS_MODAL_WIDTH,
             height=245.0,
         ):
             return False
@@ -364,12 +370,12 @@ class PluginInstallProgressService:
             current = transaction.stage.replace("_", " ")
         ctx.text_wrapped(current)
         ctx.spacing()
-        ctx.progress_bar(float(transaction.progress), -1.0, 22.0, "")
+        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0)
         if transaction.detail:
             ctx.spacing()
             ctx.text_wrapped(transaction.detail)
         ctx.spacing()
-        ctx.text_wrapped(transaction.label)
+        render_editor_activity_status(ctx, transaction.label)
         ctx.spacing()
         for message in transaction.history[-4:]:
             ctx.text_wrapped(f"• {message}")

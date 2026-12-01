@@ -238,11 +238,13 @@ def verify(project, backend):
                     frame_interval["logic_ms"] = timing["logic_ms"]
                     if phase < 4:
                         assert timing["vsync_wait_ms"] >= 0, timing
+                        assert timing["vsync_wait_total_ms"] >= timing["vsync_wait_ms"], timing
                         expected_interval = timing["frame_work_ms"] + timing["vsync_wait_ms"]
                         assert abs(timing["frame_interval_ms"] - expected_interval) < 1e-6, timing
                         frame_interval["vsync_wait_ms"] = timing["vsync_wait_ms"]
                     else:
                         assert "vsync_wait_ms" not in timing, timing
+                        assert "vsync_wait_total_ms" not in timing, timing
                 print(json.dumps({"phase": phases[phase], "seconds": now - started, **delta,
                                   **frame_interval,
                                   "fixed_without_present": fixed_without_present,

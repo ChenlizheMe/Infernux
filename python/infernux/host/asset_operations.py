@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from threading import get_ident
 
 from infernux.engine.path_utils import is_path_within, resolved_path
 
@@ -94,7 +95,7 @@ def build_asset_operations(project_path: str) -> tuple[Operation, ...]:
         operation(
             "infernux.asset.text.set",
             OperationKind.COMMAND,
-            "Replace one UTF-8 project text asset through Project history.",
+            "Replace one UTF-8 project text asset through Project history. Shader source writes return before background compilation. Compiler diagnostics appear in the Console.",
             _set_text_asset,
             capability="asset.write",
             input_properties={
@@ -193,6 +194,7 @@ def build_asset_operations(project_path: str) -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Refresh the authoritative AssetDatabase catalog.",
             _refresh_assets,
+            thread="mixed",
             capability="asset.write",
             side_effects=("Scans project asset roots and imports changed assets.",),
             tags=("asset", "database", "refresh", "import"),
@@ -399,17 +401,28 @@ def _move_asset(asset_guid: str, destination: str) -> dict[str, object]:
 
 
 def _refresh_assets() -> dict[str, object]:
+    from infernux.core.assets import AssetManager
+    from infernux.engine.resources_manager import ResourcesManager
+    from infernux.lib import ShaderCompilationError
+
+    caller = get_ident()
+
     def refresh():
         database = asset_database()
-        database.refresh()
-        return {
-            "asset_count": int(database.asset_count),
-            "imported": int(database.last_refresh_imported_count),
-            "reused": int(database.last_refresh_reused_count),
-            "scanned": int(database.last_refresh_scanned_count),
-        }
+        if caller == get_ident():
+            AssetManager._run_catalog_refresh(database.refresh)
+            return AssetManager._catalog_refresh_counts(database)
 
-    return on_editor("infernux.asset.refresh", refresh)
+        manager = ResourcesManager.instance()
+        if manager is None:
+            raise OperationError("editor.unavailable", "Editor asset resources are unavailable.")
+        return manager.request_catalog_refresh()
+
+    try:
+        return on_editor("infernux.asset.refresh", refresh, await_completion=True)
+    except ShaderCompilationError as error:
+        raise OperationError("operation.failed", "Shader metadata preparation failed.",
+                             details={"diagnostics": error.diagnostics}) from error
 
 
 __all__ = ["build_asset_operations"]

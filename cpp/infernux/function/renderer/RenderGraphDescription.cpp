@@ -1,10 +1,11 @@
 #include "RenderGraphDescription.h"
+#include "RenderGraphPersistentTextures.h"
 #include "FullscreenRenderer.h"
 #include "MaterialPassPipeline.h"
 #include "MsaaPolicy.h"
-#include "RendererSelection.h"
 #include "RenderGraphFullscreen.h"
 #include "RenderGraphWork.h"
+#include "RendererSelection.h"
 #include "rhi/RenderViewContext.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeKernel.h"
@@ -15,8 +16,9 @@
 
 #include <algorithm>
 #include <array>
-#include <nlohmann/json.hpp>
+#include <iterator>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -24,9 +26,9 @@
 namespace infernux
 {
 std::vector<std::string> ResolveGraphFullscreenSources(const RenderGraphDescription &graph, const GraphPassDesc &pass,
-                                                        const GraphCommandDesc &command,
-                                                        const std::vector<std::string> &inputNames,
-                                                        const FullscreenParameters &parameters)
+                                                       const GraphCommandDesc &command,
+                                                       const std::vector<std::string> &inputNames,
+                                                       const FullscreenParameters &parameters)
 {
     const auto findTexture = [&](const std::string &name) {
         return std::find_if(graph.textures.begin(), graph.textures.end(),
@@ -74,10 +76,11 @@ std::vector<std::string> ResolveGraphFullscreenSources(const RenderGraphDescript
     return sources;
 }
 
-std::vector<GraphFullscreenInput>
-PrepareGraphFullscreenInputs(const RenderGraphDescription &graph, const GraphPassDesc &pass,
-                             const GraphCommandDesc &command, const FullscreenProgram &program,
-                             const FullscreenParameters &parameters)
+static std::vector<GraphFullscreenInput> PrepareGraphFullscreenInputs(const RenderGraphDescription &graph,
+                                                                     const GraphPassDesc &pass,
+                                                                     const GraphCommandDesc &command,
+                                                                     const FullscreenProgram &program,
+                                                                     const FullscreenParameters &parameters)
 {
     const auto schema = nlohmann::json::parse(program.schema);
     const auto &declared = schema.at("inputs");
@@ -95,9 +98,8 @@ PrepareGraphFullscreenInputs(const RenderGraphDescription &graph, const GraphPas
         const bool storage = kind == "Buffer" || kind == "WorldBuffer";
         const auto &layout = program.code->resources;
         const auto reflected = std::find_if(layout.begin(), layout.end(), [&](const auto &entry) {
-            return entry.name == name && entry.binding.type ==
-                                             (storage ? rhi::BindingType::StorageBuffer
-                                                      : rhi::BindingType::SampledTexture);
+            return entry.name == name &&
+                   entry.binding.type == (storage ? rhi::BindingType::StorageBuffer : rhi::BindingType::SampledTexture);
         });
         if (reflected == layout.end())
             throw std::invalid_argument("Fullscreen shader '" + command.shaderName +
@@ -120,15 +122,39 @@ PrepareGraphFullscreenInputs(const RenderGraphDescription &graph, const GraphPas
         }
         if (!input.buffer && !input.texture)
             throw std::invalid_argument("Fullscreen pass '" + pass.name + "' has no matching " +
-                                        (storage ? "buffer" : "texture") + " '" + source + "' for input '" + name + "'");
+                                        (storage ? "buffer" : "texture") + " '" + source + "' for input '" + name +
+                                        "'");
         result.push_back(input);
     }
     return result;
 }
 
+GraphFullscreenBindings PrepareGraphFullscreenBindings(const RenderGraphDescription &graph,
+                                                       const GraphPassDesc &pass, const GraphCommandDesc &command,
+                                                       const FullscreenProgram &program)
+{
+    auto parameters = FullscreenRenderer::PrepareParameters(program, command.parameters);
+    auto inputs = PrepareGraphFullscreenInputs(graph, pass, command, program, parameters);
+    return {std::move(parameters), std::move(inputs)};
+}
+
+GraphFullscreenTextureUse ResolveGraphFullscreenTexture(const GraphFullscreenInput &input, rhi::PixelFormat format,
+                                                        uint32_t frameSamples)
+{
+    const auto &texture = *input.texture;
+    const auto &resource = *input.resource;
+    texture.ValidateSampledInput(resource.binding, format, resource.name);
+    const auto samples = texture.EffectiveSamples(frameSamples);
+    if (!texture.NeedsSampleResolve(frameSamples, resource.binding.multisampled, format))
+        return {format, samples, GraphSampleResolve::None};
+    if (texture.IsDepth())
+        return {rhi::PixelFormat::R32SFloat, samples, GraphSampleResolve::Depth};
+    return {format, samples, GraphSampleResolve::Color};
+}
+
 FullscreenPipelineKey GraphFullscreenPipelineKey(const GraphPassDesc &pass, const GraphCommandDesc &command,
-                                                const MaterialPassPipelineDescriptor &attachments,
-                                                std::shared_ptr<const FullscreenProgram> program)
+                                                 const MaterialPassPipelineDescriptor &attachments,
+                                                 std::shared_ptr<const FullscreenProgram> program)
 {
     FullscreenPipelineKey key;
     if (attachments.colorFormats.size() > key.colorFormats.size())
@@ -145,17 +171,18 @@ FullscreenPipelineKey GraphFullscreenPipelineKey(const GraphPassDesc &pass, cons
     return key;
 }
 
+bool GraphPassUsesForwardPlus(const GraphPassDesc &pass)
+{
+    return std::any_of(pass.commands.begin(), pass.commands.end(), [](const auto &command) {
+        const auto &program = command.fullscreenProgram;
+        return (command.type == GraphCommandType::DrawRenderers && IsForwardPlusMaterialPass(command.shaderTarget)) ||
+               (program && (program->UsesViewBinding(2) || program->UsesViewBinding(3)));
+    });
+}
+
 bool GraphUsesForwardPlus(const RenderGraphDescription &graph)
 {
-    for (const auto &pass : graph.passes)
-        for (const auto &command : pass.commands) {
-            if (command.type == GraphCommandType::DrawRenderers && IsForwardPlusMaterialPass(command.shaderTarget))
-                return true;
-            const auto &program = command.fullscreenProgram;
-            if (program && (program->UsesViewBinding(2) || program->UsesViewBinding(3)))
-                return true;
-        }
-    return false;
+    return std::any_of(graph.passes.begin(), graph.passes.end(), GraphPassUsesForwardPlus);
 }
 
 std::shared_ptr<const ShaderTargetCode> ResolveGraphRayLitProgram(const RenderGraphDescription &graph)
@@ -272,8 +299,25 @@ bool ReadsViewShadow(const GraphCommandDesc &command) noexcept
 
 bool GraphFullscreenReplacesColor(const GraphCommandDesc *command) noexcept
 {
-    return command && command->type == GraphCommandType::FullscreenQuad &&
-           !command->alphaBlend && !command->depthTest;
+    return command && command->type == GraphCommandType::FullscreenQuad && !command->alphaBlend && !command->depthTest;
+}
+
+bool UsesImplicitCameraColor(const GraphPassDesc &pass) noexcept
+{
+    if (pass.type != GraphPassType::Raster || !pass.writeColors.empty() || !pass.writeDepth.empty())
+        return false;
+    const auto *command = pass.PrimaryCommand();
+    return !command || (command->type != GraphCommandType::DrawShadowCasters &&
+                        (command->type != GraphCommandType::DrawRenderers ||
+                         (command->shaderTarget != ShaderCompileTarget::Depth &&
+                          command->shaderTarget != ShaderCompileTarget::Shadow)));
+}
+
+bool WritesCameraColor(const RenderGraphDescription &graph, const GraphPassDesc &pass)
+{
+    const auto view = std::find_if(graph.textures.begin(), graph.textures.end(),
+                                   [](const auto &texture) { return texture.IsViewColor(); });
+    return UsesImplicitCameraColor(pass) || (view != graph.textures.end() && pass.WritesTexture(view->name));
 }
 
 std::vector<std::string> ResolveGraphSunShadowMasks(const RenderGraphDescription &graph)
@@ -313,6 +357,90 @@ std::vector<std::string> ResolveGraphSunShadowMasks(const RenderGraphDescription
     return masks;
 }
 
+std::optional<GraphSunShadowElision> ResolveNeutralSunShadowElision(const RenderGraphDescription &graph,
+                                                                  const std::vector<std::string> &sunMasks)
+{
+    const auto isProducer = [](const GraphPassDesc &pass, std::string_view shaderId) {
+        const auto *command = pass.PrimaryCommand();
+        return pass.type == GraphPassType::Raster && pass.commands.size() == 1 &&
+               command->type == GraphCommandType::FullscreenQuad && command->shaderName == shaderId &&
+               !pass.sideEffect && pass.events.empty() && pass.writeDepth.empty() && pass.resolveColor.empty() &&
+               pass.workTextureWrites.empty() && std::none_of(pass.bufferAccesses.begin(), pass.bufferAccesses.end(),
+                   [](const auto &use) { return use.type != GraphBufferAccessType::StorageRead; });
+    };
+    const auto moments = std::find_if(graph.passes.begin(), graph.passes.end(), [&](const auto &pass) {
+        return isProducer(pass, "infernux/internal/sun_shadow");
+    });
+    if (moments == graph.passes.end() || moments->writeColors.size() != 1 || moments->writeColors[0].first != 0)
+        return {};
+    const auto temporal = std::find_if(std::next(moments), graph.passes.end(), [&](const auto &pass) {
+        return isProducer(pass, "infernux/internal/sun_shadow_temporal");
+    });
+    if (temporal == graph.passes.end() || temporal->writeColors.size() != 2)
+        return {};
+
+    const auto &raw = moments->writeColors.front().second;
+    const auto &command = *temporal->PrimaryCommand();
+    const auto input = [&](std::string_view slot) -> const std::string * {
+        const auto it = std::find_if(command.inputBindings.begin(), command.inputBindings.end(),
+                                     [&](const auto &binding) { return binding.first == slot; });
+        return it != command.inputBindings.end() ? &it->second : nullptr;
+    };
+    const auto texture = [&](const std::string &name) -> const GraphTextureDesc * {
+        const auto it = std::find_if(graph.textures.begin(), graph.textures.end(),
+                                     [&](const auto &desc) { return desc.name == name; });
+        return it != graph.textures.end() ? &*it : nullptr;
+    };
+    const auto &first = temporal->writeColors.front();
+    const auto &last = temporal->writeColors.back();
+    if (!((first.first == 0 && last.first == 1) || (first.first == 1 && last.first == 0)))
+        return {};
+    const auto &mask = first.first == 0 ? first.second : last.second;
+    const auto &write = first.first == 0 ? last.second : first.second;
+    const auto *rawInput = input("raw");
+    const auto *read = input("history");
+    const auto *rawTexture = texture(raw);
+    const auto *maskTexture = texture(mask);
+    const auto *readTexture = read ? texture(*read) : nullptr;
+    const auto *writeTexture = texture(write);
+    if (!rawInput || *rawInput != raw || !rawTexture || rawTexture->role != GraphTextureRole::Transient ||
+        !maskTexture || maskTexture->role != GraphTextureRole::Transient || !readTexture || !writeTexture ||
+        readTexture->role != GraphTextureRole::TemporalRead || writeTexture->role != GraphTextureRole::TemporalWrite ||
+        readTexture->temporalKey != writeTexture->temporalKey)
+        return {};
+
+    const size_t momentsIndex = static_cast<size_t>(moments - graph.passes.begin());
+    const size_t temporalIndex = static_cast<size_t>(temporal - graph.passes.begin());
+    for (const auto *resource : {&raw, &mask, read, &write})
+        if (*resource == graph.outputTexture || *resource == graph.linearOutputTexture)
+            return {};
+
+    for (size_t index = 0; index < graph.passes.size(); ++index) {
+        const auto &pass = graph.passes[index];
+        if ((index != momentsIndex && pass.WritesTexture(raw)) ||
+            (index != temporalIndex && (pass.WritesTexture(mask) || pass.WritesTexture(write))) ||
+            pass.WritesTexture(*read) || pass.ReadsTexture(write) ||
+            (index != temporalIndex && (pass.ReadsTexture(raw) || pass.ReadsTexture(*read))))
+            return {};
+        if (!pass.ReadsTexture(mask) && sunMasks[index] != mask)
+            continue;
+        // The view binding is a lighting input. Explicit texture inputs can also observe receiver depth.
+        const auto *consumer = pass.PrimaryCommand();
+        if (pass.type != GraphPassType::Raster || pass.commands.size() != 1 || sunMasks[index] != mask ||
+            !pass.events.empty() || consumer->BindsResource(mask) ||
+            std::find(pass.workTextureReads.begin(), pass.workTextureReads.end(), mask) != pass.workTextureReads.end())
+            return {};
+        if (consumer->type == GraphCommandType::DrawRenderers)
+            continue;
+        if (consumer->type != GraphCommandType::FullscreenQuad ||
+            (consumer->shaderName != "infernux/internal/deferred_lighting" &&
+             consumer->shaderName != "infernux/internal/deferred_linear_lighting" &&
+             consumer->shaderName != "infernux/internal/deferred_linear_lighting_mobile"))
+            return {};
+    }
+    return GraphSunShadowElision{momentsIndex, temporalIndex, mask, readTexture->temporalKey};
+}
+
 bool PreservesCameraScreenColor(const glm::vec4 &rect, CameraClearFlags flags) noexcept
 {
     return rect != glm::vec4(0, 0, 1, 1) || flags == CameraClearFlags::DepthOnly ||
@@ -329,24 +457,17 @@ std::optional<GraphPassDesc> ResolveGraphCameraClear(const RenderGraphDescriptio
     };
     if (preview && (flags == CameraClearFlags::DepthOnly || flags == CameraClearFlags::DontClear))
         flags = CameraClearFlags::SolidColor;
-    const auto writesViewColor = [&](const GraphPassDesc &pass) {
-        return std::any_of(pass.writeColors.begin(), pass.writeColors.end(), [&](const auto &output) {
-            return std::any_of(graph.textures.begin(), graph.textures.end(), [&](const auto &texture) {
-                return texture.name == output.second && texture.IsViewColor();
-            });
-        });
-    };
     // Guide captures (G-buffers, masks) may clear before the camera's color; the
     // background belongs to the first pass that clears the view color itself.
     const bool viewColorCleared = std::any_of(graph.passes.begin(), graph.passes.end(), [&](const auto &pass) {
-        return pass.clearColor && writesViewColor(pass);
+        return pass.clearColor && WritesCameraColor(graph, pass);
     });
     for (const auto &pass : graph.passes) {
         if (!pass.clearColor || persistent(pass.writeDepth) || persistent(pass.resolveColor) ||
             std::any_of(pass.writeColors.begin(), pass.writeColors.end(),
                         [&](const auto &output) { return persistent(output.second); }))
             continue;
-        if (viewColorCleared && !writesViewColor(pass))
+        if (viewColorCleared && !WritesCameraColor(graph, pass))
             continue;
         auto result = pass;
         result.clearDepth = !pass.writeDepth.empty() && flags != CameraClearFlags::DontClear;
@@ -416,6 +537,7 @@ bool CommandDescEquals(const GraphCommandDesc &a, const GraphCommandDesc &b)
            a.alphaBlend == b.alphaBlend && a.lightIndex == b.lightIndex && a.screenUIList == b.screenUIList &&
            a.worldUILayerMask == b.worldUILayerMask && a.shaderName == b.shaderName &&
            a.parameterBlock == b.parameterBlock && parameterLayoutEquals(a, b) && a.inputBindings == b.inputBindings &&
+           a.completeTextureWrites == b.completeTextureWrites &&
            a.sourceResource == b.sourceResource && a.destinationResource == b.destinationResource &&
            a.copyBytes == b.copyBytes && a.copyWidth == b.copyWidth && a.copyHeight == b.copyHeight &&
            a.copyBufferOffset == b.copyBufferOffset && a.workBinding == b.workBinding;
@@ -435,7 +557,8 @@ bool PassDescEquals(const GraphPassDesc &a, const GraphPassDesc &b)
            a.writeDepth == b.writeDepth && a.resolveColor == b.resolveColor && a.clearColor == b.clearColor &&
            a.clearDepth == b.clearDepth && a.clearColorR == b.clearColorR && a.clearColorG == b.clearColorG &&
            a.clearColorB == b.clearColorB && a.clearColorA == b.clearColorA && a.clearDepthValue == b.clearDepthValue &&
-           a.sideEffect == b.sideEffect && a.events == b.events && a.bufferAccesses.size() == b.bufferAccesses.size() &&
+           a.sideEffect == b.sideEffect && a.asyncCompute == b.asyncCompute && a.events == b.events &&
+           a.bufferAccesses.size() == b.bufferAccesses.size() &&
            std::equal(a.bufferAccesses.begin(), a.bufferAccesses.end(), b.bufferAccesses.begin(), BufferAccessEquals) &&
            CommandListEquals(a.commands, b.commands);
 }
@@ -476,16 +599,18 @@ struct GraphCaptureResources
     std::unordered_map<const RendererSelection *, std::shared_ptr<RendererSelection>> selections;
     std::unordered_map<std::string_view, std::shared_ptr<InxMaterial>> overrides;
 
-    GraphCommandResources Resolve(const GraphCommandDesc &command)
+    GraphCommandResources Resolve(const GraphCommandDesc &command, bool useAuthorSelection = false)
     {
-        GraphCommandResources resources{command.fullscreenProgram, command.rendererSelection, command.overrideMaterialValue};
+        const auto &selection = useAuthorSelection && command.selectionAuthor ? command.selectionAuthor
+                                                                             : command.rendererSelection;
+        GraphCommandResources resources{command.fullscreenProgram, selection, command.overrideMaterialValue};
         if (command.type == GraphCommandType::FullscreenQuad)
             resources.program = acquireProgram(command.shaderName);
-        if (command.rendererSelection) {
-            auto &selected = selections[command.rendererSelection.get()];
+        if (selection) {
+            auto &selected = selections[selection.get()];
             if (!selected) {
-                prepareMaterial(command.rendererSelection->Material());
-                selected = command.rendererSelection->CaptureRenderPublication();
+                prepareMaterial(selection->Material());
+                selected = selection->CaptureRenderPublication();
             }
             resources.selection = selected;
         } else if (!command.overrideMaterial.empty()) {
@@ -506,7 +631,8 @@ struct GraphCaptureResources
     }
 };
 
-RenderGraphDescription CaptureRenderGraphDescription(const RenderGraphDescription &source, GraphCaptureResources &resources)
+RenderGraphDescription CaptureRenderGraphDescription(const RenderGraphDescription &source,
+                                                     GraphCaptureResources &resources)
 {
     auto result = source;
     const auto capture = [](const std::shared_ptr<rhi::ComputeBuffer> &buffer) {
@@ -538,6 +664,25 @@ RenderGraphDescription CaptureRenderGraphDescription(const RenderGraphDescriptio
 }
 } // namespace
 
+bool IsLightingGraphTransition(const RenderGraphDescription &previous, const RenderGraphDescription &next)
+{
+    const auto independent = [](const RenderGraphDescription &graph) {
+        if (graph.name != "Pipeline+Stack" || !graph.workBindings.empty() ||
+            std::any_of(graph.passes.begin(), graph.passes.end(), [](const auto &pass) { return !pass.events.empty(); }) ||
+            std::any_of(graph.buffers.begin(), graph.buffers.end(), [](const auto &buffer) { return bool(buffer.input); }))
+            return false;
+        return std::none_of(graph.textures.begin(), graph.textures.end(), [](const auto &texture) {
+            return texture.role == GraphTextureRole::Persistent || texture.requireCurrentWrite;
+        });
+    };
+    const auto usesDiffuseTrace = [](const RenderGraphDescription &graph) {
+        return std::any_of(graph.passes.begin(), graph.passes.end(),
+                           [](const auto &pass) { return pass.name == "Ray Diffuse World Trace"; });
+    };
+    return previous.sourceRevision != next.sourceRevision && previous.msaaSamples == next.msaaSamples &&
+           independent(previous) && independent(next) && (usesDiffuseTrace(previous) || usesDiffuseTrace(next));
+}
+
 std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
     const RenderGraphDescription &source,
     const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
@@ -547,18 +692,16 @@ std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
         const auto &slots = binding.recipe->GetSlots();
         return std::any_of(slots.begin(), slots.end(), [](const auto &slot) { return slot.external != nullptr; });
     };
-    const bool reusable =
-        source.sourceRevision != 0 &&
-        std::none_of(source.workBindings.begin(), source.workBindings.end(), hasExternalWorkInput) &&
-        std::none_of(source.textures.begin(), source.textures.end(),
-                     [](const auto &texture) {
-                         return texture.role == GraphTextureRole::Persistent || texture.renderTexture ||
-                                texture.renderTextureGeneration;
-                     }) &&
-        std::none_of(source.buffers.begin(), source.buffers.end(),
-                     [](const auto &buffer) {
-                         return buffer.computeBuffer || buffer.input || buffer.bufferAuthor || buffer.inputAuthor;
-                     });
+    const bool reusable = source.sourceRevision != 0 &&
+                          std::none_of(source.workBindings.begin(), source.workBindings.end(), hasExternalWorkInput) &&
+                          std::none_of(source.textures.begin(), source.textures.end(),
+                                       [](const auto &texture) {
+                                           return texture.role == GraphTextureRole::Persistent ||
+                                                  texture.renderTexture || texture.renderTextureGeneration;
+                                       }) &&
+                          std::none_of(source.buffers.begin(), source.buffers.end(), [](const auto &buffer) {
+                              return buffer.computeBuffer || buffer.input || buffer.bufferAuthor || buffer.inputAuthor;
+                          });
     GraphCaptureResources resources{prepareMaterial, acquireProgram, {}, {}};
     if (reusable) {
         if (auto cached = source.captureCache.lock(); cached && cached->sourceRevision == source.sourceRevision) {
@@ -583,6 +726,60 @@ std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
     if (reusable)
         source.captureCache = captured;
     return captured;
+}
+
+bool IsRenderGraphPublicationCurrent(
+    const RenderGraphDescription &published, uint64_t sourceRevision,
+    const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram)
+{
+    if (sourceRevision == 0 || published.sourceRevision != sourceRevision || !published.RenderTextureLayoutsCurrent())
+        return false;
+    for (const auto &texture : published.textures) {
+        if (texture.role == GraphTextureRole::Persistent || texture.renderTexture || texture.renderTextureGeneration) {
+            if (!texture.renderTexture || texture.renderTexture->Acquire() != texture.renderTextureGeneration)
+                return false;
+        }
+    }
+    const auto matchesBufferCapture = [](const std::shared_ptr<rhi::ComputeBuffer> &author,
+                                         const std::shared_ptr<rhi::ComputeBuffer> &captured) {
+        if (!author)
+            return !captured;
+        if (!captured)
+            return false;
+        return author->GetAllocation() == captured->GetAllocation();
+    };
+    for (const auto &buffer : published.buffers) {
+        if (buffer.inputAuthor) {
+            if (!buffer.input || buffer.inputAuthor->IsWaitingForResult() ||
+                buffer.inputAuthor->GetValue() != buffer.computeBuffer)
+                return false;
+        } else if (buffer.bufferAuthor) {
+            if (!matchesBufferCapture(buffer.bufferAuthor, buffer.computeBuffer))
+                return false;
+        }
+    }
+    for (const auto &binding : published.workBindings) {
+        if (!binding.recipe)
+            return false;
+        const auto &slots = binding.recipe->GetSlots();
+        if (slots.size() != binding.externalInputs.size())
+            return false;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (!matchesBufferCapture(slots[i].external, binding.externalInputs[i]))
+                return false;
+        }
+    }
+    if (!prepareMaterial || !acquireProgram)
+        return false;
+    GraphCaptureResources resources{prepareMaterial, acquireProgram, {}, {}};
+    for (const auto &pass : published.passes) {
+        for (const auto &command : pass.commands) {
+            if (!resources.Resolve(command, true).Matches(command))
+                return false;
+        }
+    }
+    return true;
 }
 
 GraphBufferInput::GraphBufferInput(const std::shared_ptr<rhi::ComputeBuffer> &value, uint64_t offset, uint64_t byteSize)
@@ -690,7 +887,7 @@ rhi::TextureViewDimension GraphTextureDesc::SampledViewDimension() const noexcep
 }
 
 void GraphTextureDesc::ValidateSampledInput(const rhi::BindingLayoutEntry &binding, rhi::PixelFormat effectiveFormat,
-                                          std::string_view shaderInput) const
+                                            std::string_view shaderInput) const
 {
     if (SampledViewDimension() != binding.viewDimension)
         throw std::invalid_argument("Texture '" + name + "' has a different dimension from shader input '" +
@@ -698,20 +895,20 @@ void GraphTextureDesc::ValidateSampledInput(const rhi::BindingLayoutEntry &bindi
 
     using SampleType = rhi::TextureSampleType;
     const bool isUnsigned = rhi::IsIntegerFormat(effectiveFormat);
-    const bool matchesSampleType = isUnsigned ? binding.sampleType == SampleType::Uint
-                                             : binding.sampleType == SampleType::Float ||
-                                                   binding.sampleType == SampleType::UnfilterableFloat;
+    const bool matchesSampleType =
+        isUnsigned ? binding.sampleType == SampleType::Uint
+                   : binding.sampleType == SampleType::Float || binding.sampleType == SampleType::UnfilterableFloat;
     if (!matchesSampleType)
         throw std::invalid_argument("Texture '" + name + "' requires " +
-                                    (isUnsigned ? "an unsigned integer" : "a floating-point") +
-                                    " shader input for '" + std::string(shaderInput) + "'");
+                                    (isUnsigned ? "an unsigned integer" : "a floating-point") + " shader input for '" +
+                                    std::string(shaderInput) + "'");
     if (binding.depthRead && !rhi::IsDepthFormat(effectiveFormat))
         throw std::invalid_argument("Texture '" + name + "' must have a depth format for shader input '" +
                                     std::string(shaderInput) + "'");
 }
 
 bool GraphTextureDesc::NeedsSampleResolve(uint32_t frameSamples, bool readsIndividualSamples,
-                                         rhi::PixelFormat effectiveFormat) const
+                                          rhi::PixelFormat effectiveFormat) const
 {
     const bool multisampled = EffectiveSamples(frameSamples) > 1;
     if (readsIndividualSamples && !multisampled)
@@ -806,15 +1003,7 @@ const GraphTextureDesc *ResolveGraphReadOnlyDepth(const RenderGraphDescription &
 const rhi::TextureResource *ResolveGraphTextureAttachment(const rhi::RenderTextureGeneration &generation,
                                                           GraphTextureAttachment attachment) noexcept
 {
-    switch (attachment) {
-    case GraphTextureAttachment::Color:
-        return &generation.ColorAttachment();
-    case GraphTextureAttachment::Depth:
-        return generation.depth.get();
-    case GraphTextureAttachment::Resolve:
-        return generation.color.get();
-    }
-    return {};
+    return GraphPersistentTextureImport::ResolveAttachment(generation, attachment);
 }
 
 rhi::TextureHandle ResolveGraphTextureImport(const GraphTextureDesc &texture)
@@ -995,9 +1184,9 @@ const rhi::ComputeBufferDesc *ResolveGraphComputeBufferDesc(const RenderGraphDes
     return &binding->recipe->GetSlots()[buffer.workSlot].allocation;
 }
 
-FullscreenBufferLayout PrepareGraphFullscreenBuffer(
-    const RenderGraphDescription &graph, const GraphBufferDesc &buffer, const ShaderResourceLayout &resource,
-    const FullscreenParameters &parameters, uint32_t inputIndex)
+FullscreenBufferLayout PrepareGraphFullscreenBuffer(const RenderGraphDescription &graph, const GraphBufferDesc &buffer,
+                                                    const ShaderResourceLayout &resource,
+                                                    const FullscreenParameters &parameters, uint32_t inputIndex)
 {
     if (!resource.binding.readOnlyStorage)
         throw std::invalid_argument("Fullscreen buffer input '" + resource.name + "' must be read-only");
@@ -1017,7 +1206,7 @@ FullscreenBufferLayout PrepareGraphFullscreenBuffer(
 }
 
 FullscreenBufferRange FullscreenBufferLayout::BindRange(const GraphBufferDesc &buffer, uint64_t byteSize,
-                                                       const rhi::DeviceCaps &capabilities) const
+                                                        const rhi::DeviceCaps &capabilities) const
 {
     const auto alignment = capabilities.limits.minStorageBufferOffsetAlignment;
     constexpr auto maxShaderByteOffset = std::numeric_limits<uint32_t>::max();
@@ -1042,56 +1231,62 @@ bool IsDisplayTailPass(const GraphPassDesc &pass, std::string_view shader)
         pass.clearColor || pass.clearDepth)
         return false;
     const auto &command = pass.commands.front();
-    return command.type == GraphCommandType::FullscreenQuad && command.shaderName == shader &&
-           !command.depthTest && !command.depthWrite && !command.alphaBlend && command.inputBindings.size() == 1 &&
+    return command.type == GraphCommandType::FullscreenQuad && command.shaderName == shader && !command.depthTest &&
+           !command.depthWrite && !command.alphaBlend && command.inputBindings.size() == 1 &&
            command.inputBindings.front().first == "source_tex" &&
            command.inputBindings.front().second == pass.readTextures.front();
 }
 
-void ForwardResolvedColorToDisplay(RenderGraphDescription &desc)
+bool IsFullResolutionHdr(const GraphTextureDesc &texture)
+{
+    return texture.format == rhi::PixelFormat::RGBA16SFloat && texture.width == 0 && texture.height == 0 &&
+           texture.sizeDivisor <= 1 && texture.samples == 1 && !texture.isVolume;
+}
+
+bool ForwardResolvedColorToDisplay(RenderGraphDescription &desc)
 {
     constexpr std::string_view copyShader = "infernux/internal/fullscreen_copy";
     const auto boundary = desc.linearOutputPassCount;
     if (!desc.outputDisplayEncoded || desc.linearOutputTexture != desc.outputTexture || boundary == 0 ||
         boundary >= desc.passes.size() || desc.passes.size() - boundary < 2)
-        return;
+        return false;
 
     auto &passes = desc.passes;
     auto &toLinear = passes[boundary - 1];
     auto &encode = passes[boundary];
     auto &toDisplay = passes[boundary + 1];
-    if (toLinear.name != "TAA_Commit" || encode.name != "_DisplayEncode" || toDisplay.name != "_DisplayEncode_Commit" ||
+    if (encode.name != "_DisplayEncode" || toDisplay.name != "_DisplayEncode_Commit" ||
         !IsDisplayTailPass(toLinear, copyShader) || !IsDisplayTailPass(encode, "infernux/internal/display_encode") ||
         !IsDisplayTailPass(toDisplay, copyShader))
-        return;
+        return false;
 
     const auto &color = desc.outputTexture;
     const auto resolved = toLinear.readTextures.front();
     const auto intermediate = encode.writeColors.front().second;
     if (toLinear.writeColors.front().second != color || encode.readTextures.front() != color ||
         toDisplay.readTextures.front() != intermediate || toDisplay.writeColors.front().second != color)
-        return;
+        return false;
 
     const auto texture = [&](const std::string &name) {
-        return std::find_if(desc.textures.begin(), desc.textures.end(), [&](const auto &item) { return item.name == name; });
-    };
-    const auto fullHdr = [&](const auto &item, GraphTextureRole role) {
-        return item != desc.textures.end() && item->role == role && item->format == rhi::PixelFormat::RGBA16SFloat &&
-               item->width == 0 && item->height == 0 && item->sizeDivisor == 0 && item->samples == 1;
+        return std::find_if(desc.textures.begin(), desc.textures.end(),
+                            [&](const auto &item) { return item.name == name; });
     };
     const auto camera = texture(color);
     const auto temporary = texture(intermediate);
-    if (camera == desc.textures.end() || !camera->IsViewColor() || !fullHdr(temporary, GraphTextureRole::Transient) ||
-        !fullHdr(texture(resolved), GraphTextureRole::TemporalWrite))
-        return;
+    const auto source = texture(resolved);
+    if (camera == desc.textures.end() || !camera->IsViewColor() ||
+        temporary == desc.textures.end() || temporary->role != GraphTextureRole::Transient ||
+        !IsFullResolutionHdr(*temporary) || source == desc.textures.end() || !IsFullResolutionHdr(*source) ||
+        (source->role != GraphTextureRole::Transient && source->role != GraphTextureRole::TemporalWrite))
+        return false;
     if (std::any_of(passes.begin(), passes.end(), [&](const auto &pass) {
             return &pass != &encode && &pass != &toDisplay &&
                    (pass.ReadsTexture(intermediate) || pass.WritesTexture(intermediate));
         }))
-        return;
+        return false;
 
-    // Both copies preserve FP16 texels. Encode directly from the TAA history
-    // without sampling the camera attachment we are about to overwrite.
+    // Both copies preserve FP16 texels. Encode directly from the final linear
+    // image without sampling the camera attachment we are about to overwrite.
     encode.readTextures.front() = resolved;
     encode.commands.front().inputBindings.front().second = resolved;
     encode.writeColors.front().second = color;
@@ -1100,10 +1295,59 @@ void ForwardResolvedColorToDisplay(RenderGraphDescription &desc)
     desc.textures.erase(temporary);
     desc.linearOutputTexture = resolved;
     --desc.linearOutputPassCount;
+    return true;
 }
 
-void CommitCameraColor(RenderGraphDescription &desc, rhi::PixelFormat colorFormat,
-                       const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram)
+void ForwardTemporalColorToPostEffects(RenderGraphDescription &desc)
+{
+    // The normalized display node already writes the camera attachment again.
+    // Between TAA and that node only explicit reads in the final effect mount
+    // can consume camera color. Forward equal FP16 texels from their producer.
+    const auto boundary = desc.linearOutputPassCount;
+    auto &passes = desc.passes;
+    const auto &color = desc.outputTexture;
+    if (boundary == 0 || boundary >= passes.size() || desc.linearOutputTexture == color ||
+        passes[boundary].name != "_DisplayEncode" || !passes[boundary].WritesTexture(color))
+        return;
+    const auto encode = passes.begin() + boundary;
+    const auto commit = std::find_if(passes.begin(), encode, [](const auto &pass) { return pass.name == "TAA_Commit"; });
+    if (commit == passes.begin() || commit == encode ||
+        !IsDisplayTailPass(*commit, "infernux/internal/fullscreen_copy") ||
+        commit->writeColors.front().second != color)
+        return;
+    const auto resolve = std::prev(commit);
+    const auto &history = commit->readTextures.front();
+    const auto *resolveCommand = resolve->PrimaryCommand();
+    if (resolve->name != "TAA_Resolve" || !resolveCommand ||
+        resolveCommand->shaderName != "infernux/post/temporal_aa" || !resolve->WritesTexture(history))
+        return;
+    const auto texture = std::find_if(desc.textures.begin(), desc.textures.end(),
+                                      [&](const auto &item) { return item.name == history; });
+    if (texture == desc.textures.end() || texture->role != GraphTextureRole::TemporalWrite ||
+        !IsFullResolutionHdr(*texture))
+        return;
+    constexpr std::string_view finalMount = "effects/final/";
+    for (auto pass = std::next(commit); pass != encode; ++pass) {
+        const auto *command = pass->PrimaryCommand();
+        if (pass->name.compare(0, finalMount.size(), finalMount) != 0 || pass->type != GraphPassType::Raster ||
+            pass->commands.size() != 1 || command->type != GraphCommandType::FullscreenQuad ||
+            pass->sideEffect || !pass->events.empty() || pass->WritesTexture(color) || pass->WritesTexture(history) ||
+            (pass->ReadsTexture(color) && (!command->BindsResource(color) || pass->ReadsTexture(history))))
+            return;
+    }
+    for (auto pass = std::next(commit); pass != encode; ++pass) {
+        std::replace(pass->readTextures.begin(), pass->readTextures.end(), color, history);
+        for (auto &binding : pass->commands.front().inputBindings)
+            if (binding.second == color)
+                binding.second = history;
+    }
+    passes.erase(commit);
+    --desc.linearOutputPassCount;
+}
+
+void CommitCameraColor(
+    RenderGraphDescription &desc, rhi::PixelFormat colorFormat,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram)
 {
     const auto source = std::find_if(desc.textures.begin(), desc.textures.end(),
                                      [&](const auto &texture) { return texture.name == desc.outputTexture; });
@@ -1112,8 +1356,8 @@ void CommitCameraColor(RenderGraphDescription &desc, rhi::PixelFormat colorForma
         return;
 
     const auto sourceName = source->name;
-    const bool sameExtent = source->role != GraphTextureRole::Persistent && source->width == 0 &&
-                            source->height == 0 && source->sizeDivisor <= 1;
+    const bool sameExtent = source->role != GraphTextureRole::Persistent && source->width == 0 && source->height == 0 &&
+                            source->sizeDivisor <= 1;
     auto target = std::find_if(desc.textures.begin(), desc.textures.end(),
                                [](const auto &texture) { return texture.IsViewColor(); });
     if (target == desc.textures.end()) {
@@ -1151,7 +1395,8 @@ void CommitCameraColor(RenderGraphDescription &desc, rhi::PixelFormat colorForma
 
 RenderGraphDescription NormalizeRenderGraphForOutput(
     RenderGraphDescription desc, bool hasOutputTexture, rhi::SampleCount actualSamples, rhi::PixelFormat colorFormat,
-    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram)
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram,
+    bool forwardTemporalColor)
 {
     if (hasOutputTexture) {
         desc.msaaSamples = static_cast<int>(actualSamples);
@@ -1170,7 +1415,8 @@ RenderGraphDescription NormalizeRenderGraphForOutput(
                           desc.passes.end());
     } else if (actualSamples == rhi::SampleCount::One && desc.msaaSamples == 1 &&
                colorFormat == rhi::PixelFormat::RGBA16SFloat) {
-        ForwardResolvedColorToDisplay(desc);
+        if (ForwardResolvedColorToDisplay(desc) && forwardTemporalColor)
+            ForwardTemporalColorToPostEffects(desc);
     }
     CommitCameraColor(desc, colorFormat, acquireProgram);
     return desc;
@@ -1205,8 +1451,7 @@ MaterialPassPipelineDescriptor ResolveMaterialPass(const RenderGraphDescription 
     }
     // The topology builder's implicit color target applies only to a pass
     // without an explicit depth output; depth-only really means depth-only.
-    if (colors.empty() && pass.writeDepth.empty() && result.target != ShaderCompileTarget::Depth &&
-        result.target != ShaderCompileTarget::Shadow)
+    if (UsesImplicitCameraColor(pass))
         result.colorFormats = {view.colorFormat};
     const auto setDepth = [&](const GraphTextureDesc &item) {
         result.depthFormat = item.EffectiveFormat(view);

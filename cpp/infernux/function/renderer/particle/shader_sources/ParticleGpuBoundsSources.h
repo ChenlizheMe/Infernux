@@ -75,7 +75,8 @@ struct GpuParticleBoundsShaderSources
 
 inline std::string_view GpuParticleBoundsShaderSources::Prepare() noexcept
 {
-    static const std::string Source = shader_sources::bounds::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
+    static const std::string Source =
+        shader_sources::bounds::BuildShader(R"slang([shader("compute")] [numthreads(1, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     // Always-simulate emitters do not consume visibility feedback. Leaving
     // that word to the graphics culler removes a cross-queue read/write race

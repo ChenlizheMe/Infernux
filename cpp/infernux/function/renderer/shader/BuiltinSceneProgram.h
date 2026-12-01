@@ -32,11 +32,10 @@ inline ShaderTargetCode LoadBuiltinSceneProgram(BuiltinSceneProgram program)
 inline ShaderTargetCode LoadBuiltinTextureRegionProgram(rhi::PixelFormat format, rhi::SampleCount samples)
 {
     const bool multisample = samples != rhi::SampleCount::One;
-    const auto program = rhi::IsDepthFormat(format)
-                             ? (multisample ? BuiltinSceneProgram::TextureRegionDepthMS
-                                            : BuiltinSceneProgram::TextureRegionDepth)
-                             : (multisample ? BuiltinSceneProgram::TextureRegionColorMS
-                                            : BuiltinSceneProgram::TextureRegionColor);
+    const auto program =
+        rhi::IsDepthFormat(format)
+            ? (multisample ? BuiltinSceneProgram::TextureRegionDepthMS : BuiltinSceneProgram::TextureRegionDepth)
+            : (multisample ? BuiltinSceneProgram::TextureRegionColorMS : BuiltinSceneProgram::TextureRegionColor);
     return LoadBuiltinSceneProgram(program);
 }
 

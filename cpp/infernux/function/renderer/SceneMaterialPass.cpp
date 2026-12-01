@@ -2,39 +2,18 @@
 
 #include "MaterialPipelineState.h"
 #include "MeshVertexLayout.h"
+#include "rhi/RhiBindingComparison.h"
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace infernux
 {
-namespace
-{
-bool SameResources(const rhi::BindGroupDesc &a, const rhi::BindGroupDesc &b)
-{
-    if (a.layout != b.layout || a.bufferCount != b.bufferCount || a.textureCount != b.textureCount)
-        return false;
-    for (uint32_t i = 0; i < a.bufferCount; ++i) {
-        const auto &x = a.buffers[i];
-        const auto &y = b.buffers[i];
-        if (x.binding != y.binding || x.type != y.type || x.buffer != y.buffer || x.offset != y.offset ||
-            x.byteSize != y.byteSize)
-            return false;
-    }
-    for (uint32_t i = 0; i < a.textureCount; ++i) {
-        const auto &x = a.textures[i];
-        const auto &y = b.textures[i];
-        if (x.binding != y.binding || x.type != y.type || x.texture != y.texture || x.sampler != y.sampler ||
-            x.depthRead != y.depthRead)
-            return false;
-    }
-    return true;
-}
-} // namespace
 
-SceneMaterialPass::SceneMaterialPass(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> artifact,
-                                     const RenderState &state, const MaterialPassPipelineDescriptor &pass,
-                                     bool visibleInstances)
+SceneMaterialPipeline::SceneMaterialPipeline(rhi::Device &device, std::shared_ptr<const ShaderProgramArtifact> artifact,
+                                             const RenderState &state, const MaterialPassPipelineDescriptor &pass,
+                                             bool visibleInstances)
     : m_device(device), m_artifact(std::move(artifact))
 {
     if (!m_artifact)
@@ -50,10 +29,43 @@ SceneMaterialPass::SceneMaterialPass(rhi::Device &device, std::shared_ptr<const 
         if (code.stage == rhi::ShaderStage::Vertex)
             pipeline.vertexInput = MeshVertexLayout(code.inputs);
     }
-    m_pipeline = device.CreateGraphicsPipeline(pipeline);
-    if (!m_pipeline.IsValid())
+    m_preparation = device.PrepareGraphicsPipeline(pipeline);
+    if (!m_preparation.publish)
+        throw std::runtime_error("Scene material pipeline preparation failed: " + m_artifact->key.stages.ToString());
+}
+
+SceneMaterialPipeline::~SceneMaterialPipeline()
+{
+    auto &completion = m_preparation.completion;
+    if (completion.IsValid() && !completion.IsComplete()) {
+        completion.Cancel();
+        JobSystem::Get().WaitPassiveCompletion(completion);
+    }
+    m_device.Release(m_handle);
+}
+
+void SceneMaterialPipeline::Publish(rhi::GraphicsPipelineHandle handle)
+{
+    if (!handle.IsValid())
         throw std::runtime_error("Scene material pipeline creation failed: " + m_artifact->key.stages.ToString());
-    for (const auto &resource : m_program->GetResources()) {
+    m_handle = handle;
+}
+
+bool SceneMaterialPipeline::TryPublish()
+{
+    if (!m_preparation.IsReady())
+        return false;
+    if (m_preparation.publish) {
+        auto preparation = std::exchange(m_preparation, {});
+        Publish(preparation.publish());
+    }
+    return m_handle.IsValid();
+}
+
+SceneMaterialPass::SceneMaterialPass(rhi::Device &device, std::shared_ptr<SceneMaterialPipeline> pipeline)
+    : m_device(device), m_pipeline(std::move(pipeline))
+{
+    for (const auto &resource : m_pipeline->Program().GetResources()) {
         if (resource.set != 0 || resource.binding.type != rhi::BindingType::UniformBuffer)
             continue;
         Uniform value{resource, MaterialUniformLayout(resource.value.fields), {}, {}};
@@ -69,7 +81,6 @@ SceneMaterialPass::~SceneMaterialPass()
             m_device.Release(group.handle);
     for (const auto &uniform : m_uniforms)
         m_device.Release(uniform.buffer);
-    m_device.Release(m_pipeline);
 }
 
 bool SceneMaterialPass::Prepare(std::shared_ptr<const InxMaterial> material,
@@ -80,10 +91,11 @@ bool SceneMaterialPass::Prepare(std::shared_ptr<const InxMaterial> material,
     if (m_views.size() <= view)
         m_views.resize(view + 1);
     auto &previousGroups = m_views[view];
-    previousGroups.resize(m_program->GetBindingLayouts().size());
+    const auto &program = m_pipeline->Program();
+    previousGroups.resize(program.GetBindingLayouts().size());
     std::vector<rhi::BindGroupDesc> groups(previousGroups.size());
     for (size_t i = 0; i < groups.size(); ++i)
-        groups[i].layout = m_program->GetBindingLayouts()[i];
+        groups[i].layout = program.GetBindingLayouts()[i];
     for (auto &uniform : m_uniforms) {
         if (changed) {
             std::fill(uniform.bytes.begin(), uniform.bytes.end(), std::byte{});
@@ -115,14 +127,14 @@ bool SceneMaterialPass::Prepare(std::shared_ptr<const InxMaterial> material,
     m_valueVersion = material->GetVersion();
     m_values = std::move(material);
     m_parameters = parameters;
-    for (const auto &resource : m_program->GetResources()) {
+    for (const auto &resource : program.GetResources()) {
         if ((resource.set != 0 || resource.binding.type != rhi::BindingType::UniformBuffer) &&
             !resolve(resource, groups[resource.set]))
             return false;
     }
     for (size_t i = 0; i < groups.size(); ++i) {
         auto &previous = previousGroups[i];
-        if (previous.handle.IsValid() && SameResources(previous.description, groups[i]))
+        if (previous.handle.IsValid() && rhi::SameBindGroupResources(previous.description, groups[i]))
             continue;
         auto next = m_device.CreateBindGroup(groups[i]);
         if (!next.IsValid())
@@ -135,9 +147,10 @@ bool SceneMaterialPass::Prepare(std::shared_ptr<const InxMaterial> material,
 
 void SceneMaterialPass::Bind(const rhi::GraphicsCommandEncoder &encoder, uint32_t view) const
 {
-    encoder.BindPipeline(m_pipeline);
+    const auto pipeline = m_pipeline->Handle();
+    encoder.BindPipeline(pipeline);
     const auto &groups = m_views[view];
     for (uint32_t i = 0; i < groups.size(); ++i)
-        encoder.BindGroup(m_pipeline, i, groups[i].handle);
+        encoder.BindGroup(pipeline, i, groups[i].handle);
 }
 } // namespace infernux

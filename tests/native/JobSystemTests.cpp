@@ -615,6 +615,40 @@ void TestParallelForBoundsTaskFanOutAndPropagatesFailure()
     infernux::JobSystem::Shutdown();
 }
 
+void TestWorkStealingAcrossWorkerShards()
+{
+    infernux::JobSystem::Initialize(4);
+    auto &jobs = infernux::JobSystem::Get();
+    jobs.ResetProfilerCounters();
+
+    // One worker recursively spawns 512 child tasks into its own local shard;
+    // idle sibling workers must steal across shards and complete them rapidly.
+    std::atomic<uint32_t> executed{0};
+    auto group = jobs.CreateTaskGroup(infernux::JobDomain::Runtime, infernux::JobPriority::High);
+    auto parent = jobs.Schedule(group, [&jobs, &group, &executed] {
+        for (uint32_t i = 0; i < 512; ++i) {
+            jobs.Schedule(group, [&executed] { executed.fetch_add(1, std::memory_order_relaxed); });
+        }
+    });
+    jobs.Wait(parent);
+    group.Close();
+    jobs.Wait(group.Fence());
+    Require(executed.load(std::memory_order_relaxed) == 512, "work-stealing dropped worker-spawned tasks");
+
+    infernux::JobSystem::Shutdown();
+}
+
+void TestJobHandleCanOutliveItsWorkerPool()
+{
+    infernux::JobSystem::Initialize(2);
+    auto &jobs = infernux::JobSystem::Get();
+    auto handle = jobs.Schedule([] {});
+    infernux::JobSystem::Shutdown();
+    Require(handle.IsComplete(), "shutdown did not complete the retained job");
+    std::thread release([handle = std::move(handle)]() mutable { handle = {}; });
+    release.join();
+}
+
 } // namespace
 
 int main()
@@ -638,6 +672,8 @@ int main()
         TestProfilerResetWhileWorkerIsRunning();
         TestParallelForChunksCoversEachIndexOnce();
         TestParallelForBoundsTaskFanOutAndPropagatesFailure();
+        TestWorkStealingAcrossWorkerShards();
+        TestJobHandleCanOutliveItsWorkerPool();
     } catch (const std::exception &error) {
         std::cerr << "JobSystem test failed: " << error.what() << '\n';
         infernux::JobSystem::Shutdown();

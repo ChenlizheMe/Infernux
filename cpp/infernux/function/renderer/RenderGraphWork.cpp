@@ -1,10 +1,13 @@
 #include "RenderGraphWork.h"
 #include "RenderGraphTemporalHistory.h"
 #include "RenderViewSchedule.h"
+#include "RhiRenderGraphProgram.h"
 #include "raytracing/RayWorldMaterials.h"
+#include "rhi/ComputePassContext.h"
 #include "rhi/RhiBuffer.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeKernel.h"
+#include "rhi/RenderViewContext.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -23,7 +26,8 @@ const std::string &GraphReadResource(const GraphPassDesc &pass, const ShaderReso
             port = "ray_data_pages";
     }
     const auto &inputs = pass.PrimaryCommand()->inputBindings;
-    const auto binding = std::find_if(inputs.begin(), inputs.end(), [&](const auto &item) { return item.first == port; });
+    const auto binding =
+        std::find_if(inputs.begin(), inputs.end(), [&](const auto &item) { return item.first == port; });
     if (binding == inputs.end())
         throw std::invalid_argument("Graph compute input is not bound: " + pass.name + "." + port);
     return binding->second;
@@ -54,14 +58,25 @@ rhi::ComputeGraphReads::Buffer GraphComputeBufferRead(const GraphPassDesc &pass,
     return {allocation->GetBuffer(), buffer.byteOffset, buffer.byteSize, std::move(allocation)};
 }
 
-std::vector<GraphWorkDispatchUse::Texture> DescribeWorkTextures(const GraphPassDesc &pass,
+struct ReflectedWorkTexture
+{
+    std::string resource;
+    bool sampled = false;
+    bool sampler = false;
+    bool storageRead = false;
+    bool storageWrite = false;
+
+    [[nodiscard]] bool Reads() const noexcept { return sampled || storageRead || (sampler && !storageWrite); }
+};
+
+std::vector<ReflectedWorkTexture> DescribeWorkTextures(const GraphPassDesc &pass,
                                                               const rhi::ComputeWorkDispatch &dispatch)
 {
-    std::vector<GraphWorkDispatchUse::Texture> textures;
-    const auto use = [&](const std::string &name) -> GraphWorkDispatchUse::Texture & {
+    std::vector<ReflectedWorkTexture> textures;
+    const auto use = [&](const std::string &name) -> ReflectedWorkTexture & {
         const auto found = std::find_if(textures.begin(), textures.end(),
                                         [&](const auto &texture) { return texture.resource == name; });
-        return found == textures.end() ? textures.emplace_back(GraphWorkDispatchUse::Texture{name}) : *found;
+        return found == textures.end() ? textures.emplace_back(ReflectedWorkTexture{name}) : *found;
     };
     for (const auto &name : pass.readTextures)
         use(name).sampled = true;
@@ -105,34 +120,50 @@ std::vector<GraphWorkDispatchUse> DescribeGraphWorkPass(const RenderGraphDescrip
     result.reserve(work.recipe->GetDispatches().size());
     for (const auto &dispatch : work.recipe->GetDispatches()) {
         auto &uses = result.emplace_back();
-        const auto addBuffer = [&](std::string_view name, GraphWorkBufferAccess access) {
-            const auto found = std::find_if(uses.buffers.begin(), uses.buffers.end(),
-                                            [&](const auto &use) { return use.resource == name; });
-            if (found == uses.buffers.end())
-                uses.buffers.push_back({std::string(name), static_cast<uint8_t>(access)});
-            else
-                found->access |= static_cast<uint8_t>(access);
+        const auto useBuffer = [&](std::string_view name) -> GraphWorkAccess & {
+            const auto found = std::find_if(uses.begin(), uses.end(), [&](const auto &use) { return use.resource == name; });
+            return found == uses.end() ? uses.emplace_back(GraphWorkAccess{std::string(name)}) : *found;
         };
+        const auto readBuffer = [&](std::string_view name, rhi::Access access, rhi::PipelineStage stages) {
+            auto &use = useBuffer(name);
+            use.readAccess = use.readAccess | access;
+            use.readStages = use.readStages | stages;
+        };
+        constexpr auto compute = rhi::PipelineStage::ComputeShader;
         const auto &types = dispatch.kernel->GetBufferBindingTypes();
         for (size_t index = 0; index < dispatch.bindings.size(); ++index) {
             const auto &binding = dispatch.bindings[index];
             const auto name = names[binding.range.slot];
             const auto bits = static_cast<uint8_t>(binding.access);
             if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Read))
-                addBuffer(name, types[index] == rhi::BindingType::UniformBuffer ? GraphWorkBufferAccess::UniformRead
-                                                                                : GraphWorkBufferAccess::StorageRead);
+                readBuffer(name, types[index] == rhi::BindingType::UniformBuffer ? rhi::Access::UniformRead
+                                                                              : rhi::Access::ShaderRead, compute);
             if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Write))
-                addBuffer(name, GraphWorkBufferAccess::StorageWrite);
+                useBuffer(name).writes = true;
         }
         if (dispatch.indirectArguments)
-            addBuffer(names[dispatch.indirectArguments->slot], GraphWorkBufferAccess::IndirectRead);
+            readBuffer(names[dispatch.indirectArguments->slot], rhi::Access::IndirectRead, rhi::PipelineStage::DrawIndirect);
         for (const auto &access : pass.bufferAccesses)
             if (access.type == GraphBufferAccessType::StorageRead)
-                addBuffer(access.resource, GraphWorkBufferAccess::StorageRead);
+                readBuffer(access.resource, rhi::Access::ShaderRead, compute);
         for (const auto &resource : dispatch.kernel->GetGraphReadBindings())
             if (resource.binding.type == rhi::BindingType::StorageBuffer)
-                addBuffer(GraphReadResource(pass, resource), GraphWorkBufferAccess::StorageRead);
-        uses.textures = DescribeWorkTextures(pass, dispatch);
+                readBuffer(GraphReadResource(pass, resource), rhi::Access::ShaderRead, compute);
+
+        for (auto &texture : DescribeWorkTextures(pass, dispatch)) {
+            const auto description = std::find_if(graph.textures.begin(), graph.textures.end(),
+                                                  [&](const auto &item) { return item.name == texture.resource; });
+            if (description == graph.textures.end())
+                throw std::invalid_argument("Graph work uses an unknown texture: " + texture.resource);
+            auto layout = rhi::TextureLayout::ShaderReadOnly;
+            if (texture.storageRead || texture.storageWrite)
+                layout = rhi::TextureLayout::General;
+            else if (description->IsDepth())
+                layout = rhi::TextureLayout::DepthStencilReadOnly;
+            const bool reads = texture.Reads();
+            uses.push_back({std::move(texture.resource), layout, reads ? rhi::Access::ShaderRead : rhi::Access::None,
+                            reads ? compute : rhi::PipelineStage::None, texture.storageWrite});
+        }
     }
     return result;
 }
@@ -153,6 +184,151 @@ std::shared_ptr<rhi::ComputeBuffer> ReuseGraphBuffer(const RenderGraphWorkStorag
     return owner;
 }
 } // namespace
+
+std::vector<GraphWorkTextureOverwrite>
+ResolveGraphWorkTextureOverwrites(const RenderGraphDescription &graph, const GraphPassDesc &pass,
+                                  const rhi::RenderViewContext &view)
+{
+    const auto &command = *pass.PrimaryCommand();
+    std::vector<GraphWorkTextureOverwrite> overwrites;
+    if (command.completeTextureWrites.empty())
+        return overwrites;
+
+    const auto boundTexture = [&](std::string_view port) -> const GraphTextureDesc * {
+        const auto input = std::find_if(command.inputBindings.begin(), command.inputBindings.end(),
+                                        [&](const auto &item) { return item.first == port; });
+        if (input == command.inputBindings.end())
+            return nullptr;
+        const auto texture = std::find_if(graph.textures.begin(), graph.textures.end(),
+                                          [&](const auto &item) { return item.name == input->second; });
+        // Sampled asset extents come from the physical publication, not the view.
+        return texture == graph.textures.end() || texture->IsSampledImport() ? nullptr : &*texture;
+    };
+    const auto &dispatches = FindGraphWorkBinding(graph, command.workBinding)->recipe->GetDispatches();
+    for (const auto &port : command.completeTextureWrites) {
+        const auto *output = boundTexture(port);
+        const auto priorCount = overwrites.size();
+        if (output) {
+            const auto extent = output->ResolveExtent(view.width, view.height);
+            for (uint32_t index = 0; index < dispatches.size(); ++index) {
+                const auto &dispatch = dispatches[index];
+                const auto *domain = boundTexture(dispatch.textureDomain);
+                if (!domain || domain->ResolveExtent(view.width, view.height) != extent)
+                    continue;
+                const auto &resources = dispatch.kernel->GetGraphReadBindings();
+                const auto findsImage = [&](std::string_view name, auto accepts) {
+                    return std::any_of(resources.begin(), resources.end(), [&](const auto &resource) {
+                        return resource.name == name &&
+                               resource.binding.viewDimension == rhi::TextureViewDimension::Texture2D &&
+                               accepts(resource.binding);
+                    });
+                };
+                if (findsImage(dispatch.textureDomain, [](const auto &binding) {
+                        return binding.type == rhi::BindingType::StorageTexture ||
+                               binding.type == rhi::BindingType::SampledTexture;
+                    }) &&
+                    findsImage(port, [](const auto &binding) {
+                        return binding.type == rhi::BindingType::StorageTexture &&
+                               binding.storageAccess == rhi::StorageTextureAccess::WriteOnly;
+                    }))
+                    overwrites.push_back({index, output->name});
+            }
+        }
+        if (overwrites.size() == priorCount)
+            throw std::invalid_argument("Graph Work writes_all requires a write-only 2D texture matching its dispatch extent: " +
+                                        pass.name + "." + port);
+    }
+    return overwrites;
+}
+
+GraphWorkPassPlan PrepareGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass,
+                                       const rhi::RenderViewContext &view,
+                                       const std::vector<GraphWorkDispatchUse> &dispatches)
+{
+    const auto overwrites = ResolveGraphWorkTextureOverwrites(graph, pass, view);
+    GraphWorkPassPlan plan{pass.asyncCompute ? rhi::QueueRole::Compute : rhi::QueueRole::Graphics, pass.sideEffect, {}};
+    plan.nodes.reserve(dispatches.size());
+    for (uint32_t dispatch = 0; dispatch < dispatches.size(); ++dispatch) {
+        auto &node = plan.nodes.emplace_back();
+        node.accesses.reserve(dispatches[dispatch].size());
+        for (const auto &use : dispatches[dispatch]) {
+            const bool fullyOverwrites = use.writes && use.IsTexture() &&
+                std::any_of(overwrites.begin(), overwrites.end(), [&](const auto &write) {
+                    return write.dispatch == dispatch && write.texture == use.resource;
+                });
+            node.accesses.push_back({use, !fullyOverwrites});
+        }
+    }
+    return plan;
+}
+
+void DeclareGraphWorkNode(RhiRenderGraphProgram &program, uint32_t passId, const GraphWorkPassPlan &work,
+                          uint32_t dispatch, const ResolveGraphWorkResource &resolve)
+{
+    using Usage = GraphResourceUsage;
+    using rhi::Access;
+    using rhi::PipelineStage;
+    using rhi::TextureLayout;
+    auto &pass = program.Declarations()[passId];
+    auto &versions = program.ResourceVersions();
+    pass.queue = static_cast<uint8_t>(work.queue);
+    pass.sideEffect = work.sideEffect;
+    const auto find = [](auto &uses, uint32_t id) {
+        return std::find_if(uses.begin(), uses.end(), [id](const auto &use) { return use.resource.id == id; });
+    };
+    const auto checkAlias = [](const GraphScheduleAccess &a, const GraphScheduleAccess &b) {
+        if (a.resource != b.resource || a.layout != b.layout)
+            throw std::invalid_argument("Graph Work resource aliases require the same version and layout");
+    };
+    const auto merge = [&](auto &uses, const GraphScheduleAccess &use) {
+        const auto found = find(uses, use.resource.id);
+        if (found == uses.end()) {
+            uses.push_back(use);
+            return;
+        }
+        checkAlias(*found, use);
+        found->usage = found->usage | use.usage;
+        found->access = found->access | use.access;
+        found->stages = found->stages | use.stages;
+        found->retainProducer |= use.retainProducer;
+    };
+    for (const auto &[access, retainsPreviousContents] : work.nodes[dispatch].accesses) {
+        const auto resource = resolve(access);
+        if (!versions.Owns(resource) || versions.Latest(resource.id) != resource)
+            throw std::invalid_argument("Graph Work requires a current resource version: " + access.resource);
+        if (access.Reads()) {
+            auto usage = Usage::Read;
+            if (access.layout == TextureLayout::General)
+                usage = usage | Usage::Storage;
+            else if (rhi::HasAny(access.readAccess, Access::ShaderRead | Access::UniformRead))
+                usage = usage | Usage::ShaderRead;
+            if (access.layout == TextureLayout::DepthStencilReadOnly)
+                usage = usage | Usage::DepthRead;
+            if (rhi::HasAny(access.readAccess, Access::IndirectRead))
+                usage = usage | Usage::IndirectArgument;
+            merge(pass.reads, {resource, usage, access.readStages, access.readAccess, access.layout});
+        }
+        if (access.writes) {
+            GraphScheduleAccess write{resource, Usage::Write | (access.IsTexture() ? Usage::Storage : Usage::None),
+                                      PipelineStage::ComputeShader, Access::ShaderWrite, access.layout};
+            write.retainProducer = retainsPreviousContents;
+            merge(pass.writes, write);
+        }
+    }
+    for (const auto &write : pass.writes) {
+        const auto read = find(pass.reads, write.resource.id);
+        if (read != pass.reads.end())
+            checkAlias(*read, write);
+    }
+    for (auto &write : pass.writes) {
+        auto &previous = pass.reads.emplace_back(write.resource, Usage::Read | Usage::VersionDependency);
+        previous.retainProducer = write.retainProducer;
+        if (!previous.retainProducer)
+            write.usage = write.usage | Usage::Discard;
+        write.retainProducer = true;
+        write.resource = versions.Advance(write.resource);
+    }
+}
 
 void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph)
 {
@@ -198,14 +374,32 @@ std::unordered_set<std::string_view> CollectGraphWorkStorageTextures(const Rende
     return textures;
 }
 
+void PublishGraphWorkTexture(rhi::ComputeGraphReads &publications, const std::string &name, const rhi::Device &device,
+                             const rhi::TextureViewDesc &description, rhi::TextureViewHandle view,
+                             rhi::SamplerHandle sampler, std::shared_ptr<const void> owner)
+{
+    rhi::TextureDesc allocation;
+    if (!device.GetTextureDesc(description.texture, allocation))
+        throw std::logic_error("Graph compute texture has no resident allocation: " + name);
+    const auto mipExtent = [mip = description.baseMip](uint32_t size) { return std::max(1u, size >> mip); };
+    const auto usage = description.usage == rhi::TextureUsageFlags::None ? allocation.usage : description.usage;
+    const auto format = description.format == rhi::PixelFormat::Undefined ? allocation.format : description.format;
+    const auto depth = description.dimension == rhi::TextureViewDimension::Texture3D ? allocation.depthOrLayers : 1u;
+    publications.textures.emplace(name, rhi::ComputeGraphReads::Texture{
+        view, sampler, std::move(owner), format, allocation.samples, usage, description.dimension,
+        {mipExtent(allocation.width), mipExtent(allocation.height), mipExtent(depth)}});
+}
+
 void PublishGraphWorkHistoryTexture(rhi::ComputeGraphReads &publications, const GraphTextureDesc &texture,
                                     const GraphTemporalHistory &history)
 {
     const auto generation = texture.role == GraphTextureRole::TemporalRead ? history.Read() : history.Write();
     const auto &color = generation->color;
+    const auto usage = generation->description.storage ? rhi::TextureUsageFlags::Sampled | rhi::TextureUsageFlags::Storage
+                                                        : rhi::TextureUsageFlags::Sampled;
     publications.textures.emplace(
         texture.name, rhi::ComputeGraphReads::Texture{color->GetView(), color->GetSampler(), color, color->GetFormat(),
-                                                     rhi::SampleCount::One, generation->description.storage,
+                                                     rhi::SampleCount::One, usage, rhi::TextureViewDimension::Texture2D,
                                                      {generation->width, generation->height, 1u}});
 }
 
@@ -263,25 +457,41 @@ std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &h
 }
 
 std::unordered_set<std::string_view>
-CollectGraphWorkTextures(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
-                         const GraphWorkSchedule &live)
+CollectGraphWorkResources(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
+                          const GraphWorkSchedule &live)
 {
-    std::unordered_set<std::string_view> textures;
+    std::unordered_set<std::string_view> resources;
     for (size_t index = 0; index < live.size(); ++index) {
         if (live[index].empty())
             continue;
         const auto &uses = *storage.passUses.at(graph.passes[index].name);
         for (const uint32_t dispatch : live[index])
-            for (const auto &texture : uses[dispatch].textures)
-                textures.insert(texture.resource);
+            for (const auto &access : uses[dispatch])
+                if (access.IsTexture() || access.Reads())
+                    resources.insert(access.resource);
     }
-    return textures;
+    return resources;
+}
+
+bool PrepareGraphWorkPipelines(const RenderGraphDescription &graph, const GraphWorkSchedule &live)
+{
+    bool ready = true;
+    for (size_t index = 0; index < live.size(); ++index) {
+        if (live[index].empty())
+            continue;
+        const auto &pass = graph.passes[index];
+        const auto &work = *FindGraphWorkBinding(graph, pass.PrimaryCommand()->workBinding);
+        const auto &dispatches = work.recipe->GetDispatches();
+        for (const auto dispatch : live[index])
+            ready &= dispatches[dispatch].kernel->TryPreparePipeline();
+    }
+    return ready;
 }
 
 bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWorkStorage &storage,
                               const rhi::ComputeGraphReads &publications, const GraphWorkSchedule &live)
 {
-    decltype(storage.passInstances) next;
+    RenderGraphWorkStorage::BoundPasses next;
     for (size_t index = 0; index < live.size(); ++index) {
         const auto &operations = live[index];
         if (operations.empty())
@@ -325,31 +535,47 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
                     const auto found = publications.textures.find(name);
                     if (found == publications.textures.end())
                         return false;
-                    if (resource.binding.type == rhi::BindingType::SampledTexture) {
-                        texture->ValidateSampledInput(resource.binding, found->second.format, resource.name);
-                        const bool multisampled = found->second.samples != rhi::SampleCount::One;
-                        if (resource.binding.multisampled != multisampled)
-                            throw std::invalid_argument("Graph compute input '" + resource.name +
-                                                        "' does not match the sample count of '" + name + "'");
-                    } else if (resource.binding.type == rhi::BindingType::StorageTexture) {
-                        if (!found->second.storage || found->second.samples != rhi::SampleCount::One ||
-                            resource.binding.storageFormat != found->second.format ||
-                            resource.binding.viewDimension != texture->SampledViewDimension())
-                            throw std::invalid_argument("Graph storage image '" + pass.name + "." + resource.name +
-                                                        "' requires matching format, dimension and storage usage");
-                    } else if (!found->second.sampler.IsValid() ||
-                               resource.binding.samplerType == rhi::SamplerBindingType::Comparison) {
-                        throw std::invalid_argument("Graph compute input '" + resource.name +
-                                                    "' requires an ordinary sampler from '" + name + "'");
+                    const auto &view = found->second;
+                    const auto &binding = resource.binding;
+                    const auto reject = [&](const char *reason) {
+                        throw std::invalid_argument("Graph compute input '" + pass.name + "." + resource.name +
+                                                    "' " + reason + " for texture '" + name + "'");
+                    };
+                    if (binding.type == rhi::BindingType::Sampler) {
+                        if (!view.sampler.IsValid() || binding.samplerType == rhi::SamplerBindingType::Comparison)
+                            reject("requires an ordinary sampler");
+                    } else {
+                        if (binding.viewDimension != view.dimension)
+                            reject("has a different dimension from the bound view");
+                        const bool multisampled = view.samples != rhi::SampleCount::One;
+                        if (binding.type == rhi::BindingType::SampledTexture) {
+                            if (!rhi::HasTextureUsage(view.usage, rhi::TextureUsageFlags::Sampled))
+                                reject("requires Sampled usage");
+                            if (binding.multisampled != multisampled)
+                                reject("does not match the sample count");
+                            if (binding.depthRead != rhi::IsDepthFormat(view.format))
+                                reject("does not match the depth sampling type of the bound view");
+                            texture->ValidateSampledInput(binding, view.format, pass.name + "." + resource.name);
+                        } else {
+                            if (!rhi::HasTextureUsage(view.usage, rhi::TextureUsageFlags::Storage))
+                                reject("requires Storage usage");
+                            if (multisampled || binding.storageFormat != view.format)
+                                reject("requires a single-sample view with the reflected storage format");
+                        }
                     }
-                    reads->textures.emplace(resource.name, found->second);
+                    reads->textures.emplace(resource.name, view);
                 }
             }
         RenderGraphWorkStorage::PassBindings bindings;
         if (reads) {
-            const auto old = storage.passInstances.find(pass.name);
-            if (old != storage.passInstances.end()) {
-                bindings = old->second;
+            const auto *old = [&]() -> const RenderGraphWorkStorage::PassBindings * {
+                if (!storage.passInstances)
+                    return nullptr;
+                const auto found = storage.passInstances->find(pass.name);
+                return found == storage.passInstances->end() ? nullptr : &found->second;
+            }();
+            if (old) {
+                bindings = *old;
                 if (!bindings.current->HasGraphReads(*reads)) {
                     if (bindings.previous && bindings.previous->HasGraphReads(*reads))
                         std::swap(bindings.current, bindings.previous);
@@ -367,19 +593,25 @@ bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWo
             (void)bindings.current->GetDispatch(operation);
         next.emplace(pass.name, std::move(bindings));
     }
-    storage.passInstances = std::move(next);
+    storage.passInstances = std::make_shared<const RenderGraphWorkStorage::BoundPasses>(std::move(next));
     return true;
 }
 
 rhi::ComputeGraphReads
-WorldRayGraphReadPublications(const RenderGraphDescription &graph,
-                              const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,
-                              const std::shared_ptr<const raytracing::RayWorldMaterialPublication> &materials)
+GraphWorkReadPublications(const RenderGraphDescription &graph, const GraphWorkViewBuffers &view,
+                          const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,
+                          const std::shared_ptr<const raytracing::RayWorldMaterialPublication> &materials)
 {
     rhi::ComputeGraphReads result;
     for (const auto &buffer : graph.buffers) {
         std::shared_ptr<const rhi::BufferResource> owner;
         switch (buffer.frameBuffer) {
+        case GraphFrameBuffer::ViewLights:
+            owner = view.lights;
+            break;
+        case GraphFrameBuffer::WorldSurfaces:
+            owner = view.surfaces;
+            break;
         case GraphFrameBuffer::WorldRayGeometry:
             owner = geometry[0];
             break;
@@ -392,10 +624,10 @@ WorldRayGraphReadPublications(const RenderGraphDescription &graph,
         default:
             continue;
         }
-        if (owner)
-            result.buffers.emplace(buffer.name,
-                                   rhi::ComputeGraphReads::Buffer{owner->GetBuffer(), buffer.byteOffset,
-                                                                  owner->GetByteSize() - buffer.byteOffset, owner});
+        if (owner) {
+            const auto size = buffer.frameBuffer == GraphFrameBuffer::ViewLights ? view.lightBytes : owner->GetByteSize();
+            result.buffers.emplace(buffer.name, rhi::ComputeGraphReads::Buffer{owner->GetBuffer(), 0, size, owner});
+        }
     }
     if (materials)
         for (const auto &texture : graph.textures)
@@ -403,9 +635,43 @@ WorldRayGraphReadPublications(const RenderGraphDescription &graph,
                 const auto &owner = materials->pages[texture.role == GraphTextureRole::WorldRayDataPages ? 1 : 0];
                 result.textures.emplace(
                     texture.name,
-                    rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner, owner->GetFormat()});
+                    rhi::ComputeGraphReads::Texture{owner->GetView(), owner->GetSampler(), owner, owner->GetFormat(),
+                                                   rhi::SampleCount::One, owner->GetViewDesc().usage,
+                                                   owner->GetViewDesc().dimension});
             }
     return result;
+}
+
+void DeclareAuthoredGraphWork(RhiRenderGraphProgram &program, const RenderGraphDescription &graph,
+                              const GraphPassDesc &pass, const rhi::RenderViewContext &view, uint32_t scope,
+                              const GraphWorkPassBindings &bindings)
+{
+    const auto work = PrepareGraphWorkPass(graph, pass, view, *bindings.storage().passUses.at(pass.name));
+    for (uint32_t dispatch = 0; dispatch < work.nodes.size(); ++dispatch) {
+        const auto node = bindings.append(pass.name + "/" + std::to_string(dispatch), dispatch);
+        program.Pass(node).computeScope = scope;
+        DeclareGraphWorkNode(program, node, work, dispatch, bindings.resolve);
+        if (bindings.declareFrameSlotReads)
+            bindings.declareFrameSlotReads(node);
+        program.DeclarePassWork(node).commands = rhi::ComputePassExecuteCallback(
+            [name = pass.name, dispatch, storage = bindings.storage](rhi::ComputePassContext &context) {
+                storage().RecordDispatch(name, dispatch, context);
+            });
+    }
+}
+
+void RenderGraphWorkStorage::RecordDispatch(const std::string &pass, uint32_t index,
+                                            rhi::ComputePassContext &context) const
+{
+    const auto &dispatch = passInstances->at(pass).current->GetDispatch(index);
+    if (!dispatch.RecordOne(context.GetComputeCommandEncoder()))
+        throw std::runtime_error("Prepared graph work could not record: " + pass);
+    if (dispatch.IsIndirect()) {
+        context.RecordComputeDispatch(0, 0, 0, 0, true);
+    } else {
+        const auto [x, y, z] = dispatch.GetGroupCounts();
+        context.RecordComputeDispatch(x, y, z, 0);
+    }
 }
 
 void RenderGraphWorkStorage::Publish() const

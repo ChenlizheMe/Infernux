@@ -164,6 +164,12 @@ struct InxPhyGpuWorldInitialState
     // Rows mirror PrescribedMotion: linear/mode, angular, and COM/accepted step.
     std::vector<std::array<ModelVector, 3>> kinematicMotion;
     std::vector<ModelPose> staticPoses;
+    std::vector<ModelWords> sceneJointParameters; // Per-world limits, drives, and captured anchors.
+    std::vector<ModelWords> sceneJointWatch; // Force/torque thresholds, observation, retained numerical state.
+    std::vector<ModelWords> sceneJointState;
+    // Cooked material-row order: geometry rows, followed by explicit-pair rows.
+    // Only numerical surface coefficients vary across a shared collision topology.
+    std::vector<std::array<float, 2>> sceneSurfaceParameters; // Friction, restitution.
 };
 
 struct InxPhyGpuModel
@@ -177,11 +183,23 @@ struct InxPhyGpuModel
     std::vector<uint32_t> branches;
     std::vector<uint32_t> massAdjacency;
     ModelMassFactors massFactors;
-    InxPhyGpuWorldInitialState initial; // Default reference state for standalone models.
+    InxPhyGpuWorldInitialState initial;               // Default reference state for standalone models.
     std::vector<ModelRigidMotion> sceneBodyMotion;    // Shared by independent scene bodies in device row order.
-    std::vector<ModelWords> sceneContinuousCollision; // Per body: qpos, qvel, mode, inner radius.
+    std::vector<ModelWords> sceneContinuousCollision; // Free qpos, free qvel or last reduced DOF, mode, radius.
     std::vector<ModelWords> sceneJoints;
-    std::vector<ModelWords> initialSceneJointParameters; // Packed by joint kind, shared as the seed for each world.
+    uint32_t articulationDriveOffset = NoModelIndex;
+    std::vector<ModelVector> jointSpring;
+    std::vector<ModelVector> dofDamping;
+    std::vector<float> springReference;
+    std::vector<std::array<ModelWords, 5>> jointConstraints;
+    bool sceneJointReactions = false;
+
+    [[nodiscard]] uint32_t SceneJointParameterStride() const noexcept
+    {
+        if (articulationDriveOffset != NoModelIndex)
+            return articulationDriveOffset + dimensions.state[3];
+        return sceneJoints.empty() ? 0u : sceneJoints.front()[1];
+    }
 };
 
 /// Compile shared topology and initial coordinates. The source can name parents in any order.

@@ -544,7 +544,7 @@ class BuildContentPackingMixin:
                 for entry in package_manifest.get("files", []):
                     entry_path = str(entry["path"]).replace("\\", "/")
                     logical_type = logical_type_for_path(entry_path)
-                    payload_kind = payload_kind_for(logical_type)
+                    payload_kind_for(logical_type)
                     package_entry = {
                         "package": package_relative,
                         "runtime_path": entry_path,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import importlib
 import json
 import os
@@ -25,6 +26,94 @@ def test_web_bootstrap_publishes_the_normal_runtime_components():
         [sys.executable, str(ROOT / "tests/python/fixtures/web_runtime_namespace.py"), "components", "surface"],
         check=True, capture_output=True, text=True, timeout=30,
     )
+
+
+def test_web_bootstrap_mounts_content_and_stages_only_import_modules(tmp_path, monkeypatch):
+    import ast
+    import marshal
+    from types import CodeType, ModuleType
+    from typing import Any
+
+    from infernux.core.asset_document import encode_asset_document, read_asset_document
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+    from infernux.lib import _Infernux as native
+
+    bootstrap_path = ROOT / "external/plugins/infernux_web/native/bootstrap.py"
+    tree = ast.parse(bootstrap_path.read_text(encoding="utf-8"))
+    names = {
+        "_validate_runtime_asset_catalog", "_prepare_cooked_player_content",
+        "_stage_web_project_modules", "_read_json",
+    }
+    declarations = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace = dict(
+        os=os, json=json, sys=sys, importlib=importlib, marshal=marshal, CodeType=CodeType, Any=Any,
+        _player_root=str(tmp_path / "player"), _runtime_content_manifest=None, _runtime_package_root="",
+        _RUNTIME_ASSET_CATALOG_SCHEMA="infernux.runtime_asset_catalog",
+        _RUNTIME_ASSET_CATALOG_FIELDS=frozenset({"$schema", "player_host", "packages", "artifacts"}),
+        _RUNTIME_PACKAGE_FIELDS=frozenset({"path", "archive_bytes", "file_count", "raw_bytes", "stored_bytes", "codec"}),
+    )
+    exec(compile(ast.Module(declarations, type_ignores=[]), str(bootstrap_path), "exec"), namespace)
+    # The host bridge calls the real archive reader; browser graphics are not involved.
+    host = ModuleType("_InfernuxWebHost")
+    host.read_entry = native._inxpack_read_entry
+    monkeypatch.setitem(sys.modules, "_InfernuxWebHost", host)
+    monkeypatch.setitem(sys.modules, "_Infernux", native)
+    package_root = Path(namespace["_player_root"]) / "Fixture_Data"
+    package_root.mkdir(parents=True)
+    script = importlib.util.MAGIC_NUMBER + b"\0" * 12 + marshal.dumps(compile("value = 7", "fixture.py", "exec"))
+    scene = b'{"name":"Mounted scene"}'
+    document = {"virtual": True}
+    manifest = write_streaming_inxpack(
+        [("Assets/fixture.pyc", script), ("Library/scene.json", scene),
+         ("Library/document.inxdoc", encode_asset_document(document))],
+        package_root / "Content.inxpkg", force_store=True,
+    )
+    package = "Fixture_Data/Content.inxpkg"
+    catalog = {
+        "$schema": "infernux.runtime_asset_catalog", "player_host": {},
+        "packages": [{"path": package, **{key: manifest[key] for key in
+                     ("archive_bytes", "file_count", "raw_bytes", "stored_bytes", "codec")}}],
+        "artifacts": [
+            {"package": package, "runtime_path": "Assets/fixture.pyc", "logical_type": "compiled_script"},
+            {"package": package, "runtime_path": "Library/scene.json", "logical_type": "scene_artifact"},
+        ],
+    }
+
+    def write_catalog():
+        write_streaming_inxpack(
+            [("RuntimeAssetCatalog.json", json.dumps(catalog).encode("utf-8"))],
+            package_root / "AssetCatalog.inxcat", force_store=True,
+        )
+
+    write_catalog()
+    registry = VfsRegistry.instance()
+    previous_root = os.environ.get("_INFERNUX_PLAYER_VFS_PROJECT_ROOT")
+    previous_hash = os.environ.get("_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256")
+    previous_bytes = os.environ.get("_INFERNUX_PLAYER_CONTENT_ARCHIVE_BYTES")
+    try:
+        project_root = Path(namespace["_prepare_cooked_player_content"]())
+        namespace["_runtime_data_root"] = str(project_root)
+        assert namespace["_runtime_package_root"] == str(package_root)
+        assert not project_root.exists()
+        assert read_asset_document(str(project_root / "Library/document.inxdoc")) == document
+        namespace["_stage_web_project_modules"]()
+        assert (project_root / "Assets/fixture.pyc").read_bytes() == script
+        assert not (project_root / "Library/scene.json").exists()
+        assert not (project_root / "Library/document.inxdoc").exists()
+        assert namespace["_read_json"](str(project_root / "Library/scene.json")) == {"name": "Mounted scene"}
+        catalog["packages"][0]["archive_bytes"] += 1
+        write_catalog()
+        with pytest.raises(RuntimeError, match="package identity mismatch"):
+            namespace["_prepare_cooked_player_content"]()
+    finally:
+        registry.unmount("player-content")
+        for name, previous in (("_INFERNUX_PLAYER_VFS_PROJECT_ROOT", previous_root),
+                               ("_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256", previous_hash),
+                               ("_INFERNUX_PLAYER_CONTENT_ARCHIVE_BYTES", previous_bytes)):
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
 
 
 def _web_python_runtime_manifest():
@@ -158,6 +247,9 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
     assets = staging / "player-assets"
     assets.mkdir(parents=True)
     (assets / "包内文本.txt").write_text("button reads this content", encoding="utf-8")
+    recipes = staging / ".infernux-player-cook" / "StartupGraphics.json"
+    recipes.parent.mkdir()
+    recipes.write_text("[]", encoding="utf-8")
     branding = assets / "web-branding"
     branding.mkdir()
     for name in (
@@ -198,6 +290,9 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
             root / "player" / f"infernux-runtime.{suffix}"
         ).read_bytes()
     html = (output / "infernux-player.html").read_text(encoding="utf-8")
+    published_recipes = output / f"infernux-player.{revision}.graphics.json.gz"
+    assert gzip.decompress(published_recipes.read_bytes()) == recipes.read_bytes()
+    assert f'Module["infernuxGraphicsRecipesUrl"] = "{published_recipes.name}"' in html
     assert "Module.infernuxPresentation = " in html
     assert f'"mode": "{mode}"' in html
     assert f'"render_output": {json.dumps(render_output)}' in html
@@ -212,6 +307,7 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
 
     first_revision = revision
     shutil.rmtree(staging / "host-build")
+    recipes.unlink()
     presentation["display_mode"] = "fullscreen_borderless"
     exporter._assemble_web_host(
         request,
@@ -226,6 +322,8 @@ def test_web_payload_preparation_plan_and_successive_publication(monkeypatch, tm
     artifacts, revision = exporter._publish_web_player(request, staging / "host-build", None)
     assert revision != first_revision
     html = (output / "infernux-player.html").read_text(encoding="utf-8")
+    assert "infernuxGraphicsRecipesUrl" not in html
+    assert not published_recipes.exists()
     assert '"mode": "fullscreen_borderless"' in html
     assert f"fetch('infernux-player.{revision}.inxpkg')" in html
     assert (

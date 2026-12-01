@@ -31,6 +31,9 @@ struct ShaderStageLayout
 [[nodiscard]] INFERNUX_RENDER_CORE_API ShaderStageLayout
 LinkShaderStages(const std::vector<ShaderStageSelection> &entries);
 
+[[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<rhi::BindingLayoutDesc>
+DescribeShaderBindingLayouts(const ShaderStageLayout &linked);
+
 [[nodiscard]] INFERNUX_RENDER_CORE_API std::vector<ShaderStageSelection>
 SelectGraphicsShaderEntries(const ShaderTargetCode &code);
 

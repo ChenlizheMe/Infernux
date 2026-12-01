@@ -182,7 +182,8 @@ void export_render_poses(uint3 tid : SV_DispatchThreadID)
 
     // Selected-submesh drawing applies its pivot after the object transform.
     // Existing local bounds already include that pivot, so bounds use object.
-    uint model_begin = 4u * index;
+    uint out_index = pose_params.stateRows.y + index;
+    uint model_begin = 4u * out_index;
     pose_models[model_begin] = float4(object.column0, 0.0f);
     pose_models[model_begin + 1u] = float4(object.column1, 0.0f);
     pose_models[model_begin + 2u] = float4(object.column2, 0.0f);
@@ -191,7 +192,7 @@ void export_render_poses(uint3 tid : SV_DispatchThreadID)
     float3 center = pose_point(object, binding.boundsCenter.xyz);
     float3 extent = binding.boundsExtent.xyz;
     float3 world_extent = abs(object.column0) * extent.x + abs(object.column1) * extent.y + abs(object.column2) * extent.z;
-    uint bounds_begin = 2u * index;
+    uint bounds_begin = 2u * out_index;
     pose_bounds[bounds_begin] = float4(center - world_extent, 0.0f);
     pose_bounds[bounds_begin + 1u] = float4(center + world_extent, 0.0f);
 }

@@ -1,4 +1,5 @@
 """One typed ShaderLib definition can become the existing NN scalar row."""
+from contextvars import Context
 from pathlib import Path
 from types import ModuleType
 
@@ -11,6 +12,56 @@ from infernux._compiler.diagnostics import ShaderSourceError
 from infernux.engine.build.compute_aot import _gpu_buffer_descriptor
 from infernux.engine.project_context import using_project_root
 from infernux.nn import _primitives as primitive
+
+
+def test_builtin_aot_producer_error_reaches_player_build(monkeypatch):
+    from infernux.engine.build.compute_aot import _collect_builtin_slang_specs
+    from infernux.nn import _gpu_ops
+
+    calls = []
+
+    def broken_catalog(*, include_backward=False):
+        calls.append(include_backward)
+        raise TypeError("injected AOT catalog failure")
+
+    monkeypatch.setattr(_gpu_ops, "iter_nn_aot_slang_specs", broken_catalog)
+    with pytest.raises(TypeError, match="injected AOT catalog failure"):
+        _collect_builtin_slang_specs(include_backward=True)
+    assert calls == [True]
+
+
+def test_portable_kernel_scope_is_local_to_shader_compilation(monkeypatch):
+    from infernux.nn import _gpu_runtime as runtime
+
+    class Host:
+        device_capabilities = {"max_workgroup_storage_bytes": 32768}
+
+    monkeypatch.setattr(runtime, "_try_native_host", Host)
+    assert runtime._max_wg_storage_bytes() == 32768
+    with runtime.portable_kernel_scope():
+        assert runtime._max_wg_storage_bytes() == 16384
+        assert Context().run(runtime._max_wg_storage_bytes) == 32768
+        with runtime.portable_kernel_scope(False):
+            assert runtime._max_wg_storage_bytes() == 32768
+        assert runtime._max_wg_storage_bytes() == 16384
+    assert runtime._max_wg_storage_bytes() == 32768
+
+
+def test_optional_native_host_propagates_engine_contract_errors(monkeypatch):
+    from infernux import compute
+    from infernux.nn._gpu_tensor_kernels import _try_native_host
+
+    def missing_host():
+        raise compute.ComputeCapabilityError("no GPU")
+
+    def wrong_owner():
+        raise RuntimeError("runtime operations require the owner thread")
+
+    monkeypatch.setattr(compute, "_native_compute_host", missing_host)
+    assert _try_native_host() is None
+    monkeypatch.setattr(compute, "_native_compute_host", wrong_owner)
+    with pytest.raises(RuntimeError, match="owner thread"):
+        _try_native_host()
 
 
 @pytest.fixture

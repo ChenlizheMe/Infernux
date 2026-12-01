@@ -11,8 +11,12 @@ from infernux.engine.i18n import t
 
 from .editor_modal import (
     EditorModalAction,
+    PROGRESS_MODAL_HEIGHT,
+    PROGRESS_MODAL_WIDTH,
     begin_editor_modal,
     end_editor_modal,
+    render_editor_activity_progress,
+    render_editor_activity_status,
     render_editor_modal_actions,
 )
 
@@ -168,11 +172,9 @@ class PluginReloadProgressService:
         if transaction is None:
             return
         self._transaction = None
-        try:
-            transaction.complete(bool(success), tuple(transaction.states), str(message or ""))
-        finally:
-            if self._registered_service is not None:
-                self._registered_service.deactivate(self.MODAL_ID)
+        if self._registered_service is not None:
+            self._registered_service.deactivate(self.MODAL_ID)
+        transaction.complete(bool(success), tuple(transaction.states), str(message or ""))
 
     def render(self, ctx) -> bool:
         transaction = self._transaction
@@ -185,16 +187,16 @@ class PluginReloadProgressService:
             title=title,
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=540.0,
-            height=205.0,
+            width=PROGRESS_MODAL_WIDTH,
+            height=PROGRESS_MODAL_HEIGHT,
         ):
             return False
         ctx.text_wrapped(transaction.message)
         ctx.spacing()
         overlay = f"{transaction.index} / {len(transaction.references)}"
-        ctx.progress_bar(float(transaction.progress), -1.0, 22.0, overlay)
+        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0, overlay=overlay)
         ctx.spacing()
-        ctx.text_wrapped(t("plugins.reload_progress.locked"))
+        render_editor_activity_status(ctx, t("plugins.reload_progress.locked"))
         render_editor_modal_actions(
             ctx,
             (

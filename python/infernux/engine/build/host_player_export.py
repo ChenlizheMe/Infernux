@@ -203,6 +203,57 @@ def execute_host_player_build(
         catalog = publish_player_asset_catalog_for_host(request.project_root)
         catalog_entries = [dict(item) for item in catalog["entries"]]
         runtime_types = catalog["runtime_type_records"]
+
+    def _project_uses_cpu_jit_runtime(project_root: str) -> bool:
+        import ast
+        import os
+        import infernux._jit_kernels as _jit_kernels
+        from infernux.engine.project_requirements import (
+            _parse_requirements,
+            requirements_path,
+        )
+
+        req_file = requirements_path(project_root)
+        if os.path.isfile(req_file):
+            for _spec, mod in _parse_requirements(req_file):
+                if mod.casefold() in {"numba", "llvmlite"}:
+                    return True
+
+        assets_dir = Path(project_root) / "Assets"
+        if not assets_dir.is_dir():
+            return False
+        for py_path in assets_dir.rglob("*.py"):
+            if "__pycache__" in py_path.parts:
+                continue
+            try:
+                source = py_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if _jit_kernels.cpu_jit_declarations(source):
+                return True
+            try:
+                tree = ast.parse(source, filename=str(py_path))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".")[0] in {"numba", "llvmlite"}:
+                            return True
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    if node.module.split(".")[0] in {"numba", "llvmlite"}:
+                        return True
+        return False
+
+    explicit_jit_option = request.profile.options.get("include_jit_runtime")
+    if explicit_jit_option is not None:
+        include_jit_runtime = bool(explicit_jit_option) and HOST_PLAYER_CAPABILITIES.cpu_jit
+    else:
+        include_jit_runtime = (
+            HOST_PLAYER_CAPABILITIES.cpu_jit
+            and _project_uses_cpu_jit_runtime(request.project_root)
+        )
+
     builder = GameBuilder(
         request.project_root,
         request.output_dir,
@@ -220,10 +271,7 @@ def execute_host_player_build(
             request.profile.configuration is BuildConfiguration.DEVELOPMENT
         ),
         lto=bool(settings["lto"]),
-        include_jit_runtime=(
-            HOST_PLAYER_CAPABILITIES.cpu_jit
-            or "gpu-jit" in HOST_PLAYER_CAPABILITIES.features
-        ),
+        include_jit_runtime=include_jit_runtime,
         player_runtime_root=player_runtime_root,
         build_scene_guids=list(settings["scene_guids"]),
     )

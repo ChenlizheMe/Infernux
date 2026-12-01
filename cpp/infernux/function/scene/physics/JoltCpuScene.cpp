@@ -14,50 +14,210 @@
 #include <iterator>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace infernux
 {
+
 JoltCpuExecution::JoltCpuExecution(const EngineConfig &config)
-    : m_scratch(config.physicsTempAllocatorSize), m_inlineJobs(config.physicsMaxJobs), m_maxJobs(config.physicsMaxJobs),
+    : m_tempAllocatorSize(config.physicsTempAllocatorSize), m_maxJobs(config.physicsMaxJobs),
       m_maxBarriers(config.physicsMaxBarriers), m_configuredConcurrency(config.physicsMaxConcurrency)
 {
+    auto initialSlot = std::make_unique<ExecutionSlot>(m_tempAllocatorSize, m_maxJobs);
+    initialSlot->scratch.Prewarm(32ull * 1024ull * 1024ull);
+    m_freeSlots.push_back(std::move(initialSlot));
+}
+
+std::unique_ptr<JoltCpuExecution::ExecutionSlot> JoltCpuExecution::AcquireSlot()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_slotMutex);
+        if (!m_freeSlots.empty()) {
+            auto slot = std::move(m_freeSlots.back());
+            m_freeSlots.pop_back();
+            return slot;
+        }
+    }
+    auto slot = std::make_unique<ExecutionSlot>(m_tempAllocatorSize, m_maxJobs);
+    slot->scratch.Prewarm(std::min<size_t>(m_tempAllocatorSize, 8ull * 1024ull * 1024ull));
+    return slot;
+}
+
+void JoltCpuExecution::ReleaseSlot(std::unique_ptr<ExecutionSlot> slot) noexcept
+{
+    if (!slot)
+        return;
+    std::lock_guard<std::mutex> lock(m_slotMutex);
+    m_freeSlots.push_back(std::move(slot));
 }
 
 JPH::EPhysicsUpdateError JoltCpuExecution::Step(JPH::PhysicsSystem &system, float deltaTime, int collisionSteps)
 {
-    JPH_ASSERT(m_scratch.IsEmpty());
+    auto slot = AcquireSlot();
+    struct SlotGuard
+    {
+        JoltCpuExecution &owner;
+        std::unique_ptr<ExecutionSlot> ptr;
+        ~SlotGuard()
+        {
+            owner.ReleaseSlot(std::move(ptr));
+        }
+    } guard{*this, std::move(slot)};
+
+    auto &active = *guard.ptr;
+    JPH_ASSERT(active.scratch.IsEmpty());
     auto &jobs = JobSystem::Get();
-    JPH::EPhysicsUpdateError result;
     const auto domainLimit = jobs.GetDomainConcurrency(JobDomain::Physics);
     const auto concurrency =
         domainLimit ? domainLimit : (m_configuredConcurrency ? m_configuredConcurrency : jobs.GetWorkerCount() + 1);
-    // Tiny rigid scenes do not have enough range work to amortize queueing.
-    constexpr uint32_t inlineRigidBodyLimit = 128;
+
+    // Tiny rigid scenes do not have enough work to amortize queueing.
+    constexpr uint32_t inlineRigidBodyLimit = 256;
     const bool inlineStep = jobs.IsInline() || concurrency <= 1 ||
                             (system.GetNumActiveBodies(JPH::EBodyType::RigidBody) <= inlineRigidBodyLimit &&
                              system.GetNumActiveBodies(JPH::EBodyType::SoftBody) == 0);
+
+    JPH::EPhysicsUpdateError result = JPH::EPhysicsUpdateError::None;
     if (inlineStep) {
         jobs.RunInDomain(JobDomain::Physics,
-                         [&] { result = system.Update(deltaTime, collisionSteps, &m_scratch, &m_inlineJobs); });
+                         [&] { result = system.Update(deltaTime, collisionSteps, &active.scratch, &active.inlineJobs); });
     } else {
-        const auto workers = concurrency - 1;
-        jobs.RunInDomainWithWorkers(JobDomain::Physics, workers, [&](bool reserved) {
-            JPH::JobSystem *execution = &m_inlineJobs;
-            if (reserved) {
-                if (!m_workerJobs)
-                    m_workerJobs = std::make_unique<JPH::JobSystemThreadPool>(m_maxJobs, m_maxBarriers, workers);
-                else if (m_workerJobs->GetMaxConcurrency() != static_cast<int>(concurrency))
-                    m_workerJobs->SetNumThreads(workers);
-                execution = m_workerJobs.get();
-            }
-            result = system.Update(deltaTime, collisionSteps, &m_scratch, execution);
-        });
+        if (!active.sharedAdapter) {
+            active.sharedAdapter = std::make_unique<InfernuxJoltJobSystemAdapter>(
+                std::max(m_maxJobs, 4096u), std::max(m_maxBarriers, 16u), m_configuredConcurrency);
+        }
+        (void)active.sharedAdapter->TakeFirstException();
+        auto group = jobs.CreateTaskGroup(JobDomain::Physics, JobPriority::Critical);
+        active.sharedAdapter->BeginFrame(group);
+        try {
+            result = system.Update(deltaTime, collisionSteps, &active.scratch, active.sharedAdapter.get());
+        } catch (...) {
+            active.sharedAdapter->EndFrame();
+            group.Close();
+            jobs.Wait(group);
+            (void)active.sharedAdapter->TakeFirstException();
+            throw;
+        }
+        active.sharedAdapter->EndFrame();
+        group.Close();
+        jobs.Wait(group);
+        active.sharedAdapter->RethrowIfFailed();
     }
-    JPH_ASSERT(m_scratch.IsEmpty());
+    JPH_ASSERT(active.scratch.IsEmpty());
     return result;
+}
+
+JoltCpuScene::StepListenerScope::StepListenerScope(JoltCpuScene &scene,
+                                                   std::function<void(uint32_t, float)> beforeSubstep)
+    : m_scene(scene), m_beforeSubstep(std::move(beforeSubstep))
+{
+    m_scene.System().AddStepListener(this);
+}
+
+JoltCpuScene::StepListenerScope::~StepListenerScope()
+{
+    m_scene.System().RemoveStepListener(this);
+}
+
+void JoltCpuScene::StepListenerScope::RetainFailure(std::exception_ptr failure) noexcept
+{
+    if (!m_failure)
+        m_failure = std::move(failure);
+}
+
+void JoltCpuScene::StepListenerScope::RethrowIfFailed() const
+{
+    if (m_failure)
+        std::rethrow_exception(m_failure);
+}
+
+void JoltCpuScene::StepListenerScope::OnStep(const JPH::PhysicsStepListenerContext &context) noexcept
+{
+    if (m_failure)
+        return;
+    try {
+        m_beforeSubstep(m_substep++, context.mDeltaTime);
+    } catch (...) {
+        RetainFailure(std::current_exception());
+    }
+}
+
+JPH::Body &JoltCpuScene::ParticipantBody(uint32_t bodyId) const
+{
+    const auto found = m_bodies.find(bodyId);
+    auto *body = found == m_bodies.end()
+                     ? nullptr
+                     : m_system.GetBodyLockInterfaceNoLock().TryGetBody(found->second.native);
+    if (!body || !body->IsInBroadPhase() || !found->second.authoredDynamic)
+        throw std::invalid_argument("CPU participant rigid binding requires a resident dynamic Rigidbody");
+    return *body;
+}
+
+void JoltCpuScene::CaptureParticipantMotion(const std::vector<uint32_t> &bodyIds, float *motion) const
+{
+    for (size_t row = 0; row < bodyIds.size(); ++row) {
+        const auto &body = ParticipantBody(bodyIds[row]);
+        const auto position = body.GetCenterOfMassPosition();
+        const auto rotation = body.GetRotation();
+        const auto linear = body.GetLinearVelocity(), angular = body.GetAngularVelocity();
+        auto *out = motion + row * 16;
+        out[0] = float(position.GetX());
+        out[1] = float(position.GetY());
+        out[2] = float(position.GetZ());
+        out[3] = 0.0f;
+        out[4] = rotation.GetX();
+        out[5] = rotation.GetY();
+        out[6] = rotation.GetZ();
+        out[7] = rotation.GetW();
+        out[8] = linear.GetX();
+        out[9] = linear.GetY();
+        out[10] = linear.GetZ();
+        out[11] = 0.0f;
+        out[12] = angular.GetX();
+        out[13] = angular.GetY();
+        out[14] = angular.GetZ();
+        out[15] = 0.0f;
+    }
+}
+
+void JoltCpuScene::ValidateParticipantImpulses(const std::vector<uint32_t> &bodyIds, const float *impulses) const
+{
+    const auto *end = impulses + 6 * bodyIds.size();
+    if (!std::all_of(impulses, end, [](float value) { return std::isfinite(value); }))
+        throw std::invalid_argument("CPU participant impulse must be finite");
+}
+
+void JoltCpuScene::ApplyParticipantImpulses(const std::vector<uint32_t> &bodyIds, const float *impulses)
+{
+    for (size_t row = 0; row < bodyIds.size(); ++row) {
+        const auto *value = impulses + row * 6;
+        const JPH::Vec3 linear(value[0], value[1], value[2]), angular(value[3], value[4], value[5]);
+        if (linear == JPH::Vec3::sZero() && angular == JPH::Vec3::sZero())
+            continue;
+        auto &body = ParticipantBody(bodyIds[row]);
+        if (!body.IsDynamic())
+            continue;
+        if (!body.IsActive()) {
+            const auto &motion = *body.GetMotionProperties();
+            if (motion.LockTranslation(linear) == JPH::Vec3::sZero() &&
+                motion.MultiplyWorldSpaceInverseInertiaByVector(body.GetRotation(), angular) == JPH::Vec3::sZero())
+                continue;
+            WakeBody(m_bodies.at(bodyIds[row]), body);
+        }
+        if (linear != JPH::Vec3::sZero())
+            body.AddImpulse(linear);
+        if (angular != JPH::Vec3::sZero())
+            body.AddAngularImpulse(angular);
+    }
 }
 
 JPH::PhysicsSettings JoltCpuScene::CaptureSettings(const EngineConfig &config)
@@ -71,17 +231,28 @@ JPH::PhysicsSettings JoltCpuScene::CaptureSettings(const EngineConfig &config)
     settings.mLinearCastThreshold = config.physicsLinearCastThreshold;
     settings.mBaumgarte = config.physicsBaumgarte;
     settings.mMaxPenetrationDistance = config.physicsMaxPenetrationDistance;
+    settings.mMaxDepenetrationVelocity = config.physicsMaxDepenetrationVelocity;
     settings.mMinVelocityForRestitution = config.physicsMinVelocityForRestitution;
     settings.mTimeBeforeSleep = config.physicsTimeBeforeSleep;
     settings.mPointVelocitySleepThreshold = config.physicsPointVelocitySleepThreshold;
+    settings.mDeterministicSimulation = config.physicsDeterministic;
     return settings;
+}
+
+uint32_t JoltCpuScene::ResolveBodyLimit(const EngineConfig &config) noexcept
+{
+    const auto limit = JPH::PhysicsSystem::cMaxBodiesLimit;
+    return config.physicsMaxBodies ? std::min(config.physicsMaxBodies, limit) : limit;
 }
 
 JoltCpuScene::JoltCpuScene(const EngineConfig &config, const JPH::BroadPhaseLayerInterface &layers,
                            const JPH::ObjectVsBroadPhaseLayerFilter &broadphaseFilter,
                            const JPH::ObjectLayerPairFilter &pairFilter)
+    : m_bodyLimit(ResolveBodyLimit(config))
 {
-    m_system.Init(config.physicsMaxBodies, 0, config.physicsMaxBodyPairs, config.physicsMaxContactConstraints, layers,
+    constexpr uint32_t initialBodyCapacity = 128;
+    m_system.Init(std::min(initialBodyCapacity, m_bodyLimit), 0, config.physicsMaxBodyPairs,
+                  config.physicsMaxContactConstraints, layers,
                   broadphaseFilter, pairFilter);
     m_system.SetPhysicsSettings(CaptureSettings(config));
     const auto gravity = config.physicsGravity;
@@ -98,21 +269,61 @@ JoltCpuScene::~JoltCpuScene()
     m_system.SetSimShapeFilter(nullptr);
 }
 
-JPH::BodyID JoltCpuScene::CreateBody(uint32_t bodyId, const JPH::BodyCreationSettings &settings, BodyRecord record)
+void JoltCpuScene::BodyAllocationDeleter::operator()(JPH::Body *body) const noexcept
 {
-    auto [entry, inserted] = m_bodies.try_emplace(bodyId, std::move(record));
-    if (!inserted)
-        throw std::logic_error("CPU physics body identity is already owned");
-    auto *body = m_system.GetBodyInterface().CreateBody(settings);
-    if (!body) {
-        m_bodies.erase(entry);
-        throw std::length_error("CPU physics body capacity exhausted");
-    }
+    bodies->DestroyBodyWithoutID(body);
+}
+
+JoltCpuScene::BodyAllocation JoltCpuScene::PrepareBodyAllocation(uint32_t bodyId,
+                                                                 const JPH::BodyCreationSettings &settings)
+{
+    auto &bodies = m_system.GetBodyInterface();
+    BodyAllocation body(bodies.CreateBodyWithoutID(settings), BodyAllocationDeleter{&bodies});
+    if (!body)
+        throw std::bad_alloc();
     body->SetUserData(bodyId);
-    const auto native = body->GetID();
-    auto &recordSlot = entry->second;
-    recordSlot.native = native;
+    return body;
+}
+
+void JoltCpuScene::ReserveBodyDirectory(size_t peakBodies)
+{
+    if (peakBodies > m_bodyLimit)
+        throw std::length_error("CPU physics body capacity limit exceeded");
+    const auto current = m_system.GetMaxBodies();
+    if (peakBodies > current) {
+        const auto grown = std::max(static_cast<uint32_t>(peakBodies), std::min(2 * current, m_bodyLimit));
+        m_system.ReserveBodyCapacity(grown);
+    }
+
+    const auto reserve = [](auto &rows, size_t count) {
+        if (rows.capacity() < count)
+            rows.reserve(std::max(count, rows.capacity() * 2));
+    };
+    if (peakBodies > m_bodies.bucket_count() * m_bodies.max_load_factor())
+        m_bodies.reserve(peakBodies);
+    reserve(m_nativeRecords, peakBodies);
+    reserve(m_fastBodies, peakBodies);
+    reserve(m_poseUpdates, peakBodies);
+}
+
+JPH::BodyID JoltCpuScene::InstallBodyAllocation(BodyAllocation &body)
+{
+    if (!m_system.GetBodyInterface().AssignBodyID(body.get()))
+        throw std::length_error("CPU physics body capacity exhausted");
+    return body.release()->GetID();
+}
+
+void JoltCpuScene::InstallBodyCreation(BodyDirectory::node_type record, BodyAllocation &body)
+{
+    const auto bodyId = record.key();
+    auto inserted = m_bodies.insert(std::move(record));
+    if (!inserted.inserted)
+        throw std::logic_error("CPU physics body identity is already owned");
+    JPH::BodyID native;
+    auto &recordSlot = inserted.position->second;
     try {
+        native = InstallBodyAllocation(body);
+        recordSlot.native = native;
         if (native.GetIndex() >= m_nativeRecords.size()) {
             const size_t newSize = static_cast<size_t>(native.GetIndex()) + 1;
             m_nativeRecords.resize(newSize, nullptr);
@@ -120,13 +331,13 @@ JPH::BodyID JoltCpuScene::CreateBody(uint32_t bodyId, const JPH::BodyCreationSet
         }
         MarkPoseUpdate(bodyId, recordSlot);
     } catch (...) {
-        m_system.GetBodyInterface().DestroyBody(native);
-        m_bodies.erase(entry);
+        if (!native.IsInvalid())
+            m_system.GetBodyInterface().DestroyBody(native);
+        m_bodies.erase(inserted.position);
         throw;
     }
     m_nativeRecords[native.GetIndex()] = &recordSlot;
     SyncFastNativeBody(native, recordSlot);
-    return native;
 }
 
 void JoltCpuScene::AddBodiesBatch(const std::vector<uint32_t> &bodyIds)
@@ -490,7 +701,7 @@ void JoltCpuScene::SetBodyAwake(uint32_t bodyId, bool awake)
     }
 }
 
-JPH::BodyID JoltCpuScene::ClearBodyMotion(uint32_t bodyId)
+JPH::BodyID JoltCpuScene::ClearBodyMotion(uint32_t bodyId, bool wakeDetached)
 {
     auto &record = m_bodies.at(bodyId);
     m_constraints.ResetBodyWarmStart(bodyId);
@@ -498,14 +709,19 @@ JPH::BodyID JoltCpuScene::ClearBodyMotion(uint32_t bodyId)
     auto &body = lock.GetBody();
     if (!body.IsStatic()) {
         body.GetMotionProperties()->ResetMotion();
-        WakeBody(record, body);
+        if (body.IsInBroadPhase() || wakeDetached) {
+            WakeBody(record, body);
+        } else {
+            record.awakeWhenDetached = false;
+            body.ResetSleepTimer();
+        }
     }
     return record.native;
 }
 
 void JoltCpuScene::ResetBodyMotion(uint32_t bodyId)
 {
-    const auto native = ClearBodyMotion(bodyId);
+    const auto native = ClearBodyMotion(bodyId, false);
     m_system.ForgetBodyContacts(&native, 1);
 }
 
@@ -518,6 +734,10 @@ void JoltCpuScene::ResetBodyMotions(const std::vector<MotionReset> &resets)
         SetBodyOriginPose(reset.bodyId, reset.position, reset.rotation);
         SetBodyVelocity(reset.bodyId, reset.linearVelocity, reset.angularVelocity);
     }
+    // Re-synchronize constraint warm-start and reflected rotor velocities after all
+    // endpoint poses and velocities in the articulated batch have been applied.
+    for (const auto &reset : resets)
+        m_constraints.ResetBodyWarmStart(reset.bodyId);
     // Jolt walks the world's contact cache once for the entire reset boundary.
     m_system.ForgetBodyContacts(bodies.data(), static_cast<int>(bodies.size()));
 }
@@ -914,5 +1134,28 @@ void JoltCpuScene::OnContactPersisted(const JPH::Body &a, const JPH::Body &b, co
                                       JPH::ContactSettings &settings)
 {
     OnContactAdded(a, b, manifold, settings);
+}
+
+bool JoltCpuScene::OnCachedContactSettings(const JPH::Body &a, const JPH::SubShapeID &subshapeA, const JPH::Body &b,
+                                           const JPH::SubShapeID &subshapeB, JPH::ContactSettings &settings)
+{
+    const auto &fastA = m_fastBodies[a.GetID().GetIndex()];
+    const auto &fastB = m_fastBodies[b.GetID().GetIndex()];
+    if (fastA.singleSurface && fastB.singleSurface) {
+        settings.mIsSensor = (fastA.sensor | fastB.sensor) != 0;
+        settings.mCombinedFriction =
+            CombineSurface(fastA.friction, fastB.friction, fastA.frictionCombine, fastB.frictionCombine);
+        settings.mCombinedRestitution =
+            CombineSurface(fastA.restitution, fastB.restitution, fastA.bounceCombine, fastB.bounceCombine);
+        return true;
+    }
+    const auto &surfaceA = NativeRecord(a.GetID()).GetSurface(subshapeA);
+    const auto &surfaceB = NativeRecord(b.GetID()).GetSurface(subshapeB);
+    settings.mIsSensor = surfaceA.sensor || surfaceB.sensor;
+    settings.mCombinedFriction =
+        CombineSurface(surfaceA.friction, surfaceB.friction, surfaceA.frictionCombine, surfaceB.frictionCombine);
+    settings.mCombinedRestitution =
+        CombineSurface(surfaceA.restitution, surfaceB.restitution, surfaceA.bounceCombine, surfaceB.bounceCombine);
+    return true;
 }
 } // namespace infernux

@@ -1,4 +1,5 @@
 #include "RayWorldMaterials.h"
+#include "RayMaterial.h"
 
 #include <core/error/InxError.h>
 #include <function/renderer/RenderWorld.h>
@@ -8,10 +9,13 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <exception>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace infernux::raytracing
 {
@@ -23,17 +27,60 @@ constexpr uint64_t RasterWriteWindow = 1024 * 1024;
 // Conservative starting estimate per normalized RGBA8 texel until backend timings are available.
 constexpr uint64_t NanosecondsPerPagePixel = 4;
 constexpr uint32_t StripeLimit = 16;
-using MaterialRevision = std::array<uint64_t, 5>;
+constexpr uint64_t MeasuredRasterWriteWindow = 8 * 1024 * 1024;
+constexpr uint32_t MeasuredStripeLimit = 64;
+struct MaterialRevision
+{
+    struct Surface
+    {
+        uint32_t id;
+        std::shared_ptr<InxMaterial> material;
+        std::shared_ptr<const RendererParameterBlock> parameters;
+    };
+
+    MaterialRevision(const RenderWorldFrame &world, uint64_t textureGeneration)
+        : worldId(world.WorldId()), epoch(world.SimulationEpoch()), textures(textureGeneration)
+    {
+        surfaces.reserve(world.DrawCalls().drawCalls.size());
+        for (const auto &draw : world.DrawCalls().drawCalls)
+            if (draw.indexCount)
+                surfaces.push_back({draw.surfaceId, draw.material,
+                                    UsesRayMaterialParameters(draw.material.get()) ? draw.parameterBlock : nullptr});
+    }
+
+    bool Matches(const RenderWorldFrame &world, uint64_t textureGeneration) const noexcept
+    {
+        if (worldId != world.WorldId() || epoch != world.SimulationEpoch() || textures != textureGeneration)
+            return false;
+        size_t surface = 0;
+        for (const auto &draw : world.DrawCalls().drawCalls) {
+            if (!draw.indexCount)
+                continue;
+            if (surface == surfaces.size())
+                return false;
+            const auto &previous = surfaces[surface++];
+            if (previous.id != draw.surfaceId || previous.material != draw.material ||
+                (previous.parameters != draw.parameterBlock && UsesRayMaterialParameters(draw.material.get())))
+                return false;
+        }
+        return surface == surfaces.size();
+    }
+
+    uint64_t worldId, epoch, textures;
+    // These are immutable publications from the frozen World, not the live authors.
+    // Retain their owners after publication so allocator address reuse cannot match
+    // a later material edit. Pose, camera and light changes do not change this key.
+    std::vector<Surface> surfaces;
+};
 
 uint64_t PageWindow(uint64_t gpuNanoseconds) noexcept
 {
     return std::min(RasterWriteWindow / 4, gpuNanoseconds / NanosecondsPerPagePixel) * 4;
 }
 
-MaterialRevision RevisionOf(const RenderWorldFrame &world, uint64_t textureContentGeneration) noexcept
+uint64_t PageCost(uint64_t bytes, double nanosecondsPerPixel) noexcept
 {
-    return {world.WorldId(), world.SimulationEpoch(), world.StructuralRevision(), world.ContentRevision(),
-            textureContentGeneration};
+    return static_cast<uint64_t>(std::ceil(double(bytes / 4) * nanosecondsPerPixel));
 }
 
 bool SameMaterialRecords(const ShaderTargetCode &a, const ShaderTargetCode &b)
@@ -66,6 +113,7 @@ std::shared_ptr<const rhi::BufferResource> AllocateTable(rhi::Device &device, ui
     desc.byteSize = bytes;
     desc.usage = rhi::BufferUsageFlags::Storage;
     desc.memory = rhi::BufferMemory::Upload;
+    desc.queueAccess = rhi::QueueAccessFlags::Graphics | rhi::QueueAccessFlags::Compute;
     const auto buffer = device.CreateBuffer(desc);
     if (!buffer.IsValid())
         throw std::runtime_error("Could not allocate a ray material table");
@@ -109,12 +157,64 @@ rhi::TextureUploadRequest RayPlaceholderTextureUpload(RayTexturePageClass pageCl
     return request;
 }
 
+class RayWorldMaterialAtlas final
+{
+  public:
+    explicit RayWorldMaterialAtlas(const RayTexturePagePlan &plan) : layout(plan.pages), bytes(plan.byteSize)
+    {
+        for (const auto &layer : plan.layers)
+            layers.emplace(Identity(layer.source), layer.slot);
+    }
+
+    std::optional<std::vector<RayTexturePageSlot>> FindSlots(const RayTexturePagePlan &plan) const
+    {
+        for (size_t i = 0; i < layout.size(); ++i) {
+            if (!plan.pages[i])
+                continue;
+            if (!layout[i])
+                return std::nullopt;
+            const auto &wanted = *plan.pages[i];
+            if (layout[i]->width != wanted.width || layout[i]->height != wanted.height ||
+                layout[i]->mipLevels != wanted.mipLevels)
+                return std::nullopt;
+        }
+        std::array<std::vector<RayTexturePageSlot>, 2> remap;
+        for (const auto &layer : plan.layers) {
+            const auto found = layers.find(Identity(layer.source));
+            if (found == layers.end())
+                return std::nullopt;
+            remap[static_cast<size_t>(layer.slot.pageClass)].push_back(found->second);
+        }
+        std::vector<RayTexturePageSlot> slots;
+        slots.reserve(plan.slots.size());
+        for (const auto &slot : plan.slots)
+            slots.push_back(remap[static_cast<size_t>(slot.pageClass)][slot.layer]);
+        return slots;
+    }
+
+    std::array<std::shared_ptr<const rhi::TextureGpuView>, 2> pages;
+    const std::array<std::optional<rhi::TextureDesc>, 2> layout;
+    const uint64_t bytes;
+
+  private:
+    using TextureIdentity = std::tuple<RayTexturePageClass, std::string, uint64_t, uint64_t,
+                                       uint32_t, uint32_t, uint32_t, rhi::PixelFormat>;
+    static TextureIdentity Identity(const RayTexturePageSource &source)
+    {
+        const auto &view = source.view->GetViewDesc();
+        return {source.pageClass, std::string(source.view->GetSourceId()), source.view->GetRevision(),
+                source.contentGeneration, view.baseLayer, view.baseMip, view.mipCount, view.format};
+    }
+
+    std::map<TextureIdentity, RayTexturePageSlot> layers;
+};
+
 class RayWorldMaterialRequest final
 {
   public:
     RayWorldMaterialRequest(std::shared_ptr<const RenderWorldFrame> frame,
                             std::shared_ptr<const RayLitMaterialLayout> materialLayout, MaterialRevision key)
-        : revision(key), layout(std::move(materialLayout)), world(std::move(frame))
+        : revision(std::move(key)), layout(std::move(materialLayout)), world(std::move(frame))
     {
     }
 
@@ -122,6 +222,7 @@ class RayWorldMaterialRequest final
     const std::shared_ptr<const RayLitMaterialLayout> layout;
     std::shared_ptr<const RenderWorldFrame> world;
     std::shared_ptr<const RayWorldMaterialPublication> value;
+    std::string error;
 };
 
 class RayWorldMaterialBuild final
@@ -131,9 +232,20 @@ class RayWorldMaterialBuild final
     {
     }
 
+    const char *preparation = "Resolve source textures";
+    uint64_t requiredAtlasBytes = 0, availableAtlasBytes = 0;
+    // Keep resolved dependencies resident until this frozen request can finish.
+    using TextureKey = std::tuple<uintptr_t, uintptr_t, std::string_view>;
+    struct CapturedTexture
+    {
+        std::optional<RayLitTexture> value;
+        std::shared_ptr<RaySourceTextureLease> pending;
+    };
+    std::map<TextureKey, CapturedTexture> capturedTextures;
+
     [[nodiscard]] bool UploadPending() const noexcept
     {
-        return candidate && !candidate->Failed() && !materialBytes.empty();
+        return (atlas || (candidate && !candidate->Failed())) && !materialBytes.empty();
     }
 
     [[nodiscard]] uint64_t UploadBytes(uint64_t allowance) const noexcept
@@ -158,17 +270,20 @@ class RayWorldMaterialBuild final
     std::weak_ptr<RayWorldMaterialRequest> request;
     std::optional<RayTexturePagePlan> plan;
     std::shared_ptr<RayTexturePageCandidate> candidate;
+    std::shared_ptr<RayWorldMaterialAtlas> candidateAtlas;
+    std::shared_ptr<const RayWorldMaterialAtlas> atlas;
     std::vector<std::byte> materialBytes;
     std::shared_ptr<const rhi::BufferResource> materials;
     std::shared_ptr<FrameCpuStorageClaim> storage;
     std::shared_ptr<rhi::WorkCompletionReceipt> receipt;
     std::exception_ptr failure;
-    uint64_t atlasBytes = 0;
     uint64_t retryOpportunity = 0;
     uint64_t tableOffset = 0;
+    CollectRayPageTiming collectTiming;
+    uint64_t timedBytes = 0, timingOpportunity = 0, timingGrant = 0;
 };
 
-RayWorldMaterials::RayWorldMaterials(FrameWorkOwner &owner, rhi::Device &device, ResolveRayLitTexture resolver,
+RayWorldMaterials::RayWorldMaterials(FrameWorkOwner &owner, rhi::Device &device, ResolveRayWorldTexture resolver,
                                      ResolveRayPlaceholderTexture placeholders, uint64_t atlasByteBudget)
     : m_owner(owner), m_device(device), m_pageRenderer(device), m_resolve(std::move(resolver)),
       m_placeholder(std::move(placeholders)), m_atlasByteBudget(atlasByteBudget)
@@ -211,27 +326,55 @@ RayWorldMaterialBinding RayWorldMaterials::Acquire(const std::shared_ptr<const R
             layout = std::make_shared<RayLitMaterialLayout>(*program);
         m_layouts.push_back({program, layout});
     }
-    const auto key = RevisionOf(*world, textureContentGeneration);
-    if (!request || request->revision != key || request->layout != layout) {
+    if (!request || !request->revision.Matches(*world, textureContentGeneration) || request->layout != layout) {
         request.reset();
         m_requests.erase(
             std::remove_if(m_requests.begin(), m_requests.end(), [](const auto &entry) { return entry.expired(); }),
             m_requests.end());
         for (const auto &entry : m_requests) {
-            if (auto item = entry.lock(); item && item->revision == key && item->layout == layout) {
+            if (auto item = entry.lock(); item && item->revision.Matches(*world, textureContentGeneration) &&
+                                                item->layout == layout) {
                 request = std::move(item);
                 break;
             }
         }
         if (!request) {
-            auto item = std::make_shared<RayWorldMaterialRequest>(world, layout, key);
+            auto item = std::make_shared<RayWorldMaterialRequest>(
+                world, layout, MaterialRevision(*world, textureContentGeneration));
             m_requests.emplace_back(item);
             m_waiting.emplace_back(item);
             request = std::move(item);
             m_owner.Wake(m_source);
         }
     }
-    return {request->value, static_cast<bool>(request->world)};
+    return {request->value, static_cast<bool>(request->world), request->error};
+}
+
+std::string RayWorldMaterials::DescribePreparation(
+    const std::shared_ptr<const RayWorldMaterialRequest> &request) const
+{
+    if (!request)
+        return {};
+    if (!request->error.empty())
+        return "Failed to prepare ray materials (" + request->error + ")";
+    if (!request->world)
+        return {};
+    if (!m_active || m_active->request.lock() != request)
+        return "Queued";
+    const auto &build = *m_active;
+    if (build.UploadPending())
+        return "Upload material table";
+    if (build.receipt)
+        return "Await atlas normalization GPU receipt";
+    if (build.candidate && !build.candidate->Publication()) {
+        if (m_owner.IsGpuForegroundBlocked())
+            return std::string("Normalize atlas, ") + m_owner.GpuUnavailableReason();
+        return "Normalize atlas";
+    }
+    if (build.plan && build.requiredAtlasBytes > build.availableAtlasBytes)
+        return "Atlas budget: need " + std::to_string(build.requiredAtlasBytes) + " B, available " +
+               std::to_string(build.availableAtlasBytes) + " B";
+    return build.preparation;
 }
 
 std::shared_ptr<RayTexturePageBatch> RayWorldMaterials::PreparePageBatch()
@@ -240,11 +383,15 @@ std::shared_ptr<RayTexturePageBatch> RayWorldMaterials::PreparePageBatch()
     if (!m_active || !m_active->candidate || m_active->UploadPending() || m_active->request.expired() ||
         m_owner.IsGpuForegroundBlocked())
         return {};
-    const auto bytes = PageWindow(m_owner.ResourceRemaining(resource));
-    if (!bytes || !m_owner.CanAdmitResource(resource, bytes / 4 * NanosecondsPerPagePixel))
+    const auto maximum = m_hasPageTiming ? MeasuredRasterWriteWindow : RasterWriteWindow;
+    const auto pixels = std::min(double(maximum / 4),
+                                 double(m_owner.ResourceRemaining(resource)) / m_pageNanosecondsPerPixel);
+    const auto bytes = static_cast<uint64_t>(pixels) * 4;
+    if (!bytes || !m_owner.CanAdmitResource(resource, PageCost(bytes, m_pageNanosecondsPerPixel)))
         return {};
     try {
-        return m_active->candidate->PrepareBatch(m_pageRenderer, bytes, StripeLimit);
+        return m_active->candidate->PrepareBatch(m_pageRenderer, bytes,
+                                                m_hasPageTiming ? MeasuredStripeLimit : StripeLimit);
     } catch (...) {
         m_active->failure = std::current_exception();
         FailPageBatch();
@@ -252,12 +399,16 @@ std::shared_ptr<RayTexturePageBatch> RayWorldMaterials::PreparePageBatch()
     }
 }
 
-bool RayWorldMaterials::AcceptPageBatch(const RayTexturePageBatch &batch) noexcept
+bool RayWorldMaterials::AcceptPageBatch(const RayTexturePageBatch &batch, CollectRayPageTiming timing) noexcept
 {
     if (!m_active || !m_active->candidate || !m_active->candidate->Accept(batch))
         return false;
     m_active->receipt = batch.Receipt();
-    m_owner.RecordAcceptedResource(FrameWorkResource::Gpu, batch.ByteSize() / 4 * NanosecondsPerPagePixel);
+    m_active->collectTiming = std::move(timing);
+    m_active->timedBytes = batch.ByteSize();
+    m_active->timingOpportunity = m_owner.Opportunity();
+    m_active->timingGrant = m_owner.RecordAcceptedResource(
+        FrameWorkResource::Gpu, PageCost(batch.ByteSize(), m_pageNanosecondsPerPixel));
     return true;
 }
 
@@ -276,6 +427,20 @@ void RayWorldMaterials::Observe()
     if (build.receipt) {
         if (!build.candidate->Observe())
             return;
+        if (build.collectTiming) {
+            const auto elapsed = build.collectTiming(*build.receipt);
+            if (elapsed && *elapsed && build.timedBytes >= 4) {
+                m_owner.ObserveResource(FrameWorkResource::Gpu, *elapsed, build.timingOpportunity, build.timingGrant);
+                // Slow samples raise the estimate immediately within the bounded update.
+                // Faster samples converge gradually rather than trusting one short batch.
+                const auto sample = std::clamp(double(*elapsed) / double(build.timedBytes / 4),
+                                                std::max(0.05, m_pageNanosecondsPerPixel / 4.0),
+                                                std::min(1024.0, m_pageNanosecondsPerPixel * 4.0));
+                m_pageNanosecondsPerPixel = std::max(sample, m_pageNanosecondsPerPixel * 0.25 + sample * 0.75);
+                m_hasPageTiming = true;
+            }
+            build.collectTiming = {};
+        }
         build.receipt.reset();
     }
     if (build.request.expired()) {
@@ -341,9 +506,10 @@ bool RayWorldMaterials::Advance()
             build.retryOpportunity = m_owner.Opportunity();
         return progressed;
     } catch (const std::exception &error) {
-        INXLOG_ERROR("World ray material preparation failed: ", error.what());
+        request->error = error.what();
         request->world.reset();
         m_active.reset();
+        INXLOG_ERROR("World ray material preparation failed: ", request->error);
         return true;
     }
 }
@@ -351,9 +517,25 @@ bool RayWorldMaterials::Advance()
 bool RayWorldMaterials::AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest> &request)
 {
     auto &build = *m_active;
-    if (!build.candidate) {
+    if (!build.atlas && !build.candidate) {
         if (!build.plan) {
-            auto input = request->layout->Capture(request->world->DrawCalls(), m_resolve);
+            build.preparation = "Resolve source textures";
+            auto input = request->layout->Capture(
+                request->world->DrawCalls(),
+                [&](const InxMaterial &material, const RendererParameterBlock *parameters, std::string_view property)
+                    -> std::optional<RayLitTexture> {
+                    const RayWorldMaterialBuild::TextureKey key{reinterpret_cast<uintptr_t>(&material),
+                                                               reinterpret_cast<uintptr_t>(parameters), property};
+                    auto &capture = build.capturedTextures[key];
+                    if (capture.value)
+                        return capture.value;
+                    if (!capture.pending)
+                        capture.pending = std::make_shared<RaySourceTextureLease>();
+                    capture.value = m_resolve(material, parameters, property, capture.pending);
+                    if (capture.value)
+                        capture.pending.reset();
+                    return capture.value;
+                });
             if (!input)
                 return false;
             auto prepared =
@@ -362,13 +544,37 @@ bool RayWorldMaterials::AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest
             if (!prepared.plan)
                 throw std::invalid_argument("Ray Lit texture source " + std::to_string(prepared.sourceIndex) + " " +
                                             PageIssue(prepared.issue));
+            build.capturedTextures.clear();
+            // Texture layers are independent of each World's surface-indexed
+            // material records. Rebind the records to a matching complete atlas.
+            for (const auto &entry : m_atlases)
+                if (auto atlas = entry.lock())
+                    if (auto slots = atlas->FindSlots(*prepared.plan)) {
+                        prepared.plan->slots = std::move(*slots);
+                        build.atlas = std::move(atlas);
+                        break;
+                    }
             input->ApplyPageSlots(prepared.plan->slots);
             build.materialBytes = std::move(input->materials);
             build.storage = m_owner.TrackOwnedCpuStorage(build.materialBytes.size());
+            if (build.atlas)
+                return true;
             build.plan = std::move(prepared.plan);
         }
-        if (build.plan->byteSize > AvailableAtlasBytes())
-            return false;
+        // Evict cached atlases in use order. In-flight publications remain charged.
+        build.requiredAtlasBytes = build.plan->byteSize;
+        build.availableAtlasBytes = AvailableAtlasBytes();
+        if (build.requiredAtlasBytes > build.availableAtlasBytes && m_lastCompletedRequest) {
+            m_lastCompletedRequest.reset();
+            build.availableAtlasBytes = AvailableAtlasBytes();
+        }
+        while (build.requiredAtlasBytes > build.availableAtlasBytes) {
+            if (m_residentAtlases.empty())
+                return false;
+            m_residentAtlases.pop_front();
+            build.availableAtlasBytes = AvailableAtlasBytes();
+        }
+        build.preparation = "Prepare atlas storage";
         for (std::size_t index = 0; index < m_emptyPages.size(); ++index) {
             if (!build.plan->pages[index] && !m_emptyPages[index]) {
                 m_emptyPages[index] = m_placeholder(static_cast<RayTexturePageClass>(index));
@@ -376,29 +582,40 @@ bool RayWorldMaterials::AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest
                     return false;
             }
         }
-        build.atlasBytes = build.plan->byteSize;
+        build.candidateAtlas = std::make_shared<RayWorldMaterialAtlas>(*build.plan);
         build.candidate = RayTexturePageCandidate::Create(
             m_device, std::move(*build.plan), "world/ray_materials/" + std::to_string(request->world->WorldId()),
             ++m_revision);
         build.plan.reset();
+        build.preparation = "Publish material atlas";
         return true;
     }
-    if (build.failure)
-        std::rethrow_exception(build.failure);
-    if (build.candidate->Failed())
-        throw std::runtime_error("Ray texture page submission failed");
-    const auto &textures = build.candidate->Publication();
-    if (!textures)
-        return false;
+    if (!build.atlas) {
+        if (build.failure)
+            std::rethrow_exception(build.failure);
+        if (build.candidate->Failed())
+            throw std::runtime_error("Ray texture page submission failed");
+        const auto &textures = build.candidate->Publication();
+        if (!textures)
+            return false;
+        for (size_t i = 0; i < textures->pages.size(); ++i)
+            build.candidateAtlas->pages[i] = textures->pages[i] ? textures->pages[i] : m_emptyPages[i];
+        build.atlas = std::move(build.candidateAtlas);
+        m_atlases.emplace_back(build.atlas);
+    }
 
     auto value = std::make_shared<RayWorldMaterialPublication>();
     value->materials = std::move(build.materials);
-    value->atlasBytes = build.atlasBytes;
-    for (std::size_t index = 0; index < value->pages.size(); ++index)
-        value->pages[index] = textures->pages[index] ? textures->pages[index] : m_emptyPages[index];
-    m_published.emplace_back(value);
+    value->pages = build.atlas->pages;
+    value->atlas = build.atlas;
+    m_residentAtlases.erase(std::remove(m_residentAtlases.begin(), m_residentAtlases.end(), build.atlas),
+                            m_residentAtlases.end());
+    m_residentAtlases.push_back(std::move(build.atlas));
     request->value = std::move(value);
     request->world.reset();
+    // Allow a later view to reacquire the finished table when it temporarily
+    // stops requesting GI. Acquire still validates the World and layout.
+    m_lastCompletedRequest = request;
     m_active.reset();
     return true;
 }
@@ -406,15 +623,15 @@ bool RayWorldMaterials::AdvanceCpu(const std::shared_ptr<RayWorldMaterialRequest
 uint64_t RayWorldMaterials::AvailableAtlasBytes()
 {
     uint64_t available = m_atlasByteBudget;
-    m_published.erase(std::remove_if(m_published.begin(), m_published.end(),
+    m_atlases.erase(std::remove_if(m_atlases.begin(), m_atlases.end(),
                                      [&](const auto &entry) {
                                          const auto value = entry.lock();
                                          if (!value)
                                              return true;
-                                         available -= (std::min)(available, value->atlasBytes);
+                                         available -= (std::min)(available, value->bytes);
                                          return false;
                                      }),
-                      m_published.end());
+                    m_atlases.end());
     return available;
 }
 

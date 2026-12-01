@@ -29,6 +29,9 @@ from infernux.engine.project_context import resolve_script_path
 
 def _control_world_group(scene_manager, control: Callable[[], None]) -> None:
     """Session controls address the whole Play group, including from a component."""
+    if not hasattr(scene_manager, "_authoring_runtime_world_id"):
+        control()
+        return
     from infernux.lib import _Infernux
     with _Infernux._RuntimeWorldScope(scene_manager._authoring_runtime_world_id):
         control()
@@ -595,6 +598,27 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         # C++ engine handle for renderer-level play mode signalling
         self._native_engine = None
+        self._gc_disabled_for_play = False
+
+    def _suspend_cyclic_gc_for_play(self) -> None:
+        import gc
+        if gc.isenabled():
+            gc.collect(0)
+            gc.freeze()
+            gc.disable()
+            self._gc_disabled_for_play = True
+
+    def _restore_cyclic_gc_after_play(self, *, full_collect: bool = False) -> None:
+        import gc
+        if self._gc_disabled_for_play:
+            self._gc_disabled_for_play = False
+            gc.unfreeze()
+            gc.enable()
+            if full_collect:
+                gc.collect()
+        elif full_collect and gc.isenabled():
+            gc.unfreeze()
+            gc.collect()
     
     @classmethod
     def instance(cls) -> Optional['PlayModeManager']:
@@ -794,9 +818,14 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         # Play must consume saved script revisions before rebuilding the scene.
         from infernux.engine.resources_manager import ResourcesManager
+        from infernux.lib import RuntimeMode
 
         resources = ResourcesManager.instance()
-        if resources is not None:
+        deferred_scripts = (
+            self._native_engine is not None
+            and self._native_engine.runtime_mode == RuntimeMode.Graphical
+        )
+        if resources is not None and not deferred_scripts:
             try:
                 resources.prepare_play_scripts()
             except (OSError, RuntimeError, ValueError) as exc:
@@ -805,7 +834,9 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         # Pre-flight check: block play if any script has load errors
         from infernux.components.script_loader import has_script_errors, get_script_errors
-        if has_script_errors():
+        def scripts_ready():
+            if not has_script_errors():
+                return True
             errors = get_script_errors()
             for path, tb in errors.items():
                 Debug.log_error(
@@ -819,18 +850,23 @@ class PlayModeManager(PlayModeSerializationMixin):
             )
             return False
 
+        if not deferred_scripts and not scripts_ready():
+            return False
+
+        from infernux.application import Application
         from infernux.engine.runtime_worlds import RuntimeWorldInitializationCancelled
+        from infernux.engine.ui.engine_status import EngineStatus
 
         self._enter_stop_callbacks = None
-        progress = None
+        show_progress = deferred_scripts and Application.is_editor()
 
         def continue_initialization():
             if self._enter_stop_callbacks is not None:
                 raise RuntimeWorldInitializationCancelled("Stopped while entering Play")
 
         def report_progress(value, message):
-            if progress is not None:
-                progress.update(value, message)
+            if show_progress:
+                EngineStatus.set(message, value, source="play_transition", priority=11)
 
         def step_enter():
             """Capture authored scenes, publish a runtime clone, and activate Play."""
@@ -838,7 +874,6 @@ class PlayModeManager(PlayModeSerializationMixin):
 
             close_editor_previews()
             transition_started = time.perf_counter()
-            report_progress(0.05, "Saving the authored scene")
             # Capture authoring before any preparation can modify the graph.
             # Capture failure leaves Edit untouched and must not reuse an old backup.
             snapshot_started = time.perf_counter()
@@ -928,10 +963,12 @@ class PlayModeManager(PlayModeSerializationMixin):
                 self._mark_native_scene_temporal_discontinuity()
                 native_start_ms = (time.perf_counter() - native_start_started) * 1000.0
                 notify_started = time.perf_counter()
+                self._suspend_cyclic_gc_for_play()
                 self._state = PlayModeState.PLAYING
                 self._notify_state_change(PlayModeState.ENTERING, PlayModeState.PLAYING)
                 notify_ms += (time.perf_counter() - notify_started) * 1000.0
             except BaseException as enter_error:
+                self._restore_cyclic_gc_after_play(full_collect=False)
                 self._state = PlayModeState.RESTORING
                 try:
                     scene_manager = self._get_scene_manager()
@@ -979,36 +1016,43 @@ class PlayModeManager(PlayModeSerializationMixin):
             }
 
         def enter_with_progress():
-            nonlocal progress
             if self._enter_stop_callbacks is not None:
                 return
-            from infernux.application import Application
-            from infernux.lib import RuntimeMode
-            if (
-                Application.is_editor()
-                and self._native_engine is not None
-                and self._native_engine.runtime_mode == RuntimeMode.Graphical
-            ):
-                from infernux.engine.ui.busy_progress import BusyProgress
-                try:
-                    progress = BusyProgress()
-                except OSError as exc:
-                    # The progress window is presentation-only. A missing or
-                    # blocked helper executable must never block Enter Play.
-                    from infernux.debug import Debug
-                    Debug.report_recovered(exc, "PlayMode.progress_window")
-                    progress = None
             try:
+                if deferred_scripts:
+                    report_progress(0.0, "Publishing saved scripts")
+                    try:
+                        yield
+                        continue_initialization()
+                        if resources is not None:
+                            preparation = resources.prepare_play_scripts_deferred()
+                            try:
+                                for _ in preparation:
+                                    yield
+                                    continue_initialization()
+                            finally:
+                                preparation.close()
+                        continue_initialization()
+                    except RuntimeWorldInitializationCancelled:
+                        return
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        Debug.log_error(f"Play Mode blocked: saved scripts could not be published. {exc}")
+                        return False
+                    if not scripts_ready():
+                        return False
+                    report_progress(0.05, "Saving the authored scene")
+                    yield
+                    if self._enter_stop_callbacks is not None:
+                        return
                 yield from step_enter()
             finally:
-                if progress is not None:
-                    progress.close()
-                    progress = None
+                EngineStatus.clear(source="play_transition")
 
         def on_done(ok):
             from infernux.engine.ui.engine_status import EngineStatus
             stop_callbacks, self._enter_stop_callbacks = self._enter_stop_callbacks, None
             if stop_callbacks is not None:
+                self._restore_cyclic_gc_after_play(full_collect=False)
                 restored = ok and self.is_edit_mode
                 if restored:
                     EngineStatus.flash(t("editor.status.stopped"), 1.0, duration=1.5)
@@ -1017,8 +1061,11 @@ class PlayModeManager(PlayModeSerializationMixin):
                 if restored:
                     return
             if ok and self.is_playing:
+                if self._state == PlayModeState.PLAYING:
+                    self._suspend_cyclic_gc_for_play()
                 EngineStatus.flash(t("editor.status.playing"), 1.0, duration=1.5)
             elif not ok:
+                self._restore_cyclic_gc_after_play(full_collect=False)
                 EngineStatus.flash(t("editor.status.play_failed"), 0.0, duration=2.0)
 
         runner.submit("Enter Play Mode", [
@@ -1078,6 +1125,12 @@ class PlayModeManager(PlayModeSerializationMixin):
         if scene_manager and old_state in (
             PlayModeState.PLAYING, PlayModeState.PAUSED, PlayModeState.RECOVERY_REQUIRED,
         ):
+            if old_state in (PlayModeState.PLAYING, PlayModeState.PAUSED):
+                from infernux.components._component_lifecycle import dispatch_application_lifecycle
+                dispatch_application_lifecycle(
+                    "on_application_quit",
+                    world_ids=getattr(scene_manager, "_runtime_world_ids", None),
+                )
             _control_world_group(scene_manager, scene_manager.stop)
 
         # Stop owns the editor cursor boundary even when the Game View is
@@ -1090,6 +1143,9 @@ class PlayModeManager(PlayModeSerializationMixin):
         # Discard runtime scene loads queued during the last play frame.
         self._cancel_runtime_scene_loads()
 
+        from infernux.lib import RuntimeMode
+        graphical = self._native_engine is not None and self._native_engine.runtime_mode == RuntimeMode.Graphical
+
         # ── Deferred step (single frame to avoid flicker) ─────────
 
         def step_exit():
@@ -1097,7 +1153,7 @@ class PlayModeManager(PlayModeSerializationMixin):
             transition_started = time.perf_counter()
             from infernux.core.assets import AssetManager
             if self._runtime_world_session is not None:
-                self._runtime_world_session.close()
+                self._runtime_world_session.close(defer_retirement=graphical)
                 self._runtime_world_session = None
 
             # Rebind the retained authoring graph after runtime retirement.
@@ -1135,6 +1191,7 @@ class PlayModeManager(PlayModeSerializationMixin):
 
         def on_done(ok):
             from infernux.engine.ui.engine_status import EngineStatus
+            self._restore_cyclic_gc_after_play(full_collect=bool(ok and not graphical))
             if ok:
                 EngineStatus.flash(t("editor.status.stopped"), 1.0, duration=1.5)
             else:
@@ -1172,11 +1229,18 @@ class PlayModeManager(PlayModeSerializationMixin):
         
         scene_manager = self._get_scene_manager()
         if scene_manager:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+            dispatch_application_lifecycle(
+                "on_application_pause",
+                True,
+                world_ids=getattr(scene_manager, "_runtime_world_ids", None),
+            )
             _control_world_group(scene_manager, scene_manager.pause)
 
         from infernux.input import Input
         Input.set_game_focused(False)
         _NativeInputManager.instance().set_editor_cursor_capture_allowed(False)
+        self._restore_cyclic_gc_after_play(full_collect=False)
 
         old_state = self._state
         self._state = PlayModeState.PAUSED
@@ -1201,8 +1265,16 @@ class PlayModeManager(PlayModeSerializationMixin):
         if scene_manager:
             _control_world_group(scene_manager, scene_manager.play)
 
+        self._suspend_cyclic_gc_for_play()
         old_state = self._state
         self._state = PlayModeState.PLAYING
+        if scene_manager:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+            dispatch_application_lifecycle(
+                "on_application_pause",
+                False,
+                world_ids=getattr(scene_manager, "_runtime_world_ids", None),
+            )
         
         self._notify_state_change(old_state, self._state)
         return True
@@ -1274,6 +1346,11 @@ class PlayModeManager(PlayModeSerializationMixin):
         manager = self._get_scene_manager()
         if manager is None or self._observe_pending_step(manager) or not self._step_deltas:
             return False
+        if not hasattr(manager, "_request_paused_runtime_step"):
+            delta = self._step_deltas.popleft()
+            manager.step(delta)
+            self._step_sequence += 1
+            return True
         # An explicit duration belongs to the group command, including retries.
         group = manager._request_paused_runtime_step(self._step_deltas[0])
         if group is None:
@@ -1466,7 +1543,10 @@ class PlayModeManager(PlayModeSerializationMixin):
 
             self.clear_runtime_hidden_object_ids()
             for scene in restored_scenes.values():
-                RenderStack.refresh_active_instance(scene)
+                # Play retains the authored Scene. Reuse its graph unless its
+                # authoring stack actually changed ownership while it was away.
+                if RenderStack.instance(scene) is None:
+                    RenderStack.refresh_active_instance(scene)
                 SpriteRenderer.init_all_in_scene(scene)
             self._last_rebuild_timings_ms = {}
             self._restore_scene_documents_after_play(restored_scenes)
@@ -1610,13 +1690,20 @@ class PlayModeManager(PlayModeSerializationMixin):
         )
 
     def prepare_script_delete_batch(self, script_guid, file_path, *, error=None):
+        from contextlib import nullcontext
         from infernux.lib import _Infernux
         from infernux.engine.runtime_worlds import WorldScriptPublication
         manager = self._get_scene_manager()
+        identities = (
+            (manager._authoring_runtime_world_id, *manager._runtime_world_ids)
+            if hasattr(manager, "_authoring_runtime_world_id")
+            else (None,)
+        )
         prepared = []
         try:
-            for identity in (manager._authoring_runtime_world_id, *manager._runtime_world_ids):
-                with _Infernux._RuntimeWorldScope(identity):
+            for identity in identities:
+                scope = _Infernux._RuntimeWorldScope(identity) if identity is not None else nullcontext()
+                with scope:
                     batch = self._prepare_script_delete_current_world(script_guid, file_path, error=error)
                     prepared.append((identity, batch))
         except BaseException:
@@ -1705,15 +1792,21 @@ class PlayModeManager(PlayModeSerializationMixin):
         batch.rollback()
 
     def prepare_script_reload_batch(self, revisions, *, replacing_scene=None, rebuild_helpers=False):
+        from contextlib import nullcontext
         from infernux.lib import _Infernux
         from infernux.engine.runtime_worlds import WorldScriptPublication
         manager = self._get_scene_manager()
-        identities = (manager._authoring_runtime_world_id, *manager._runtime_world_ids)
+        identities = (
+            (manager._authoring_runtime_world_id, *manager._runtime_world_ids)
+            if hasattr(manager, "_authoring_runtime_world_id")
+            else (None,)
+        )
         revisions = tuple(revisions)
         prepared, members = [], []
         try:
             for identity in identities:
-                with _Infernux._RuntimeWorldScope(identity):
+                scope = _Infernux._RuntimeWorldScope(identity) if identity is not None else nullcontext()
+                with scope:
                     batch = self._prepare_script_reload_current_world(
                         revisions, replacing_scene=replacing_scene, rebuild_helpers=rebuild_helpers)
                     prepared.append((identity, batch.transaction))

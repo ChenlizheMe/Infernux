@@ -88,8 +88,8 @@ size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity>
                 const auto &candidate = mesh.nodes[children[i]];
                 if (IsLeaf(candidate))
                     continue;
-                const auto opened = slots - 1 + SlotsOf(mesh.nodes[candidate.first]) +
-                                    SlotsOf(mesh.nodes[candidate.second]);
+                const auto opened =
+                    slots - 1 + SlotsOf(mesh.nodes[candidate.first]) + SlotsOf(mesh.nodes[candidate.second]);
                 const auto area = NodeBounds(candidate).Area();
                 if (opened <= WideArity && area > bestArea) {
                     best = static_cast<int>(i);

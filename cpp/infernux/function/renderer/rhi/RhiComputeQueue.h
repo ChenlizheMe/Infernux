@@ -33,9 +33,8 @@ struct ComputeQueueStatistics
 
 /// Owner-thread facts shared by a submission and its completion observers.
 /// No device, resource, lease or callback is retained here.
-struct ComputeExecutionReceipt
+struct ComputeExecutionReceipt : SubmissionCompletion
 {
-    bool complete = false;
     std::optional<double> deviceNanoseconds;
 };
 
@@ -69,9 +68,16 @@ class ComputeRecordingContext
     virtual void Require(SubmissionTicket producer) = 0;
     virtual void PipelineBarrier(PipelineStage sourceStage, Access sourceAccess, PipelineStage destinationStage,
                                  Access destinationAccess) = 0;
+    virtual void TransitionTexture(const TextureAccessBarrier &)
+    {
+    }
     [[nodiscard]] virtual bool SupportsComputeReplay() const noexcept
     {
         return false;
+    }
+    /// Diagnostic boundary after each recorded dispatch, named by its kernel.
+    virtual void AfterDispatch(std::string_view)
+    {
     }
     /// Only compute dispatches and their internal barriers may be cached here.
     /// Submission waits, transfers, and cross-block barriers remain outside.
@@ -93,7 +99,7 @@ class ComputeQueue
     using Admission = std::function<bool()>;
     virtual ~ComputeQueue() = default;
     /// Optional submission-owned resources retire with the existing queue slot.
-    /// Successful completion publishes its receipt before releasing retained owners.
+    /// Publish the terminal outcome before releasing retained owners.
     [[nodiscard]] virtual SubmissionTicket Submit(const Recorder &record,
                                                   ComputeSubmissionResources resources = {}) = 0;
     /// Check admission only after a slot is available. A busy slot or denied

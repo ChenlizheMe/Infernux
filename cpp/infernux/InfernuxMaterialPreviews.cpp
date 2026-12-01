@@ -196,9 +196,14 @@ uint64_t Infernux::QueryOrScheduleMaterialPreview(const std::string &resourceKey
         return textureId;
     state.authoring |= authoring;
 
+    const bool hadLiveMaterial = state.latestLiveMaterial != nullptr;
+    state.latestLiveMaterial.reset();
+    state.latestLiveMaterialSource.reset();
+    state.latestLiveMaterialVersion = 0;
+
     const bool fileChanged = state.latestMatFilePath != matFilePath &&
                              CanonicalizePreviewKey(state.latestMatFilePath) != CanonicalizePreviewKey(matFilePath);
-    const bool documentChanged = state.latestMaterialJson != materialJson;
+    const bool documentChanged = hadLiveMaterial || state.latestMaterialJson != materialJson;
     if (fileChanged || documentChanged ||
         (state.submittedInputs && !MaterialPreviewInputsCurrent(*state.submittedInputs)) ||
         (materialJson.empty() &&
@@ -218,6 +223,47 @@ uint64_t Infernux::QueryOrScheduleMaterialPreview(const std::string &resourceKey
     return textureId;
 }
 
+uint64_t Infernux::QueryOrScheduleLiveMaterialPreview(const std::string &resourceKey, const std::string &matFilePath,
+                                                      const std::shared_ptr<InxMaterial> &liveMaterial, bool authoring)
+{
+    if (resourceKey.empty() || !liveMaterial)
+        return 0;
+
+    const std::string key = CanonicalizePreviewKey(resourceKey);
+    auto *database = GetAssetDatabase();
+    std::lock_guard lock(m_previewResultMutex);
+    auto &state = m_materialPreviewStates[key];
+    if (state.textureName.empty())
+        state.textureName = BuildPreviewTextureName(key);
+
+    const auto textureId = LiveImGuiTextureId(m_renderer.get(), state.textureName);
+    if (!authoring && state.authoring)
+        return textureId;
+    state.authoring |= authoring;
+
+    const uint64_t liveVer = liveMaterial->GetVersion();
+    const bool fileChanged = state.latestMatFilePath != matFilePath &&
+                             CanonicalizePreviewKey(state.latestMatFilePath) != CanonicalizePreviewKey(matFilePath);
+    const bool materialChanged = !state.latestMaterialJson.empty() || state.latestLiveMaterial == nullptr ||
+                                 state.latestLiveMaterialSource.lock() != liveMaterial ||
+                                 state.latestLiveMaterialVersion != liveVer;
+    if (fileChanged || materialChanged ||
+        (state.submittedInputs && !MaterialPreviewInputsCurrent(*state.submittedInputs))) {
+        BumpMaterialPreviewGeneration(state);
+        state.latestLiveMaterial = MaterialPreviewer::ClonePreviewMaterial(liveMaterial, database);
+        state.latestLiveMaterialSource = liveMaterial;
+        state.latestLiveMaterialVersion = liveVer;
+        state.latestMaterialJson.clear();
+    }
+    if (fileChanged)
+        state.latestMatFilePath = matFilePath;
+    state.lastDependencyRevision = 0;
+    if (!textureId && state.readyGeneration == state.generation)
+        state.readyGeneration = 0;
+    ScheduleDirtyMaterialPreview(key, state);
+    return textureId;
+}
+
 void Infernux::BumpMaterialPreviewGeneration(MaterialPreviewState &state)
 {
     ++state.generation;
@@ -230,7 +276,9 @@ void Infernux::BumpMaterialPreviewGeneration(MaterialPreviewState &state)
 
 bool Infernux::RefreshMaterialPreviewDependency(MaterialPreviewState &state)
 {
-    const auto revision = state.latestMaterialJson.empty() ? GetPreviewDependencyRevision(state.latestMatFilePath) : 0;
+    const auto revision = (state.latestMaterialJson.empty() && !state.latestLiveMaterial)
+                              ? GetPreviewDependencyRevision(state.latestMatFilePath)
+                              : 0;
     if (revision == state.lastDependencyRevision &&
         (!state.submittedInputs || MaterialPreviewInputsCurrent(*state.submittedInputs)))
         return false;
@@ -244,9 +292,15 @@ void Infernux::ScheduleDirtyMaterialPreview(const std::string &key, MaterialPrev
     if (state.pendingGeneration || state.renderGeneration == state.generation ||
         state.upload.generation == state.generation || state.readyGeneration >= state.generation ||
         state.failedGeneration == state.generation ||
-        (state.latestMatFilePath.empty() && state.latestMaterialJson.empty()))
+        (state.latestMatFilePath.empty() && state.latestMaterialJson.empty() && !state.latestLiveMaterial))
         return;
-    m_materialPreviewRequestQueue.push_back({key, state.latestMatFilePath, state.generation, state.latestMaterialJson});
+    MaterialPreviewRequest req;
+    req.resourceKey = key;
+    req.matFilePath = state.latestMatFilePath;
+    req.generation = state.generation;
+    req.materialJson = state.latestMaterialJson;
+    req.sourceLiveMaterial = state.latestLiveMaterial;
+    m_materialPreviewRequestQueue.push_back(std::move(req));
     state.pendingGeneration = state.generation;
     m_hasPreviewPumpWork.store(true, std::memory_order_release);
     if (m_renderer)
@@ -258,7 +312,7 @@ Infernux::PreviewStep Infernux::DescribeMaterialPreviewRequest(const MaterialPre
     const auto state = m_materialPreviewStates.find(request.resourceKey);
     if (state == m_materialPreviewStates.end() || state->second.pendingGeneration != request.generation ||
         state->second.generation != request.generation ||
-        (request.materialJson.empty() &&
+        (request.materialJson.empty() && !request.sourceLiveMaterial &&
          GetPreviewDependencyRevision(request.matFilePath) != state->second.lastDependencyRevision))
         return PreviewStep::Host;
     if (!IsMaterialPreviewSourceCurrent(request))
@@ -292,7 +346,9 @@ bool Infernux::PrepareMaterialPreview(MaterialPreviewRequest &request, bool &pro
 {
     auto *database = GetAssetDatabase();
     request.raster.reset();
-    if (!request.materialJson.empty()) {
+    if (request.sourceLiveMaterial) {
+        request.material = MaterialPreviewer::ClonePreviewMaterial(request.sourceLiveMaterial, database);
+    } else if (!request.materialJson.empty()) {
         request.material = MaterialPreviewer::BuildPreviewMaterialFromJson(request.materialJson, database);
     } else {
         std::string modelPath;
@@ -366,22 +422,28 @@ int Infernux::AdvanceMaterialPreview(bool gpu, int uploadBudget, bool &progresse
             auto image = std::move(state.renderTicket);
             RefreshMaterialPreviewDependency(state);
             progressed = true;
+            // Publish the completed frame with the new readyGeneration before
+            // rescheduling a newer generation; otherwise continuous 60Hz slider
+            // drags starve the ImGui preview sphere for the entire drag gesture.
+            if (generation > state.readyGeneration) {
+                try {
+                    const auto textureId = m_renderer->PublishPreviewImageForImGui(state.textureName, image);
+                    if (textureId) {
+                        state.readyGeneration = generation;
+                        state.readyPixels.reset();
+                        ++consumed;
+                        if (state.generation != generation)
+                            ScheduleDirtyMaterialPreview(key, state);
+                        continue;
+                    }
+                } catch (const std::exception &error) {
+                    INXLOG_ERROR("Failed to publish GPU material preview: ", error.what());
+                }
+                state.failedGeneration = generation;
+            }
             if (state.generation != generation) {
                 ScheduleDirtyMaterialPreview(key, state);
-                continue;
             }
-            try {
-                const auto textureId = m_renderer->PublishPreviewImageForImGui(state.textureName, image);
-                if (textureId) {
-                    state.readyGeneration = generation;
-                    state.readyPixels.reset();
-                    ++consumed;
-                    continue;
-                }
-            } catch (const std::exception &error) {
-                INXLOG_ERROR("Failed to publish GPU material preview: ", error.what());
-            }
-            state.failedGeneration = generation;
         }
         if (consumed >= uploadBudget)
             return consumed;
@@ -408,6 +470,7 @@ int Infernux::AdvanceMaterialPreview(bool gpu, int uploadBudget, bool &progresse
         auto &state = found->second;
         if (RefreshMaterialPreviewDependency(state) || request.generation != state.generation) {
             request = {request.resourceKey, state.latestMatFilePath, state.generation, state.latestMaterialJson};
+            request.sourceLiveMaterial = state.latestLiveMaterial;
             state.pendingGeneration = request.generation;
             progressed = true;
         }
@@ -451,8 +514,7 @@ int Infernux::AdvanceMaterialPreview(bool gpu, int uploadBudget, bool &progresse
                     return consumed;
                 }
                 progressed |= prepared;
-            } else {
-                auto &raster = request.raster;
+            } else if (const auto &raster = request.raster; raster && !raster->storage) {
                 if (kMaterialPreviewRasterBytes > m_frameWork.CpuStorageLimit())
                     throw std::length_error("Material preview raster exceeds host CPU storage capacity");
                 raster->storage = m_frameWork.TryReserveCpuStorage(kMaterialPreviewRasterBytes);
@@ -979,10 +1041,7 @@ void Infernux::PollGpuCompletions()
 
 bool Infernux::IsGpuSubmissionCompleted(rhi::SubmissionTicket ticket) const noexcept
 {
-    if (!m_gpuServices || !ticket.IsValid() || ticket.queue >= rhi::QueueRole::Count)
-        return false;
-    const auto &queues = m_gpuServices->Queues();
-    return ticket.device == queues.GetDeviceId() && ticket.serial <= queues.GetCompletedSerial(ticket.queue);
+    return m_gpuServices && m_gpuServices->IsSubmissionCompleted(ticket);
 }
 
 uint64_t Infernux::GetMaterialPreviewTextureId(const std::string &resourceKey) const

@@ -21,4 +21,12 @@ enum class RayMaterialParticipation : uint32_t
 
 [[nodiscard]] RayMaterialParticipation ClassifyRayMaterial(const InxMaterial &material) noexcept;
 
+[[nodiscard]] inline bool UsesRayMaterialParameters(const InxMaterial *material) noexcept
+{
+    if (!material)
+        return false;
+    const auto participation = ClassifyRayMaterial(*material);
+    return participation == RayMaterialParticipation::Lit || participation == RayMaterialParticipation::Unlit;
+}
+
 } // namespace infernux::raytracing

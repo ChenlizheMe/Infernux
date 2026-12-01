@@ -27,6 +27,7 @@ from infernux.engine.ui import (
 from infernux.engine.ui import panel_state as _panel_state
 
 _TOTAL_STEPS = 14
+_INITIAL_GAME_WARMUP_TIMEOUT_SECONDS = 12.0
 
 
 def _signal_progress(current_step: int, total: int, message: str) -> None:
@@ -271,6 +272,7 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
 
     def _complete_initial_asset_catalog(self) -> None:
         """Publish the native catalog before any scene or icon consumes it."""
+        from infernux.core.assets import AssetManager
 
         if self.engine is None:
             raise RuntimeError("Asset catalog publication requires an Engine")
@@ -278,7 +280,11 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
         if database is None:
             raise RuntimeError("Asset catalog publication requires an AssetDatabase")
         if bool(database.refresh_pending):
-            database.complete_pending_refresh()
+            # Native startup takes the deferred path after restoring a committed catalog.
+            AssetManager._finish_editor_catalog_refresh(database.complete_pending_refresh)
+        diagnostics = database._take_editor_startup_shader_diagnostics()
+        if diagnostics:
+            AssetManager._publish_catalog_shader_diagnostics(diagnostics)
 
     def _prewarm_inspector_metadata(self):
         # These catalogs and logical fields used to be discovered on the first
@@ -652,7 +658,7 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
             self.scene_file_manager.restore_session_state(_panel_state.get("scene_session"))
 
     def _warmup_initial_editor_scene(self) -> None:
-        """Complete startup scene work and pre-render the Scene View while hidden."""
+        """Complete startup scene work and prepare both editor camera paths."""
         if self.engine is None or self.scene_file_manager is None:
             return
         native = self.engine.get_native_engine()
@@ -672,5 +678,56 @@ class EditorBootstrap(BootstrapPanelsMixin, BootstrapSelectionMixin, BootstrapWi
             self.engine.tick(0.0)
             if not native.exit_requested and self.engine.get_scene_texture_id() == 0:
                 self.engine.tick(0.0)
+            self.engine._initial_game_warmup = self._warmup_initial_game_view(
+                native, self.scene_file_manager.document_id,
+            )
         except Exception as exc:
             Debug.log_suppressed("EditorBootstrap.warmup_initial_editor_scene", exc)
+
+    def _warmup_initial_game_view(self, native, document_id):
+        from infernux.lib import SceneManager
+
+        def still_editing():
+            play_mode = self.engine.get_play_mode_manager()
+            return (
+                not native.exit_requested
+                and not self.scene_file_manager.is_loading
+                and self.scene_file_manager.document_id == document_id
+                and play_mode is not None
+                and play_mode.is_edit_mode
+                and not play_mode.is_entering
+            )
+
+        if not still_editing():
+            return
+        world = SceneManager.instance()._authoring_runtime_world_id
+        status = native._game_screen_status(world)
+        if status["no_camera"] or status["completed_sequence"] or status["consumers"]:
+            return
+
+        # Scene and Game have distinct graph permutations. Drive the authored
+        # Game view through its normal graph even when its tab is closed, so
+        # the runtime clone inherits warm shader, pipeline and asset caches.
+        width, height = self.game_view.render_target_size
+        if not width or not height:
+            # Auto resolution has no measured viewport until its tab opens.
+            width, height = 1920, 1080
+        consumer = "editor/startup-game"
+        start = time.perf_counter()
+        try:
+            native._request_game_screen(consumer, world, width, height, required=True)
+            while still_editing():
+                status = native._game_screen_status(world)
+                if status["completed_sequence"] or status["no_camera"] or status["error"] or status["consumers"] > 1:
+                    break
+                # A custom graph can legally omit screen color. It must not
+                # keep the launcher splash waiting indefinitely for a sample.
+                if time.perf_counter() - start >= _INITIAL_GAME_WARMUP_TIMEOUT_SECONDS:
+                    break
+                yield True
+        finally:
+            native._release_game_screen(consumer)
+            self._log_startup_profile(
+                f"Initial Game view preparation took {(time.perf_counter() - start) * 1000.0:.1f} ms "
+                f"(completed sequence {status['completed_sequence']})"
+            )

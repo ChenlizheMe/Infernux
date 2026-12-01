@@ -282,12 +282,14 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
     observation = passes["Ray Diffuse Irradiance"]
     trace = passes["Ray Diffuse Candidates"]
     assert "tail_cache" not in observation._input_bindings
-    assert observation._parameters["divisor"] == trace_divisor
-    assert observation._parameters["temporal"] is True and observation._parameters["guided"] is True
-    assert observation._parameters["sh_divisor"] == filter_divisor
+    assert trace._parameters["divisor"] == trace_divisor
+    assert trace._parameters["temporal"] is True and trace._parameters["guided"] is True
+    assert trace._parameters["sh_divisor"] == filter_divisor
+    assert observation._parameters["temporal"] is True
     probe_update = passes["Ray Probe Volume Update"]
-    probe_size = observation._parameters["probe_size"]
-    cell_size = observation._parameters["probe_cell_size"]
+    history = passes["Ray Diffuse Reconstruction"]
+    probe_size = history._parameters["probe_size"]
+    cell_size = history._parameters["probe_cell_size"]
     assert tuple(axis * cell_size for axis in probe_size[:3]) == (24.0, 12.0, 24.0)
     assert cell_size == (2.0, 1.5, 1.0)[quality]
     probe_trace = passes["Ray Probe Trace"]
@@ -298,12 +300,18 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
     assert graph.get_texture(probe_trace._write_colors[0]).format == Format.RGBA32_UINT
     assert graph.get_texture(probe_trace._write_colors[1]).format == Format.RG32_UINT
     assert probe_update._input_bindings["probe_rays"] == probe_shade._write_colors[0]
-    assert passes["Ray Probe Tiles Update"]._order < observation._order
+    assert passes["Ray Probe Tiles Update"]._order < history._order
+    assert len(passes["Ray Probe Tiles Update"]._write_colors) == 2
     for slot in ("meta", "shift", "irradiance", "depth"):
-        probe = graph.get_texture(observation._input_bindings[f"probe_{slot}"])
+        binding = f"probe_{slot}"
+        assert binding not in probe_shade._input_bindings
+        assert binding not in observation._input_bindings
+        probe = graph.get_texture(history._input_bindings[binding])
         assert probe.temporal_key and probe._responds_to_ray_lighting
     assert "Ray Diffuse Temporal Resampling" not in passes
-    assert observation._input_bindings["primary"] == primary.name
+    assert trace._input_bindings["primary"] == primary.name
+    assert observation._input_bindings["prepared_payload"] == trace._write_colors[1]
+    assert {"primary", "screen_depth", "old_red", "old_green", "old_blue"}.isdisjoint(observation._input_bindings)
     assert observation._input_bindings["world_ray_meshes"] == graph.get_buffer("world_ray_meshes").name
     surface_reprojection = passes["gbuffer/Ray Surface Witness"]
     assert "Ray Diffuse Surface Reprojection" not in passes
@@ -312,7 +320,6 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
         "ray_previous_primary_surface").name
     assert surface_reprojection._write_colors[0] == primary.name
     reprojection = surface_reprojection._write_colors[1]
-    assert trace._input_bindings["reprojection"] == reprojection
     assert graph.get_texture(reprojection).format == Format.RG32_UINT
     screen = passes["Ray Diffuse Half Geometry"]
     assert screen._write_colors == {0: trace._input_bindings["screen_depth"]}
@@ -338,10 +345,8 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
     assert temporal._input_bindings["reprojection"] == reprojection
     assert temporal._write_colors[0] == visibility.name
     assert graph.get_texture(temporal._input_bindings["history"]).temporal_key == visibility.temporal_key
-    previous_color = graph.get_texture(trace._input_bindings["previous_radiance"])
-    capture = passes["Record Scene Radiance"]
-    assert graph.get_texture(capture._write_colors[0]).temporal_key == previous_color.temporal_key
-    assert capture._order < passes["_WorldUI"]._order
+    assert "previous_radiance" not in trace._input_bindings
+    assert "Record Scene Radiance" not in passes
     assert len(observation._write_colors) == 1
     packet = graph.get_texture(observation._write_colors[0])
     assert packet.size_divisor == trace_divisor and packet.format == Format.RGBA32_UINT
@@ -349,7 +354,7 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
     assert gather._input_bindings["observations"] == packet.name
     assert gather._input_bindings["ambient_visibility"] == visibility.name
     assert all(graph.get_texture(name).size_divisor == filter_divisor for name in gather._write_colors.values())
-    history = passes["Ray Diffuse Reconstruction"]
+    assert len(history._write_colors) == 4
     fill = passes["Ray Diffuse Fill Disocclusion"]
     blur = passes["Ray Diffuse Recurrent Blur"]
     resolve = passes["Ray Diffuse Resolved Irradiance"]
@@ -407,7 +412,7 @@ def test_deferred_gi_only_adds_diffuse_passes(diffuse, quality, trace_divisor, f
 
 
 @pytest.mark.parametrize("temporal_aa", [False, True])
-def test_deferred_diffuse_history_excludes_transparency_and_camera_ui(temporal_aa):
+def test_deferred_single_bounce_keeps_taa_history_out_of_transport(temporal_aa):
     from infernux.renderstack.render_stack import RenderStack
 
     stack = RenderStack()
@@ -420,18 +425,14 @@ def test_deferred_diffuse_history_excludes_transparency_and_camera_ui(temporal_a
 
     passes = {p.name: p for p in description.passes}
     textures = {t.name: t for t in description.textures}
-    trace = passes["Ray Diffuse Candidates"]
-    previous, = (t for t in trace.read_textures if t.endswith("_scene_radiance/read"))
     names = list(passes)
-    transparent = "TransparentPass"
-    capture = passes["Record Scene Radiance"]
-    assert names.index(capture.name) < names.index(transparent) < names.index("_WorldUI")
-    assert textures[dict(capture.write_colors)[0]].temporal_key == textures[previous].temporal_key
-    # GI requires TAA. It follows transparency and Camera UI and keeps its own history.
+    assert "Record Scene Radiance" not in passes
     resolve = passes["TAA_Resolve"]
-    assert names.index("_WorldUI") < names.index(resolve.name)
-    assert previous not in resolve.read_textures
-    assert textures[dict(resolve.write_colors)[0]].temporal_key != textures[previous].temporal_key
+    assert names.index("TransparentPass") < names.index("_WorldUI") < names.index(resolve.name)
+    history_key = textures[dict(resolve.write_colors)[0]].temporal_key
+    assert history_key
+    for stage in ("Ray Diffuse Candidates", "Ray Diffuse Irradiance", "Ray Probe Shade"):
+        assert all(textures[name].temporal_key != history_key for name in passes[stage].read_textures)
 
 
 def test_screen_ui_records_scene_radiance_from_a_custom_pipeline_color_target():
@@ -638,7 +639,7 @@ def test_custom_geometry_reuses_registered_surfaces_for_diffuse(own_guides):
     ctx.shade_deferred(frame, hdr)
     passes = {p.name: p for p in graph._passes}
     primary = surface.sample("ray_primary_surface")
-    assert passes["Ray Diffuse Irradiance"]._input_bindings["primary"] == primary.name
+    assert passes["Ray Diffuse Candidates"]._input_bindings["primary"] == primary.name
     assert passes["Ray Diffuse Resolved Irradiance"]._input_bindings["frame"] == normal.name
     assert passes["DeferredLightingPass"]._input_bindings["surface_tex"] == inputs["surface"].name
     assert len([name for name in passes if "Ray Surface Replay" in name]) == int(not own_guides)

@@ -1,6 +1,10 @@
 #pragma once
 
+#include "WorldStoreBundle.h"
+
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <core/math/FrameTimeSmoothing.h>
 #include <core/math/Random.h>
@@ -59,6 +63,23 @@ class RuntimeWorld final
         float unscaledDeltaTime = 0.0f;
         float smoothDeltaTime = 0.0f;
         uint64_t frameCount = 0;
+    };
+
+    struct FixedStepTimingSample
+    {
+        uint64_t stepIndex = 0;
+        uint64_t simulationEpoch = 0;
+        uint64_t logicalFrame = 0;
+        uint32_t batchedTicks = 1;
+        uint64_t admittedNs = 0;
+        uint64_t fixedUpdateStartNs = 0;
+        uint64_t fixedUpdateEndNs = 0;
+        uint64_t physicsSubmitNs = 0;
+        uint64_t physicsCompleteNs = 0;
+        uint64_t physicsDeviceNs = 0;
+        uint64_t publishedNs = 0;
+        uint64_t snapshotPublishedNs = 0;
+        uint64_t presentAcceptedNs = 0;
     };
 
     enum class FixedPhase
@@ -141,6 +162,7 @@ class RuntimeWorld final
     {
         std::deque<FrameAdmission> pending;
         InputFrameLease input;
+        std::shared_ptr<InputFrameReadState> inputReadState;
         FramePhase phase = FramePhase::Idle;
         uint64_t generation = 0;
         uint64_t automaticCompletionOpportunity = 0;
@@ -212,7 +234,14 @@ class RuntimeWorld final
         bool stepFrameOpen = false;
         float pausedStepUnscaledDeltaTime = 0.0f;
         bool startupPending = false;
+        // Cold physics belongs to the first Play episode. Consume this
+        // reservation at first Play instead of invalidating its publication.
+        bool initialPlayEpochReserved = false;
         uint64_t runtimeFrameCount = 0;
+        static constexpr size_t kFixedStepTimingCapacity = 256;
+        std::array<FixedStepTimingSample, kFixedStepTimingCapacity> fixedStepTimings{};
+        size_t fixedStepTimingWrite = 0;
+        size_t fixedStepTimingCount = 0;
     };
 
     struct LifecycleState
@@ -286,9 +315,10 @@ class RuntimeWorld final
     const std::shared_ptr<RuntimeWorldHandle> handle;
     const uint64_t id;
     std::shared_ptr<Random::Storage> random = std::make_shared<Random::Storage>();
-    size_t executionScopes = 0;
+    std::atomic<size_t> executionScopes{0};
     bool retirementScenesComplete = false;
     bool transformPublicationPending = false;
+    WorldStoreBundle stores;
     std::unique_ptr<PhysicsDomain> physics;
     SimulationState simulation;
     LifecycleState lifecycle;

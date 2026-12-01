@@ -92,7 +92,7 @@ struct InxLightingData {
     InxPointLight point_lights[64];
     InxSpotLight spot_lights[32];
     InxAreaLight area_lights[16];
-    uint4 shadow_view_header;
+    uint4 shadow_view_header; // View count, atlas size, generation, screen shadow index + 1.
     InxShadowView shadow_views[64];
     float4 environment_panorama;
     float4 sun_direction_size;
@@ -110,11 +110,12 @@ struct InxUnfilterableTextureAttribute {};
 [[vk::binding(9, 1)]] Texture2D<float4> environment_panorama_image;
 [InxNonFilteringSampler]
 [[vk::binding(6, 1)]] SamplerState shadow_sampler;
-// Temporally filtered Sun visibility and the view depth it was resolved for.
+// Filtered directional visibility and its receiver view depth.
 [[vk::binding(8, 1)]] Texture2D<float2> sun_shadow_mask;
 [[vk::binding(4, 1)]] ConstantBuffer<InxLightingData> lighting;
 [[vk::binding(1, 1)]] ByteAddressBuffer canonical_lights;
 [[vk::binding(2, 1)]] StructuredBuffer<uint4> forward_plus_tile_headers;
 [[vk::binding(3, 1)]] StructuredBuffer<uint> forward_plus_tile_masks;
 uint4 light_counts() { return canonical_lights.Load<uint4>(0); }
+uint screen_shadow_directional_index() { return max(lighting.shadow_view_header.w, 1u) - 1u; }
 InxCanonicalLight load_light(uint index) { return canonical_lights.Load<InxCanonicalLight>(16 + index * sizeof(InxCanonicalLight)); }

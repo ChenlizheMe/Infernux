@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 
-from .shader_library import LibraryGraph, Module, ShaderEmitter, declarations, engine_imports, uses_surface_lighting
+from .shader_library import (LibraryGraph, Module, ShaderEmitter, declarations, engine_imports,
+                             uses_surface_lighting, using_shader_id_resolver)
 from .shader_types import RESOURCE_BINDINGS, RESOURCE_MODULE
 from .shading_model import default_shading_model, read_shading_model
 from .shader_info import INFO_DEFAULTS, info_field, read_shader_info
@@ -67,6 +68,15 @@ class _Author(ParameterAuthor):
     ray_entry_visibility = ""
     color_outputs = ()
     tuple_outputs = ()
+    temporal_aa_quad = False
+
+    def for_loop_attribute(self, node):
+        if self.temporal_aa_quad and any(
+            isinstance(item, ast.Call) and self.qualified(item.func) == f"{self.alias}._taa_color_tap"
+            for item in ast.walk(node)
+        ):
+            return "[ForceUnroll]"
+        return super().for_loop_attribute(node)
 
     _surface_sampling_operations = {
         "_surface_sample": ("sample", "float4", ("InxColor2D", "float2")),
@@ -706,8 +716,21 @@ def _read_fragment(source, source_path, reader=None, graph=None, *, author_type=
 
 
 def parse_shader(source: str, source_path: str, module_name: str, *, reader=None, vertex_path=None, ray_surfaces=()) -> ShaderDefinition:
-    fragment = _read_fragment(source, source_path, reader, ray_surfaces=ray_surfaces)
+    body_path = Path(source_path)
+    variant_info = None
+    if body_path.name == "temporal_aa_quad.frag.py":
+        info = read_shader_info(source, source_path)
+        if info["shader_id"] == "infernux/internal/temporal_aa_quad":
+            variant_info = info
+            body_path = body_path.with_name("temporal_aa.frag.py")
+            source = reader(str(body_path)) if reader else body_path.read_text(encoding="utf-8-sig")
+            if source is None:
+                raise FileNotFoundError(body_path)
+    fragment = _read_fragment(source.removeprefix("\ufeff"), str(body_path), reader, ray_surfaces=ray_surfaces)
     author, graph, declaration = fragment.author, fragment.graph, fragment.declaration
+    builtin_taa = body_path.name == "temporal_aa.frag.py" and fragment.info["shader_id"] == "infernux/post/temporal_aa"
+    if variant_info and not builtin_taa:
+        author.error(declaration, "The private temporal AA variant requires the built-in temporal AA shader")
     model = None
     if fragment.shading_model:
         model_path, location = fragment.shading_model
@@ -732,6 +755,7 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
                 author.field_nodes[name] = vertex.author.field_nodes[name]
                 author.field_sources[name] = vertex.author.field_sources[name]
             author.types["self." + name] = vertex.author.types["self." + name]
+    ParameterAuthor.validate_parameter_ui(author)
     parameters = tuple(field for field in author.fields.values() if isinstance(field, ShaderParameter))
     inputs = tuple(field for field in author.fields.values() if isinstance(field, ShaderInput))
     if author.domain in {"mesh", "particle", "screen_ui", "world_ui"}:
@@ -769,8 +793,12 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
             code.append(_mesh_vertex())
         elif author.domain == "fullscreen":
             code.append(_FULLSCREEN_VERTEX)
+    if builtin_taa:
+        from ._builtin_temporal_aa import stencil_source
+        author.temporal_aa_quad = variant_info is not None
+        code.append(stencil_source(author, quad=author.temporal_aa_quad))
     for helper in fragment.helpers:
-        emitter = _Author(source, source_path)
+        emitter = _Author(source, str(body_path))
         emitter.alias = author.alias
         emitter.aliases = (author.alias,)
         emitter.fields = author.fields
@@ -816,7 +844,7 @@ def parse_shader(source: str, source_path: str, module_name: str, *, reader=None
                             tuple(dict.fromkeys((*graph.ranges(), *(model.source_ranges if model else ()), *vertex_ranges,
                                                  *(vertex.author.source_ranges if vertex else ()), *author.source_ranges))),
                             author.domain, author.is_surface, model.name if model else None, model.deferred_model if model else None,
-                            fragment.info, vertex.path if vertex else None, author.color_outputs,
+                            variant_info or fragment.info, vertex.path if vertex else None, author.color_outputs,
                             getattr(graph.ray_lit, "manifests", ()),
                             graph.ray_surfaces if graph.ray_lit else None)
 
@@ -931,8 +959,14 @@ def _world_ray_module(graph, owner, location):
     return graph.ray_lit
 
 
-def _prepare_source(source, source_path, module_name, reader, *, metadata_only=False, vertex_source=None, ray_surfaces=()):
+def _prepare_source(source, source_path, module_name, reader, *, metadata_only=False,
+                    vertex_source=None, ray_surfaces=(), resolve_id=None):
     """Return a plain native preparation snapshot; no Python object enters GPU work."""
+    with using_shader_id_resolver(resolve_id):
+        return _lower_source(source, source_path, module_name, reader, metadata_only, vertex_source, ray_surfaces)
+
+
+def _lower_source(source, source_path, module_name, reader, metadata_only, vertex_source, ray_surfaces):
     from infernux._source_kinds import source_extension
 
     source = source.removeprefix("\ufeff")

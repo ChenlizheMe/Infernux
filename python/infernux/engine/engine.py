@@ -56,6 +56,7 @@ class Engine(RuntimeWorldHost):
         self.set_log_level(engine_log_level)
         self._gui_objects = {}
         self._play_mode_manager = None
+        self._initial_game_warmup = None
         self._player_runtime = None
         self._requested_present_mode = None
         self._editor_present_mode_before_play = None
@@ -66,8 +67,9 @@ class Engine(RuntimeWorldHost):
         self._initialize_world_runtime(self._application_role)
         self._render_pipeline = None  # prevents GC of pybind11 trampoline
         self._gizmos_collector = None  # lazy-init GizmosCollector
-        # The Scene panel enables this when it first presents its viewport.
-        self._scene_view_visible = False
+        # Standalone graphical hosts render the Scene target unless explicitly
+        # hidden; EditorBootstrap gates this off until SceneViewPanel presents.
+        self._scene_view_visible = self._mode == RuntimeMode.Graphical and not _PLAYER_MODE
         # Authoritative Scene View Gizmos switch. Keep this Python-side so it
         # gates user callbacks and geometry construction before any native or
         # GPU work is recorded.
@@ -185,14 +187,20 @@ class Engine(RuntimeWorldHost):
             set_project_root(project_path)
 
             if graphical:
-                default_present_mode = None
-                if player:
-                    from infernux.engine.build_settings import load_build_settings, normalize_build_settings
+                from infernux.engine.build_settings import load_build_settings, normalize_build_settings
 
+                if player:
                     player_settings = normalize_build_settings(load_build_settings(project_path))
                     pacing = player_settings["frame_pacing"]
                     self._engine.set_play_fps_cap(pacing["max_fps"])
                     default_present_mode = 2 if pacing["vsync"] else 0
+                else:
+                    try:
+                        settings = load_build_settings(project_path)
+                    except FileNotFoundError:
+                        settings = {}
+                    editor_vsync = normalize_build_settings(settings, project_path=project_path)["editor_vsync"]
+                    default_present_mode = 2 if editor_vsync else 0
                 self._apply_startup_present_mode(default_present_mode)
                 if player:
                     self.pump_events()
@@ -209,12 +217,15 @@ class Engine(RuntimeWorldHost):
                     self._resources_manager = ResourcesManager(
                         project_path=project_path, engine=self._engine)
 
+            from infernux.host.commands import MainThreadCommandQueue
+
+            command_queue = MainThreadCommandQueue.instance()
+            command_queue.bind_owner_thread()
             AssetManager.initialize(self)
             if player:
                 from infernux.engine.player_runtime import PlayerRuntimeSession
 
-                from infernux.host.commands import MainThreadCommandQueue
-                MainThreadCommandQueue.instance().set_wake_callback(self._engine.request_full_speed_frame)
+                command_queue.set_wake_callback(self._engine.request_full_speed_frame)
                 self._player_runtime = PlayerRuntimeSession(
                     asset_database=self.get_asset_database(),
                     native_engine=self._engine,
@@ -223,14 +234,13 @@ class Engine(RuntimeWorldHost):
                 )
             else:
                 from infernux.engine.play_mode import PlayModeManager
-                from infernux.host import MainThreadCommandQueue
 
                 self._play_mode_manager = PlayModeManager()
                 self._play_mode_manager.set_asset_database(self.get_asset_database())
                 self._play_mode_manager._native_engine = self._engine
                 if graphical:
                     self._play_mode_manager.add_state_change_listener(self._preserve_editor_present_mode)
-                MainThreadCommandQueue.instance().set_wake_callback(
+                command_queue.set_wake_callback(
                     self._engine.request_editor_wake if graphical else None)
                 if not graphical:
                     self._initialize_headless_authoring(project_path)
@@ -251,7 +261,9 @@ class Engine(RuntimeWorldHost):
 
     def _prepare_world_render_assets(self, identity):
         if self._engine.has_renderer:
-            self._engine._prepare_scene_render_assets(identity)
+            # Editor Play can keep presenting while the renderer services the
+            # upload budget and admits views whose geometry is complete.
+            self._engine._prepare_scene_render_assets(identity, wait_for_mesh_uploads=self._player_runtime is not None)
 
     def _initialize_headless_authoring(self, project_path) -> None:
         """Create the non-visual editor services required for authoring.
@@ -383,6 +395,13 @@ class Engine(RuntimeWorldHost):
             if engine is None:
                 return
             if not _PLAYER_MODE:
+                try:
+                    from infernux.engine.interaction.post_gui_queue import PostGuiMutationQueue
+
+                    if PostGuiMutationQueue.instance().drain() > 0:
+                        engine._request_full_speed_frame()
+                except ImportError:
+                    pass
                 AssetManager.flush_model_instance_sync()
             if engine._prepare_runtime_world_schedulers():
                 # A paused Step is intentionally executed outside the
@@ -489,6 +508,7 @@ class Engine(RuntimeWorldHost):
     @staticmethod
     def _apply_project_settings(project_path):
         from infernux.physics import settings as physics_settings
+        from infernux.engine.platform_player_bootstrap import project_file_exists
 
         settings = physics_settings.load(project_path)
         physics_settings.apply(settings)
@@ -497,13 +517,16 @@ class Engine(RuntimeWorldHost):
         from infernux.lib import TagLayerManager
 
         tag_layers = TagLayerManager.instance()
-        if os.path.exists(tag_layer_path):
-            if not tag_layers.load_from_file(_safe_path(tag_layer_path)):
+        if project_file_exists(tag_layer_path):
+            if not tag_layers.load_from_file(tag_layer_path):
                 raise RuntimeError(f"Invalid tag/layer settings document: {tag_layer_path}")
         elif not tag_layers.deserialize(TagLayerManager.serialize_defaults()):
             raise RuntimeError("The runtime rejected its tag/layer defaults")
     
     def run(self):
+        from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
+
+        assert_runtime_owner_thread()
         if self._mode == RuntimeMode.Headless:
             self._run_native_loop()
             return
@@ -514,14 +537,10 @@ class Engine(RuntimeWorldHost):
         self._run_native_loop()
 
     def _install_graphical_maintenance(self):
-        # Install a pre-GUI callback so that DeferredTaskRunner steps
-        # (which may mutate the scene via deserialize) execute BEFORE
-        # any ImGui panel renders.  This prevents panels from accessing
-        # destroyed pybind11 objects during play-mode Stop.
-        # No per-step exception swallowing here: a failure in frame
-        # maintenance is a real bug and propagates to the C++ DrawFrame
-        # boundary, which logs it loudly. Fabricating a "healthy" frame by
-        # skipping broken steps only hides corruption.
+        # Run deferred scene updates before ImGui panels read the scene.
+        # This lets play-mode Stop destroy and restore objects before the panels
+        # access their wrappers.
+        # The native DrawFrame boundary reports exceptions from this callback.
         def _pre_gui_tick():
             if not _PLAYER_MODE:
                 from infernux.engine.deferred_task import DeferredTaskRunner
@@ -604,6 +623,9 @@ class Engine(RuntimeWorldHost):
                 sfm = SceneFileManager.instance()
                 if sfm is not None:
                     sfm.poll_deferred_load()
+            if self._initial_game_warmup is not None:
+                if next(self._initial_game_warmup, None) is None:
+                    self._initial_game_warmup = None
         self._engine.set_post_draw_callback(_post_draw_tick)
 
     def _run_native_loop(self):
@@ -681,12 +703,13 @@ class Engine(RuntimeWorldHost):
     def request_exit(self):
         """Request a safe close, preserving graphical Editor confirmations."""
         if self._mode == RuntimeMode.Graphical and self._application_role == "editor":
+            from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
             from infernux.engine.scene_manager import SceneFileManager
 
+            assert_runtime_owner_thread()
             manager = SceneFileManager.instance()
             if manager is not None:
-                # A failure here must NOT silently fall through to a hard
-                # exit: that would bypass the unsaved-changes confirmation.
+                # Keep the unsaved-changes confirmation in effect if this fails.
                 manager.request_close()
                 return
         if self._engine:
@@ -696,8 +719,29 @@ class Engine(RuntimeWorldHost):
         """Prepare Python services; the native scene driver owns game time."""
         current_time = self._runtime_scene_manager.get_realtime_since_startup()
 
-        # Process pending script reloads on the main thread, but throttle polling.
         pmm = self._play_mode_manager
+        player_runtime = self._player_runtime
+        is_playing = (
+            player_runtime.is_playing
+            if player_runtime is not None
+            else pmm is not None and pmm.is_playing
+        )
+
+        # Settle completed DocumentStore tickets and scheduled Edit-mode saves
+        # before polling the watcher so delayed self-write notifications
+        # observe the current durable file state and self-write history.
+        if not _PLAYER_MODE:
+            from infernux.core.assets import AssetManager as _AssetManager
+            from infernux.engine.interaction import DocumentRegistry as _DocumentRegistry
+
+            if not is_playing and (pmm is None or pmm.is_edit_mode):
+                self._flush_pending_material_saves()
+                _AssetManager.flush_scheduled_saves()
+            _AssetManager.poll_pending_asset_writes()
+            _DocumentRegistry.instance().process_pending_saves()
+            _DocumentRegistry.instance().process_deferred_saves()
+
+        # Process pending script reloads on the main thread, but throttle polling.
         rm = self._resources_manager
         if rm and current_time >= self._next_reload_poll_time and not (pmm and pmm.is_restoring):
             from infernux.lib import SceneManager, _Infernux
@@ -708,13 +752,6 @@ class Engine(RuntimeWorldHost):
 
                 ParticleSystem._refresh_idle_gpu_publications()
             self._next_reload_poll_time = current_time + self._reload_poll_interval
-        
-        player_runtime = self._player_runtime
-        is_playing = (
-            player_runtime.is_playing
-            if player_runtime is not None
-            else pmm is not None and pmm.is_playing
-        )
 
         # Scene transactions precede native frame admission. Headless
         # callers use the same native clock without a Python timing hook.
@@ -733,10 +770,6 @@ class Engine(RuntimeWorldHost):
             RuntimeAcceptance, _ = _runtime_acceptance_services()
             if RuntimeAcceptance.is_active():
                 RuntimeAcceptance.reset()
-
-        # Flush throttled material saves — skip during play mode
-        if not is_playing and (pmm is None or pmm.is_edit_mode):
-            self._flush_pending_material_saves()
 
         return delta_time
 
@@ -889,19 +922,17 @@ class Engine(RuntimeWorldHost):
             plugin_manager.shutdown()
     
     def exit(self):
-        """
-        Clean up and exit the engine completely.
+        """Stop play mode and drain pending resource events before native teardown.
 
-        Shutdown order keeps all file-system commits ahead of native teardown:
-          0. Force-stop play mode (destroy Python components cleanly)
-          1. Stop ResourcesManager and drain coalesced events on the main thread
-          2. C++ Cleanup (GPU drain + resource destruction)
+        Native teardown waits for GPU work and releases engine resources.
         """
         if self._engine is None:
             return
 
         from infernux.application import Application
+        from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
 
+        assert_runtime_owner_thread()
         if Application._current_engine() is not self:
             # Construction or a rejected native claim never acquired Python
             # services. Do not close another host's plugins, queue or assets.
@@ -933,6 +964,10 @@ class Engine(RuntimeWorldHost):
             and not self._confirm_dirty_panels_before_exit()
         ):
             return
+
+        if self._initial_game_warmup is not None:
+            warmup, self._initial_game_warmup = self._initial_game_warmup, None
+            warmup.close()
 
         if not _PLAYER_MODE:
             from infernux.engine.ui.plugin_install_progress import PluginInstallProgressService
@@ -1071,6 +1106,12 @@ class Engine(RuntimeWorldHost):
             from infernux.lib import SceneManager as _NativeSceneMgr
             sm = _NativeSceneMgr.instance()
             if sm:
+                if pmm.state in (PlayModeState.PLAYING, PlayModeState.PAUSED):
+                    from infernux.components._component_lifecycle import dispatch_application_lifecycle
+                    dispatch_application_lifecycle(
+                        "on_application_quit",
+                        world_ids=sm._runtime_world_ids,
+                    )
                 sm.stop()
         except Exception as exc:
             Debug.log_suppressed("Engine._shutdown_play_mode.SceneManager.stop", exc)
@@ -1240,6 +1281,12 @@ class Engine(RuntimeWorldHost):
             self._requested_present_mode = int(mode)
             self._engine.set_present_mode(self._requested_present_mode)
 
+    def _set_editor_vsync(self, enabled: bool) -> None:
+        mode = 2 if enabled else 0
+        self.set_present_mode(mode)
+        if self._editor_present_mode_before_play is not None:
+            self._editor_present_mode_before_play = (mode, int(enabled))
+
     def _preserve_editor_present_mode(self, event):
         from infernux.engine.play_mode import PlayModeState
 
@@ -1306,6 +1353,18 @@ class Engine(RuntimeWorldHost):
     # Scene Render Target API - for offscreen scene rendering
     # ========================================================================
 
+    def _editor_scene_presentation(self):
+        """Return (texture_id, pixel_world_id, interactive, ready_world_id) for Scene View."""
+        if self._engine and self._engine.has_renderer:
+            return self._engine._editor_scene_presentation()
+        return (0, 0, False, 0)
+
+    def _get_scene_view_error(self) -> str:
+        """Return any active native Scene View rendering error message."""
+        if self._engine and self._engine.has_renderer:
+            return str(self._engine._get_scene_view_error() or "")
+        return ""
+
     def get_scene_texture_id(self) -> int:
         """Get scene render target texture ID for ImGui display."""
         if self._engine:
@@ -1332,6 +1391,12 @@ class Engine(RuntimeWorldHost):
             return self._engine.get_game_texture_id()
         return 0
 
+    def get_game_live_texture_id(self) -> int:
+        """Get zero-lag same-submission live game render target texture ID for ImGui display."""
+        if self._engine:
+            return self._engine.get_game_live_texture_id()
+        return 0
+
     def get_game_render_target_generation(self) -> int:
         """Return the native Game target generation used by retained UI handles."""
         if self._engine:
@@ -1345,8 +1410,8 @@ class Engine(RuntimeWorldHost):
         if self._engine:
             self._engine.resize_game_render_target(width, height, point_filter)
 
-    def _request_game_screen(self, consumer, world, width, height, *, nearest=False, required=False):
-        self._engine._request_game_screen(consumer, world, width, height, nearest, required)
+    def _request_game_screen(self, consumer, world, width, height, *, nearest=False, required=False, hidden=False):
+        self._engine._request_game_screen(consumer, world, width, height, nearest, required, hidden)
 
     def _release_game_screen(self, consumer):
         self._engine._release_game_screen(consumer)
@@ -1389,11 +1454,7 @@ class Engine(RuntimeWorldHost):
             self._engine.set_game_camera_enabled(enabled)
 
     def get_last_game_render_ms(self) -> float:
-        """Get last frame's game view render time (CPU command recording) in ms.
-
-        Measures ONLY the game camera render pipeline, excluding editor panels,
-        scene view, etc.  Use this for a game-only FPS counter.
-        """
+        """Return the previous Game camera CPU command-recording time in milliseconds."""
         if self._engine:
             return self._engine.get_last_game_render_ms()
         return 0.0
@@ -1518,10 +1579,8 @@ class Engine(RuntimeWorldHost):
         else:
             pipeline = asset_or_pipeline
 
-        # MUST keep a Python-side reference! Without this, the Python wrapper
-        # gets GC'd (ref count → 0), pybind11 removes the C++ → Python mapping
-        # from registered_instances, and get_override() can't find the Python
-        # object → "pure virtual function" error.
+        # Retain the Python pipeline while native code calls its overrides.
+        # pybind11 removes the override lookup when the wrapper is collected.
         from infernux.engine.runtime_screen_ui_pipeline import (
             RuntimeScreenUIRenderPipeline,
         )

@@ -86,12 +86,13 @@ class PluginRegistry:
             return self._reads.get("catalog", prepare)
 
     def _load(self) -> dict[str, object]:
+        from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
         file_state = capture_document_file_state(self.path)
-        if not os.path.isfile(self.path):
+        if not project_file_exists(self.path):
             return _RegistrySnapshot(self._empty(), file_state)
         try:
-            with open(self.path, "r", encoding="utf-8") as stream:
-                value = json.load(stream)
+            value = read_project_json(self.path)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Plugin registry is unreadable: {self.path}") from exc
         if (
@@ -112,9 +113,8 @@ class PluginRegistry:
             raise ValueError("Plugin registry catalog, install, and Python fields must be lists")
         self._validate_installed(value["installed"])
         _validate_python_dependencies(value["python_dependencies"])
-        if os.path.isfile(self.environment_path):
-            with open(self.environment_path, "r", encoding="utf-8") as stream:
-                environment = json.load(stream)
+        if project_file_exists(self.environment_path):
+            environment = read_project_json(self.environment_path)
             value["python_installs"] = environment["python_installs"]
             states = environment["dependencies"]
             for dependency in value["python_dependencies"]:

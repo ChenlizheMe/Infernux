@@ -7,7 +7,16 @@ from .cpu_execution import CpuRangeProgram, _range_payload
 from ._compiler.kernel_contract import ARRAY_DTYPES
 from .jit_hir import ContinuationPlan, InnerRangeContract, OrderedReductionRegion, ResourceExtent
 
-_SUFFIX = {"windows-x86_64": ".dll", "linux-x86_64": ".so"}
+_SUFFIX = {
+    "windows-x86_64": ".dll",
+    "linux-x86_64": ".so",
+    "linux-arm64": ".so",
+    "android-arm64": ".so",
+    "android-x86_64": ".so",
+    "macos-arm64": ".dylib",
+    "macos-x86_64": ".dylib",
+    "wasm32": ".wasm",
+}
 
 
 @cache

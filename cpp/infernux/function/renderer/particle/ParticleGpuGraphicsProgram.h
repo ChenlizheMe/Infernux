@@ -2,7 +2,7 @@
 
 #include "ParticleGpuSurfaceBinding.h"
 #include <function/renderer/MaterialPassPipeline.h>
-#include <function/renderer/rhi/RhiGraphicsPipelinePreparation.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 
 #include <array>
@@ -37,17 +37,25 @@ class ParticleGpuGraphicsProgram final
                                                   const GpuBillboardMaterialState &materialState,
                                                   rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind);
     [[nodiscard]] bool Prepare(const MaterialPassPipelineDescriptor &pass,
-                               const GpuBillboardMaterialState &materialState,
-                               rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
-                               const rhi::GraphicsPipelinePreparer &prepare);
+                               const GpuBillboardMaterialState &materialState, rhi::BindingLayoutHandle perViewLayout,
+                               uint8_t softDepthKind);
 
-    [[nodiscard]] rhi::BindingLayoutHandle MaterialLayout() const noexcept { return m_materialLayout; }
+    [[nodiscard]] rhi::BindingLayoutHandle MaterialLayout() const noexcept
+    {
+        return m_materialLayout;
+    }
     [[nodiscard]] rhi::BindingLayoutHandle GeometryLayout(uint8_t kind) const noexcept
     {
         return m_geometryLayouts[kind];
     }
-    [[nodiscard]] const std::vector<BufferSlot> &BufferSlots() const noexcept { return m_bufferSlots; }
-    [[nodiscard]] std::optional<uint32_t> DepthBinding(uint8_t kind) const noexcept { return m_depthBindings[kind]; }
+    [[nodiscard]] const std::vector<BufferSlot> &BufferSlots() const noexcept
+    {
+        return m_bufferSlots;
+    }
+    [[nodiscard]] std::optional<uint32_t> DepthBinding(uint8_t kind) const noexcept
+    {
+        return m_depthBindings[kind];
+    }
     [[nodiscard]] bool CanCastShadows() const noexcept;
 
   private:
@@ -72,7 +80,7 @@ class ParticleGpuGraphicsProgram final
     [[nodiscard]] Pipeline *Acquire(const MaterialPassPipelineDescriptor &pass,
                                     const GpuBillboardMaterialState &materialState,
                                     rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
-                                    const rhi::GraphicsPipelinePreparer *prepare);
+                                    bool prepareAsync);
     [[nodiscard]] static bool Publish(Pipeline &pipeline);
 
     rhi::Device &m_device;
@@ -94,7 +102,9 @@ class ParticleGpuGraphicsProgram final
 class ParticleGpuGraphicsProgramCache final
 {
   public:
-    explicit ParticleGpuGraphicsProgramCache(rhi::Device &device) : m_device(device) {}
+    explicit ParticleGpuGraphicsProgramCache(rhi::Device &device) : m_device(device)
+    {
+    }
     [[nodiscard]] std::shared_ptr<ParticleGpuGraphicsProgram>
     Acquire(const std::shared_ptr<const ShaderCompilation> &geometry,
             const std::shared_ptr<const ShaderProgramArtifact> &surface, bool softParticles, rhi::CullMode cullMode);

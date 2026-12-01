@@ -202,6 +202,48 @@ void CheckVisibilityHistory(const RayInstancePage &page)
     const auto wrapped = publish(&last);
     assert(wrapped.serial == 1 && wrapped.stamps[0][1] == 1 && wrapped.stamps[0][2] == 1);
 }
+
+void CheckVisibilityReceivers(const RayMeshPlacement &placement)
+{
+    RenderLightingSource lighting;
+    auto &light = lighting.lights.emplace_back();
+    light.direction = {0, -1, 0};
+    light.shadows = 1;
+    light.cullingMask = 1;
+    std::vector<RayMeshInstance> draws;
+    std::vector<RayShadowInstance> visibility;
+    for (uint32_t surface = 1; surface <= 12; ++surface) {
+        glm::mat4 pose(1.0f);
+        const bool caster = surface <= 8;
+        const uint32_t layer = surface == 10 ? 2u : 1u;
+        pose[3] = {surface == 11 ? 20.0f : 0.0f, caster ? float(surface + 1) : 0.0f, 0.0f, 1.0f};
+        draws.push_back({placement, pose, surface, layer});
+        visibility.push_back({surface, layer, caster, surface != 12, pose, {}});
+    }
+    const auto publish = [&](const RayShadowState *previous) {
+        RayInstancePageBuild build(draws);
+        while (!build.Advance(UINT32_MAX)) {
+        }
+        const auto page = build.Take();
+        assert(page.nodes.size() > 1);
+        RayShadowChanges changes(previous, visibility, page, lighting, 13, false);
+        uint32_t budget = 1;
+        while (!changes.Advance(budget))
+            budget = 1;
+        return changes.Take();
+    };
+    const auto original = publish(nullptr);
+    for (size_t i = 0; i < 8; ++i) {
+        draws[i].objectToWorld[3].x = 10.0f;
+        visibility[i].objectToWorld = draws[i].objectToWorld;
+    }
+    const auto moved = publish(&original);
+    const auto stamp = [&](uint32_t surface) { return moved.stamps[surface / 4][surface % 4]; };
+    for (uint32_t surface = 1; surface <= 9; ++surface)
+        assert(stamp(surface) == moved.serial);
+    for (uint32_t surface = 10; surface <= 12; ++surface)
+        assert(stamp(surface) == original.stamps[surface / 4][surface % 4]);
+}
 } // namespace
 
 int main()
@@ -321,6 +363,7 @@ int main()
     }
     const auto page = top.Take();
     CheckVisibilityHistory(page);
+    CheckVisibilityReceivers(meshPage.placements[0]);
     assert(page.nodes.size() == 1u && page.instances.size() == 2u);
     assert(page.instances[0].root == page.instances[1].root);
     assert(page.instances[1].worldToObjectX[0] == -0.5f && page.instances[1].worldToObjectX[3] == 2.0f);

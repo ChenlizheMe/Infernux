@@ -174,8 +174,7 @@ bool VkBufferHandle::Create(VmaAllocator allocator, VkDevice device, VkDeviceSiz
     VmaAllocationCreateInfo allocCreateInfo{};
 
     // Choose VMA usage and flags based on memory property requirements.
-    // NOTE: With VMA 3.x AUTO* modes, do NOT set requiredFlags to DEVICE_LOCAL_BIT;
-    // AUTO_PREFER_DEVICE handles device-local preference internally.
+    // In AUTO modes, express device-local preference through the usage field.
     // Only set requiredFlags for host properties (HOST_VISIBLE, HOST_COHERENT, etc.).
     if (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
         if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {

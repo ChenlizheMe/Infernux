@@ -12,6 +12,7 @@
 #include "scene_motion.slang"
 #include "tree_activity.slang"
 #include "solver_worlds.slang"
+#include "scene_joint_state.slang"
 
 // Header: tree, body, DOF and joint counts.
 // Layout: tree table, body-to-tree table, DOF table and dependency count.
@@ -555,7 +556,7 @@ void syncSceneActivityStorage()
     }
 }
 
-void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool>(uint3 group, uint lane)
+void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool, let Broken : bool>(uint3 group, uint lane)
 {
     const uint world = solverDispatchId(group).y;
     const ModelDimensions size = sceneDimensions[0];
@@ -573,7 +574,8 @@ void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool>(ui
     }
     if (HasJoints)
     {
-        if (enabled && lane < sceneJointModels[0].x)
+        if (enabled && lane < sceneJointModels[0].x &&
+            (!Broken || sceneJointState[world * sceneJointModels[0].x + lane].x == 0u))
             linkScenePair<false>(world, sceneJointModels[1 + SceneJointWords * lane].yz);
     }
     if (HasJoints || HasContacts)
@@ -589,28 +591,52 @@ void propagateCompactSceneWakes<let HasJoints : bool, let HasContacts : bool>(ui
 [numthreads(64, 1, 1)]
 void propagate_compact_scene_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<false, false>(group, lane);
+    propagateCompactSceneWakes<false, false, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void propagate_compact_scene_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<true, false>(group, lane);
+    propagateCompactSceneWakes<true, false, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(ContactWorkGroupSize, 1, 1)]
 void propagate_compact_scene_contact_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<false, true>(group, lane);
+    propagateCompactSceneWakes<false, true, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(ContactWorkGroupSize, 1, 1)]
 void propagate_compact_scene_contact_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    propagateCompactSceneWakes<true, true>(group, lane);
+    propagateCompactSceneWakes<true, true, false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void propagate_compact_watched_scene_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    propagateCompactSceneWakes<true, false, true>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(ContactWorkGroupSize, 1, 1)]
+void propagate_compact_watched_scene_contact_joint_wakes(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    propagateCompactSceneWakes<true, true, true>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void link_watched_scene_joint_wakes(uint3 id : SV_DispatchThreadID)
+{
+    id = solverDispatchId(id);
+    if (fixedDispatchWorldEnabled(id.y) && id.x < sceneJointModels[0].x &&
+        sceneJointState[id.y * sceneJointModels[0].x + id.x].x == 0u)
+        linkScenePair<false>(id.y, sceneJointModels[1 + SceneJointWords * id.x].yz);
 }
 
 void measureSceneQuiet(uint3 id)
@@ -618,13 +644,21 @@ void measureSceneQuiet(uint3 id)
     const ModelDimensions size = sceneDimensions[0];
     if (id.x >= size.state.z || !fixedDispatchWorldEnabled(id.y))
         return;
-    const BodyModel body = sceneBodies[id.x];
+    const BodyModel body = worldBody(sceneBodies, id.y, id.x);
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
     activity[index].wakeAge.store(NoIndex);
     const SceneBodyActivity state = sceneActivity[index];
     if (body.dofs.y == 0 || state.group != NoIndex)
         return;
+    if (body.hierarchy.x != 0u || body.hierarchy.z != 1u || body.subtree.y > 1u ||
+        sceneFreeJoints[body.hierarchy.y].indices.x != JointFree)
+    {
+        sceneSleepAnchors[2u * index] = float4(0.0);
+        sceneActivity[index].marker = 0u;
+        activity[base + rootOf<false>(base, id.x)].quietAge.min(0u);
+        return;
+    }
     const JointModel joint = sceneFreeJoints[body.hierarchy.y];
     const uint v = id.y * size.state.y + joint.indices.z;
     const uint p = id.y * size.state.x + joint.indices.y;
@@ -743,7 +777,7 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
     const ModelDimensions size = sceneDimensions[0];
     if (id.x >= size.state.z || !fixedDispatchWorldEnabled(id.y) || (HasStatus && sceneStepStatus[id.y] != 0))
         return;
-    const BodyModel body = sceneBodies[id.x];
+    const BodyModel body = worldBody(sceneBodies, id.y, id.x);
     const uint base = id.y * size.state.z;
     const uint index = base + id.x;
     if (body.dofs.y == 0 || sceneActivity[index].group != NoIndex)
@@ -755,7 +789,7 @@ void finishSceneSleep<let HasStatus : bool>(uint3 id)
     sceneActivity[index].group = root;
     sceneSleepAnchors[2u * index].w = 0.0;
     const uint v = id.y * size.state.y + body.dofs.x;
-    for (uint dof = 0; dof < 6; ++dof)
+    for (uint dof = 0; dof < body.dofs.y; ++dof)
     {
         qvel[v + dof] = 0.0;
         qaccWarmstart[v + dof] = 0.0;

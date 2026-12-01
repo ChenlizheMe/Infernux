@@ -110,7 +110,7 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
             assert (width, height) == ((480, 270) if fixed else (1280, 720))
             assert point_filter is fixed
 
-        def get_game_texture_id(self):
+        def get_game_live_texture_id(self):
             return self.texture
 
     class _Context:
@@ -133,6 +133,9 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
 
         def set_cursor_pos_y(self, value):
             assert value == (90.0 if fixed else 0.0)
+
+        def get_item_visible_rect(self):
+            return (0.0, 0.0, 1280.0, 720.0)
 
     monkeypatch.setattr(
         player_gui_module,
@@ -158,6 +161,7 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
     player._pointer_state = _PlayerPointerState()
     player._world_pointer_states = {}
     player._active_pointer_world = None
+    player._presented_pointer_view = None
     player._last_w = 0
     player._last_h = 0
     player._render_scale = 1.0
@@ -207,6 +211,7 @@ def test_standalone_player_dispatches_runtime_ui_without_desktop_hover(monkeypat
         input_sample = SimpleNamespace(
             _read_world_id=7,
             _read_owner=SimpleNamespace(retired=False),
+            _sampled_pointer_active=True,
             frame_index=101,
             _sampled_game_render_size=native_input._sampled_game_render_size,
             _sampled_game_viewport_size=native_input._sampled_game_viewport_size,

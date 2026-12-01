@@ -3,6 +3,7 @@
 Native SceneManager owns worlds and clocks. This companion binds Python
 realms, phase plans and result consumers to those same native identities.
 """
+import sys
 import weakref
 from threading import Lock
 
@@ -51,8 +52,9 @@ class RuntimeWorldHost(WorkRuntime):
                 domain.begin_retirement()
                 with engine._world_preparation_lock:
                     engine._pending_world_preparations.discard(int(identity))
-            from infernux.compute import _close_world_transform_bindings
-            _close_world_transform_bindings(int(identity))
+            compute = sys.modules.get('infernux.compute')
+            if compute is not None:
+                compute._close_world_transform_bindings(int(identity))
             for consumer in tuple(engine._result_consumers):
                 if consumer._world_id == int(identity):
                     consumer.cancel()
@@ -310,8 +312,9 @@ class RuntimeWorldHost(WorkRuntime):
             # physics-to-Transform publication point as native rigidbodies.
             # The Transform frame cache is still active here, so publication
             # is applied atomically before Update/LateUpdate and rendering.
-            from infernux.compute import _poll_transform_bindings
-            _poll_transform_bindings()
+            compute = sys.modules.get('infernux.compute')
+            if compute is not None:
+                compute._poll_transform_bindings()
         if barrier == RuntimeFrameBarrier.RENDER_EXTRACTION:
             scene_manager = getattr(self, "_runtime_scene_manager", None)
             if scene_manager is not None and (
@@ -320,8 +323,9 @@ class RuntimeWorldHost(WorkRuntime):
                 # Edit mode and paused Play have no physics barrier. Keep the
                 # same Transform-anchor authority exchange alive immediately
                 # before their render extraction so W/E/R remains interactive.
-                from infernux.compute import _poll_transform_bindings
-                _poll_transform_bindings()
+                compute = sys.modules.get('infernux.compute')
+                if compute is not None:
+                    compute._poll_transform_bindings()
             self._on_render_extraction()
         return changes
 

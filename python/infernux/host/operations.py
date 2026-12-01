@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import fnmatch
-import inspect
 import re
 import threading
 import time
@@ -13,7 +12,7 @@ from concurrent.futures import Future
 from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
 OPERATION_SCHEMA_ID = "infernux.operation"
 ENGINE_OPERATION_OWNER = "infernux/engine"
@@ -326,11 +325,23 @@ class OperationRegistry:
         payload = dict(arguments or {})
         _validate_arguments(payload, operation.schema.input_schema)
         from contextlib import nullcontext
-        if owner is not None and not owner.active:
-            raise OperationError("operation.unavailable", f"Current provider is unavailable: {operation_id}")
-        try:
+
+        def invoke():
+            with self._lock:
+                if self._operations.get(operation.schema.id) is not operation:
+                    raise OperationError("operation.provider_changed", "The selected operation provider was retired")
+            if owner is not None and not owner.active:
+                raise OperationError("operation.unavailable", f"Current provider is unavailable: {operation_id}")
             with owner.enter() if owner is not None else nullcontext():
-                result = operation.handler(**payload)
+                return operation.handler(**payload)
+
+        try:
+            if operation.schema.thread == "owner":
+                from .operation_support import on_editor
+
+                result = on_editor(operation.schema.id, invoke)
+            else:
+                result = invoke()
             _validate_result(result, operation.schema.output_schema)
             return result
         except OperationError:
@@ -380,6 +391,18 @@ class _Job:
     future: Future
 
 
+class _JobExecutor(Protocol):
+    def __call__(
+        self,
+        operation_id: str,
+        arguments: Mapping[str, object],
+        /,
+        *,
+        capabilities: tuple[str, ...],
+        expected_provider: Operation,
+    ) -> object: ...
+
+
 class OperationJobRegistry:
     """Bounded asynchronous operation execution owned by one Host service."""
 
@@ -407,10 +430,13 @@ class OperationJobRegistry:
         arguments: Mapping[str, object] | None = None,
         *,
         capabilities: Iterable[str] = (),
-        execute: Callable[..., object] | None = None,
+        execute: _JobExecutor | None = None,
         on_done: Callable[[Future], None] | None = None,
     ) -> str:
-        """Preserve caller context and notify retirement, including queued cancellation."""
+        """Preserve caller context and the provider selected when the job is queued.
+
+        A custom executor must pass the expected provider to the operation registry.
+        """
         provider = self.registry.get(operation_id)
         with self._lock:
             if not self._accepting:
@@ -435,17 +461,13 @@ class OperationJobRegistry:
                 )
             job_id = uuid.uuid4().hex
             callback = self.registry.execute if execute is None else execute
-            keywords = {"capabilities": tuple(capabilities)}
-            # External gateways may target an older Host callback shape. Only
-            # pass the provider identity when the callback can receive it.
-            if _accepts_keyword(callback, "expected_provider"):
-                keywords["expected_provider"] = provider
             future = self._executor.submit(
                 copy_context().run,
                 callback,
                 operation_id,
                 dict(arguments or {}),
-                **keywords,
+                capabilities=tuple(capabilities),
+                expected_provider=provider,
             )
             self._jobs[job_id] = _Job(job_id, operation_id, time.time(), future)
         if on_done is not None:
@@ -503,18 +525,6 @@ class OperationJobRegistry:
                     break
                 time.sleep(0.01)
         return sum(not future.done() for future in futures)
-
-
-def _accepts_keyword(callback: Callable[..., object], name: str) -> bool:
-    import inspect
-
-    try:
-        parameters = inspect.signature(callback).parameters
-    except (TypeError, ValueError):
-        return False
-    if name in parameters:
-        return True
-    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
 def _json_value(value):

@@ -1,5 +1,6 @@
 #include <function/renderer/rhi/RenderSubmissionPlan.h>
 #include <function/renderer/rhi/RhiCommand.h>
+#include <function/renderer/rhi/RhiTextureBufferCopy.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 
 #include <cassert>
@@ -12,6 +13,28 @@ using namespace infernux::rhi;
 
 namespace
 {
+
+void CheckTextureBufferCopyLayout()
+{
+    TextureDesc texture;
+    texture.width = 14;
+    texture.height = 6;
+    texture.mipLevels = 2;
+    texture.format = PixelFormat::D32SFloat;
+    texture.usage = TextureUsageFlags::TransferSource;
+    TextureBufferCopyRegion region{TextureAspect::Depth, 1, 0, 7, 3, 4};
+    constexpr auto write = BufferUsageFlags::TransferDestination;
+    const auto packed = PrepareTextureBufferCopy(texture, write, 88, region, true);
+    assert(packed && packed->mipWidth == 7 && packed->mipHeight == 3 && packed->rowStride == 28);
+    assert(!PrepareTextureBufferCopy(texture, write, 87, region, true));
+    assert(!PrepareTextureBufferCopy(texture, BufferUsageFlags::Storage, 88, region, true));
+    region.textureX = 1;
+    assert(!PrepareTextureBufferCopy(texture, write, 88, region, true));
+    region.textureX = 0;
+    region.bytesPerRow = 32;
+    assert(PrepareTextureBufferCopy(texture, write, 96, region, true));
+    assert(!PrepareTextureBufferCopy(texture, write, 95, region, true));
+}
 
 struct RecordedCommands
 {
@@ -186,6 +209,7 @@ bool RecordBufferUpdate(void *context, BufferHandle destination, uint64_t offset
 
 int main()
 {
+    CheckTextureBufferCopyLayout();
     assert(ToVkPipelineStages(PipelineStage::ComputeShader | PipelineStage::Transfer) ==
            (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
     assert(ToVkPipelineStages(PipelineStage::None) == 0);
@@ -456,6 +480,8 @@ int main()
     invalidOrder[0].dependencies = {4};
     assert(!BuildSubmissionPlan(invalidOrder, plan, planError));
     assert(!planError.empty());
+    invalidOrder[0].dependencies = {0};
+    assert(!BuildSubmissionPlan(invalidOrder, plan, planError));
 
     auto crossDevice = workItems;
     crossDevice[1].device = 4;
@@ -487,6 +513,48 @@ int main()
     assert(!plan.batches[2].waitsFor.empty());
     assert(plan.batches[2].waitsFor.front().sourceBatch == 1);
     assert(plan.batches[2].waitsFor.front().waitStages != PipelineStage::AllCommands);
+
+    const std::vector<SubmissionWorkItem> lateWaits = {
+        {40, planDevice, QueueRole::Compute, SubmissionDomain::Frame, planView, PipelineStage::ComputeShader, {}},
+        {41, planDevice, QueueRole::Transfer, SubmissionDomain::Frame, planView, PipelineStage::Transfer, {}},
+        {42, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::AllGraphics, {}},
+        {43, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::ColorOutput, {42}},
+        {44, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::AllGraphics, {40, 43}},
+        {45, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::FragmentShader, {40}},
+        {46, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::AllCommands, {40, 41},
+         false, {}, {PipelineStage::VertexShader, PipelineStage::FragmentShader}},
+        {47, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::FragmentShader, {41}},
+        {48, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView,
+         PipelineStage::VertexShader | PipelineStage::FragmentShader, {40}},
+    };
+    assert(BuildSubmissionPlan(lateWaits, plan, planError));
+    assert(plan.batches.size() == 6);
+    assert((plan.batches[2].workItems == std::vector<uint32_t>{42, 43}));
+    assert(plan.batches[2].waitsFor.empty());
+    assert((plan.batches[3].workItems == std::vector<uint32_t>{44, 45}));
+    assert(plan.batches[3].queuePredecessor == 2 && plan.batches[3].waitsFor.size() == 1);
+    assert(plan.batches[3].waitsFor[0].sourceBatch == 0);
+    assert(plan.batches[3].waitsFor[0].waitStages == PipelineStage::AllGraphics);
+    assert((plan.batches[4].workItems == std::vector<uint32_t>{46, 47}));
+    assert(plan.batches[4].queuePredecessor == 3 && plan.batches[4].waitsFor.size() == 2);
+    assert(plan.batches[4].waitsFor[0].sourceBatch == 0);
+    assert(plan.batches[4].waitsFor[0].waitStages == PipelineStage::VertexShader);
+    assert(plan.batches[4].waitsFor[1].sourceBatch == 1);
+    assert(plan.batches[4].waitsFor[1].waitStages == PipelineStage::FragmentShader);
+    assert((plan.batches[5].workItems == std::vector<uint32_t>{48}));
+    assert(plan.batches[5].queuePredecessor == 4 && plan.batches[5].waitsFor.size() == 1);
+    assert(plan.batches[5].waitsFor[0].sourceBatch == 0);
+    assert(plan.batches[5].waitsFor[0].waitStages == (PipelineStage::VertexShader | PipelineStage::FragmentShader));
+
+    composer.Reset();
+    const auto importedLateWaits = composer.Append(plan);
+    assert(importedLateWaits.workItems.size() == plan.batches.size());
+    assert(composer.Build(nestedPlan, planError));
+    assert(nestedPlan.batches[4].waitsFor.size() == 2);
+    assert(nestedPlan.batches[4].waitsFor[0].sourceBatch == 0);
+    assert(nestedPlan.batches[4].waitsFor[0].waitStages == PipelineStage::VertexShader);
+    assert(nestedPlan.batches[4].waitsFor[1].sourceBatch == 1);
+    assert(nestedPlan.batches[4].waitsFor[1].waitStages == PipelineStage::FragmentShader);
 
     const std::vector<SubmissionWorkItem> parallelWork = {
         {100, planDevice, QueueRole::Graphics, SubmissionDomain::Frame, planView, PipelineStage::AllGraphics, {}},

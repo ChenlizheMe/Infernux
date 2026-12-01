@@ -71,23 +71,30 @@ def load_kernel(path):
 def test_cooked_world_surface_catalog_is_independent_of_editor_directories(tmp_path):
     root = tmp_path / 'Data'
     root.mkdir()
-    authored = 'Assets/Shaders/custom.frag.py'
-    cooked = 'Library/Artifacts/Blob/' + authored
-    guid = '0123456789abcdef0123456789abcdef'
-    metadata = {'metadata': {
-        'guid': {'type': 'string', 'value': guid},
-        'file_path': {'type': 'string', 'value': authored},
-        'resource_type': {'type': 'enum infernux::ResourceType', 'value': 'Shader'},
-    }}
+    entries = []
+    for index, (name, surface, surface_type) in enumerate(
+            (('custom', True, 'opaque'), ('overlay', False, 'opaque'), ('glass', True, 'transparent')), start=1):
+        authored = f'Assets/Shaders/{name}.frag.py'
+        cooked = 'Library/Artifacts/Blob/' + authored
+        guid = f'{index:032x}'
+        metadata = {'metadata': {
+            'guid': {'type': 'string', 'value': guid},
+            'file_path': {'type': 'string', 'value': authored},
+            'resource_type': {'type': 'enum infernux::ResourceType', 'value': 'Shader'},
+            'shader_surface': {'type': 'bool', 'value': surface},
+            'shader_surface_type': {'type': 'string', 'value': surface_type},
+        }}
+        entries.append({'guid': guid, 'runtime_path': authored, 'metadata': metadata,
+                        'primary_runtime_artifact_id': name, 'runtime_artifacts': [{
+                            'runtime_artifact_id': name, 'runtime_path': cooked, 'package': 'Content.inxpkg',
+                        }]})
     catalog = root / 'RuntimeAssetRecords.json'
-    catalog.write_text(json.dumps({'$schema': 'infernux.runtime_asset_records', 'entries': [{
-        'guid': guid, 'runtime_path': authored, 'metadata': metadata,
-        'primary_runtime_artifact_id': 'custom-source', 'runtime_artifacts': [{
-            'runtime_artifact_id': 'custom-source', 'runtime_path': cooked, 'package': 'Content.inxpkg',
-        }],
-    }]}), encoding='utf-8')
+    catalog.write_text(json.dumps({'$schema': 'infernux.runtime_asset_records', 'entries': entries}), encoding='utf-8')
     sources = _Infernux._shader_project_surface_sources(str(root), str(root / 'infernux/resources'), str(catalog))
-    assert [(identity, Path(path)) for identity, path in sources] == [(guid, root / cooked)]
+    opaque = entries[0]
+    assert [(identity, Path(path)) for identity, path in sources] == [
+        (opaque['guid'], root / opaque['runtime_artifacts'][0]['runtime_path']),
+    ]
 
 
 def test_transitive_shaderlib_links_graphics_and_compute_targets(project):

@@ -169,7 +169,7 @@ void collideMeshPair(CollisionCandidate candidate, CollisionShape other, Collisi
     const uint base = world * settings.x;
     const CartesianFrame frame = geometryFrames[base + pair.y];
     const ConvexGeometry shape = {relativeCollisionFrame(frame, geometryFrames[base + pair.x]), other, 0.0, -1};
-    const ContactMaterial material = resolveMaterial(pair, settings.x);
+    const ContactMaterial material = resolveMaterial(world, pair, settings.x, contactSettings[1].w);
     const float inflate = material.parameters.x + material.parameters.y;
     const float3 x = float3(1, 0, 0), y = float3(0, 1, 0), z = float3(0, 0, 1);
     const float3 upper = float3(convexSupport(shape, x, convexModel).point.x,

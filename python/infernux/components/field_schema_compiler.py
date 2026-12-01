@@ -51,9 +51,15 @@ def compile_field_schema(metadata: FieldMetadata, path: str) -> FieldSchema:
     }
     element = metadata.element_type
     if kind is FieldType.LIST:
-        if element is None or element is FieldType.UNKNOWN:
+        if element is None:
+            if not getattr(metadata, "_allow_dynamic_list", False):
+                raise FieldSchemaError("invalid_element_type", path, "LIST requires a declared element type")
+            element = FieldType.UNKNOWN
+        elif element is FieldType.UNKNOWN and not getattr(metadata, "_allow_dynamic_list", False):
             raise FieldSchemaError("invalid_element_type", path, "LIST requires a declared element type")
         attributes["element_type"] = str(element)
+    if getattr(metadata, "precision", None) is not None:
+        attributes["precision"] = metadata.precision
 
     if kind is FieldType.ENUM or (kind is FieldType.LIST and element is FieldType.ENUM):
         enum_type = metadata.enum_type

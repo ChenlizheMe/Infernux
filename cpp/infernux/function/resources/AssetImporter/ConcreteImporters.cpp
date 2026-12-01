@@ -7,8 +7,8 @@
 #include <function/resources/InxMaterial/MaterialDocumentValidation.h>
 #include <function/resources/InxMesh/MeshArtifact.h>
 #include <function/resources/InxMesh/MeshImportSettings.h>
-#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/resources/InxMesh/MeshLoader.h>
+#include <function/resources/InxMesh/SceneMeshArtifacts.h>
 #include <function/resources/InxSkinnedMesh/InxSkinnedMesh.h>
 #include <function/resources/InxSkinnedMesh/SkinnedMeshArtifact.h>
 #include <function/resources/InxTexture/TextureArtifact.h>
@@ -134,8 +134,10 @@ class BlenderSource
             throw std::runtime_error(std::string(timedOut ? "Blender import timed out" : "Blender import failed") +
                                      " for '" + request.sourcePath + "':\n" + detail);
         }
-        std::ifstream reportFile(ToFsPath(report));
-        reportFile >> reportDocument;
+        std::string reportRaw;
+        if (!ReadFileText(report, reportRaw))
+            throw std::runtime_error("Blender import report cannot be opened for '" + request.sourcePath + "'");
+        reportDocument = nlohmann::json::parse(reportRaw);
         if (!reportDocument.is_object() || !reportDocument.contains("diagnostics") ||
             !reportDocument.at("diagnostics").is_array() || !reportDocument.contains("external_images") ||
             !reportDocument.at("external_images").is_array())
@@ -346,10 +348,10 @@ ImportArtifact PrefabImporter::Import(const ImportRequest &request) const
 
 ImportArtifact RenderTextureImporter::Import(const ImportRequest &request) const
 {
-    std::ifstream stream(ToFsPath(request.sourcePath));
-    if (!stream)
+    std::string rawText;
+    if (!ReadFileText(request.sourcePath, rawText))
         throw std::runtime_error("Cannot open RenderTexture source: " + request.sourcePath);
-    const auto description = RenderTextureArtifact::ParseDocument(nlohmann::json::parse(stream));
+    const auto description = RenderTextureArtifact::ParseDocument(nlohmann::json::parse(rawText));
     ImportArtifact result(request.metadata);
     result.dependenciesAuthoritative = true;
     result.runtimeCpuArtifacts.push_back(
@@ -438,10 +440,10 @@ std::vector<std::string> MaterialImporter::ScanDependencies(const ImportRequest 
 
     nlohmann::json root;
     try {
-        std::ifstream file(ToFsPath(request.sourcePath));
-        if (!file.is_open())
+        std::string rawText;
+        if (!ReadFileText(request.sourcePath, rawText))
             throw std::runtime_error("failed to open material document");
-        file >> root;
+        root = nlohmann::json::parse(rawText);
     } catch (const std::exception &e) {
         throw std::runtime_error("MaterialImporter failed to parse '" + request.sourcePath + "': " + e.what());
     } catch (...) {
@@ -511,10 +513,10 @@ std::vector<std::string> RenderEffectImporter::ScanDependencies(const ImportRequ
 {
     nlohmann::json root;
     try {
-        std::ifstream file(ToFsPath(request.sourcePath));
-        if (!file.is_open())
+        std::string rawText;
+        if (!ReadFileText(request.sourcePath, rawText))
             throw std::runtime_error("failed to open render effect document");
-        file >> root;
+        root = nlohmann::json::parse(rawText);
     } catch (const std::exception &e) {
         throw std::runtime_error("RenderEffectImporter failed to parse '" + request.sourcePath + "': " + e.what());
     }
@@ -620,10 +622,10 @@ std::vector<std::string> ParticleGraphImporter::ScanDependencies(const ImportReq
 {
     nlohmann::json root;
     try {
-        std::ifstream file(ToFsPath(request.sourcePath));
-        if (!file.is_open())
+        std::string rawText;
+        if (!ReadFileText(request.sourcePath, rawText))
             throw std::runtime_error("failed to open particle graph document");
-        file >> root;
+        root = nlohmann::json::parse(rawText);
     } catch (const std::exception &e) {
         throw std::runtime_error("ParticleGraphImporter failed to parse '" + request.sourcePath + "': " + e.what());
     }
@@ -713,6 +715,11 @@ std::vector<std::string> ParticleGraphImporter::ScanDependencies(const ImportReq
                     {"kind", "stable_id", "name", "texture", "space", "field_to_space", "distance_scale", "filtering"},
                     interfaceLocation);
                 readReference(dataInterface["texture"], interfaceLocation + ".texture");
+            } else if (kind == "external_tensor") {
+                requireExactKeys(
+                    dataInterface,
+                    {"kind", "stable_id", "name", "binding_slot", "hidden_dim", "mode", "space"},
+                    interfaceLocation);
             } else {
                 throw std::runtime_error(interfaceLocation + " has unsupported kind '" + kind + "'");
             }
@@ -760,10 +767,10 @@ std::vector<std::string> DataAssetImporter::ScanDependencies(const ImportRequest
 {
     nlohmann::json root;
     try {
-        std::ifstream file(ToFsPath(request.sourcePath));
-        if (!file.is_open())
+        std::string rawText;
+        if (!ReadFileText(request.sourcePath, rawText))
             throw std::runtime_error("failed to open data asset document");
-        file >> root;
+        root = nlohmann::json::parse(rawText);
     } catch (const std::exception &e) {
         throw std::runtime_error("DataAssetImporter failed to parse '" + request.sourcePath + "': " + e.what());
     }

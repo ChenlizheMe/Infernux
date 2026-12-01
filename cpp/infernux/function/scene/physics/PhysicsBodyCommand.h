@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PhysicsDeviceBufferRange.h"
 #include "PhysicsTargetReference.h"
 
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <optional>
 #include <variant>
+#include <vector>
 
 namespace infernux
 {
@@ -69,4 +71,16 @@ struct PhysicsSceneBodyCommand
     PhysicsBodyCommand command;
     PhysicsTargetSource target{};
 };
+
+namespace physics::inxphygpu
+{
+struct InxPhyGpuSceneImpulseBatch
+{
+    uint64_t worldId;
+    uint32_t substep;
+    std::vector<uint32_t> bodyIds;
+    std::vector<uint32_t> sourceFloatOffsets{};
+    PhysicsDeviceBufferRange input;
+};
+} // namespace physics::inxphygpu
 } // namespace infernux

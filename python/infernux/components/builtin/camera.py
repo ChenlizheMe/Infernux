@@ -138,34 +138,6 @@ def _render_sensor_type(ctx, comp, label_width) -> None:
         )
 
 
-def _render_culling_mask(ctx, comp, label_width) -> None:
-    from infernux.engine.i18n import t
-    from infernux.engine.ui.inspector_components import _record_builtin_property
-    from infernux.engine.ui.inspector_utils import field_label
-    from infernux.lib import TagLayerManager
-
-    names = list(TagLayerManager.instance().get_all_layers() or [])
-    names = [str(name).strip() or t("inspector.layer_number").format(index=index) for index, name in enumerate(names)]
-    names = (names + [t("inspector.layer_number").format(index=i) for i in range(len(names), 32)])[:32]
-    old_mask = int(comp.culling_mask) & 0xFFFFFFFF
-    selected = sum(1 for i in range(32) if old_mask & (1 << i))
-    preview = t("inspector.all_layers") if selected == 32 else (t("inspector.no_layers") if selected == 0 else t("inspector.layer_count").format(count=selected))
-    field_label(ctx, t("inspector.culling_mask"), label_width)
-    ctx.set_next_item_width(-1)
-    new_mask = int(ctx.flags_combo(
-        "##camera_culling_mask",
-        old_mask,
-        [t("inspector.no_layers"), t("inspector.all_layers"), *names],
-        [0, 0xFFFFFFFF, *(1 << index for index in range(32))],
-        preview,
-    )) & 0xFFFFFFFF
-    if new_mask != old_mask:
-        _record_builtin_property(
-            comp, "culling_mask", old_mask, new_mask,
-            "Set Camera Culling Mask",
-        )
-
-
 class Camera(BuiltinComponent):
     """Python wrapper for the C++ Camera component.
 
@@ -303,13 +275,13 @@ class Camera(BuiltinComponent):
         properties follow Unity's Perspective + Physical Camera checkbox and
         remain hidden for orthographic or ordinary perspective cameras.
         """
-        from infernux.engine.ui.inspector_components import render_builtin_via_setters
+        from infernux.engine.ui.inspector_components import render_builtin_culling_mask, render_builtin_via_setters
 
         render_builtin_via_setters(
             ctx, self, type(self),
             custom_fields={
                 "sensor_type": _render_sensor_type,
-                "culling_mask": _render_culling_mask,
+                "culling_mask": render_builtin_culling_mask,
             },
         )
 

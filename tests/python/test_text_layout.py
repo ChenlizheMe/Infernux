@@ -193,7 +193,10 @@ def test_character_edits_preserve_layout_and_authored_fields(scene, engine, monk
 
 
 def test_native_character_geometry_translates_rotates_hides_and_resets(engine, scene):
+    import time
+
     from infernux.lib import TextGeometry, TextGeometryLayer, ScreenUIList, SceneManager, Vector3
+    from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
     from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
     from infernux.renderstack import RenderStackPipeline
 
@@ -207,41 +210,54 @@ def test_native_character_geometry_translates_rotates_hides_and_resets(engine, s
     box = [16, 16, 60, 60]
     options = {"rotation": 0.0, "clip": False}
 
-    class Submission:
-        def submit(self, **_view):
+    class Submission(RuntimeScreenUISubmission):
+        def submit(self, **view):
+            super().submit(**view)
+            if view.get("world_only"):
+                return
             renderer = engine.get_screen_ui_renderer()
-            renderer.begin_frame(64, 64)
             renderer.add_filled_rect(layer, 0, 0, 64, 64, 0, 0, 0, 1)
             renderer.add_text_geometry(layer, *box, geometry, *tint, **options)
 
     def capture(*, mask=True):
-        phase_execution = None
-        if engine.game_presentation_ready:
-            frame = engine.renderer_frame_snapshot
-            phase_execution = (frame["game_render_view_id"], frame["game_render_graph_execution_count"])
+        world = SceneManager.instance()._authoring_runtime_world_id
+        before = engine._game_screen_status(world)["accepted_sequence"]
         ticket = None
-        for _ in range(100):
-            engine.tick(1 / 60)
-            if ticket is None:
-                if not engine.game_presentation_ready:
-                    continue
-                frame = engine.renderer_frame_snapshot
-                execution = (frame["game_render_view_id"], frame["game_render_graph_execution_count"])
-                if not frame["game_render_graph_current_executed"] or execution == phase_execution:
-                    continue
-                if engine.get_screen_ui_renderer().last_submitted_index_count(layer):
-                    ticket = engine.request_render_target_readback(True)
-            elif ticket.done:
-                assert not ticket.error, ticket.error
-                pixels = ticket.result_numpy()
-                return np.max(pixels[:, :, :3], axis=2) > 0.2 if mask else pixels.astype(np.float32)
-        pytest.fail("Text geometry readback did not complete")
+        outcome = []
+        deadline = time.monotonic() + 10.0
+
+        def after_draw():
+            nonlocal ticket
+            try:
+                engine.request_full_speed_frame()
+                assert time.monotonic() < deadline, "Text geometry readback did not complete"
+                if ticket is None:
+                    screen = engine._game_screen_status(world)
+                    if engine.game_presentation_ready and screen["completed_sequence"] > before:
+                        ticket = engine.request_render_target_readback(True)
+                elif ticket.done:
+                    assert not ticket.error, ticket.error
+                    outcome.append(ticket.result_numpy())
+                    engine.exit()
+            except BaseException as error:
+                outcome.append(error)
+                engine.exit()
+
+        engine.set_post_draw_callback(after_draw)
+        try:
+            engine.run()
+        finally:
+            engine.set_post_draw_callback(None)
+        pixels, = outcome
+        if isinstance(pixels, BaseException):
+            raise pixels
+        return np.max(pixels[:, :, :3], axis=2) > 0.2 if mask else pixels.astype(np.float32)
 
     previous_samples = engine.get_msaa_samples()
     try:
         engine.set_game_camera_enabled(True)
         engine.resize_game_render_target(64, 64)
-        engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(Submission(), RenderStackPipeline()))
+        engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(Submission(engine), RenderStackPipeline()))
         original = capture()
         y, x = np.nonzero(original)
         assert len(x) > 10

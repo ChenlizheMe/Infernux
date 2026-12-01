@@ -33,10 +33,11 @@ def _project_selection_target(path: str):
     asset_path = value
     identifier = ""
     sub_kind = ""
-    for token, sub_kind in _PROJECT_SUBRESOURCE_TOKENS.items():
+    for token, candidate_kind in _PROJECT_SUBRESOURCE_TOKENS.items():
         base, separator, identifier = value.partition(token)
         if separator and base and identifier:
             asset_path = base
+            sub_kind = candidate_kind
             break
     database = _selection_asset_database()
     guid = str(database.get_guid_from_path(asset_path) or "").strip() if database else ""
@@ -208,7 +209,6 @@ class BootstrapSelectionMixin:
             SelectionService,
         )
 
-        hierarchy = self.hierarchy
         project = self.project_panel
         scene_view = self.scene_view
 

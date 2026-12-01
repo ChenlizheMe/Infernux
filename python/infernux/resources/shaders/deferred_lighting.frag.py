@@ -15,6 +15,8 @@ class DeferredLighting(shader.fullscreen):
     ambient_visibility = shader.input("ambient_visibility", shader.Color2D)
     ssao_strength = shader.parameter.float(default=0.0)
     ssao_contrast = shader.parameter.float(default=1.0)
+    ssao_min_visibility = shader.parameter.float(default=0.4)
+    ssao_contact_offset = shader.parameter.float(default=0.1)
 
     def main(self, ctx: shader.fragment_input) -> shader.vec4:
         pixel = shader.ivec2(ctx.position.xy)
@@ -28,6 +30,7 @@ class DeferredLighting(shader.fullscreen):
         emission = shader.load(self.emission_tex, pixel, 0)
         surface = decode_deferred_surface(base, frame, emission, packed.y)
         surface.occlusion *= ambient_occlusion_factor(
-            self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast)
+            self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast,
+            self.ssao_min_visibility, self.ssao_contact_offset)
         context = deferred_raster_context(ctx.uv, ctx.position.xy, depth, surface.normal_ws, metadata, self.depth_tex)
         return shader.vec4(shader.lighting.shade(surface, context, metadata.y), 1.0)

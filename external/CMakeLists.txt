@@ -294,7 +294,8 @@ target_include_directories(imgui PUBLIC
     ${IMGUI_DIR}/backends
 )
 target_include_directories(imgui PRIVATE
-    ${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/backend
+    ${CMAKE_SOURCE_DIR}/cpp/infernux
+    ${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/vk/runtime/gui/backend
 )
 
 set(_infernux_external_vulkan_loader Vulkan::Vulkan)

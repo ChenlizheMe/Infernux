@@ -214,7 +214,6 @@ class CppProperty:
         cpp = instance._require_cpp_component()
         if bool(self.schema.attributes.get("setter_owns_document_shape", False)):
             return ""
-        document = cpp.serialize_document()
         if self.metadata.field_type is FieldType.ENUM:
             encoded = int(value)
         elif self.metadata.field_type is FieldType.COMPONENT:
@@ -222,7 +221,13 @@ class CppProperty:
             encoded = 0 if native is None else int(native.component_id)
         else:
             encoded = VALUE_CODECS.encode(value)
-        document[self.schema.attributes["serialized_name"]] = encoded
+        serialized_name = self.schema.attributes["serialized_name"]
+        validate_prop = getattr(cpp, "validate_property", None)
+        if validate_prop is not None:
+            validate_prop(serialized_name, encoded)
+            return ""
+        document = cpp.serialize_document()
+        document[serialized_name] = encoded
         cpp.validate_document(document)
         return ""
 
@@ -260,7 +265,7 @@ class CppProperty:
             except (ValueError, KeyError, TypeError):
                 return value
         if self.get_converter is not None:
-            return self.get_converter(value)
+            value = self.get_converter(value)
         return value
 
     def __set__(self, instance: Any, value: Any) -> None:
@@ -299,28 +304,14 @@ class CppProperty:
 
 
 class BuiltinComponent(InxComponent):
-    """Base class for Python wrappers around C++ built-in components.
+    """Wrap a built-in C++ component for Python.
 
-    Subclasses MUST set ``_cpp_type_name`` to the C++ component's registered
-    type name (e.g. ``"Light"``, ``"MeshRenderer"``, ``"Camera"``).
+    Subclasses set ``_cpp_type_name`` to the registered native type name.
+    Component lookup returns the wrapper, and the Inspector uses its
+    ``CppProperty`` metadata. Serialization is handled by the native component.
 
-    The wrapper is fully compatible with the InxComponent type system:
-
-    * ``isinstance(wrapper, InxComponent)`` → ``True``
-    * ``get_component(Light)`` returns the wrapper
-    * Inspector reads CppProperty metadata for field display
-    * Serialisation delegates to the C++ component
-
-    Lifecycle note:
-        Because the underlying C++ component already participates in the
-        C++ update loop, BuiltinComponent does **not** create a
-        ``PyComponentProxy``.  Lifecycle methods (awake/start/update …)
-        are inherited from InxComponent and can be overridden, but they
-        are **not** called automatically by the C++ loop.  If you need
-        per-frame behaviour on a built-in component, attach a separate
-        InxComponent script instead — this mirrors Unity's pattern where
-        ``Light``/``Camera``/``MeshRenderer`` are ``Component`` (not
-        ``MonoBehaviour``).
+    The native component runs in the C++ update loop. Attach a separate
+    ``InxComponent`` to run Python lifecycle callbacks.
     """
 
     # ---- Must be overridden in concrete subclasses ----

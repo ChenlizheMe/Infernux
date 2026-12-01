@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -547,6 +548,9 @@ size_t InxSkinnedMesh::GetRuntimeMemoryBytes() const noexcept
     for (const auto &key : m_gpuPaletteCacheOrder)
         bytes += key.takeName.capacity() + key.blendTakeName.capacity() + key.animationSourceIdentity.capacity() +
                  key.blendAnimationSourceIdentity.capacity();
+    bytes += m_boundsSlices.capacity() * sizeof(BoundsSlice);
+    for (const auto &slice : m_boundsSlices)
+        bytes += slice.bones.capacity() * sizeof(BoundsBone) + slice.exceptionalVertices.capacity() * sizeof(size_t);
     return bytes;
 }
 
@@ -685,8 +689,7 @@ const SkinnedRuntimeAnimation *InxSkinnedMesh::FindAnimation(const std::string &
         if (anim.name == takeName)
             return &anim;
 
-    // Unknown name: warn loudly instead of silently playing the first take —
-    // playing the wrong animation is much harder to debug than a bind pose.
+    // Log an unknown clip name and keep the bind pose.
     INXLOG_WARN("InxSkinnedMesh: animation take '", takeName, "' not found in '", sourcePath,
                 "' — rendering bind pose. Available takes: ", animations.size());
     return nullptr;
@@ -738,6 +741,7 @@ InxSkinnedMesh::PaletteCacheKey InxSkinnedMesh::MakePaletteCacheKey(const Skinne
 
 void InxSkinnedMesh::NormalizeInfluences()
 {
+    InvalidatePoseCache();
     for (size_t vi = 0; vi < influences.size(); ++vi) {
         auto &inf = influences[vi];
         double total = 0.0;
@@ -1177,6 +1181,7 @@ void InxSkinnedMesh::InvalidatePoseCache() const
 {
     m_gpuPaletteCache.clear();
     m_gpuPaletteCacheOrder.clear();
+    m_boundsSlices.clear();
 }
 
 std::shared_ptr<const EvaluatedSkinPose>
@@ -1280,52 +1285,126 @@ bool InxSkinnedMesh::ComputeSkinnedBounds(const std::vector<glm::mat4> &palette,
 {
     if (baseVertices.empty())
         return false;
+    if (m_boundsVertices != baseVertices.data() || m_boundsVertexCount != baseVertices.size() ||
+        m_boundsSubmeshes != subMeshes.data() || m_boundsSubmeshCount != subMeshes.size()) {
+        m_boundsSlices.clear();
+        m_boundsVertices = baseVertices.data();
+        m_boundsVertexCount = baseVertices.size();
+        m_boundsSubmeshes = subMeshes.data();
+        m_boundsSubmeshCount = subMeshes.size();
+    }
+    auto found = std::find_if(m_boundsSlices.begin(), m_boundsSlices.end(), [&](const auto &slice) {
+        return slice.nodeGroup == nodeGroup && slice.submeshIndex == submeshIndex && slice.paletteSize == palette.size();
+    });
+    if (found == m_boundsSlices.end()) {
+        // Bound derived storage even for callers cycling arbitrary slice keys.
+        if (m_boundsSlices.size() == 64)
+            m_boundsSlices.erase(m_boundsSlices.begin());
+        auto &slice = m_boundsSlices.emplace_back();
+        slice.nodeGroup = nodeGroup;
+        slice.submeshIndex = submeshIndex;
+        slice.paletteSize = palette.size();
+        std::vector<BoundsBone> envelopes(palette.size());
+        for (size_t bone = 0; bone < envelopes.size(); ++bone) {
+            envelopes[bone].index = static_cast<uint32_t>(bone);
+            envelopes[bone].minimum = glm::dvec4(std::numeric_limits<double>::infinity());
+            envelopes[bone].maximum = -envelopes[bone].minimum;
+        }
+        const auto includeVertex = [&](size_t index) {
+            const auto &vertex = baseVertices[index];
+            double total = 0.0;
+            bool positive = !palette.empty() && vertex.boneIndices.w != 0x4C494E45u;
+            for (size_t component = 0; component < kMaxSkinInfluences; ++component) {
+                const float weight = vertex.boneWeights[component];
+                positive &= std::isfinite(weight) && weight >= 0.0f;
+                total += weight;
+            }
+            const glm::dvec4 position = glm::dvec4(vertex.pos, 1.0) * total;
+            positive &= total > 0.0 && std::isfinite(position.x) && std::isfinite(position.y) &&
+                        std::isfinite(position.z) && std::isfinite(position.w);
+            if (!positive) {
+                slice.exceptionalVertices.push_back(index);
+                return;
+            }
+            // For s=sum(weights)>0, raw GPU skinning is a convex combination
+            // (weights/s) of M_b * (s*position,s). The fourth interval preserves
+            // non-unit sums; no near-one normalization assumption is needed.
+            for (size_t component = 0; component < kMaxSkinInfluences; ++component) {
+                if (vertex.boneWeights[component] == 0.0f)
+                    continue;
+                auto &bone = envelopes[(std::min)(size_t(vertex.boneIndices[component]), palette.size() - 1)];
+                bone.minimum = glm::min(bone.minimum, position);
+                bone.maximum = glm::max(bone.maximum, position);
+            }
+        };
+        const bool selectedSubmesh = submeshIndex >= 0 && static_cast<size_t>(submeshIndex) < subMeshes.size();
+        if (selectedSubmesh || (nodeGroup >= 0 && !subMeshes.empty())) {
+            for (size_t index = 0; index < subMeshes.size(); ++index) {
+                const auto &submesh = subMeshes[index];
+                if (selectedSubmesh ? index != static_cast<size_t>(submeshIndex)
+                                    : static_cast<int32_t>(submesh.nodeGroup) != nodeGroup)
+                    continue;
+                const size_t end = (std::min)(baseVertices.size(), size_t(submesh.vertexStart) + submesh.vertexCount);
+                for (size_t index = submesh.vertexStart; index < end; ++index)
+                    includeVertex(index);
+            }
+        } else {
+            for (size_t index = 0; index < baseVertices.size(); ++index)
+                includeVertex(index);
+        }
+        for (auto &bone : envelopes)
+            if (bone.minimum.w <= bone.maximum.w)
+                slice.bones.push_back(std::move(bone));
+        found = std::prev(m_boundsSlices.end());
+    }
 
     outMin = glm::vec3(std::numeric_limits<float>::max());
     outMax = glm::vec3(std::numeric_limits<float>::lowest());
-    const size_t paletteSize = palette.size();
-    const auto includeVertex = [&](size_t vertexIndex) {
-        const glm::vec3 basePosition = baseVertices[vertexIndex].pos;
-        glm::vec4 skinnedPosition(0.0f);
-        float totalWeight = 0.0f;
-        if (vertexIndex < influences.size()) {
-            const glm::vec4 basePos4(basePosition, 1.0f);
-            const SkinInfluence &influence = influences[vertexIndex];
-            for (uint32_t component = 0; component < kMaxSkinInfluences; ++component) {
-                const float weight = influence.weight[component];
-                const uint32_t boneIndex = influence.boneIndex[component];
-                if (weight <= 0.0f || boneIndex >= paletteSize)
-                    continue;
-                skinnedPosition += weight * (palette[boneIndex] * basePos4);
-                totalWeight += weight;
+    const auto includeInterval = [&](glm::dvec3 minimum, glm::dvec3 maximum, glm::dvec3 magnitude) {
+        // Cover float matrix blending and dot-product rounding, including FMA
+        // differences between CPU bounds and GPU skinning. Compute intervals
+        // in double and round their final conversion outwards.
+        const glm::dvec3 error = magnitude * (32.0 * std::numeric_limits<float>::epsilon()) +
+                                glm::dvec3(64.0 * std::numeric_limits<float>::denorm_min());
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (!std::isfinite(minimum[axis]) || !std::isfinite(maximum[axis])) {
+                outMin[axis] = -std::numeric_limits<float>::infinity();
+                outMax[axis] = std::numeric_limits<float>::infinity();
+            } else {
+                outMin[axis] = (std::min)(outMin[axis], std::nextafter(static_cast<float>(minimum[axis] - error[axis]),
+                                                                   -std::numeric_limits<float>::infinity()));
+                outMax[axis] = (std::max)(outMax[axis], std::nextafter(static_cast<float>(maximum[axis] + error[axis]),
+                                                                   std::numeric_limits<float>::infinity()));
             }
         }
-        const glm::vec3 position =
-            totalWeight > kEpsilon ? glm::vec3(skinnedPosition) / totalWeight : basePosition * scaleFactor;
-        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
-            return;
-        outMin = glm::min(outMin, position);
-        outMax = glm::max(outMax, position);
     };
-
-    // The renderer draws only one submesh or node group for imported hierarchy
-    // children. A whole-model bound here makes every child pickable across the
-    // entire asset, even where that child's triangles are nowhere near the ray.
-    const bool selectedSubmesh = submeshIndex >= 0 && static_cast<size_t>(submeshIndex) < subMeshes.size();
-    if (selectedSubmesh || (nodeGroup >= 0 && !subMeshes.empty())) {
-        for (size_t index = 0; index < subMeshes.size(); ++index) {
-            const auto &submesh = subMeshes[index];
-            if (selectedSubmesh ? index != static_cast<size_t>(submeshIndex)
-                                : static_cast<int32_t>(submesh.nodeGroup) != nodeGroup)
-                continue;
-            const size_t end =
-                (std::min)(baseVertices.size(), static_cast<size_t>(submesh.vertexStart) + submesh.vertexCount);
-            for (size_t vertexIndex = submesh.vertexStart; vertexIndex < end; ++vertexIndex)
-                includeVertex(vertexIndex);
+    for (const auto &bone : found->bones) {
+        glm::dvec3 minimum(0.0), maximum(0.0), magnitude(0.0);
+        for (size_t component = 0; component < 4; ++component) {
+            const glm::dvec3 column(palette[bone.index][component]);
+            const auto a = column * bone.minimum[component], b = column * bone.maximum[component];
+            minimum += glm::min(a, b);
+            maximum += glm::max(a, b);
+            magnitude += glm::max(glm::abs(a), glm::abs(b));
         }
-    } else {
-        for (size_t vertexIndex = 0; vertexIndex < baseVertices.size(); ++vertexIndex)
-            includeVertex(vertexIndex);
+        includeInterval(minimum, maximum, magnitude);
+    }
+    for (const auto index : found->exceptionalVertices) {
+        const auto &vertex = baseVertices[index];
+        glm::dvec3 position(vertex.pos), magnitude = glm::abs(position);
+        if (!palette.empty() && vertex.boneIndices.w != 0x4C494E45u) {
+            position = magnitude = glm::dvec3(0.0);
+            for (size_t influence = 0; influence < kMaxSkinInfluences; ++influence) {
+                const auto &matrix = palette[(std::min)(size_t(vertex.boneIndices[influence]), palette.size() - 1)];
+                for (size_t component = 0; component < 4; ++component) {
+                    const auto term = glm::dvec3(matrix[component]) * double(vertex.boneWeights[influence]) *
+                                      (component == 3 ? 1.0 : double(vertex.pos[component]));
+                    position += term;
+                    magnitude += glm::abs(term);
+                }
+            }
+        }
+        includeInterval(position, position, magnitude);
     }
     return outMin.x <= outMax.x && outMin.y <= outMax.y && outMin.z <= outMax.z;
 }

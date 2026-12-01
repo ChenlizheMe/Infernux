@@ -7,6 +7,8 @@
 namespace infernux::rhi
 {
 
+class CommandEncoder;
+
 enum class RenderTextureSizeMode : uint8_t
 {
     Absolute,
@@ -14,6 +16,15 @@ enum class RenderTextureSizeMode : uint8_t
 };
 
 inline constexpr PipelineStage RenderTextureSampleStages = PipelineStage::VertexShader | PipelineStage::FragmentShader;
+
+[[nodiscard]] constexpr TextureLayout RenderTextureHandoffLayout(PixelFormat format, SampleCount samples,
+                                                                  bool sampledDepth) noexcept
+{
+    if (IsDepthFormat(format))
+        return sampledDepth && samples == SampleCount::One ? TextureLayout::DepthStencilReadOnly
+                                                            : TextureLayout::DepthStencilAttachment;
+    return samples == SampleCount::One ? TextureLayout::ShaderReadOnly : TextureLayout::ColorAttachment;
+}
 
 /// Persistent 2D target description. Relative dimensions round up to pixels.
 /// Sampled color is cleared to opaque black on its first use by rendering.
@@ -68,6 +79,17 @@ struct RenderTextureGeneration final
                (depth ? depth->GetResidentBytes() : 0);
     }
 };
+
+using RenderTextureInitializations = std::vector<std::shared_ptr<const RenderTextureGeneration>>;
+
+INFERNUX_RENDER_CORE_API void CollectRenderTextureInitialization(
+    RenderTextureInitializations &pending, const std::shared_ptr<const RenderTextureGeneration> &generation);
+INFERNUX_RENDER_CORE_API void RecordRenderTextureInitialization(const CommandEncoder &commands,
+                                                                const RenderTextureGeneration &generation);
+INFERNUX_RENDER_CORE_API void RecordRenderTextureInitializations(const CommandEncoder &commands,
+                                                                 const RenderTextureInitializations &pending);
+/// Commit only after the submission that recorded these clears has been accepted.
+INFERNUX_RENDER_CORE_API void AcceptRenderTextureInitializations(const RenderTextureInitializations &pending) noexcept;
 
 /// Engine-owned persistent target; no Vulkan/ImGui/editor dependencies.
 /// Reconfigure runs on the device owner thread, as does device teardown.

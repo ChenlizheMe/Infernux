@@ -251,7 +251,7 @@ class AuthoringMutationService:
         reserved: list[tuple[str, int]] = []
         journal_commands = []
         try:
-            for (document_id, factory), identifier in zip(entries, identifiers):
+            for (_document_id, factory), identifier in zip(entries, identifiers):
                 document = self._documents.require(identifier)
                 before_revision = int(document.revision)
                 after_revision = self._documents.reserve_changed_revision(

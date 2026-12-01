@@ -202,8 +202,8 @@ void SceneLightCollector::CollectLights(Scene *scene, const glm::vec3 &cameraPos
     source.ambientEquator = m_lightingUBO.ambientEquatorColor;
     source.ambientGround = m_lightingUBO.ambientGroundColor;
     const float hour = !source.lights.empty() && source.lights.front().sun ? source.lights.front().timeOfDay : 12.0f;
-    source.sky = EvaluateSkyLight(SkySeason::Flowery, hour, glm::vec3(0.0f), glm::vec3(0.0f),
-                                  glm::vec3(source.ambientGround));
+    source.sky =
+        EvaluateSkyLight(SkySeason::Flowery, hour, glm::vec3(0.0f), glm::vec3(0.0f), glm::vec3(source.ambientGround));
     CollectLights(source, cameraPosition);
 }
 
@@ -565,12 +565,13 @@ void SceneLightCollector::ComputeShadowVP(const RenderLightingSource &source, co
                     const auto nearSlice = frustumSliceAt(coverageNear);
                     const auto farSlice = frustumSliceAt(splits[cascade + 1]);
                     sliceCorners = {nearSlice[0], nearSlice[1], nearSlice[2], nearSlice[3],
-                                    farSlice[0], farSlice[1], farSlice[2], farSlice[3]};
+                                    farSlice[0],  farSlice[1],  farSlice[2],  farSlice[3]};
                 } else {
                     sliceCorners = lighting::FrustumSliceCorners(shadowCamera, coverageNear, splits[cascade + 1]);
                 }
-                m_shadowFrame.views.push_back(lighting::BuildStableDirectionalCascade(
-                    lightId, cascade, sliceCorners, direction, splits[cascade], splits[cascade + 1], (*tiles)[cascade]));
+                m_shadowFrame.views.push_back(
+                    lighting::BuildStableDirectionalCascade(lightId, cascade, sliceCorners, direction, splits[cascade],
+                                                            splits[cascade + 1], (*tiles)[cascade]));
             }
             mainDirectional = false;
         } else if (static_cast<LightType>(light->type) == LightType::Spot) {
@@ -699,8 +700,7 @@ void SceneLightCollector::BuildShaderLightingUBO()
     const uint32_t shadowViewCount =
         std::min<uint32_t>(static_cast<uint32_t>(m_shadowFrame.views.size()), lighting::MaxShadowViews);
     m_shaderLightingUBO.shadowViewHeader =
-        glm::uvec4(shadowViewCount, m_shadowFrame.atlasSize, static_cast<uint32_t>(m_canonicalLightSnapshot.generation),
-                   static_cast<uint32_t>(m_canonicalLightSnapshot.generation >> 32u));
+        glm::uvec4(shadowViewCount, m_shadowFrame.atlasSize, 0u, 0u);
     for (uint32_t index = 0; index < lighting::MaxShadowViews; ++index) {
         auto &gpuView = m_shaderLightingUBO.shadowViews[index];
         if (index >= shadowViewCount) {

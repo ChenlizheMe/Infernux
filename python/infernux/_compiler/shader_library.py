@@ -28,6 +28,16 @@ class _CookShaderSources:
 
 # A package build can run alongside an open Editor with a different catalog.
 _cook_catalog: ContextVar[_CookShaderSources | None] = ContextVar("shader_cook_catalog", default=None)
+_author_id_resolver: ContextVar[Callable[[str, str], str] | None] = ContextVar("shader_author_id_resolver", default=None)
+
+
+@contextmanager
+def using_shader_id_resolver(resolve_id):
+    token = _author_id_resolver.set(resolve_id)
+    try:
+        yield
+    finally:
+        _author_id_resolver.reset(token)
 
 
 @contextmanager
@@ -74,19 +84,16 @@ def cooked_shader_library_path(source: Path) -> Path | None:
 
 
 _RAY_ARGUMENTS = ("float3", "float3", "float", "float", "uint", "float")
-# Probe volume: meta, offsets, octahedral irradiance and depth tiles, grid window and probe counts.
-_PROBE_VOLUME = ("InxColor2D", "InxColor2D", "InxColor2D", "InxColor2D", "float4", "float4")
 _RAY_FUNCTIONS = {"ray.trace_closest": ("inx_world_ray_closest", "InxRaySurfaceHit", _RAY_ARGUMENTS),
                   "ray.trace_visibility": ("inx_world_ray_visibility", "bool", _RAY_ARGUMENTS),
                   "ray._diffuse_candidates": ("inx_ray_diffuse_sample", "InxDiffuseCandidate", (
-                      "float3", "float3", "float3", "uint2", "bool", "InxUInt2DGather", "float4",
-                      "InxHistory2D", "InxUInt2D", "float4")),
+                      "float3", "float3", "float3", "uint2", "bool", "float4")),
                   "ray._trace_diffuse_world": ("inx_trace_diffuse_world", "InxDiffuseCandidate", ("uint4", "uint4")),
                   "ray._diffuse_sample": ("inx_ray_diffuse_sample", "InxRaySignal", (
-                      "float3", "float3", "float3", "uint2", "bool", "float4", "uint4", "uint4", "InxBuffer_uint4", *_PROBE_VOLUME)),
+                      "uint2", "bool", "uint4", "uint4", "uint4", "InxBuffer_uint4")),
                   "ray._trace_probe": ("inx_trace_probe", "InxProbeHit", ("float3", "float3")),
                   "ray._probe_radiance": ("inx_ray_probe_radiance", "float4", (
-                      "float3", "uint4", "uint", *_PROBE_VOLUME, "InxBuffer_uint4", "uint")),
+                      "float3", "uint4", "uint", "InxBuffer_uint4", "uint")),
                   "ray._reference_radiance": ("inx_ray_reference_radiance", "float4", (
                       "float3", "float3", "InxBuffer_uint4", "uint", "uint"))}
 _ENGINE_FUNCTIONS = {"frame_time": ("inx_frame_time", "float", ()),
@@ -108,9 +115,9 @@ _ENGINE_FUNCTIONS.update({
         "InxSurfaceData", "InxShadingContext", "uint", "float4")),
     "lighting._indirect_delta": ("inx_evaluate_indirect_delta", "float3", (
         "InxSurfaceData", "InxShadingContext", "uint", "float", "float4")),
-    "lighting._sun_shadow": ("inx_sun_shadow_moments", "float3", ("float3", "float3", "float", "float2")),
-    "lighting._sun_shadow_fast": ("inx_sun_shadow_moments_fast", "float3", ("float3", "float3", "float", "float2")),
-    "lighting._sun_shadow_low": ("inx_sun_shadow_moments_low", "float3", ("float3", "float3", "float", "float2")),
+    "lighting._sun_shadow": ("inx_sun_shadow_moments", "float4", ("float3", "float3", "float", "float2")),
+    "lighting._sun_shadow_fast": ("inx_sun_shadow_moments_fast", "float4", ("float3", "float3", "float", "float2")),
+    "lighting._sun_shadow_low": ("inx_sun_shadow_moments_low", "float4", ("float3", "float3", "float", "float2")),
     "lighting.sun": ("inx_sun", "float4", ()),
     "lighting.sun_radiance": ("inx_sun_radiance", "float3", ()),
     "lighting.time_of_day": ("inx_time_of_day", "float", ()),
@@ -186,6 +193,45 @@ class Function:
     effects: tuple[str, ...] = ()
     source_signature: str = ""
     documentation: str = ""
+    differentiable: bool = False
+
+
+def lib(_fn=None, *, differentiable: bool = False):
+    """Declare a pure GPU ShaderLib helper or library class with optional Slang ``[Differentiable]`` emission."""
+    if not isinstance(differentiable, bool):
+        raise TypeError("shader.lib differentiable option must be a bool")
+
+    def _decorate(target):
+        setattr(target, "_infernux_shader_lib_differentiable", differentiable)
+        setattr(target, "_infernux_differentiable", differentiable)
+        return target
+
+    return _decorate if _fn is None else _decorate(_fn)
+
+
+import infernux.shader as _shader_module
+if not hasattr(_shader_module, "lib"):
+    setattr(_shader_module, "lib", lib)
+
+
+def _parse_lib_decorators(node, aliases, owner, *, default_differentiable: bool = False) -> bool:
+    if not node.decorator_list:
+        return bool(default_differentiable)
+    lib_names = {f"{alias}.lib" for alias in aliases} | {"lib", "shader.lib"}
+    differentiable = bool(default_differentiable)
+    for dec in node.decorator_list:
+        if isinstance(dec, (ast.Name, ast.Attribute)) and qualified(dec) in lib_names:
+            continue
+        if isinstance(dec, ast.Call) and qualified(dec.func) in lib_names:
+            if dec.args or any(kw.arg != "differentiable" for kw in dec.keywords):
+                owner.error(dec, "shader.lib accepts only keyword option differentiable=True/False", code="author.decorator")
+            for kw in dec.keywords:
+                if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, bool):
+                    owner.error(kw.value, "shader.lib differentiable must be a boolean literal", code="author.decorator")
+                differentiable = bool(kw.value.value)
+            continue
+        owner.error(node, "GPU helpers use a fixed typed positional signature", code="author.decorator")
+    return differentiable
 
 
 _FRAGMENT_EFFECTS = {"ddx": "derivatives", "ddy": "derivatives", "fwidth": "derivatives",
@@ -247,8 +293,9 @@ class _LibrarySource:
         for definition in self.definitions:
             function = self.module.functions[definition.name]
             emitter = emitter_type(self.text, self.module.path, aliases=(self.alias,), functions=self.functions)
+            emit_diff = bool(function.differentiable or function.symbol in differentiable)
             code.extend(emitter.emit_function(definition, function, public=True,
-                                              differentiable=function.symbol in differentiable))
+                                              differentiable=emit_diff))
             ranges.extend(emitter.source_ranges)
             modules.update(emitter.required_modules)
         add_module_imports(code, modules)
@@ -363,8 +410,7 @@ class ShaderEmitter(SlangEmitter):
                 if self.infer(value) != kind:
                     self.error(value, "shader." + operation + " requires " + kind, code="author.type")
             specialization = "<" + self.lighting_mode + ">" if operation in {
-                "lighting._shade_ray", "lighting._shade_ray_mobile",
-                "lighting.particle_pbr", "lighting.six_way_smoke"} else ""
+                "lighting._shade_ray", "lighting._shade_ray_mobile", "lighting.particle_pbr", "lighting.six_way_smoke"} else ""
             return symbol + specialization + "(" + ", ".join(self.visit(value) for value in node.args) + ")"
         if operation == "SurfaceData" and operation != qualified(node.func):
             values = {keyword.arg: keyword.value for keyword in node.keywords}
@@ -432,11 +478,16 @@ class ShaderEmitter(SlangEmitter):
             return "inx_buffer_load(" + self.visit(node.value) + ", uint(" + self.visit(node.slice) + "))"
         return super().visit_Subscript(node)
 
-    def signature(self, definition, symbol, *, method=False):
+    def signature(self, definition, symbol, *, method=False, default_differentiable: bool = False):
         arguments = definition.args
-        if (definition.decorator_list or arguments.vararg or arguments.kwarg
+        if (arguments.vararg or arguments.kwarg
                 or arguments.kwonlyargs or arguments.defaults or arguments.posonlyargs):
             self.error(definition, "GPU helpers use a fixed typed positional signature")
+        if method and definition.decorator_list:
+            self.error(definition, "GPU helpers use a fixed typed positional signature")
+        is_diff = _parse_lib_decorators(
+            definition, self.aliases, self, default_differentiable=default_differentiable
+        ) if not method else bool(default_differentiable)
         fields = arguments.args
         if method:
             if not fields or fields[0].arg != "self":
@@ -449,9 +500,15 @@ class ShaderEmitter(SlangEmitter):
             self.error(definition, "GPU helpers need a return type annotation")
         signature = definition.name + "(" + ", ".join(field.arg + ": " + ast.unparse(field.annotation) for field in fields)
         signature += ") -> " + ast.unparse(definition.returns)
-        return Function(symbol, self.annotation(definition.returns),
-                        tuple(self.annotation(field.annotation) for field in fields),
-                        source_signature=signature, documentation=ast.get_docstring(definition) or "")
+        ret_type = self.annotation(definition.returns)
+        arg_types = tuple(self.annotation(field.annotation) for field in fields)
+        if is_diff and any(t not in TYPES.values() for t in (ret_type, *arg_types)):
+            self.error(definition, "Differentiable ShaderLib helpers require scalar, vector or matrix value types",
+                       code="author.derivative")
+        return Function(symbol, ret_type,
+                        arg_types,
+                        source_signature=signature, documentation=ast.get_docstring(definition) or "",
+                        differentiable=is_diff)
 
     def emit_function(self, definition, function, *, method=False, public=False, differentiable=False):
         if function.lighting_specialization:
@@ -558,10 +615,13 @@ class LibraryGraph:
 
         try:
             catalog = _cook_catalog.get()
-            if catalog is None:
-                resolved = get_shader_file_path(reference, suffix[:-3])
-            else:
+            resolve_id = _author_id_resolver.get()
+            if catalog is not None:
                 resolved = catalog.by_id.get((reference, suffix))
+            elif resolve_id is not None:
+                resolved = resolve_id(reference, stage)
+            else:
+                resolved = get_shader_file_path(reference, suffix[:-3])
         except (RuntimeError, ValueError) as error:
             owner.error(call, str(error), code="author.reference")
         if not resolved:
@@ -631,29 +691,73 @@ class LibraryGraph:
         self.modules[path] = module
         self.loading.add(path)
         functions, dependencies = self.imports(imports, emitter)
-        lighting = uses_surface_lighting(body, alias, functions)
-        for definition in body:
-            if not isinstance(definition, ast.FunctionDef):
-                emitter.error(definition, "ShaderLib exports typed functions")
+        expanded_body: list[tuple[ast.FunctionDef, bool]] = []
+        for item in body:
+            if isinstance(item, ast.ClassDef):
+                cls_diff = _parse_lib_decorators(item, (alias,), emitter, default_differentiable=False)
+                if item.bases or item.keywords:
+                    emitter.error(item, "ShaderLib classes do not inherit from bases")
+                for member in item.body:
+                    if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant) and isinstance(member.value.value, str):
+                        continue
+                    if not isinstance(member, ast.FunctionDef):
+                        emitter.error(member, "ShaderLib exports typed functions")
+                    expanded_body.append((member, cls_diff))
+            elif isinstance(item, ast.FunctionDef):
+                expanded_body.append((item, False))
+            else:
+                emitter.error(item, "ShaderLib exports typed functions")
+        fn_defs = [fn_def for fn_def, _ in expanded_body]
+        lighting = uses_surface_lighting(fn_defs, alias, functions)
+        for definition, cls_diff in expanded_body:
             if definition.name in functions:
                 emitter.error(definition, "Duplicate ShaderLib function: " + definition.name)
-            function = replace(emitter.signature(definition, module.name + "::" + definition.name),
-                               lighting_specialization=lighting)
+            function = replace(
+                emitter.signature(definition, module.name + "::" + definition.name, default_differentiable=cls_diff),
+                lighting_specialization=lighting,
+            )
             module.functions[definition.name] = functions[definition.name] = function
-        functions = function_effects(body, functions, emitter)
-        module.functions = {definition.name: functions[definition.name] for definition in body}
+        functions = function_effects(fn_defs, functions, emitter)
+        for definition, _ in expanded_body:
+            fn_obj = functions[definition.name]
+            if fn_obj.differentiable and (fn_obj.effects or fn_obj.lighting_specialization):
+                emitter.error(
+                    definition,
+                    "Differentiable ShaderLib helpers must be pure value functions without fragment or scene effects",
+                    code="author.derivative",
+                )
+        module.functions = {definition.name: functions[definition.name] for definition in fn_defs}
         code = ["import inx_geometry;"] if numeric_only else ["import " + RESOURCE_MODULE[0] + ";", "import inx_geometry;"]
         if not numeric_only or graph_compute:
-            code.extend(engine_imports(body, alias, graph=self, owner=emitter))
+            code.extend(engine_imports(fn_defs, alias, graph=self, owner=emitter))
         if graph_compute and self.ray_lit is not None:
             code.insert(0, "import " + RESOURCE_MODULE[0] + ";")
         code.extend("import " + name + ";" for name in dependencies)
         code.append("namespace " + module.name + " {")
-        library = _LibrarySource(module, source, alias, body, functions, code)
+        library = _LibrarySource(module, source, alias, fn_defs, functions, code)
         if self.compute_autodiff not in {None, "none"}:
             self._derivative_sources.append(library)
         else:
-            library.emit(emitter_type)
+            has_explicit_diff = any(f.differentiable for f in module.functions.values())
+            if has_explicit_diff:
+                explicit_roots = [f for f in module.functions.values() if f.differentiable]
+                # Propagate [Differentiable] across local helper call closure in this module
+                local_calls = {
+                    module.functions[d.name].symbol: tuple(
+                        functions[n].symbol for n in _function_calls(d) if n in functions
+                    )
+                    for d in fn_defs
+                }
+                diff_syms = set()
+                stack = [f.symbol for f in explicit_roots]
+                while stack:
+                    sym = stack.pop()
+                    if sym not in diff_syms:
+                        diff_syms.add(sym)
+                        stack.extend(local_calls.get(sym, ()))
+                library.emit(emitter_type, differentiable=diff_syms)
+            else:
+                library.emit(emitter_type)
         self.loading.remove(path)
         self.ordered.append(module)
         return module
@@ -674,12 +778,16 @@ class LibraryGraph:
     def prepare_derivatives(self, roots):
         """Emit Slang derivatives for the resolved helper call closure."""
         calls = {}
+        explicit = []
         for library in self._derivative_sources:
             for definition in library.definitions:
-                symbol = library.module.functions[definition.name].symbol
+                fn_obj = library.module.functions[definition.name]
+                symbol = fn_obj.symbol
+                if fn_obj.differentiable:
+                    explicit.append(symbol)
                 calls[symbol] = tuple(library.functions[name].symbol for name in _function_calls(definition)
                                       if name in library.functions)
-        pending = [function.symbol for function in roots]
+        pending = [function.symbol for function in roots] + explicit
         differentiable = set()
         while pending:
             symbol = pending.pop()

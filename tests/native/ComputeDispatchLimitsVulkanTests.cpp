@@ -34,7 +34,7 @@ class PreparationQueue final : public ComputeQueue
     SubmissionTicket Submit(const Recorder &, ComputeSubmissionResources resources = {}) override
     {
         if (resources.receipt)
-            resources.receipt->complete = true;
+            resources.receipt->Resolve(true);
         return {device, QueueRole::Compute, ++submissions};
     }
     std::optional<SubmissionTicket> TrySubmit(const Recorder &record, const ComputeSubmissionResources &resources = {},

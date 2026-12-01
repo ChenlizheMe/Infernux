@@ -251,6 +251,33 @@ class Rigidbody(PhysicsBody):
         self._require_cpp_component().velocity = coerce_vec3(value)
 
     @property
+    def linear_velocity(self):
+        """Linear velocity in world space (Unity 6.7 alias for ``velocity``)."""
+        return self.velocity
+
+    @linear_velocity.setter
+    def linear_velocity(self, value):
+        self.velocity = value
+
+    @property
+    def linear_damping(self) -> float:
+        """Linear damping (Unity 6.7 alias for ``drag``)."""
+        return self.drag
+
+    @linear_damping.setter
+    def linear_damping(self, value: float):
+        self.drag = float(value)
+
+    @property
+    def angular_damping(self) -> float:
+        """Angular damping (Unity 6.7 alias for ``angular_drag``)."""
+        return self.angular_drag
+
+    @angular_damping.setter
+    def angular_damping(self, value: float):
+        self.angular_drag = float(value)
+
+    @property
     def angular_velocity(self):
         """Angular velocity in world space (Vector3)."""
         cpp = self._require_cpp_component()

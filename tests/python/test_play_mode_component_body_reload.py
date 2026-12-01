@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from infernux.components.component_identity import bind_asset_script_guid
+from infernux.components._cds_bridge import _CDS_FLOAT32
 from infernux.components.registry import (
     get_type,
     get_type_by_identity,
@@ -657,6 +658,9 @@ def test_schema_reload_preserves_live_cds_values_and_uses_new_field_default(
     component.cruise_speed = 18.25
     component.buoyancy_per_point = 4321.0
     component.playback = 0.78
+    saved_playback = component.playback
+    assert saved_playback == pytest.approx(0.78)
+    assert component_type.playback._cds_type_code == _CDS_FLOAT32
     component.controls_enabled = False
     manager = _play_manager(monkeypatch, path, guid, (component,))
 
@@ -699,7 +703,7 @@ def test_schema_reload_preserves_live_cds_values_and_uses_new_field_default(
     assert component.engine_force == 7111.0
     assert component.cruise_speed == 18.25
     assert component.buoyancy_per_point == 4321.0
-    assert component.playback == 0.78
+    assert component.playback == saved_playback
     assert component.controls_enabled is False
     assert component.new_tuning == 7.5
 
@@ -748,7 +752,8 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         previous_layout = publish_class(known_type)
         previous_slot = lib._cds_alloc(previous_layout)
         previous_field = known_type.speed._cds_field_id
-        lib._cds_set(previous_layout, previous_field, previous_slot, 0, 71.0)
+        assert known_type.speed._cds_type_code == _CDS_FLOAT32
+        lib._cds_set(previous_layout, previous_field, previous_slot, _CDS_FLOAT32, 71.0)
     manager = _play_manager(monkeypatch, path, guid, (child,))
     candidate = (source + "    tuning: float = 7.5\n").encode("utf-8")
     path.write_bytes(candidate)
@@ -768,7 +773,7 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         assert set(get_class_info(child_type)[1]) == {"speed", "count", "tuning"}
         if existing_layout:
             assert child._cds_class_id != previous_layout
-            assert lib._cds_get(previous_layout, previous_field, previous_slot, 0) == 71.0
+            assert lib._cds_get(previous_layout, previous_field, previous_slot, _CDS_FLOAT32) == 71.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -780,7 +785,7 @@ def test_inherited_field_schema_reload_keeps_declarations_and_native_values(
         assert child.speed == batch_read([child], "speed")[0] == 23.0
         assert parent.speed == batch_read([parent], "speed")[0] == 11.0
         if existing_layout:
-            assert lib._cds_get(previous_layout, previous_field, previous_slot, 0) == 71.0
+            assert lib._cds_get(previous_layout, previous_field, previous_slot, _CDS_FLOAT32) == 71.0
     finally:
         if batch is not None and not closed:
             manager.rollback_script_reload_batch(batch)
@@ -836,7 +841,7 @@ def test_stable_field_id_rename_reloads_native_slots_and_can_rollback(
         assert get_field_schema(component_type, "velocity").attributes["field_id"] == "movement"
         assert original_schema.property_path.endswith(".speed")
         assert previous_epoch.descriptor_for(component_type) is not None
-        assert lib._cds_get(original_id, field_index, original_slot, 0) == 8.0
+        assert lib._cds_get(original_id, field_index, original_slot, _CDS_FLOAT32) == 8.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -850,11 +855,71 @@ def test_stable_field_id_rename_reloads_native_slots_and_can_rollback(
             closed = True
             component.velocity = 9.0
             assert batch_read([component], "velocity")[0] == 9.0
-            assert lib._cds_get(original_id, field_index, original_slot, 0) == 8.0
+            assert lib._cds_get(original_id, field_index, original_slot, _CDS_FLOAT32) == 8.0
     finally:
         if batch is not None and not closed:
             manager.rollback_script_reload_batch(batch)
         component._call_on_destroy()
+
+
+def test_undo_after_schema_name_swap_follows_stable_field_ids(component_script, monkeypatch, scene):
+    from infernux.engine.undo import ComponentFieldDeltaCommand, SetPropertyCommand
+
+    source = (
+        "from infernux.components import InxComponent, serialized_field\n"
+        "class SwapUndoProbe(InxComponent):\n"
+        "    speed = serialized_field(2.0, field_id='movement')\n"
+        "    delay = serialized_field(4.0, field_id='timing')\n"
+    )
+    guid = "field-name-swap-undo"
+    path, (component_type,) = component_script("SwapUndoProbe.py", source, guid)
+    component = scene.create_game_object("Swap Undo Probe").add_component(component_type)
+    movement = SetPropertyCommand(component, "speed", 2.0, 8.0)
+    timing = ComponentFieldDeltaCommand(component, "delay", 4.0, 16.0, field_kind="python_field")
+    movement.execute()
+    timing.execute()
+    candidate = source.replace("    speed =", "    marker =").replace("    delay =", "    speed =")
+    candidate = candidate.replace("    marker =", "    delay =").encode("utf-8")
+    path.write_bytes(candidate)
+    manager = _play_manager(monkeypatch, path, guid, (component,))
+    batch = manager.prepare_script_reload_batch((ScriptReloadBatchInput(str(path), guid, candidate),))
+    outcome = manager.commit_script_reload_batch(batch)
+    assert outcome.success, outcome.error
+    manager.finalize_script_reload_batch(batch)
+
+    assert (component.speed, component.delay) == (16.0, 8.0)
+    timing.undo()
+    assert (component.speed, component.delay) == (4.0, 8.0)
+    movement.undo()
+    assert (component.speed, component.delay) == (4.0, 2.0)
+    movement.redo()
+    timing.redo()
+    assert (component.speed, component.delay) == (16.0, 8.0)
+
+
+def test_epoch_moves_overlapping_column_renames_from_one_generation():
+    from infernux.engine.reload.epoch_transaction import (
+        EpochReloadTransaction, clear_column_gpu_authoritative,
+        get_gpu_authoritative_column, mark_column_gpu_authoritative,
+    )
+
+    class Columns:
+        pass
+
+    speed, delay = object(), object()
+    mark_column_gpu_authoritative(Columns, "speed", speed)
+    mark_column_gpu_authoritative(Columns, "delay", delay)
+    try:
+        tx = EpochReloadTransaction()
+        tx.stage_field_renames(Columns, {"speed": "delay", "delay": "speed"})
+        tx.commit()
+        assert get_gpu_authoritative_column(Columns, "speed") is delay
+        assert get_gpu_authoritative_column(Columns, "delay") is speed
+        tx.rollback()
+        assert get_gpu_authoritative_column(Columns, "speed") is speed
+        assert get_gpu_authoritative_column(Columns, "delay") is delay
+    finally:
+        clear_column_gpu_authoritative(Columns)
 
 
 @pytest.mark.parametrize("rollback", [False, True])
@@ -899,7 +964,7 @@ def test_range_reload_publishes_normalized_native_values_atomically(
         assert get_field_schema(component_type, "value").attributes["range"] == (0.0, 5.0)
         assert original_schema.attributes["range"] == (0.0, 10.0)
         assert component._cds_class_id != original_id
-        assert lib._cds_get(original_id, field_id, original_slot, 0) == 8.0
+        assert lib._cds_get(original_id, field_id, original_slot, _CDS_FLOAT32) == 8.0
         if rollback:
             manager.rollback_script_reload_batch(batch)
             closed = True
@@ -913,7 +978,7 @@ def test_range_reload_publishes_normalized_native_values_atomically(
             # Even an unchanged numeric shape gets a private generation when
             # its constraints change. The previous epoch still owns its data.
             assert previous_epoch.descriptor_for(component_type) is not None
-            assert lib._cds_get(original_id, field_id, original_slot, 0) == 8.0
+            assert lib._cds_get(original_id, field_id, original_slot, _CDS_FLOAT32) == 8.0
             component.value = 9.0
             assert component.value == batch_read([component], "value")[0] == 5.0
     finally:

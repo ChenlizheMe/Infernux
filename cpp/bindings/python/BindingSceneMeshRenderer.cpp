@@ -261,16 +261,14 @@ static void BindRendererGeometry(NativeClass<MeshRenderer, Component> &cls)
         .def_property_readonly("model_node_path", &MeshRenderer::GetModelNodePath)
         .def_property_readonly("model_subresource_id", &MeshRenderer::GetModelSubresourceId)
         .def_property_readonly("model_node_group", &MeshRenderer::GetNodeGroup)
+        .def_property_readonly("model_node_missing", &MeshRenderer::IsModelNodeMissing)
         .def(
             "set_model_mesh",
             [](MeshRenderer &renderer, const std::string &guid, const std::vector<std::string> &path) {
                 auto mesh = AssetRegistry::Instance().LoadAsset<InxMesh>(guid, ResourceType::Mesh);
                 if (!mesh)
                     throw std::invalid_argument("Model mesh source cannot be loaded");
-                (void)mesh->RequireModelNode(path);
-                renderer.SetMeshAsset(guid, mesh);
-                renderer.SetModelNodePath(path);
-                renderer.SetModelSubresourceId(GetModelSubresourceId(mesh->GetImportMetadata(), path));
+                renderer.SetModelMeshAsset(guid, std::move(mesh), path);
             },
             py::arg("guid"), py::arg("node_path"));
 }
@@ -280,6 +278,8 @@ static void BindRendererMeshQueries(NativeClass<MeshRenderer, Component> &cls)
     cls.def_property_readonly(
            "vertex_count",
            [](const MeshRenderer &mr) -> size_t {
+               if (mr.IsModelNodeMissing())
+                   return 0;
                if (mr.HasMeshAsset()) {
                    auto m = mr.GetMeshAssetRef().Get();
                    return m ? m->GetVertexCount() : 0;
@@ -290,6 +290,8 @@ static void BindRendererMeshQueries(NativeClass<MeshRenderer, Component> &cls)
         .def_property_readonly(
             "index_count",
             [](const MeshRenderer &mr) -> size_t {
+                if (mr.IsModelNodeMissing())
+                    return 0;
                 if (mr.HasMeshAsset()) {
                     auto m = mr.GetMeshAssetRef().Get();
                     return m ? m->GetIndexCount() : 0;

@@ -20,11 +20,10 @@ def _milliseconds(value):
     return f"{value:.2f}".rstrip("0").rstrip(".") + "ms"
 
 
-def _frame_interval(fps, sample):
+def _frame_interval(fps, wait=None):
     if not fps:
         return "—"
-    total = _milliseconds(sample.get("frame_interval_ms", 1000.0 / fps))
-    wait = sample.get("vsync_wait_ms")
+    total = _milliseconds(1000.0 / fps)
     return f"{total}(delay: {_milliseconds(wait)})" if wait is not None else total
 
 
@@ -46,6 +45,7 @@ class GameViewStatistics:
         self._sample = None
         self._sample_time = 0.0
         self._fps = None
+        self._vsync_wait_ms = None
         self._physics_backend = "—"
         self._draw_counters_available = False
 
@@ -54,6 +54,7 @@ class GameViewStatistics:
             engine.get_native_engine()._game_screen_statistics(0)
         self._world = 0
         self._sample = self._fps = None
+        self._vsync_wait_ms = None
         self._sample_time = 0.0
         self._physics_backend = "—"
 
@@ -72,9 +73,17 @@ class GameViewStatistics:
         else:
             current = None
         previous = self._sample
+        self._vsync_wait_ms = None
         if (world == self._world and current and previous
-                and current["generation"] == previous["generation"]):
-            self._fps = (current["sequence"] - previous["sequence"]) / (now - self._sample_time)
+                and current["generation"] == previous["generation"]
+                and current.get("simulation_epoch") == previous.get("simulation_epoch")):
+            frames = current["sequence"] - previous["sequence"]
+            self._fps = frames / (now - self._sample_time)
+            wait_total = current.get("vsync_wait_total_ms")
+            previous_wait_total = previous.get("vsync_wait_total_ms")
+            if (frames > 0 and wait_total is not None and previous_wait_total is not None
+                    and wait_total >= previous_wait_total):
+                self._vsync_wait_ms = (wait_total - previous_wait_total) / frames
         else:
             self._fps = None
         self._world = world
@@ -89,7 +98,7 @@ class GameViewStatistics:
         frame_rows = [
             ("fps", f"{fps:,.0f}" if fps is not None else "—"),
             ("physics_backend", self._physics_backend),
-            ("frame_time", _frame_interval(fps, sample)),
+            ("frame_time", _frame_interval(fps, self._vsync_wait_ms)),
         ]
         if (logic := sample.get("logic_ms")) is not None:
             frame_rows.append(("logic_ms", _milliseconds(logic)))
@@ -108,10 +117,13 @@ class GameViewStatistics:
                 count = sample.get(key)
                 frame_rows.append((key, _data_size(count) if count is not None else "—"))
             for key in (
-                "draw_calls", "indirect_draws", "shadow_draws", "saved_draws", "mesh_triangles", "mesh_indices",
+                "draw_calls", "indirect_draws", "shadow_draws", "saved_draws", "mesh_triangles",
+                "shadow_mesh_triangles", "mesh_indices",
                 "cpu_mesh_candidates", "cpu_mesh_visible",
                 "gpu_mesh_candidates", "gpu_mesh_culled",
             ):
+                if key == "shadow_mesh_triangles" and key not in sample:
+                    continue
                 count = sample.get(key)
                 mesh_rows.append((key, f"{count:,}" if count is not None else "—"))
         elif sample and not self._draw_counters_available:

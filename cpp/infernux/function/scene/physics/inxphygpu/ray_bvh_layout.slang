@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Infernux contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
+
 static const uint BvhLeaf = 0x80000000u;
 
 struct RayBvhBounds

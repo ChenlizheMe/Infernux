@@ -164,8 +164,8 @@ class SpriteAnimator(InxComponent):
                 if self._playback_revision != playback_revision:
                     return
                 self._prev_event_norm = post_norm
-                # Evaluate transitions at loop boundary while progress == 1.0,
-                # BEFORE wrapping elapsed (preserves exit-time gating).
+                # Evaluate exit-time transitions at progress 1.0 before
+                # wrapping the elapsed time.
                 self._try_auto_transition()
                 if self._playback_revision != playback_revision:
                     return

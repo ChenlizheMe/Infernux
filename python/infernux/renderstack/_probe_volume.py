@@ -1,4 +1,4 @@
-"""Camera-centered world probe volume backing off-screen bounces and new screen history."""
+"""Camera-centered probe volume for seeding newly visible diffuse surfaces."""
 
 from __future__ import annotations
 
@@ -60,11 +60,8 @@ def update_probe_volume(ctx, surface_records) -> ProbeVolume:
     shift, shift_out = _history(graph, f"{ctx.name}/probes/shift", Format.RGBA16_SFLOAT, (width, height))
     irradiance, irradiance_out = _history(graph, f"{ctx.name}/probes/irradiance", Format.RGBA16_SFLOAT, tiles)
     depth, depth_out = _history(graph, f"{ctx.name}/probes/depth", Format.RG16_SFLOAT, tiles)
-    lag, lag_out = _history(graph, f"{ctx.name}/probes/lag", Format.RGBA16_SFLOAT, tiles)
-    # Every consumer is another bounce, so all of them read the lag-corrected irradiance.
-    lit, lit_out = _history(graph, f"{ctx.name}/probes/lit", Format.RGBA16_SFLOAT, tiles)
     size = (float(count_x), float(count_y), float(height), 1.0)
-    previous = ProbeVolume(meta, shift, lit, depth, cell_size, size)
+    previous = ProbeVolume(meta, shift, irradiance, depth, cell_size, size)
     ray_grid = (width, PROBE_RAYS * height // PROBE_PHASES)
     rays = graph.create_texture(f"{ctx.name}/probes/rays", format=Format.RGBA16_SFLOAT, size=ray_grid)
     witness = graph.create_texture(f"{ctx.name}/probes/witness", format=Format.RGBA32_UINT, size=ray_grid)
@@ -79,7 +76,7 @@ def update_probe_volume(ctx, surface_records) -> ProbeVolume:
         p.fullscreen_quad("infernux/internal/ray_probe_trace")
     with graph.add_pass("Ray Probe Shade") as p:
         bind_ray_world(p, ctx.world.materials)
-        p.set_textures({**previous.textures(), "witness": witness, "hit_distance": distance})
+        p.set_textures({"witness": witness, "hit_distance": distance})
         p.set_buffer("surface_records", surface_records)
         p.set_param("cell_size", cell_size)
         p.set_param("size", size)
@@ -93,13 +90,10 @@ def update_probe_volume(ctx, surface_records) -> ProbeVolume:
         p.write_color(shift_out, slot=1)
         p.fullscreen_quad("infernux/internal/ray_probe_update")
     with graph.add_pass("Ray Probe Tiles Update") as p:
-        p.set_textures({"probe_meta": meta, "probe_irradiance": irradiance, "probe_depth": depth, "probe_lag": lag,
-                        "probe_rays": rays})
+        p.set_textures({"probe_meta": meta, "probe_irradiance": irradiance, "probe_depth": depth, "probe_rays": rays})
         p.set_param("cell_size", cell_size)
         p.set_param("size", size)
         p.write_color(irradiance_out, slot=0)
         p.write_color(depth_out, slot=1)
-        p.write_color(lag_out, slot=2)
-        p.write_color(lit_out, slot=3)
         p.fullscreen_quad("infernux/internal/ray_probe_tiles")
     return previous

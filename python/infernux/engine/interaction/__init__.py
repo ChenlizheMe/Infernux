@@ -107,6 +107,7 @@ from .session import EditorInteractionCore
 from .previews import PreviewScope, PreviewService
 from .continuous_edits import ContinuousEditService, ContinuousEditSession
 from .authoring_mutations import AuthoringMutationService
+from .post_gui_queue import PostGuiMutationQueue
 from .project_assets import ProjectAssetCommandService, ProjectAssetInteractionService
 from .prefabs import PrefabCommandService
 from .render_stacks import RenderStackCommandService, submit_renderstack_command

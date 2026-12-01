@@ -32,9 +32,12 @@ _PYTHON_ROOT = _REPOSITORY_ROOT / "python"
 if "--installed" not in sys.argv and str(_PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(_PYTHON_ROOT))
 
-from infernux.engine.platform_player_bootstrap import (  # noqa: E402
-    read_player_build_manifest,
-)
+def read_player_build_manifest(data_root):
+    # CLI help and argument validation only need the standard library. Load
+    # the engine when an actual package is opened, after parsing arguments.
+    from infernux.engine.platform_player_bootstrap import read_player_build_manifest as read_manifest
+
+    return read_manifest(data_root)
 
 
 def _installed_origins() -> dict[str, str]:

@@ -25,6 +25,8 @@ class DeferredLinearLightingMobile(shader.fullscreen):
     diffuse_saturation = shader.parameter.float(default=1.0)
     ssao_strength = shader.parameter.float(default=0.0)
     ssao_contrast = shader.parameter.float(default=1.0)
+    ssao_min_visibility = shader.parameter.float(default=0.4)
+    ssao_contact_offset = shader.parameter.float(default=0.1)
 
     def main(self, ctx: shader.fragment_input) -> shader.vec4:
         pixel = shader.ivec2(ctx.position.xy)
@@ -110,5 +112,6 @@ class DeferredLinearLightingMobile(shader.fullscreen):
         diffuse = adjust_diffuse_lighting(shader.vec4(irradiance, 1.0),
                                           self.diffuse_intensity, self.diffuse_saturation)
         surface.occlusion *= ambient_occlusion_factor(
-            self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast)
+            self.ambient_visibility, pixel, self.ssao_strength, self.ssao_contrast,
+            self.ssao_min_visibility, self.ssao_contact_offset)
         return shader.vec4(shader.lighting._shade_ray_mobile(surface, shading, metadata.y, diffuse), 1.0)

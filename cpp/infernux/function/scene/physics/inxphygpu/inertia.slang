@@ -21,46 +21,50 @@
 [[vk::binding(12, 0)]] RWStructuredBuffer<CartesianFrame> sceneInertialFrame;
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void subtree_com(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = model[0].state.z;
-    if (id.x == 0 || id.x >= count)
+    if (id.x == 0 || id.x >= count || id.y == NoIndex)
         return;
     const uint base = id.y * count;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     float3 weighted = float3(0.0);
     for (uint child = id.x; child < id.x + body.subtree.y; ++child)
-        weighted += inertialFrame[base + child].position.xyz * bodies[child].inertiaMass.w;
+        weighted += inertialFrame[base + child].position.xyz * worldBody(bodies, id.y, child).inertiaMass.w;
     const float mass = body.subtreeMass.x;
     const float3 result = mass < 1.0e-15 ? inertialFrame[base + id.x].position.xyz : weighted / mass;
     subtreeCom[base + id.x] = float4(result, 0.0);
 }
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
+INX_WORLD_SCALAR_THREADS
 void subtree_com_world(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
+    if (id.y == NoIndex)
+        return;
     const uint count = model[0].state.z;
     const uint base = id.y * count;
-    float3 weighted = inertialFrame[base].position.xyz * bodies[0].inertiaMass.w;
+    float3 weighted = inertialFrame[base].position.xyz * worldBody(bodies, id.y, 0u).inertiaMass.w;
     for (uint root = 1; root < count; root += bodies[root].subtree.y)
-        weighted += subtreeCom[base + root].xyz * bodies[root].subtreeMass.x;
-    const float mass = bodies[0].subtreeMass.x;
+        weighted += subtreeCom[base + root].xyz * worldBody(bodies, id.y, root).subtreeMass.x;
+    const float mass = worldBody(bodies, id.y, 0u).subtreeMass.x;
     const float3 result = mass < 1.0e-15 ? inertialFrame[base].position.xyz : weighted / mass;
     subtreeCom[base] = float4(result, 0.0);
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void cinert(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const uint count = model[0].state.z;
-    if (id.x >= count)
+    if (id.x >= count || id.y == NoIndex)
         return;
     const uint base = id.y * count;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     centeredInertia[base + id.x] =
         centerInertia(body, inertialFrame[base + id.x], subtreeCom[base + body.subtree.x].xyz);
 }
@@ -91,7 +95,7 @@ void prepare_independent_body_mass(uint3 id : SV_DispatchThreadID)
     if (id.x >= size.state.z || id.y == NoIndex)
         return;
     const uint row = id.y * size.state.z + id.x;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     const Pose pose = bodyPose[row];
     const CartesianFrame frame = bodyInertialFrame(body, pose);
     const float mass = body.subtreeMass.x;
@@ -138,11 +142,12 @@ void prepare_independent_body_mass(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void cdof(uint3 id : SV_DispatchThreadID)
 {
+    id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x >= size.state.w)
+    if (id.x >= size.state.w || id.y == NoIndex)
         return;
     const JointModel joint = joints[id.x];
     const uint body = joint.indices.w;
@@ -171,7 +176,7 @@ void assembleMass<let StoreComposite : bool>(uint3 id)
     const ModelDimensions size = model[0];
     if (id.x >= size.state.z)
         return;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     if (!StoreComposite && body.dofs.y == 0)
         return;
 
@@ -212,10 +217,12 @@ void assembleMass<let StoreComposite : bool>(uint3 id)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void assemble_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
+    if (id.y == NoIndex)
+        return;
     assembleMass<false>(id);
 }
 

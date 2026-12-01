@@ -57,7 +57,8 @@ void searchPackedProjectedRay(uint world, uint ownerMask, uint localRows[PackedI
     const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - ray.gauss.y)) +
                                      abs(ray.gauss.x));
     const float2 tolerances = asfloat(settings[2u + world].zw);
-    const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w);
+    const float tolerance = max(noise, max(tolerances.y * abs(initial.y),
+                                           tolerances.x * tolerances.y * sqrt(state.search.z) / state.search.w));
     RayPoint best = {0.0, float3(0.0)};
     bool finished = abs(initial.y) <= noise;
     if (!finished)
@@ -377,8 +378,10 @@ void solvePackedSceneIsland<let Blocks : uint>(uint world, uint rowCount, CgRegi
             current[i] += alpha * direction[i];
             inertiaProduct[i] += alpha * rayMass[i];
         }
+        const uint freezeStart = cgOptions[0].x > 4u ? cgOptions[0].x - 4u : cgOptions[0].x;
+        const bool freezeBound = state.progress.x >= freezeStart;
         for (uint m = ownerMask; m != 0u; m &= m - 1u)
-            updateConstraintRows<false>(world, rowBase + localRows[uint(firstbitlow(m))], alpha);
+            updateConstraintRows<false>(world, rowBase + localRows[uint(firstbitlow(m))], alpha, freezeBound);
     }
     [ForceUnroll]
     for (uint i = 0; i < Dofs; ++i)

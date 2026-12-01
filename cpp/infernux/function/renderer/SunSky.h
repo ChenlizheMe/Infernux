@@ -145,8 +145,8 @@ inline Key Evaluate(SkySeason season, float hour) noexcept
 {
     const KeyRange keys = Keys(season);
     hour = hour - 24.0f * std::floor(hour / 24.0f);
-    const Key *right = std::upper_bound(keys.first, keys.last, hour,
-                                        [](float value, const Key &key) { return value < key.hour; });
+    const Key *right =
+        std::upper_bound(keys.first, keys.last, hour, [](float value, const Key &key) { return value < key.hour; });
     const Key &b = right == keys.last ? *keys.first : *right;
     const Key &a = right == keys.first ? *(keys.last - 1) : *(right - 1);
     const float start = a.hour > hour ? a.hour - 24.0f : a.hour;

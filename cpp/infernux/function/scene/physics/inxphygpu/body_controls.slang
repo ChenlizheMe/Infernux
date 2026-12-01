@@ -21,6 +21,7 @@ static const uint ResetMotion = 9;
 static const uint Sleep = 10;
 static const uint Wake = 11;
 static const uint ApplyPendingWrench = 12;
+static const uint SkippedPendingWrench = 1;
 static const uint PreserveDrive = 1;
 // Shares the snapshot lane used by dynamic sleep time. Negative zero is a
 // finite marker distinct from the dynamic timer's nonnegative bit patterns.
@@ -116,6 +117,21 @@ void storeOrigin(uint index, Pose pose)
     store3(qpos, index + 4, pose.rotation.yzw);
 }
 
+bool isIndependentFreeBody(BodyModel body)
+{
+    return body.hierarchy.x == 0u && body.hierarchy.z == 1u &&
+           joints[body.hierarchy.y].indices.x == JointFree;
+}
+
+bool isArticulatedBody(BodyModel body)
+{
+    if (body.hierarchy.x != 0u)
+        return true;
+    if (body.dofs.y == 0u)
+        return body.hierarchy.z != 0u;
+    return !isIndependentFreeBody(body);
+}
+
 uint2 freeAddresses(ModelDimensions size, BodyModel body, uint world)
 {
     return world * size.state.xy + joints[body.hierarchy.y].indices.yz;
@@ -145,12 +161,12 @@ void import_body_states(uint3 id : SV_DispatchThreadID)
         importedSteps[world] = header.z;
         return;
     }
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     const Pose pose = {asfloat(previousStates[address]), asfloat(previousStates[address + 1])};
     const float3 linear = projectSceneAxes(asfloat(previousStates[address + 3].xyz), body.subtree.w);
     const float3 spin = projectSceneAxes(asfloat(previousStates[address + 4].xyz), body.subtree.w >> 3u);
     const float3 shift = centerOffset(body, pose);
-    if (body.dofs.y != 0)
+    if (isIndependentFreeBody(body))
     {
         const uint2 offset = freeAddresses(size, body, world);
         storeOrigin(offset.x, pose);
@@ -206,7 +222,7 @@ void gather_device_body_motion(uint3 id : SV_DispatchThreadID)
 
     const uint4 row = impulseRows[index];
     const ModelDimensions size = model;
-    const BodyModel body = bodies[row.y];
+    const BodyModel body = worldBody(bodies, row.x, row.y);
     const uint activityRow = row.x * size.state.z + row.y;
     SceneBodyActivity activity = bodyActivity[activityRow];
     if (activity.group != NoIndex)
@@ -243,7 +259,7 @@ void apply_device_body_impulses(uint3 id : SV_DispatchThreadID)
 
     const uint4 row = impulseRows[index];
     const ModelDimensions size = model;
-    const BodyModel body = bodies[row.y];
+    const BodyModel body = worldBody(bodies, row.x, row.y);
     const uint2 offset = freeAddresses(size, body, row.x);
     const Pose pose = loadOrigin(offset.x);
     const float4 axes = mulQuat(pose.rotation, body.inertialRotation);
@@ -268,6 +284,17 @@ void apply_device_body_impulses(uint3 id : SV_DispatchThreadID)
 void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint4 span, ModelDimensions size,
                                                                BodyModel body)
 {
+    const uint activityRow = span.x * size.state.z + span.y;
+    const uint wrenchRow = activityRow * 6;
+    float3 force = load3(pendingWrenches, wrenchRow);
+    float3 torque = load3(pendingWrenches, wrenchRow + 3);
+    if (Integrate && span.w == 1 && commands[span.z].fields.z == ApplyPendingWrench &&
+        all(force == 0.0) && all(torque == 0.0))
+    {
+        // Dynamic commands use this saved lane only to mark a skipped candidate.
+        saved[index].step = SkippedPendingWrench;
+        return;
+    }
     const uint2 offset = freeAddresses(size, body, span.x);
     Pose pose = loadOrigin(offset.x);
     const float3 originSpeed = load3(qvel, offset.y);
@@ -276,10 +303,6 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
     float3 shift = centerOffset(body, pose);
     float3 spin = rotateVector(localSpin, pose.rotation);
     float3 speed = originSpeed + cross(spin, shift);
-    const uint activityRow = span.x * size.state.z + span.y;
-    const uint wrenchRow = activityRow * 6;
-    float3 force = load3(pendingWrenches, wrenchRow);
-    float3 torque = load3(pendingWrenches, wrenchRow + 3);
     SceneBodyActivity activity = bodyActivity[activityRow];
     uint sleep = activity.group;
     for (uint i = span.z; i < span.z + span.w; ++i)
@@ -634,10 +657,12 @@ void advance_commanded_substep(uint3 id : SV_DispatchThreadID)
     if (index >= spans[0].x)
         return;
     const uint4 span = spans[index + 1];
-    const BodyModel body = bodies[span.y];
+    const BodyModel body = worldBody(bodies, span.x, span.y);
     const SavedMotion motion = saved[index];
-    if (body.dofs.z == 0 && body.hierarchy.w == NoIndex)
+    if (isIndependentFreeBody(body))
     {
+        if (motion.step == SkippedPendingWrench)
+            return;
         const uint2 address = freeAddresses(model, body, span.x);
         const Pose pose = loadOrigin(address.x);
         const float3 force = motion.worldForce.xyz;
@@ -647,6 +672,8 @@ void advance_commanded_substep(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    if (prescribedRow(body, model.layout.y) == NoIndex)
+        return;
     uint count, stride;
     fixedSteps.GetDimensions(count, stride);
     const uint next = fixedSteps[count - 1u] + 1u;
@@ -662,10 +689,10 @@ void applyBodyCommands<let Integrate : bool, let SceneLimits : bool>(uint index)
     if (index >= spans[0].x)
         return;
     const uint4 span = spans[index + 1];
-    const BodyModel body = bodies[span.y];
-    if (body.dofs.z == 0 && body.hierarchy.w == NoIndex)
+    const BodyModel body = worldBody(bodies, span.x, span.y);
+    if (isIndependentFreeBody(body))
         applyDynamic<Integrate, SceneLimits>(index, span, model, body);
-    else
+    else if (prescribedRow(body, model.layout.y) != NoIndex)
         applyPrescribed<Integrate, SceneLimits>(index, span, model, body);
 }
 
@@ -724,10 +751,12 @@ void finishCommands<let HasStatus : bool>(uint index)
         return;
     const uint4 span = spans[index + 1];
     const ModelDimensions size = model;
-    const BodyModel body = bodies[span.y];
+    const BodyModel body = worldBody(bodies, span.x, span.y);
     const bool rejected = HasStatus && status[span.x] != 0;
-    if (body.dofs.z == 0 && body.hierarchy.w == NoIndex)
+    if (isIndependentFreeBody(body))
     {
+        if (saved[index].step == SkippedPendingWrench)
+            return;
         const uint2 address = freeAddresses(size, body, span.x);
         store3(commandedForce, address.y, float3(0.0));
         store3(commandedForce, address.y + 3, float3(0.0));
@@ -768,12 +797,99 @@ void finish_contact_body_commands(uint3 id : SV_DispatchThreadID)
     finishCommands<true>(linearWorkIndex<64>(id));
 }
 
+void evaluateArticulatedState(ModelDimensions size, uint world, uint targetBody,
+                              out Pose outPose, out float3 outOriginVel, out float3 outSpin)
+{
+    uint chain[32];
+    uint depth = 0u;
+    uint cur = targetBody;
+    while (cur != 0u && cur != NoIndex && depth < 32u)
+    {
+        chain[depth++] = cur;
+        cur = bodies[cur].hierarchy.x;
+    }
+    Pose pose = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
+    float3 velLin = float3(0.0);
+    float3 velAng = float3(0.0);
+    const uint qBase = world * size.state.x;
+    const uint vBase = world * size.state.y;
+    for (uint stepIdx = depth; stepIdx != 0u; --stepIdx)
+    {
+        const uint bIdx = chain[stepIdx - 1u];
+        const BodyModel b = worldBody(bodies, world, bIdx);
+        if (b.hierarchy.z == 1u && joints[b.hierarchy.y].indices.x == JointFree)
+        {
+            const JointModel jf = joints[b.hierarchy.y];
+            pose = loadOrigin(qBase + jf.indices.y);
+            pose.rotation = normalize(pose.rotation);
+            const uint vAddr = vBase + jf.indices.z;
+            velAng = rotateVector(load3(qvel, vAddr + 3u), pose.rotation);
+            velLin = load3(qvel, vAddr);
+            continue;
+        }
+        Pose local = {b.position, b.rotation};
+        if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
+            local = loadPrescribedPose(world, b, size);
+        const float3 r = rotateVector(local.position.xyz, pose.rotation);
+        pose.position.xyz += r;
+        velLin += cross(velAng, r);
+        pose.rotation = normalize(mulQuat(pose.rotation, local.rotation));
+        if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
+        {
+            const PrescribedMotion motion = prescribed[prescribedAddress(world, b, size)];
+            if (motion.step == fixedSteps[world])
+            {
+                velAng = motion.angular.xyz;
+                velLin = motion.linear.xyz - cross(velAng, centerOffset(b, pose));
+            }
+        }
+        for (uint localJ = 0u; localJ < b.hierarchy.z; ++localJ)
+        {
+            const JointModel j = joints[b.hierarchy.y + localJ];
+            const uint qIdx = qBase + j.indices.y;
+            const uint vIdx = vBase + j.indices.z;
+            const float3 anchorWorld = pose.position.xyz + rotateVector(j.anchor.xyz, pose.rotation);
+            const float3 axisWorld = rotateVector(j.axis.xyz, pose.rotation);
+            if (j.indices.x == JointSlide)
+            {
+                const float dq = qpos[qIdx] - j.axis.w;
+                pose.position.xyz += axisWorld * dq;
+                velLin += cross(velAng, axisWorld * dq) + axisWorld * qvel[vIdx];
+            }
+            else
+            {
+                const float3 velAnchor = velLin + cross(velAng, anchorWorld - pose.position.xyz);
+                float4 localRot;
+                float3 jointOmega;
+                if (j.indices.x == JointBall)
+                {
+                    localRot = normalize(float4(qpos[qIdx], qpos[qIdx + 1u], qpos[qIdx + 2u], qpos[qIdx + 3u]));
+                    pose.rotation = normalize(mulQuat(pose.rotation, localRot));
+                    jointOmega = rotateVector(load3(qvel, vIdx), pose.rotation);
+                }
+                else
+                {
+                    localRot = axisAngleQuat(j.axis.xyz, qpos[qIdx] - j.axis.w);
+                    pose.rotation = normalize(mulQuat(pose.rotation, localRot));
+                    jointOmega = axisWorld * qvel[vIdx];
+                }
+                velAng += jointOmega;
+                pose.position.xyz = anchorWorld - rotateVector(j.anchor.xyz, pose.rotation);
+                velLin = velAnchor + cross(velAng, pose.position.xyz - anchorWorld);
+            }
+        }
+    }
+    outPose = pose;
+    outOriginVel = velLin;
+    outSpin = velAng;
+}
+
 Pose publishedPose(ModelDimensions size, BodyModel body, uint3 id)
 {
     const Pose root = {float4(0.0), float4(1.0, 0.0, 0.0, 0.0)};
     if (id.x == 0)
         return root;
-    if (body.dofs.y != 0)
+    if (isIndependentFreeBody(body))
     {
         Pose pose = loadOrigin(freeAddresses(size, body, id.y).x);
         pose.rotation = normalize(pose.rotation);
@@ -783,7 +899,6 @@ Pose publishedPose(ModelDimensions size, BodyModel body, uint3 id)
     Pose pose = {body.position, body.rotation};
     if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
         pose = loadPrescribedPose(id.y, body, size);
-    // Independent scene bodies all have the fixed world root as their parent.
     pose.position.xyz = root.position.xyz + rotateVector(pose.position.xyz, root.rotation);
     pose.rotation = normalize(mulQuat(root.rotation, pose.rotation));
     return pose;
@@ -794,29 +909,41 @@ void publishBodies<let HasStatus : bool>(uint3 id)
     const ModelDimensions size = model;
     if (id.x >= size.state.z)
         return;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     const uint row = id.y * size.state.z + id.x;
-    const Pose pose = publishedPose(size, body, id);
-    const float3 offset = centerOffset(body, pose);
+    Pose pose;
     float3 speed = float3(0.0);
     float3 spin = float3(0.0);
     float velocityMode = 0.0;
     const float time = clocks[id.y];
-    if (body.dofs.y != 0)
+    float3 offset;
+    if (id.x != 0 && isArticulatedBody(body))
     {
-        const uint address = id.y * size.state.y + body.dofs.x;
-        spin = rotateVector(load3(qvel, address + 3), pose.rotation);
-        speed = load3(qvel, address) + cross(spin, offset);
+        float3 originVel;
+        evaluateArticulatedState(size, id.y, id.x, pose, originVel, spin);
+        offset = centerOffset(body, pose);
+        speed = originVel + cross(spin, offset);
     }
-    else if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
+    else
     {
-        const PrescribedMotion motion = prescribed[prescribedAddress(id.y, body, size)];
-        if (motion.step == fixedSteps[id.y])
+        pose = publishedPose(size, body, id);
+        offset = centerOffset(body, pose);
+        if (isIndependentFreeBody(body))
         {
-            speed = motion.linear.xyz;
-            spin = motion.angular.xyz;
+            const uint address = id.y * size.state.y + body.dofs.x;
+            spin = rotateVector(load3(qvel, address + 3), pose.rotation);
+            speed = load3(qvel, address) + cross(spin, offset);
         }
-        velocityMode = motion.linear.w;
+        else if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
+        {
+            const PrescribedMotion motion = prescribed[prescribedAddress(id.y, body, size)];
+            if (motion.step == fixedSteps[id.y])
+            {
+                speed = motion.linear.xyz;
+                spin = motion.angular.xyz;
+            }
+            velocityMode = motion.linear.w;
+        }
     }
     const uint base = 5 * row;
     bodyStates[base] = asuint(pose.position);

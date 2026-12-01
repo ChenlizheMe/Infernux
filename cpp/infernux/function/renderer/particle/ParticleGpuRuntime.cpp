@@ -165,6 +165,12 @@ struct ParticleGpuRuntime::VectorFieldState
     uint32_t interfaceStrideWords = 0;
 };
 
+struct ParticleGpuRuntime::ExternalTensorState
+{
+    std::vector<GpuExternalTensorDesc> tensors;
+    std::vector<rhi::BufferBinding> bufferBindings;
+};
+
 struct ParticleGpuRuntime::ReflectedStages
 {
     std::array<std::unique_ptr<ReflectedParticleStage>, static_cast<size_t>(GpuKernelStage::Count)> stages;
@@ -205,6 +211,7 @@ bool ParticleGpuRuntime::AdoptCompatibleRevision(ParticleGpuRuntime &replacement
     std::swap(m_dataInterfaces, replacement.m_dataInterfaces);
     std::swap(m_pendingUploads, replacement.m_pendingUploads);
     std::swap(m_vectorFields, replacement.m_vectorFields);
+    std::swap(m_externalTensors, replacement.m_externalTensors);
     std::swap(m_programCache, replacement.m_programCache);
     std::swap(m_graphSpawnLayout, replacement.m_graphSpawnLayout);
     std::swap(m_collisionSceneLayout, replacement.m_collisionSceneLayout);
@@ -235,7 +242,8 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         !CheckedBufferSize(desc.capacity, VisibilityInstanceStride, visibilityBytes))
         return false;
     const bool bufferOnly = !desc.collisionEnabled && desc.continuation.capacity == 0 && desc.meshInterfaces.empty() &&
-                            desc.vectorFields.vectorFields.empty() && desc.vectorFields.textureParameters.empty();
+                            desc.vectorFields.vectorFields.empty() && desc.vectorFields.textureParameters.empty() &&
+                            desc.externalTensors.empty();
     const bool fusedUpdateRendering = desc.supportsFusedUpdateRendering && bufferOnly;
     if (!HasParticleSimulationTargets(desc.shaderTargets, fusedUpdateRendering))
         return false;
@@ -329,7 +337,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         return false;
     }
     if (desc.reflectedSpawnBindings.empty()) {
-        m_graphSpawnLayout = m_programCache->AcquireStorageLayout(6);
+        m_graphSpawnLayout = m_programCache->AcquireStorageLayout(ParticleSpawnBindingCount);
         if (!m_graphSpawnLayout.IsValid()) {
             Destroy();
             return false;
@@ -337,7 +345,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
     }
 
     if (desc.collisionEnabled) {
-        m_collisionSceneLayout = m_programCache->AcquireStorageLayout(7);
+        m_collisionSceneLayout = m_programCache->AcquireStorageLayout(ParticleCollisionSceneBindingCount);
         if (!m_collisionSceneLayout.IsValid()) {
             Destroy();
             return false;
@@ -559,7 +567,28 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         return false;
     }
 
+    if (!desc.externalTensors.empty()) {
+        auto externalState = std::make_unique<ExternalTensorState>();
+        std::array<bool, rhi::BindingLayoutDesc::MaxEntries> usedSlots{};
+        for (const auto &tensor : desc.externalTensors) {
+            if (tensor.bindingSlot >= usedSlots.size() || !tensor.buffer.IsValid() || tensor.byteSize == 0 ||
+                !tensor.keepAlive) {
+                Destroy();
+                return false;
+            }
+            if (usedSlots[tensor.bindingSlot])
+                continue;
+            usedSlots[tensor.bindingSlot] = true;
+            externalState->tensors.push_back(tensor);
+            externalState->bufferBindings.push_back(
+                {tensor.bindingSlot, rhi::BindingType::StorageBuffer, tensor.buffer, tensor.byteOffset,
+                 tensor.byteSize});
+        }
+        m_externalTensors = std::move(externalState);
+    }
+
     const auto &mesh = MeshBufferBindings();
+    const auto &externalTensors = ExternalTensorBindings();
     std::vector<rhi::BufferBinding> spawnBindings = desc.reflectedSpawnBindings;
     if (!spawnBindings.empty() &&
         std::none_of(spawnBindings.begin(), spawnBindings.end(), [](const auto &b) { return b.binding == 5; })) {
@@ -571,6 +600,7 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
         {volumeBindings.buffers.data(), volumeBindings.bufferCount, volumeBindings.textures.data(),
          volumeBindings.textureCount},
         {spawnBindings.data(), spawnBindings.size()},
+        {externalTensors.data(), externalTensors.size()},
     }};
     if (desc.continuation.capacity > 0) {
         auto continuationDesc = desc.continuation;
@@ -606,15 +636,9 @@ bool ParticleGpuRuntime::CreateInternal(rhi::Device &device, const GpuEmitterDes
 
 void ParticleGpuRuntime::PrepareReflectedStages(const GpuEmitterDesc &desc, const ParticleStageInputs &inputs)
 {
-    const std::vector<rhi::BindingLayoutHandle> publishedLayouts{
-        {},
-        {},
-        {},
-        m_graphSpawnLayout,
-        {},
-        m_continuation ? m_continuation->Layout() : rhi::BindingLayoutHandle{},
-        m_collisionSceneLayout,
-        m_contacts ? m_contacts->Layout() : rhi::BindingLayoutHandle{}};
+    const auto publishedLayouts = ParticleSimulationLayouts(
+        m_graphSpawnLayout, m_continuation ? m_continuation->Layout() : rhi::BindingLayoutHandle{},
+        m_collisionSceneLayout, m_contacts ? m_contacts->Layout() : rhi::BindingLayoutHandle{});
     auto reflected = std::make_unique<ReflectedStages>();
     for (size_t index = 0; index < reflected->stages.size(); ++index) {
         if (static_cast<GpuKernelStage>(index) == GpuKernelStage::UpdateRenderingFused &&
@@ -636,6 +660,7 @@ void ParticleGpuRuntime::Destroy() noexcept
     m_programCache.reset();
     m_dataInterfaces.reset();
     m_vectorFields.reset();
+    m_externalTensors.reset();
     m_residentState.reset();
     m_device = nullptr;
     m_capacity = 0;
@@ -938,6 +963,12 @@ const std::vector<rhi::BufferBinding> &ParticleGpuRuntime::MeshBufferBindings() 
 {
     static const std::vector<rhi::BufferBinding> empty;
     return m_dataInterfaces ? m_dataInterfaces->bufferBindings : empty;
+}
+
+const std::vector<rhi::BufferBinding> &ParticleGpuRuntime::ExternalTensorBindings() const noexcept
+{
+    static const std::vector<rhi::BufferBinding> empty;
+    return m_externalTensors ? m_externalTensors->bufferBindings : empty;
 }
 
 rhi::BufferHandle ParticleGpuRuntime::StateBuffer() const noexcept

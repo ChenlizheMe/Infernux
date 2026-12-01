@@ -1,11 +1,13 @@
 #include "SceneDepthResolver.h"
 
 #include "rhi/GpuRetirementQueue.h"
+#include "rhi/RhiComputePipelinePublication.h"
 #include "shader/DeviceShaderProgram.h"
 #include "shader/ShaderValueCopy.h"
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -29,17 +31,11 @@ struct SceneDepthResolveProgram
         }
         rhi::ComputePipelineDesc description;
         shader.Apply(description);
-        pipeline = device.CreateComputePipeline(description);
-        if (!pipeline.IsValid())
-            throw std::runtime_error("Scene-depth resolve pipeline creation failed");
-    }
-    ~SceneDepthResolveProgram()
-    {
-        device.Release(pipeline);
+        publication.emplace(device, description);
     }
     rhi::Device &device;
     DeviceShaderProgram shader;
-    rhi::ComputePipelineHandle pipeline;
+    std::optional<rhi::ComputePipelinePublication> publication;
     uint32_t sourceBinding = 0;
     uint32_t destinationBinding = 0;
     uint32_t constantsBinding = 0;
@@ -52,10 +48,25 @@ SceneDepthResolver::~SceneDepthResolver()
     Destroy();
 }
 
-std::shared_ptr<const SceneDepthResolveProgram> SceneDepthResolver::CreateProgram(rhi::Device &device,
+std::shared_ptr<SceneDepthResolveProgram> SceneDepthResolver::CreateProgram(rhi::Device &device,
                                                                                   const ShaderTargetCode &code)
 {
     return std::make_shared<SceneDepthResolveProgram>(device, code);
+}
+
+bool SceneDepthResolver::TryPublishProgram(SceneDepthResolveProgram &program)
+{
+    return program.publication->TryPublish();
+}
+
+std::shared_ptr<const SceneDepthResolveProgram> SceneDepthResolveCache::TryAcquire(rhi::Device &device,
+                                                                                 ShaderTargetCode (*load)())
+{
+    if (!m_program)
+        m_program = SceneDepthResolver::CreateProgram(device, load());
+    if (!SceneDepthResolver::TryPublishProgram(*m_program))
+        return {};
+    return m_program;
 }
 
 void SceneDepthResolver::Initialize(std::shared_ptr<const SceneDepthResolveProgram> program)
@@ -88,8 +99,9 @@ void SceneDepthResolver::Record(const rhi::ComputeCommandEncoder &encoder, rhi::
                                 uint32_t sampleCount)
 {
     const auto group = ResolveBindGroup(sourceDepth, resolvedDepth, width, height, sampleCount);
-    encoder.BindPipeline(m_program->pipeline);
-    encoder.BindGroup(m_program->pipeline, 0, group);
+    const auto pipeline = m_program->publication->Handle();
+    encoder.BindPipeline(pipeline);
+    encoder.BindGroup(pipeline, 0, group);
     encoder.Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
 }
 

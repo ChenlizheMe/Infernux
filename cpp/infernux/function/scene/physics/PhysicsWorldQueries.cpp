@@ -16,6 +16,8 @@ void PhysicsWorld::PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &d
     std::vector<PhysicsDomain *> editable;
     for (auto *domain : domains) {
         RequireHealthyStep(*domain);
+        if (domain->retainingSceneTopology)
+            throw std::logic_error("GPU physics query requires the retained scene replacement to finish");
         if (IsFixedPublicationHeld(*domain))
             continue;
         physics.CompleteDomainStep(*domain);
@@ -44,12 +46,23 @@ void PhysicsWorld::PrepareInxPhyGpuQueries(const std::vector<PhysicsDomain *> &d
     // Seal all compatible replacements at this boundary so their device
     // handoffs and subsequent edits keep one arena per model.
     physics.LaunchInxPhyGpuTopologies(topologies, substeps);
-    for (auto *domain : topologies)
-        if (!physics.PollInxPhyGpuTopology(*domain, true))
-            throw std::runtime_error("Synchronous physics read could not publish the staged scene geometry");
+    std::exception_ptr topologyFailure;
+    for (auto *domain : topologies) {
+        try {
+            if (!physics.PollInxPhyGpuTopology(*domain, true))
+                throw std::runtime_error("Synchronous physics read could not publish the staged scene geometry");
+        } catch (...) {
+            // The query admitted these members together. Settle them all before
+            // reporting the first error so no sibling retains a rejected batch.
+            if (!topologyFailure)
+                topologyFailure = std::current_exception();
+        }
+    }
+    if (topologyFailure)
+        std::rethrow_exception(topologyFailure);
     std::vector<PhysicsGpuSceneEdit> pending;
     for (auto *domain : editable) {
-        if (poseOnly && domain->nativeFixedPublication && domain->gpuJointEdits.empty() && CanDeferFixedForces(*domain))
+        if (poseOnly && domain->nativeFixedPublication && !domain->HasGpuJointEdits() && CanDeferFixedForces(*domain))
             continue;
         physics.CollectInxPhyGpuEdit(*domain, pending);
     }
@@ -280,6 +293,10 @@ PhysicsWorld::ReadPreparedRigidbodyStates(const PhysicsRigidbodyStateSelection &
         const auto observed = publication.ObservedMotion(group.id);
         if (!observed || (required & ~static_cast<uint32_t>(publication.observedFields)) != 0)
             return std::nullopt;
+        if (domain.stickyFixedMotion && domain.stickyFixedMotionEpoch == group.simulationEpoch &&
+            domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
+            domain.stickyFixedMotionSteps = 2;
+        }
         groups.push_back(*observed);
     }
     // Resolve every row before exposing any of them to the array writer.
@@ -428,14 +445,23 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                     ? publication.ObservedMotion(domain.owner.id)
                     : std::nullopt;
             if (observed) {
+                if (domain.stickyFixedMotion &&
+                    domain.stickyFixedMotionEpoch == domain.owner.simulation.simulationEpoch &&
+                    domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
+                    domain.stickyFixedMotionSteps = 2;
+                }
                 const auto [begin, end] = *observed;
+                const auto span = static_cast<size_t>(end - begin);
                 auto &motion = group.motion.bodies;
                 auto &missing = group.missingMotionRows;
                 for (size_t index = 0; index < motion.size(); ++index) {
                     auto &body = motion[index];
                     const auto id = body.pose.id;
-                    const auto state = std::lower_bound(
-                        begin, end, id, [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
+                    auto state = index < span ? begin + index : end;
+                    if (state == end || state->bodyId != id) {
+                        state = std::lower_bound(
+                            begin, end, id, [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
+                    }
                     if (state != end && state->bodyId == id) {
                         rows.states.push_back(*state);
                     } else {
@@ -451,6 +477,17 @@ PhysicsRigidbodyStateBatch PhysicsWorld::GatherRigidbodyStateRows(const std::vec
                 if (missing.size() == rows.states.size())
                     missing.clear();
             } else {
+                if (!sealed && exports.empty() && !includeBoxes && required != 0 && !ids.empty()) {
+                    auto sortedIds = ids;
+                    if (!std::is_sorted(sortedIds.begin(), sortedIds.end()))
+                        std::sort(sortedIds.begin(), sortedIds.end());
+                    sortedIds.erase(std::unique(sortedIds.begin(), sortedIds.end()), sortedIds.end());
+                    domain.stickyFixedMotion =
+                        std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{std::move(sortedIds), requested});
+                    domain.stickyFixedMotionEpoch = domain.owner.simulation.simulationEpoch;
+                    domain.stickyFixedMotionRevision = domain.bodyIdentityRevision;
+                    domain.stickyFixedMotionSteps = 2;
+                }
                 for (const auto &body : group.motion.bodies)
                     rows.states.push_back({body.pose.id, body.shapeRevision});
             }
@@ -672,6 +709,10 @@ const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain 
 {
     if (domain.stepPending && !domain.stepCompleted)
         return nullptr;
+    if (domain.UsesGpu() && !domain.presentationPoseReadDepth && !IsFixedPublicationHeld(domain) &&
+        domain.owner.stores.physics->HasDirtyColliders(domain.owner)) {
+        FlushAuthoring(domain);
+    }
     const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
     const auto covers = [fields](PhysicsStateFields available) {
         return (static_cast<uint32_t>(fields) & ~static_cast<uint32_t>(available)) == 0;
@@ -681,20 +722,33 @@ const PhysicsBodyMotionState *PhysicsWorld::FindCachedMotionState(PhysicsDomain 
     const bool cachedFields = cached != domain.requestedMotion.end() && cached->second.generation == generation &&
                               covers(cached->second.fields);
     const bool fixedFields = publication && covers(publication->observedFields);
-    if ((!cachedFields && !fixedFields) ||
-        (!(domain.presentationPoseReadDepth && domain.presentationPoseReadGeneration == generation) &&
-         HasDomainControl(domain, ReadsOnlyPose(fields))))
+    const bool blockedByControl =
+        !(domain.presentationPoseReadDepth && domain.presentationPoseReadGeneration == generation) &&
+        !IsFixedPublicationHeld(domain) && HasDomainControl(domain, ReadsOnlyPose(fields));
+    if ((!cachedFields && !fixedFields) || blockedByControl)
         return nullptr;
-    if (cachedFields)
-        return &cached->second.state;
-    if (const auto observed = publication->ObservedMotion(domain.owner.id)) {
+    const PhysicsBodyMotionState *base = nullptr;
+    if (cachedFields) {
+        base = &cached->second.state;
+    } else if (const auto observed = publication->ObservedMotion(domain.owner.id)) {
         const auto [begin, end] = *observed;
         const auto state =
             std::lower_bound(begin, end, id, [](const auto &entry, auto bodyId) { return entry.bodyId < bodyId; });
         if (state != end && state->bodyId == id)
-            return state;
+            base = state;
     }
-    return nullptr;
+    if (!base)
+        return nullptr;
+    if (domain.UsesGpu()) {
+        if (cachedFields) {
+            EnrollHotTrackedBody(domain, id);
+        } else if (domain.stickyFixedMotion &&
+                   domain.stickyFixedMotionEpoch == domain.owner.simulation.simulationEpoch &&
+                   domain.stickyFixedMotionRevision == domain.bodyIdentityRevision) {
+            domain.stickyFixedMotionSteps = domain.stickyFixedMotion->bodies.size() <= 512 ? 300u : 32u;
+        }
+    }
+    return base;
 }
 
 std::vector<std::pair<Transform *, Rigidbody *>>
@@ -892,26 +946,46 @@ PhysicsBodyMotionState PhysicsWorld::ReadMotionState(PhysicsDomain &domain, uint
             domain.requestedMotion[id] = {domain.queryGeneration.load(std::memory_order_acquire), state, fields};
         return state;
     }
+    EnrollHotTrackedBody(domain, id);
+    constexpr uint32_t kFastMotionCacheFields =
+        static_cast<uint32_t>(PhysicsStateFields::Position) | static_cast<uint32_t>(PhysicsStateFields::Rotation) |
+        static_cast<uint32_t>(PhysicsStateFields::CenterOfMass) |
+        static_cast<uint32_t>(PhysicsStateFields::LinearVelocity) |
+        static_cast<uint32_t>(PhysicsStateFields::AngularVelocity);
     auto readFields = static_cast<uint32_t>(fields);
-    if (readFields & static_cast<uint32_t>(PresentationPoseFields))
+    if (!sleeping)
+        readFields |= kFastMotionCacheFields;
+    else if (readFields & static_cast<uint32_t>(PresentationPoseFields))
         readFields |= static_cast<uint32_t>(PresentationPoseFields);
     const auto requested = static_cast<PhysicsStateFields>(readFields);
-    PrepareInxPhyGpuQueries({&domain}, !sleeping && ReadsOnlyPose(requested));
+    const bool poseOnly = !sleeping && ReadsOnlyPose(fields);
+    const bool canUseCurrentPublication =
+        !sleeping && domain.nativeFixedPublication &&
+        domain.nativeFixedPublication->WorldState(domain.owner.id).identity.simulationEpoch ==
+            domain.owner.simulation.simulationEpoch &&
+        !(domain.stepPending && !domain.stepCompleted) &&
+        (IsFixedPublicationHeld(domain) || !HasDomainControl(domain, poseOnly));
+    if (!canUseCurrentPublication)
+        PrepareInxPhyGpuQueries({&domain}, poseOnly);
     const auto &publication = InxPhyGpuQueryPublication(domain);
-    auto motion = publication.GatherMotion(publication.WorldRow(domain.owner.id), {id});
     const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
+    auto motion = publication.GatherMotion(publication.WorldRow(domain.owner.id), {id});
     const auto read = PhysicsGpuMotionRead::Prepare(*m_gpuHost, motion.poses, std::move(motion.bodies), requested,
                                                     sleeping != nullptr);
     if (read.packet)
         RunPreparedWork(domain, read.packet);
     FrameWorkOwner::Scope materialize(*m_gpuWork);
     std::vector<bool> activity;
-    const auto result = read.Read(sleeping ? &activity : nullptr).front();
+    const auto results = read.Read(sleeping ? &activity : nullptr);
     if (sleeping)
         *sleeping = activity.front();
-    if (readFields & static_cast<uint32_t>(PhysicsStateFields::All))
-        domain.requestedMotion[id] = {generation, result, requested};
-    return result;
+    if (readFields & static_cast<uint32_t>(PhysicsStateFields::All)) {
+        if (domain.requestedMotion.bucket_count() < results.size())
+            domain.requestedMotion.reserve(results.size());
+        for (const auto &item : results)
+            domain.requestedMotion[item.bodyId] = {generation, item, requested};
+    }
+    return results.front();
 }
 PhysicsBodyMotionState PhysicsWorld::GetBodyMotionState(uint32_t id, PhysicsStateFields fields) const
 {
@@ -1430,7 +1504,7 @@ std::vector<Rigidbody *> PhysicsWorld::QueryRigidbodiesInBounds(const glm::vec3 
             return {};
         RunPreparedWork(domain, query.query.packet);
         FrameWorkOwner::Scope materialize(*m_gpuWork);
-        auto &store = PhysicsECSStore::Instance();
+        auto &store = *domain.owner.stores.physics;
         std::vector<Rigidbody *> bodies;
         for (const auto id : query.ReadHostBodyIds())
             if (const auto *entry = FindBodyRegistration(id))

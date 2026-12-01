@@ -4,16 +4,22 @@
 #include "PhysicsParticipantStage.h"
 #include "PhysicsTargetReference.h"
 #include <function/renderer/rhi/RhiComputeKernel.h>
+#include <array>
 #include <map>
 #include <string>
 #include <type_traits>
 
 namespace infernux
 {
+class CpuWorkRecipe;
 class Component;
 class Rigidbody;
 class PhysicsParticipant;
 struct RuntimeWorldHandle;
+namespace rhi
+{
+class TensorBuffer;
+}
 
 /// An immutable observation, owned by ordinary BufferSource leases.
 /// The participant only keeps weak entries. Queue bundles retain submitted storage.
@@ -27,9 +33,10 @@ class PhysicsParticipantOutput final
     uint64_t offset = 0, sourceByteOffset = 0;
     rhi::ComputeBufferDesc layout;
     uint64_t simulationEpoch = 0, fixedStepIndex = 0;
-    bool isFixedStep = false, ready = false, cancelled = false;
+    bool isFixedStep = false, ready = false, cancelled = false, cpu = false;
     rhi::SubmissionTicket sourceWrite, copySubmission;
-    std::shared_ptr<rhi::ComputeBuffer> storage, value;
+    std::shared_ptr<rhi::ComputeBuffer> copySource, storage, value;
+    std::shared_ptr<rhi::TensorBuffer> cpuValue;
     [[nodiscard]] bool IsDone() const;
     [[nodiscard]] bool IsReady() const
     {
@@ -70,6 +77,12 @@ struct PhysicsParticipantControl
     std::vector<uint8_t> initial;
 };
 
+struct PhysicsParticipantCpuControl
+{
+    std::shared_ptr<rhi::TensorBuffer> prototype;
+    std::vector<uint8_t> initial;
+};
+
 /// Native owner for public Work recipes. No project callback runs during a tick.
 /// The selected tick captures shared owners; removal revokes later admission only.
 class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsParticipant>
@@ -77,6 +90,8 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
   public:
     using Recipes = std::map<std::string, std::shared_ptr<rhi::ComputeWorkRecipe>>;
     using Controls = std::map<std::string, PhysicsParticipantControl>;
+    using CpuRecipes = std::map<std::string, std::shared_ptr<CpuWorkRecipe>>;
+    using CpuControls = std::map<std::string, PhysicsParticipantCpuControl>;
     using ExchangeStates = std::map<std::string, std::pair<std::shared_ptr<PhysicsParticipant>, std::string>>;
     using ControlPayloads = std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>>;
     struct Prefix
@@ -84,10 +99,34 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
         ControlPayloads controls;
         uint32_t count, stages;
         std::vector<uint32_t> rigidBodyIds;
+        std::shared_ptr<rhi::ComputeBuffer> deviceMetadata;
+        std::optional<uint32_t> countOverride;
+    };
+    struct Checkpoint
+    {
+        uint64_t generation = 0;
+        uint32_t stages = 0, count = 0;
+        ControlPayloads pendingControls;
+        std::vector<std::array<uint64_t, 3>> externalWriters;
+        std::vector<std::vector<uint8_t>> state;
     };
 
     PhysicsParticipant(const Component &component, Recipes recipes, Controls controls, uint32_t count,
                        const std::vector<Rigidbody *> &rigidbodies, const ExchangeStates &exchangeStates);
+    PhysicsParticipant(const Component &component, CpuRecipes recipes, CpuControls controls, uint32_t count,
+                       const std::vector<Rigidbody *> &rigidbodies, const ExchangeStates &exchangeStates);
+    [[nodiscard]] bool UsesCpu() const noexcept
+    {
+        return bool(m_cpu);
+    }
+    void InitializeCpu();
+    void ExecuteCpuStage(PhysicsParticipantStage, const PhysicsParticipantStageInputs &, const Prefix &);
+    struct CpuRigidExchangeBuffers
+    {
+        float *motion;
+        const float *impulses;
+    };
+    [[nodiscard]] CpuRigidExchangeBuffers GetCpuRigidExchangeBuffers() const;
     [[nodiscard]] bool IsReady() const noexcept
     {
         return m_ready && !m_retired;
@@ -101,14 +140,25 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
     void Retire() noexcept;
     [[nodiscard]] std::shared_ptr<PhysicsParticipantOutput> CaptureOutput(const std::string &name, uint64_t offset,
                                                                           std::optional<uint64_t> count);
-    [[nodiscard]] bool HasPendingOutputs();
-    /// Pin complete allocations at a published boundary. Returns true if ranges still need copying.
-    [[nodiscard]] bool PublishResidentOutputs(uint64_t epoch, uint64_t step, bool isFixedStep);
-    [[nodiscard]] PhysicsGpuWork PrepareOutputs(uint64_t epoch, uint64_t step, bool isFixedStep);
+    /// Pin allocations at the accepted boundary and return the ranges requiring a compact copy.
+    [[nodiscard]] std::vector<std::shared_ptr<PhysicsParticipantOutput>> FreezeOutputs(uint64_t epoch, uint64_t step,
+                                                                                       bool isFixedStep);
+    [[nodiscard]] PhysicsGpuWork PrepareOutput(const std::shared_ptr<PhysicsParticipantOutput> &capture);
     void SetControl(const std::string &name, std::vector<uint8_t> bytes);
     void SetCount(uint32_t count);
     void AcceptControls(const ControlPayloads &values);
     [[nodiscard]] Prefix CapturePrefix();
+    [[nodiscard]] Checkpoint CaptureCheckpoint();
+    void ValidateCheckpoint(const Checkpoint &checkpoint) const;
+    void RestoreCheckpoint(const Checkpoint &checkpoint);
+    struct MaskedRestorePreparation
+    {
+        std::vector<rhi::ComputeBufferUpdate> uploads;
+        std::vector<rhi::ComputeBufferUpdate> ranges;
+        std::shared_ptr<rhi::ComputeBuffer> metadata, constants;
+    };
+    [[nodiscard]] MaskedRestorePreparation PrepareMaskedRestoreCheckpoint(const Checkpoint &checkpoint) const;
+    void AcceptMaskedRestoreCheckpoint(const MaskedRestorePreparation &prepared) noexcept;
     [[nodiscard]] PhysicsGpuWork PrepareInitialize();
     struct PreparedStage
     {
@@ -121,7 +171,8 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
     /// scratch identities. Each fixed stage has its own read-only runtime ports.
     [[nodiscard]] std::optional<PreparedStage> PrepareGpuStage(PhysicsParticipantStage,
                                                                const PhysicsParticipantStageInputs &, const Prefix &,
-                                                               uint32_t runtimeSlot);
+                                                               uint32_t runtimeSlot,
+                                                               std::shared_ptr<rhi::ComputeKernel> metadataKernel = {});
 
     struct DeviceRigidExchange
     {
@@ -129,9 +180,12 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
         std::shared_ptr<rhi::ComputeBuffer> motion, impulses;
     };
     [[nodiscard]] std::optional<DeviceRigidExchange> PrepareDeviceRigidExchange(const PhysicsParticipantStageInputs &,
-                                                                                const Prefix &, uint32_t runtimeSlot);
+                                                                                const Prefix &, uint32_t runtimeSlot,
+                                                                                std::shared_ptr<rhi::ComputeKernel> metadataKernel = {});
 
   private:
+    struct CpuState;
+    std::shared_ptr<CpuState> m_cpu;
     struct ExchangeState
     {
         std::weak_ptr<PhysicsParticipant> owner;
@@ -141,9 +195,17 @@ class PhysicsParticipant final : public std::enable_shared_from_this<PhysicsPart
     void DeclareExchangeStates(const ExchangeStates &states);
     void ReleasePeerExchange();
     void ValidateRigidPorts();
-    [[nodiscard]] PhysicsGpuWork PrepareOutput(const std::shared_ptr<PhysicsParticipantOutput> &capture, uint64_t epoch,
-                                               uint64_t step, bool isFixedStep);
+    void ValidateCpuRigidPorts();
     bool BindInstances();
+    [[nodiscard]] std::vector<rhi::ComputeBufferRead> CheckpointRanges() const;
+    [[nodiscard]] std::vector<std::array<uint64_t, 3>> CheckpointExternalWriters() const;
+    [[nodiscard]] std::vector<uint8_t> EncodeRestoreMetadata(uint32_t count, const ControlPayloads &pending) const;
+    void ConsumeMaskedRestoreMetadata();
+    void AppendRestoreMetadataUpdates(const std::shared_ptr<rhi::ComputeBuffer> &target,
+                                      std::optional<uint32_t> count, const ControlPayloads &pending,
+                                      std::vector<rhi::ComputeBufferUpdate> &updates) const;
+    std::shared_ptr<rhi::ComputeBuffer> m_maskedRestoreMetadata, m_restoreConstants;
+    std::optional<uint32_t> m_pendingGpuCount;
     std::map<std::string, std::shared_ptr<rhi::ComputeBuffer>> Inputs(const rhi::ComputeWorkRecipe &recipe,
                                                                       bool initialize) const;
     PhysicsTargetReference m_component;

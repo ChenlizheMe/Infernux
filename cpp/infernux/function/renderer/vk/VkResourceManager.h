@@ -30,6 +30,7 @@
 #include <function/renderer/rhi/RhiSubmission.h>
 
 #include "../rhi/RhiBuffer.h"
+#include "../rhi/RhiReadback.h"
 #include "../rhi/RhiTexture.h"
 #include "../rhi/RhiUpload.h"
 #include "AsyncTransferContext.h"
@@ -217,64 +218,49 @@ class TextureUploadTicket final
     GpuWorkReceipt m_work;
 };
 
-enum class ImageReadbackStatus : uint8_t
-{
-    Pending,
-    Completed,
-    Failed,
-    Cancelled,
-};
+using ImageReadbackStatus = rhi::TextureReadbackStatus;
+using ImageReadbackOutput = rhi::TextureReadbackOutput;
 
-enum class ImageReadbackOutput : uint8_t
-{
-    Pixels,
-    Mapped
-};
-
-class ImageReadbackTicket final
+class ImageReadbackTicket final : public rhi::TextureReadbackTicket
 {
   public:
-    [[nodiscard]] ImageReadbackStatus GetStatus() const noexcept
+    [[nodiscard]] ImageReadbackStatus GetStatus() const noexcept override
     {
         return m_status.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool IsDone() const noexcept
-    {
-        return GetStatus() != ImageReadbackStatus::Pending;
-    }
-    [[nodiscard]] uint32_t GetWidth() const noexcept
+    [[nodiscard]] uint32_t GetWidth() const noexcept override
     {
         return m_width;
     }
-    [[nodiscard]] uint32_t GetHeight() const noexcept
+    [[nodiscard]] uint32_t GetHeight() const noexcept override
     {
         return m_height;
     }
-    [[nodiscard]] uint32_t GetChannelCount() const noexcept
+    [[nodiscard]] uint32_t GetChannelCount() const noexcept override
     {
         return m_channelCount;
     }
-    [[nodiscard]] const std::string &GetElementType() const noexcept
+    [[nodiscard]] const std::string &GetElementType() const noexcept override
     {
         return m_elementType;
     }
-    [[nodiscard]] bool IsBgra() const noexcept
+    [[nodiscard]] bool IsBgra() const noexcept override
     {
         return m_bgra;
     }
-    [[nodiscard]] size_t GetByteSize() const noexcept
+    [[nodiscard]] size_t GetByteSize() const noexcept override
     {
         return m_byteSize;
     }
-    [[nodiscard]] bool IsGpuComplete() const noexcept
+    [[nodiscard]] bool IsGpuComplete() const noexcept override
     {
         return m_gpuComplete;
     }
-    [[nodiscard]] size_t GetCopiedBytes() const noexcept
+    [[nodiscard]] size_t GetCopiedBytes() const noexcept override
     {
         return m_copiedBytes;
     }
-    [[nodiscard]] size_t GetHostCapacityBytes() const noexcept
+    [[nodiscard]] size_t GetHostCapacityBytes() const noexcept override
     {
         return m_data.capacity();
     }
@@ -282,14 +268,14 @@ class ImageReadbackTicket final
     {
         return m_staging ? m_staging->GetSize() : 0;
     }
-    [[nodiscard]] const std::string &GetError() const noexcept
+    [[nodiscard]] const std::string &GetError() const noexcept override
     {
         return m_error;
     }
-    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API const std::vector<uint8_t> &GetData() const;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API const std::vector<uint8_t> &GetData() const override;
     /// Mapped bytes stay valid while the capture retains this ticket.
-    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::string_view GetMappedData() const;
-    INFERNUX_VULKAN_BACKEND_API void Cancel() noexcept;
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API std::string_view GetMappedData() const override;
+    INFERNUX_VULKAN_BACKEND_API void Cancel() noexcept override;
 
   private:
     friend class VkResourceManager;
@@ -315,20 +301,24 @@ class ImageReadbackTicket final
     bool m_bgra = false;
 };
 
-class GraphicsSubmissionTicket final
+class GraphicsSubmissionTicket final : public rhi::GraphicsSubmissionReceipt
 {
   public:
-    [[nodiscard]] bool IsComplete() const noexcept
+    [[nodiscard]] bool IsComplete() const noexcept override
     {
         return m_complete.load(std::memory_order_acquire);
     }
-    [[nodiscard]] uint64_t GetExecutionNanoseconds() const noexcept
+    [[nodiscard]] uint64_t GetExecutionNanoseconds() const noexcept override
     {
         return m_work.executionNanoseconds;
     }
-    [[nodiscard]] bool HasExecutionTiming() const noexcept
+    [[nodiscard]] bool HasExecutionTiming() const noexcept override
     {
         return m_work.hasExecutionTiming;
+    }
+    [[nodiscard]] rhi::SubmissionTicket GetSubmissionTicket() const noexcept
+    {
+        return m_submission;
     }
 
   private:

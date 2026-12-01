@@ -424,12 +424,18 @@ class SlangEmitter(ast.NodeVisitor):
         self.line(f"let inx_start_{scope} = {begin};")
         self.line(f"let inx_stop_{scope} = {end};")
         self.line(f"let inx_step_{scope} = {step};")
+        attribute = self.for_loop_attribute(node)
+        if attribute:
+            self.line(attribute)
         self.line(f"for ({index} = inx_start_{scope}; inx_step_{scope} > 0 ? {index} < inx_stop_{scope} : {index} > inx_stop_{scope}; {index} += inx_step_{scope}) {{")
         self.indent += 1
         self.block(node.body)
         self.indent -= 1
         self.line("}")
         self.end_loop(node, flag)
+
+    def for_loop_attribute(self, node):
+        return ""
 
     def visit_While(self, node):
         flag = self.begin_loop(node)

@@ -28,7 +28,7 @@ struct ContactBasis
 };
 
 // First record: geom count, candidates per world, contacts per world, batch convex worker capacity.
-// Second record: flags, minimum restitution speed as float bits, world count.
+// Second record: flags, minimum restitution speed as float bits, world count, material rows/world (zero=shared).
 [[vk::binding(0, 0)]] StructuredBuffer<uint4> contactSettings;
 [[vk::binding(1, 0)]] StructuredBuffer<CartesianFrame> geometryFrames;
 [[vk::binding(2, 0)]] StructuredBuffer<CollisionShape> shapes;
@@ -90,14 +90,19 @@ float combineSceneSurface(float a, float b, int mode)
     }
 }
 
-ContactMaterial resolveMaterial(uint4 pair, uint geomCount)
+ContactMaterial worldMaterial(uint world, uint row, uint stride)
+{
+    return materials[world * stride + row];
+}
+
+ContactMaterial resolveMaterial(uint world, uint4 pair, uint geomCount, uint stride)
 {
     const int explicitPair = asint(pair.z);
     if (explicitPair >= 0)
-        return materials[geomCount + uint(explicitPair)];
+        return worldMaterial(world, geomCount + uint(explicitPair), stride);
 
-    const ContactMaterial a = materials[pair.x];
-    const ContactMaterial b = materials[pair.y];
+    const ContactMaterial a = worldMaterial(world, pair.x, stride);
+    const ContactMaterial b = worldMaterial(world, pair.y, stride);
     const float wa = a.parameters.z;
     const float wb = b.parameters.z;
     float weight = 0.5;
@@ -144,8 +149,9 @@ void writeContact(uint world, uint4 pair, uint ordinal, float distance, float3 p
     const float margin = material.parameters.x;
     const bool detected = distance < margin + material.parameters.y;
     const bool solid = asint(pair.z) >= -1;
-    // Scene gaps extend contact observation while keeping island and solver rows geometric.
-    const bool proximity = solid && detected && material.dimensions.z != 0 && distance >= margin;
+    // Scene gaps extend contact observation while a sub-millimetre touching epsilon couples resting stacks on step 1.
+    const float skin = material.dimensions.z != 0 ? min(material.parameters.y, 1.0e-4f) : 0.0;
+    const bool proximity = solid && detected && material.dimensions.z != 0 && distance > margin + skin;
     const bool constraint = solid && detected && !proximity;
     const bool sensor = asint(pair.w) >= 0 && (asint(pair.z) != OverlapTrigger || detected);
     if (!constraint && !sensor && !proximity)

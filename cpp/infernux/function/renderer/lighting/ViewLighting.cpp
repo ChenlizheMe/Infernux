@@ -40,8 +40,8 @@ ShadowDepthRange VisibleShadowDepthRange(const RenderViewData &camera,
             if (objectFar <= 0.0f)
                 continue;
 
-            // A huge receiver crossing the camera should not collapse the entire
-            // logarithmic distribution onto the near clip plane.
+            // Clamp a receiver that crosses the camera to keep the logarithmic
+            // distribution from collapsing onto the near clip plane.
             const float boundedRadius = std::min(depthRadius, std::max(centerDepth * 0.5f, 0.0f));
             nearest = std::min(nearest, std::max(centerDepth - boundedRadius, 0.001f));
             farthest = std::max(farthest, objectFar);

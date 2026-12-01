@@ -44,6 +44,7 @@ def build_player_operations(project_path: str) -> tuple[Operation, ...]:
                 compress_resources=compress_resources,
                 persist_settings=persist_settings,
             ),
+            thread="mixed",
             capability="player.write",
             input_properties={
                 "target": {

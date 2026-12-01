@@ -73,6 +73,7 @@ def main():
         shader.write_text(MONITOR, encoding="utf-8")
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=2048
+        if hasattr(router.shared,'temporal_aa'):router.shared.temporal_aa=False
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two spatially separated cameras with point lights and offscreen Cube shadow casters. Independently enable left shadow, restore, enable both, reverse view order and restore. Geometry stays identical; only shadow state changes. Numerical GPU readback.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
         try:

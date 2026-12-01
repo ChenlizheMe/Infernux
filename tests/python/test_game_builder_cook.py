@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from infernux.engine.build import shader_programs
+
 from test_game_builder import (
     NuitkaBuilder,
     ParticleGraphAsset,
@@ -24,6 +26,84 @@ from test_game_builder import (
     sys,
     _native_package_backend as _native_package_backend,
 )
+
+
+def test_cook_prepares_referenced_fullscreen_programs(tmp_path, monkeypatch):
+    files = {
+        "scene": tmp_path / "Title.scene",
+        "fullscreen": tmp_path / "grading.frag.py",
+        "unreferenced": tmp_path / "unused.frag.py",
+        "surface": tmp_path / "surface.frag.py",
+        "taa": tmp_path / "temporal_aa.frag.py",
+        "sky": tmp_path / "sky.frag.py",
+        "sky_vertex": tmp_path / "sky.vert.py",
+    }
+    files["fullscreen"].write_text("class Grade(shader.fullscreen):\n    pass\n", encoding="utf-8")
+    files["surface"].write_text("class Surface(shader.surface):\n    pass\n", encoding="utf-8")
+    records = {guid: {"runtime_path": path.name} for guid, path in files.items()}
+    ids = {
+        ("infernux/post/temporal_aa", ".frag.py"): "taa",
+        ("infernux/skybox/procedural", ".frag.py"): "sky",
+        ("infernux/skybox/vertex", ".vert.py"): "sky_vertex",
+    }
+    monkeypatch.setattr(shader_programs, "_cooked_shader_sources", lambda *_: (records, files, {}, ids))
+    monkeypatch.setattr(shader_programs, "read_asset_document", lambda _: {
+        "objects": [{"components": [{
+            "type_id": "TestRenderStack",
+            "data": [{"guid": "fullscreen", "asset_type": "Shader"},
+                     {"guid": "surface", "asset_type": "Shader"}],
+        }]}],
+    })
+    compiled = []
+    monkeypatch.setattr(shader_programs._Infernux, "_cook_shader_author_programs",
+                        lambda *args: compiled.append((args[-2], args[-1])))
+    entries = {guid: {} for guid in files}
+    for web in (False, True):
+        shader_programs.stage_scene_shader_programs(
+            tmp_path, tmp_path / "RuntimeAssetCatalog.json", entries, ("scene",), tmp_path, tmp_path, web,
+        )
+    selected = [("fullscreen", ""), ("sky", ""), ("sky", "sky_vertex"), ("sky_vertex", ""), ("taa", "")]
+    assert compiled == [(False, selected), (True, selected)]
+
+
+def test_web_startup_cook_uses_frozen_effect_group(tmp_path, monkeypatch):
+    from infernux.core.asset_ref import RenderEffectRef
+    from infernux.core.assets import AssetManager
+    from infernux.renderstack.effect_slot import EffectSlot
+    from infernux.renderstack.render_effect_asset import (
+        EffectAssetReference, RenderEffectAsset, RenderEffectGroupAsset, RenderEffectGroupEntry,
+    )
+
+    bloom = "a" * 32
+    group = "b" * 32
+    paths = {bloom: tmp_path / "Bloom.effect", group: tmp_path / "Post.effectgroup"}
+    source = RenderEffectAsset("infernux.post.bloom", {"max_iterations": 5})
+    paths[bloom].write_text(json.dumps(source.to_dict()), encoding="utf-8")
+    entries = (RenderEffectGroupEntry("bloom", EffectAssetReference(bloom), overrides={"max_iterations": 2}),)
+    paths[group].write_text(json.dumps(RenderEffectGroupAsset(entries).to_dict()), encoding="utf-8")
+    slot = EffectSlot(slot_id="post", stage_id="final", effect=RenderEffectRef(guid=group))
+    scene = {"objects": [{"components": [
+        {"type_id": "native:infernux.Camera", "data": {}},
+        {"type_id": "python:test:infernux.renderstack.render_stack:RenderStack",
+         "data": {"effect_slots": [slot._serialize()]}},
+    ]}]}
+
+    def unexpected_lookup(*_):
+        pytest.fail("Startup effect preparation read from the live asset catalog")
+
+    monkeypatch.setattr(AssetManager, "_get_path_from_guid", unexpected_lookup)
+    graph = shader_programs._startup_graph(scene, paths)
+    shaders = [cmd.shader_name for render_pass in graph.passes for cmd in render_pass.commands]
+    assert shaders.count("infernux/post/bloom_prefilter") == 1
+    assert shaders.count("infernux/post/bloom_downsample") == 1
+    assert shaders.count("infernux/post/bloom_upsample") == 1
+    assert shaders.count("infernux/post/bloom_composite") == 1
+
+    scene["objects"][0]["components"].pop()
+    graph = shader_programs._startup_graph(scene, paths)
+    shaders = {cmd.shader_name for render_pass in graph.passes for cmd in render_pass.commands}
+    assert "infernux/internal/display_encode" in shaders
+    assert "infernux/post/bloom_prefilter" not in shaders
 
 
 def test_raw_runtime_package_sources_are_replaced_with_adjacent_bytecode(tmp_path):

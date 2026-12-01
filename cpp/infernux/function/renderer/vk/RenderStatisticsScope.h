@@ -38,7 +38,10 @@ class RenderStatisticsScope
             ++stats->drawCalls;
             stats->shadowDrawCalls += shadow;
             stats->savedMeshDrawCalls += instances - 1u;
-            stats->meshTriangles += uint64_t(indices / 3u) * instances;
+            const uint64_t triangles = uint64_t(indices / 3u) * instances;
+            stats->meshTriangles += triangles;
+            if (shadow)
+                stats->shadowMeshTriangles += triangles;
             stats->meshIndices += uint64_t(indices) * instances;
         }
     }

@@ -3,7 +3,7 @@
  * @brief MeshCollider implementation — triangle mesh or convex hull shape creation.
  */
 
-// Jolt/Jolt.h MUST be the very first Jolt include in this TU
+// Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
@@ -87,7 +87,7 @@ std::atomic<size_t> g_asyncCookingSubmissions{0};
 
 struct CookingWaiter
 {
-    PhysicsECSStore::ColliderHandle handle;
+    PhysicsTargetReference target;
     uint64_t revision = 0;
 };
 
@@ -578,7 +578,8 @@ JPH::RefConst<JPH::Shape> MeshCollider::CreateJoltShape() const
     }
 
     const bool useConvex = m_convex;
-    if (auto *rb = GetAttachedRigidbody(); rb && rb->IsEnabled() && !rb->IsKinematic()) {
+    if (auto *rb = PhysicsECSStore::FindAttachedRigidbody(GetGameObject());
+        rb && rb->IsEnabled() && !rb->IsKinematic()) {
         if (!m_convex) {
             InvalidatePendingCooking();
             m_shapeError = "dynamic Rigidbody requires MeshCollider.convex = true";
@@ -615,7 +616,7 @@ JPH::RefConst<JPH::Shape> MeshCollider::CreateJoltShape() const
             m_pendingConvex = cookingKey.convex;
             m_cookingPending = true;
 
-            CookingWaiter waiter{m_ecsHandle, revision};
+            CookingWaiter waiter{PhysicsTargetReference(this), revision};
             auto inflight = g_inflightCooking.find(cookingKey);
             if (inflight != g_inflightCooking.end()) {
                 inflight->second.waiters.push_back(waiter);
@@ -679,7 +680,7 @@ void MeshCollider::PublishCookedGeometry(std::shared_ptr<const CookedGeometry> g
         return;
     m_publishedGeometry = std::move(geometry);
     ++m_collisionGeometryRevision;
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 }
 
 const std::vector<glm::vec3> &MeshCollider::GetConvexHullPositions() const
@@ -728,7 +729,6 @@ void MeshCollider::FlushCompletedCooking(bool waitForAll)
         completions.swap(g_cookingCompletions);
     }
 
-    auto &store = PhysicsECSStore::Instance();
     for (auto &completion : completions) {
         auto inflight = g_inflightCooking.find(completion->key);
         if (inflight == g_inflightCooking.end())
@@ -739,9 +739,7 @@ void MeshCollider::FlushCompletedCooking(bool waitForAll)
             StoreCookedGeometry(completion->key, completion->geometry);
 
         for (const auto &waiter : waiters) {
-            if (!store.IsValid(waiter.handle))
-                continue;
-            auto *collider = dynamic_cast<MeshCollider *>(store.GetCollider(waiter.handle).owner);
+            auto *collider = dynamic_cast<MeshCollider *>(waiter.target.GetComponent());
             if (!collider)
                 continue;
             collider->CompleteCooking(completion, waiter.revision);

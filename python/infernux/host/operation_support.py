@@ -227,9 +227,9 @@ def operation(
     return Operation(schema=schema, handler=handler, owner=str(owner))
 
 
-def on_editor(operation_id: str, callback: Callable[[], Any]) -> Any:
+def on_editor(operation_id: str, callback: Callable[[], Any], *, await_completion: bool = False) -> Any:
     try:
-        return MainThreadCommandQueue.instance().run_sync(operation_id, callback)
+        return MainThreadCommandQueue.instance().run_sync(operation_id, callback, await_completion=await_completion)
     except CommandTimeoutError as exc:
         raise OperationError(
             "host.timeout_running" if exc.may_have_applied else "host.timeout_pending",

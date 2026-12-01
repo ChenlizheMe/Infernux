@@ -31,6 +31,7 @@ class SceneMeshArtifacts final
       public:
         SnapshotScope();
         ~SnapshotScope();
+
       private:
         bool m_previous;
     };

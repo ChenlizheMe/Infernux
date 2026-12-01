@@ -45,8 +45,8 @@ bool UsesConvexContact(uint32_t first, uint32_t second)
         return b == Hull;
     if (a < Sphere || b > Hull)
         return false;
-    return a == Ellipsoid || b == Ellipsoid || b == Hull ||
-           (a == Capsule && b == Cylinder) || (a == Cylinder && (b == Cylinder || b == Box));
+    return a == Ellipsoid || b == Ellipsoid || b == Hull || (a == Capsule && b == Cylinder) ||
+           (a == Cylinder && (b == Cylinder || b == Box));
 }
 
 ModelWords FloatWords(const ModelVector &value)
@@ -252,7 +252,7 @@ struct ConvexData
 InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model,
                                                      const std::vector<InxPhyGpuCollisionGeometry> &geometries,
                                                      std::vector<InxPhyGpuCollisionPair> pairs,
-                                                     bool filterConnectedBodies)
+                                                     bool filterConnectedBodies, uint32_t jointStateCount)
 {
     const auto count = model.dimensions.layout[0];
     if (geometries.size() != count)
@@ -339,8 +339,7 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
         const uint32_t rayFlags = uint32_t(isStatic) | (uint32_t(source.trigger) << 1);
         result.rayGeometry.push_back({body, collisionType, rayFlags, source.subShape});
     }
-    hasConvexGeometry |= boxCount > 1 || cylinderCount > 1 ||
-                         (cylinderCount != 0 && (boxCount != 0 || hasCapsule));
+    hasConvexGeometry |= boxCount > 1 || cylinderCount > 1 || (cylinderCount != 0 && (boxCount != 0 || hasCapsule));
     // Queries also consume this geometry, even without a discrete convex pair.
     if (hasConvexGeometry || result.heightfields || result.triangleMeshes) {
         if (cylinderCount != 0)
@@ -357,6 +356,40 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
     }
     const auto key = [](const auto &pair) { return std::tie(pair.firstGeometry, pair.secondGeometry); };
     std::sort(pairs.begin(), pairs.end(), [&](const auto &a, const auto &b) { return key(a) < key(b); });
+    std::vector<InxPhyGpuCollisionPair> merged;
+    merged.reserve(pairs.size());
+    for (auto &pair : pairs) {
+        if (!merged.empty() && key(merged.back()) == key(pair)) {
+            auto &previous = merged.back();
+            if ((previous.suppressionJoints.empty() && pair.suppressionJoints.empty()) ||
+                (previous.material && pair.material) ||
+                (previous.sensor >= 0 && pair.sensor >= 0 && previous.sensor != pair.sensor))
+                throw std::invalid_argument("Duplicate inxphygpu collision pair override");
+            previous.suppressContact |= pair.suppressContact;
+            if (pair.material)
+                previous.material = std::move(pair.material);
+            if (pair.sensor >= 0)
+                previous.sensor = pair.sensor;
+            previous.suppressionJoints.insert(previous.suppressionJoints.end(), pair.suppressionJoints.begin(),
+                                              pair.suppressionJoints.end());
+        } else {
+            merged.push_back(std::move(pair));
+        }
+    }
+    pairs = std::move(merged);
+    for (auto &pair : pairs) {
+        if (pair.suppressContact && pair.material)
+            throw std::invalid_argument("Invalid inxphygpu collision pair override");
+        auto &owners = pair.suppressionJoints;
+        if (std::any_of(owners.begin(), owners.end(),
+                        [jointStateCount](uint32_t owner) { return owner >= jointStateCount; }))
+            throw std::invalid_argument("inxphygpu collision suppression owner is outside the joint state layout");
+        if (pair.suppressContact)
+            owners.clear(); // Explicit/permanent exclusions survive every joint break.
+        std::sort(owners.begin(), owners.end());
+        owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+        result.hasJointSuppression |= !owners.empty();
+    }
 
     auto next = pairs.begin();
     for (uint32_t geom = 0; geom < count; ++geom) {
@@ -385,20 +418,37 @@ InxPhyGpuCollisionModel BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model
         }
     }
     result.pairRules[count][3] = static_cast<uint32_t>(result.pairRules.size());
+    if (result.hasJointSuppression) {
+        // Keep the ordinary geometry and exception rows unchanged. The sentinel
+        // names a parallel exception-owner table and the per-world state stride.
+        const auto metadata = static_cast<uint32_t>(result.pairRules.size());
+        result.pairRules[count][0] = metadata;
+        result.pairRules[count][1] = jointStateCount;
+        result.pairRules.resize(result.pairRules.size() + pairs.size());
+        for (uint32_t index = 0; index < pairs.size(); ++index) {
+            const auto &owners = pairs[index].suppressionJoints;
+            if (owners.empty())
+                continue;
+            result.pairRules[metadata + index] =
+                {static_cast<uint32_t>(result.pairRules.size()), static_cast<uint32_t>(owners.size()), 0, 0};
+            for (const auto owner : owners)
+                result.pairRules.push_back({owner, 0, 0, 0});
+        }
+    }
     const auto forcesCandidate = [](const auto &pair) { return pair.material.has_value() || pair.sensor >= 0; };
     const bool explicitCandidates = std::any_of(pairs.begin(), pairs.end(), forcesCandidate);
     const bool compatibleLayers = dynamicLayers.Matches(allLayers);
     result.hasCandidatePairs = explicitCandidates || compatibleLayers;
     result.convexPairs = std::any_of(pairs.begin(), pairs.end(), [&](const auto &pair) {
-        return forcesCandidate(pair) && UsesConvexContact(result.shapes[pair.firstGeometry].type[0],
-                                                          result.shapes[pair.secondGeometry].type[0]);
+        return forcesCandidate(pair) &&
+               UsesConvexContact(result.shapes[pair.firstGeometry].type[0], result.shapes[pair.secondGeometry].type[0]);
     });
     for (uint32_t a = Plane; a <= Hull && !result.convexPairs; ++a) {
         const auto &one = geometryLayers[a];
         for (uint32_t b = a; b <= Hull && !result.convexPairs; ++b) {
             const auto &two = geometryLayers[b];
-            result.convexPairs = UsesConvexContact(a, b) &&
-                                 (one.dynamic.Matches(two.all) || one.all.Matches(two.dynamic));
+            result.convexPairs =
+                UsesConvexContact(a, b) && (one.dynamic.Matches(two.all) || one.all.Matches(two.dynamic));
         }
     }
     result.convexPairs &= hasConvexGeometry;

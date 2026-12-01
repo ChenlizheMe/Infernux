@@ -67,7 +67,7 @@ class _AssetDatabaseProbe:
     def get_meta_by_guid(self, guid):
         return None
 
-    def _begin_watcher_import(self, path, on_ready, on_finished, *, metadata_only=False):
+    def _begin_watcher_import(self, path, on_ready, on_finished, *, metadata_only=False, retry_source_failure=False):
         assert self._watcher_import is None
         self._watcher_import = path, on_ready, on_finished, metadata_only
         return True
@@ -278,6 +278,25 @@ def test_move_query_may_run_on_watcher_but_mutation_waits_for_owner(monkeypatch,
     assert all(entry[-1] == threading.get_ident() for entry in asset_calls)
 
 
+def test_explicit_move_echo_at_destination_does_not_reimport_unchanged_asset(monkeypatch, tmp_path):
+    database = _AssetDatabaseProbe()
+    handler = ResourceChangeHandler(_EngineProbe(database))
+    _patch_asset_manager(monkeypatch, [])
+    source, destination = tmp_path / "Before.txt", tmp_path / "After.txt"
+    destination.write_text("just moved", encoding="utf-8")
+    database.guid_by_path[str(source)] = "stable-guid"
+    assert AssetManager.move_asset(str(source), str(destination), database=database)
+
+    handler.on_moved(_event(source, destination=destination))
+    assert handler.process_pending_reloads(force=True) == 1
+    assert [mutation[0] for mutation in database.mutations] == ["moved"]
+
+    destination.write_text("modified after move", encoding="utf-8")
+    handler.on_modified(_event(destination))
+    assert handler.process_pending_reloads(force=True) == 1
+    assert [mutation[0] for mutation in database.mutations] == ["moved", "modified"]
+
+
 def test_invalid_native_asset_waits_for_source_change_instead_of_retrying(monkeypatch, tmp_path):
     from infernux.lib import AssetMutationErrorCode
 
@@ -325,12 +344,15 @@ def test_rejected_dependency_move_is_terminal_and_exact_revert_can_recover(monke
     new.write_text("invalid source", encoding="utf-8")
     database.guid_by_path[str(old)] = "stable-guid"
     publications, notifications, errors = [], [], []
+    ticket = SimpleNamespace(superseded=False)
+    monkeypatch.setattr(handler._engine, "has_renderer", True, raising=False)
+    monkeypatch.setattr(handler._engine, "_begin_shader_author_reload", lambda _path: ticket, raising=False)
+    monkeypatch.setattr(handler._engine, "_try_commit_shader_author_reload",
+                        lambda _ticket, *, wait: "dependency rejected", raising=False)
     monkeypatch.setattr(
         AssetManager,
-        "_compile_shader_dependency_runtime",
-        classmethod(
-            lambda _cls, path, previous_path="": publications.append((path, previous_path)) or "dependency rejected"
-        ),
+        "_publish_shader_compile_result",
+        classmethod(lambda _cls, path, error, _engine: publications.append((path, error))),
     )
     monkeypatch.setattr(AssetManager, "_publish_compile_diagnostic", staticmethod(lambda *_args: None))
     monkeypatch.setattr(handler, "_notify_shader_reloaded", notifications.append)
@@ -340,7 +362,7 @@ def test_rejected_dependency_move_is_terminal_and_exact_revert_can_recover(monke
     assert handler.process_pending_reloads(force=True) == 1
     assert handler.pending_count == 0
     assert handler.process_pending_reloads(force=True) == 0
-    assert publications == [(str(new), str(old))]
+    assert publications == [(str(new), "dependency rejected")]
     assert database.guid_by_path[str(new)] == "stable-guid"
     assert handler._rejected_compiled_assets == {path_key(str(new))}
     assert not notifications and not errors
@@ -772,6 +794,53 @@ def test_restarted_initial_scan_removes_deleted_members_and_ignores_late_old_res
     handler._drain_script_results()
     assert handler._initial_scan_transaction_id is None
     assert [path_key(path) for path in published] == [path_key(str(first))]
+
+
+def test_frontend_worker_drains_startup_backlog_without_idle_wait(monkeypatch, tmp_path):
+    assets = tmp_path / "Assets"
+    assets.mkdir()
+    manager = ResourcesManager(str(tmp_path), _EngineProbe(_AssetDatabaseProbe()))
+    handler = manager._ensure_event_handler()
+    paths = tuple(str(assets / f"script_{index}.py") for index in range(65))
+    transaction = handler.begin_script_transaction(paths, initial_scan=True)
+    for path in paths:
+        handler._check_script(
+            path, source=b"value = 1\n", origin="initial_scan",
+            change_kind="initial_scan", transaction_id=transaction, force=True,
+        )
+
+    waits = []
+
+    class WakeEvent(threading.Event):
+        def wait(self, timeout=None):
+            pending = handler._script_change_collector.pending_count
+            waits.append(pending)
+            assert not pending or self.is_set(), "queued scripts would incur an idle timeout"
+            if not pending:
+                manager._stop_event.set()
+            return super().wait(timeout=0)
+
+    class Observer:
+        def schedule(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    manager._frontend_wake_event = WakeEvent()
+    manager._frontend_wake_event.set()
+    manager._skip_initial_scan = True
+    monkeypatch.setattr("infernux.engine.resources_manager.Observer", Observer)
+    monkeypatch.setattr(manager, "_shutdown_observer", lambda **kwargs: True)
+    manager._scan_resources()
+
+    assert waits == [65, 33, 1, 0]
+    assert handler._script_change_collector.completed_count == 65
+    # The worker finishes only frontend artifacts; the owner still owns the
+    # complete initial-scan publication barrier and dependency graph.
+    assert handler._initial_scan_transaction_id == transaction
+    assert handler.dependency_graph_snapshot().modules == ()
+    assert all(handler._script_change_collector.last_known_good(path) is None for path in paths)
 
 
 def test_frontend_worker_does_not_publish_or_update_graph(monkeypatch, tmp_path):

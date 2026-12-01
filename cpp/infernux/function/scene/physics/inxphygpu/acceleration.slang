@@ -22,14 +22,14 @@
 [[vk::binding(12, 0)]] StructuredBuffer<SpatialMotion> centeredDof;
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void assemble_smooth_force(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || id.y == NoIndex)
         return;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     if (body.dofs.y == 0)
         return;
     // The model owns one disjoint DOF span per body. Welded descendants
@@ -48,15 +48,15 @@ void assemble_smooth_force(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void damp_scene_free_motion(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x >= size.state.z)
+    if (id.x >= size.state.z || id.y == NoIndex)
         return;
-    const BodyModel body = bodies[id.x];
-    if (body.dofs.y == 0)
+    const BodyModel body = worldBody(bodies, id.y, id.x);
+    if (body.dofs.y != 6 || body.hierarchy.x != 0)
         return;
 
     const uint dof = id.y * size.state.y + body.dofs.x;

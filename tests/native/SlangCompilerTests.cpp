@@ -1,4 +1,3 @@
-#include <function/renderer/shader/ShaderReflection.h>
 #include <function/renderer/shader/ShaderTargetArchive.h>
 #include <function/renderer/shader/ShaderValueCopy.h>
 #include <function/resources/AssetFormatRegistry.h>
@@ -152,12 +151,13 @@ void derivative(uint3 id : SV_DispatchThreadID)
                         parameters.value.byteSize == 16 && parameters.value.fields.size() == 3 &&
                         parameters.value.fields[2].name == "bias" && parameters.value.fields[2].offset == 8,
                     "Target parameter block layout changed");
-            ShaderReflection computeLayout;
-            computeLayout.LoadTargetLayout(target, "affine");
-            Require(computeLayout.GetStage() == VK_SHADER_STAGE_COMPUTE_BIT &&
-                        computeLayout.GetStorageBuffers().size() == 2 &&
-                        computeLayout.GetStorageBuffers()[0].stageFlags == VK_SHADER_STAGE_COMPUTE_BIT &&
-                        computeLayout.GetStorageBuffers()[1].stageFlags == VK_SHADER_STAGE_COMPUTE_BIT,
+            const auto affineEntry = std::find_if(target.entries.begin(), target.entries.end(),
+                                                  [](const auto &entry) { return entry.name == "affine"; });
+            Require(affineEntry != target.entries.end() && affineEntry->stage == rhi::ShaderStage::Compute &&
+                        target.resources[1].binding.type == rhi::BindingType::StorageBuffer &&
+                        target.resources[2].binding.type == rhi::BindingType::StorageBuffer &&
+                        rhi::HasShaderStage(target.resources[1].binding.visibility, rhi::ShaderStage::Compute) &&
+                        rhi::HasShaderStage(target.resources[2].binding.visibility, rhi::ShaderStage::Compute),
                     "Compiler target layout lost the Compute stage");
             Require(target.resources[1].binding.readOnlyStorage && !target.resources[2].binding.readOnlyStorage,
                     "Storage access qualifiers changed");
@@ -291,14 +291,17 @@ void fill(uint id : SV_DispatchThreadID) { unrelated_output[id] = id; }
                                 entry.outputs[4].components == 2 && entry.outputs[5].location == 5,
                             "Matrix and array stage IO must expand using target locations and strides");
                 } else if (entry.stage == rhi::ShaderStage::Fragment) {
-                    ShaderReflection reflected;
-                    reflected.LoadTargetLayout(target, entry.name);
-                    Require(reflected.GetInputs().size() == 6 && reflected.GetOutputs().size() == 1 &&
-                                reflected.GetInputs()[1].format == VK_FORMAT_R32_UINT,
+                    Require(entry.inputs.size() == 6 && entry.outputs.size() == 1 &&
+                                entry.inputs[1].scalar == ShaderScalarKind::UInt32 && entry.inputs[1].components == 1,
                             "Graphics consumer must use the compiler's stage IO");
-                    Require(reflected.GetSampledImages().size() == 2 && reflected.GetStorageBuffers().empty() &&
-                                reflected.GetSampledImages()[0].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-                                reflected.GetSampledImages()[1].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER,
+                    Require(entry.bindings.size() == 2 && target.resources.size() == 3 &&
+                                target.resources[0].binding.type == rhi::BindingType::SampledTexture &&
+                                target.resources[1].binding.type == rhi::BindingType::Sampler &&
+                                target.resources[2].binding.type == rhi::BindingType::StorageBuffer &&
+                                std::find(entry.bindings.begin(), entry.bindings.end(),
+                                          std::array<uint32_t, 2>{target.resources[2].set,
+                                                                  target.resources[2].binding.binding}) ==
+                                    entry.bindings.end(),
                             "Selected entry must retain separate image/sampler types and exclude unrelated storage");
                 }
             }
@@ -604,7 +607,7 @@ void main(uint id : SV_DispatchThreadID) { output[id] = pc.weights[0] + pc.weigh
                         continue;
                     Require(resource.binding.readOnlyStorage, "Particle geometry cannot write simulation data");
                     if (resource.name == "instances")
-                        Require(resource.elementStride == 112, "Particle instance packing differs between targets");
+                        Require(resource.elementStride == 128, "Particle instance packing differs between targets");
                     if (resource.name == "mesh_vertices")
                         Require(resource.elementStride == 80, "Particle mesh packing differs between targets");
                 }

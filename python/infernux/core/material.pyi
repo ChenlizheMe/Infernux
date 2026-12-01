@@ -248,9 +248,6 @@ class Material:
         ...
 
     # Serialization
-    def to_dict(self) -> dict:
-        """Serialize the material to a dictionary."""
-        ...
     def save(self, file_path: str) -> bool:
         """Save the material to a file."""
         ...

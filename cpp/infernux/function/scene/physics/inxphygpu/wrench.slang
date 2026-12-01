@@ -47,7 +47,7 @@ void center_body_wrenches(uint3 id : SV_DispatchThreadID)
         return;
     const uint base = id.y * count;
     const uint index = base + id.x;
-    const BodyModel body = bodies[id.x];
+    const BodyModel body = worldBody(bodies, id.y, id.x);
     const float3 offset = inertialFrame[index].position.xyz - subtreeCom[base + body.subtree.x].xyz;
     BodyWrench applied = bodyWrench[index];
     applied.angular.xyz += cross(offset, applied.linear.xyz);
@@ -87,12 +87,12 @@ void project_body_wrenches(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void project_passive_gravity_compensation(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const ModelDimensions size = model[0];
-    if (id.x >= size.state.y)
+    if (id.x >= size.state.y || id.y == NoIndex)
         return;
     const uint dofIndex = id.y * size.state.y + id.x;
     const DofModel dof = dofs[id.x];
@@ -108,7 +108,7 @@ void project_passive_gravity_compensation(uint3 id : SV_DispatchThreadID)
         for (uint index = first; index < end; ++index)
         {
             const float3 offset = inertialFrame[base + index].position.xyz - center;
-            compensation += spatialDot(coordinate, gravityWrench(bodies[index], offset, acceleration));
+            compensation += spatialDot(coordinate, gravityWrench(worldBody(bodies, id.y, index), offset, acceleration));
         }
     }
     qfrcGravityCompensation[dofIndex] = compensation;

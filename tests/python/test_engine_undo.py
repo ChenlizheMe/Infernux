@@ -166,6 +166,23 @@ class TestSetPropertyCommand:
             cmd.undo()
         assert target.x == 99
 
+    def test_property_edit_resolves_in_its_recorded_scene(self, scene, monkeypatch):
+        from infernux.lib import SceneManager
+
+        target = scene.create_game_object("Original")
+        other_scene = SceneManager.instance().create_scene("Another loaded scene")
+        wrong = other_scene.create_game_object("Other world")
+        command = SetPropertyCommand(target, "name", "Original", "Edited")
+        # Reproduce a colliding ID from the generic current-world lookup.
+        monkeypatch.setattr(_helpers_mod, "_find_runtime_object", lambda _id: wrong)
+
+        command.execute()
+        assert target.name == "Edited"
+        assert wrong.name == "Other world"
+        command.undo()
+        assert target.name == "Original"
+        assert wrong.name == "Other world"
+
 
 # ══════════════════════════════════════════════════════════════════════
 # GenericComponentCommand
@@ -763,6 +780,33 @@ def test_property_snapshot_is_owned_across_execute_undo_redo():
     assert obj.x == {"items": [[1]], "label": "before", "optional": None}
     command.redo()
     assert obj.x == {"items": [[2]], "label": "after", "optional": None}
+
+
+def test_property_transaction_reverts_changes_when_replay_publication_fails():
+    from infernux.engine.interaction.serialized_properties import _PropertyTransactionCommand
+
+    obj = _Obj()
+    fail = False
+
+    def publish():
+        if fail:
+            raise RuntimeError("publication failed")
+
+    command = _PropertyTransactionCommand(
+        [SetPropertyCommand(obj, "x", 0, 2)], "Edit x", publish=publish, marks_dirty=True,
+        merge_key=("x", ("probe",)),
+    )
+    command.execute()
+    fail = True
+    with pytest.raises(RuntimeError, match="publication failed"):
+        command.undo()
+    assert obj.x == 2
+    fail = False
+    command.undo()
+    fail = True
+    with pytest.raises(RuntimeError, match="publication failed"):
+        command.redo()
+    assert obj.x == 0
 
 
 def test_generic_component_document_restore_owns_its_snapshots():

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/math/RectLayoutTypes.h"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -15,10 +17,12 @@ namespace infernux
 class Scene;
 class Transform;
 class GameObject;
-namespace ui
+class RectTransformLayout;
+
+struct RectTransformOwner
 {
-struct RectTransformState;
-}
+    Transform *transform;
+};
 
 /// Transient value bundle — used for bulk copy (CloneDataTo) and
 /// backwards-compatible read helpers, but **not** stored in the pool.
@@ -37,15 +41,10 @@ struct TransformECSData
     Transform *owner = nullptr;
 };
 
-/// Structure-of-Arrays transform storage.
+/// Transform components stored in parallel arrays.
 ///
-/// All transform data is stored in parallel arrays indexed by a generational
-/// handle.  The layout is **SoA** (Structure-of-Arrays) rather than AoS so
-/// that batch operations (future numpy batch API, SIMD sweeps) can iterate
-/// a single field array with optimal cache locality.
-///
-/// The public ``Get()`` / ``Set()`` helpers use the slot index directly after
-/// a generation check, so random-access cost is identical to the old pool.
+/// Batch reads can scan a single field array. Get() and Set() check the
+/// handle generation before indexing the slot.
 class TransformECSStore
 {
   public:
@@ -152,10 +151,8 @@ class TransformECSStore
     {
         return m_rectLayoutInputRevision;
     }
-    void MarkRectLayoutInputChanged() noexcept
-    {
-        ++m_rectLayoutInputRevision;
-    }
+    uint64_t RectLayoutInputRevision(Handle handle) const noexcept;
+    void MarkRectLayoutInputChanged(Handle handle) noexcept;
     void SetRectLayoutZ(Handle h, float value)
     {
         m_localPositions[h.index].z = value;
@@ -177,6 +174,12 @@ class TransformECSStore
     void SetLocalRotation(Handle h, const glm::quat &q)
     {
         m_localRotations[h.index] = q;
+    }
+    void SetLocalRotationFromPhysics(Handle h, const glm::quat &q)
+    {
+        m_localRotations[h.index] = q;
+        m_localEulerFromRotation[h.index] = 1;
+        m_hasCachedWorldEulerAngles[h.index] = 0;
     }
 
     // — cached world euler angles —
@@ -237,6 +240,12 @@ class TransformECSStore
     void SetCachedWorldMatrix(Handle h, const glm::mat4 &m)
     {
         m_cachedWorldMatrices[h.index] = m;
+        if (++m_worldMatrixSerials[h.index] == 0)
+            m_worldMatrixSerials[h.index] = 1;
+    }
+    [[nodiscard]] uint32_t GetWorldMatrixSerial(Handle h) const noexcept
+    {
+        return m_worldMatrixSerials[h.index];
     }
 
     // — world matrix dirty —
@@ -422,6 +431,11 @@ class TransformECSStore
         return IsValid(h) && h.index < m_fcDirty.size() && (m_fcDirty[h.index] & 0x02) != 0;
     }
 
+    [[nodiscard]] bool HasFrameCachePoseWrite(Handle h) const
+    {
+        return IsValid(h) && h.index < m_fcDirty.size() && (m_fcDirty[h.index] & 0x3F) != 0;
+    }
+
     /// A later local write supersedes only the corresponding cached world channel.
     void RecordLocalPoseWrite(Handle h, bool position, bool rotation);
 
@@ -458,10 +472,33 @@ class TransformECSStore
     void SetCachedLocalRotation(uint32_t slotIndex, const glm::quat &q);
     void SetCachedLocalEulerAngles(uint32_t slotIndex, const glm::vec3 &v);
 
-  private:
+    // Flat SoA parent-child hierarchy index maintenance (O(1) link/unlink, cache-local subtree walk).
+    void SetParentLink(Handle child, Handle newParent);
+    [[nodiscard]] uint16_t GetHierarchyDepth(Handle h) const noexcept
+    {
+        return IsValid(h) ? m_hierarchyDepth[h.index] : uint16_t{0};
+    }
+
     TransformECSStore();
     ~TransformECSStore();
+    TransformECSStore(const TransformECSStore &) = delete;
+    TransformECSStore &operator=(const TransformECSStore &) = delete;
+
+  private:
+    friend class Transform;
+    friend class RectTransformLayout;
+
+    struct RectLayoutEntry : ui::RectTransformState
+    {
+        std::shared_ptr<const RectTransformOwner> owner;
+        uint64_t inputRevision = 0;
+    };
+
+    std::weak_ptr<const RectTransformOwner> BindRectLayoutOwner(Handle h);
+    void MoveRectLayoutTo(Handle h, TransformECSStore &target, Handle targetHandle);
     void UpdateRectLocalPosition(Handle h, ui::RectTransformState &layout, glm::vec2 position);
+    void UnlinkFromParentSlot(uint32_t childSlot) noexcept;
+    void RefreshSubtreeDepths(uint32_t rootSlot) noexcept;
 
     void SyncAllWorldMatrices();
     void EnsureFrameCacheSlot(uint32_t slotIndex, bool replacingWorldPose = false);
@@ -469,12 +506,13 @@ class TransformECSStore
     void InvalidateWorldMatrixCache(uint32_t slotIndex);
     void MarkWorldMatrixDirty(uint32_t slotIndex);
     void InvalidateFrameCacheDescendants(Transform *root, bool rotation);
+    void InvalidateFrameCacheDescendantsBySlot(uint32_t rootSlot, bool rotation);
     void InvalidateSubtreeFrom(Transform *root, bool clearWorldEulerExact, const Transform *physicsSource,
                                const Transform *authoredSource, bool rotationAuthored) const;
 
     // ── SoA arrays (all the same length == Capacity()) ───────────────
     std::vector<glm::vec3> m_localPositions;
-    std::vector<std::unique_ptr<ui::RectTransformState>> m_rectLayouts;
+    std::vector<std::unique_ptr<RectLayoutEntry>> m_rectLayouts;
     uint64_t m_rectLayoutRevision = 0;
     uint64_t m_rectLayoutInputRevision = 0;
     std::vector<glm::vec3> m_localEulerAngles;
@@ -486,6 +524,7 @@ class TransformECSStore
     std::vector<glm::vec3> m_localScales;
     std::vector<uint8_t> m_dirty;
     std::vector<glm::mat4> m_cachedWorldMatrices;
+    std::vector<uint32_t> m_worldMatrixSerials;
     // Dirty derived matrices may reflect staged world overrides that have not
     // published any committed Transform change. Keep that state distinct so a
     // later real write still advances the committed serial, even without a read.
@@ -496,6 +535,11 @@ class TransformECSStore
     std::vector<uint32_t> m_worldMatrixDirtyIndices;
     std::vector<Transform *> m_owners;
     std::vector<std::array<uint64_t, 2>> m_authoredPoseRevisions;
+    std::vector<uint32_t> m_parentIndex;
+    std::vector<uint32_t> m_firstChildIndex;
+    std::vector<uint32_t> m_nextSiblingIndex;
+    std::vector<uint32_t> m_prevSiblingIndex;
+    std::vector<uint16_t> m_hierarchyDepth;
 
     // ── Global dirty flag for fast SyncSceneWorldMatrices skip ───────
     bool m_anyWorldMatrixDirty = false;

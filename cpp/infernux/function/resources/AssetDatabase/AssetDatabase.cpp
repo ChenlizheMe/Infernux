@@ -33,6 +33,12 @@ AssetDatabase::~AssetDatabase()
     WaitForCatalogWork(m_runtimeCatalogWork);
 }
 
+AssetDatabase::RuntimeContentMount::~RuntimeContentMount()
+{
+    if (!mountId.empty())
+        vfs::VfsRegistry::Instance().Unmount(mountId);
+}
+
 AssetRegistry *AssetDatabase::BoundRegistry() const
 {
     auto &registry = AssetRegistry::Instance();
@@ -375,12 +381,21 @@ void AssetDatabase::PublishRefreshAssetEvents(const WorkingSet &previous)
     std::sort(changes.begin(), changes.end(),
               [](const Change &left, const Change &right) { return left.guid < right.guid; });
     auto *registry = BoundRegistry();
+    const auto shaderAuthor = [&](const Change &change) {
+        return change.type == ResourceType::Shader && asset_formats::FindShaderSourceKind(
+            change.event == AssetEvent::Deleted ? previous.guidToPath.at(change.guid) : m_guidToPath.at(change.guid));
+    };
     // Install every CPU cache change before notifying consumers, which may load
     // other changed assets through the already-published catalog.
     if (registry) {
         for (const auto &change : changes) {
             if (change.event == AssetEvent::Deleted) {
                 registry->RemoveAsset(change.guid);
+                continue;
+            }
+            if (shaderAuthor(change)) {
+                // The grouped program publication owns shader and linked-material versions.
+                registry->NotifySourceImported(change.guid, change.type);
                 continue;
             }
             if (change.moved)
@@ -398,6 +413,21 @@ void AssetDatabase::PublishRefreshAssetEvents(const WorkingSet &previous)
     for (const auto &change : changes) {
         if (change.event == AssetEvent::Modified && !GetImportError(change.guid).empty())
             continue;
+        if (shaderAuthor(change)) {
+            if (change.event == AssetEvent::Deleted) {
+                graph.NotifyEvent(change.guid, change.type, change.event);
+                graph.RemoveAsset(change.guid);
+                m_refreshedShaderSources.push_back({change.guid, {}, previous.guidToPath.at(change.guid)});
+            } else {
+                graph.PublishContentChange(change.guid);
+                const auto &path = m_guidToPath.at(change.guid);
+                const auto old = previous.guidToPath.find(change.guid);
+                // First catalog construction and newly staged built-in sources are loaded by scene preparation.
+                if (old != previous.guidToPath.end() || (!previous.metas.empty() && !IsReadOnlyPath(FilesystemPathKey(path))))
+                    m_refreshedShaderSources.push_back({change.guid, path, change.moved ? old->second : std::string{}});
+            }
+            continue;
+        }
         if (registry && change.event == AssetEvent::Modified && change.type == ResourceType::Mesh &&
             registry->NotifySourceImported(change.guid, change.type))
             continue;
@@ -405,6 +435,17 @@ void AssetDatabase::PublishRefreshAssetEvents(const WorkingSet &previous)
         if (change.event == AssetEvent::Deleted)
             graph.RemoveAsset(change.guid);
     }
+}
+
+std::vector<RefreshedShaderSource> AssetDatabase::TakeRefreshedShaderSources()
+{
+    AssertMutationThread("TakeRefreshedShaderSources");
+    return std::exchange(m_refreshedShaderSources, {});
+}
+
+bool AssetDatabase::HasEditorRefreshWork() const
+{
+    return IsRefreshPending() || !m_refreshedShaderSources.empty();
 }
 
 std::unordered_set<std::string> AssetDatabase::PublishQuerySnapshotForPaths(const std::vector<std::string> &paths)
@@ -480,17 +521,17 @@ std::unordered_set<std::string> AssetDatabase::PublishQuerySnapshotForPaths(cons
     for (const auto &owner : modelOwners)
         UpdateModelSubAssets(owner, *previous, *snapshot, changedSubAssets);
 
-    auto &shaderSources = catalog->m_shaderSources;
-    shaderSources.erase(
-        std::remove_if(shaderSources.begin(), shaderSources.end(),
+    auto &raySources = catalog->m_raySurfaceSources;
+    raySources.erase(
+        std::remove_if(raySources.begin(), raySources.end(),
                        [&touchedGuids](const auto &source) { return touchedGuids.count(source.first); }),
-        shaderSources.end());
+        raySources.end());
     for (const auto &guid : touchedGuids) {
         const auto metadata = snapshot->metas.find(guid);
-        if (metadata != snapshot->metas.end() && metadata->second->GetResourceType() == ResourceType::Shader)
-            catalog->m_shaderSources.emplace_back(guid, snapshot->guidToPath.at(guid));
+        if (metadata != snapshot->metas.end() && IsRaySurfaceCandidate(*metadata->second))
+            raySources.emplace_back(guid, snapshot->guidToPath.at(guid));
     }
-    std::sort(catalog->m_shaderSources.begin(), catalog->m_shaderSources.end());
+    std::sort(raySources.begin(), raySources.end());
 
     for (const std::string &directory : touchedDirectories) {
         auto &entries = catalog->m_directories[directory];
@@ -557,8 +598,11 @@ std::unordered_set<std::string> AssetDatabase::PublishQuerySnapshotForPaths(cons
 
 void AssetDatabase::InstallQuerySnapshot(std::shared_ptr<QuerySnapshot> snapshot) noexcept
 {
-    if (m_cookedRuntimeCatalogInstalled && !snapshot->runtimeArtifactRoots)
-        snapshot->runtimeArtifactRoots = LoadQuerySnapshot()->runtimeArtifactRoots;
+    if (m_cookedRuntimeCatalogInstalled && !snapshot->runtimeArtifactRoots) {
+        const auto previous = LoadQuerySnapshot();
+        snapshot->runtimeArtifactRoots = previous->runtimeArtifactRoots;
+        snapshot->runtimeContentMounts = previous->runtimeContentMounts;
+    }
     m_queryGeneration = snapshot->generation;
     std::atomic_store_explicit(&m_querySnapshot, std::shared_ptr<const QuerySnapshot>(std::move(snapshot)),
                                std::memory_order_release);
@@ -856,10 +900,9 @@ size_t AssetDatabase::PrepareRuntimeCatalog(RuntimeCatalogPreparation &preparati
                     }
                     const std::filesystem::path candidate = contentBase / contentRelative;
                     if (!trustedPackage) {
-                        std::error_code fileError;
-                        if (!std::filesystem::is_regular_file(candidate, fileError) || fileError)
+                        if (!InputFileExists(candidate))
                             throw std::runtime_error(
-                                "runtime Content asset was not extracted below the project root: " + runtimePath);
+                                "runtime Content asset is unavailable below the project root: " + runtimePath);
                     }
                     resolvedAssetPath = candidate;
                     resolvedPrimaryArtifact = true;
@@ -994,11 +1037,28 @@ void AssetDatabase::BeginRuntimeAssetCatalog(const std::string &packageRoot, con
                 const auto destination = ToFsPath(contentRoot);
                 inxpack::Reader catalog(package / "AssetCatalog.inxcat");
                 preparation->documents["catalog"] = nlohmann::json::parse(catalog.Read("RuntimeAssetCatalog.json"));
-                auto packageIndex = OpenRuntimeCatalogDocument(package / "PackageIndex.inxmanifest");
-                preparation->documents["package_index"] = std::string(std::istreambuf_iterator<char>(packageIndex), {});
-                // The asset worker already owns the host IO grant. Cold Player
-                // startup uses parallel extraction before there is a host owner.
-                const auto content = inxpack::Extract(package / "Content.inxpkg", destination, allowedRoots, false);
+                std::string packageIndex;
+                if (!ReadFileText(package / "PackageIndex.inxmanifest", packageIndex))
+                    throw std::runtime_error("runtime catalog document cannot be opened: " +
+                                             FromFsPath(package / "PackageIndex.inxmanifest"));
+                preparation->documents["package_index"] = std::move(packageIndex);
+                // Additional cooked content uses the same mounted input path
+                // as cold Player startup, without materializing asset files.
+                inxpack::Reader contentArchive(package / "Content.inxpkg");
+                const auto content = contentArchive.GetManifest();
+                for (const auto &entry : content.entries) {
+                    const auto separator = entry.path.find('/');
+                    const auto root = entry.path.substr(0, separator);
+                    if (!allowedRoots.empty() &&
+                        std::find(allowedRoots.begin(), allowedRoots.end(), root) == allowedRoots.end())
+                        throw std::runtime_error("runtime Content entry has a forbidden root: " + entry.path);
+                }
+                // This preparation owns the mount until validation succeeds.
+                // A unique id preserves an installed mount when another
+                // package at the same logical root is rejected.
+                auto mount = std::make_shared<RuntimeContentMount>();
+                mount->mountId = vfs::VfsRegistry::Instance().MountInxPack(
+                    contentRoot, package / "Content.inxpkg", 100, true);
                 const auto catalogManifest = catalog.GetManifest();
                 preparation->documents["content_identity"] = {inxpack::HashToHex(content.archiveHash),
                                                               content.archiveBytes};
@@ -1039,6 +1099,13 @@ void AssetDatabase::BeginRuntimeAssetCatalog(const std::string &packageRoot, con
                 preparation->query->runtimeArtifactRoots = std::move(roots);
                 preparation->query->shaderGuids = std::move(shaderGuids);
                 preparation->documents["asset_guids"] = std::move(newGuids);
+                auto mounts = previous->runtimeContentMounts
+                                  ? std::make_shared<RuntimeContentMounts>(*previous->runtimeContentMounts)
+                                  : std::make_shared<RuntimeContentMounts>();
+                mounts->push_back(std::move(mount));
+                // Discard may already have dropped the owner's preparation;
+                // the worker capture retains this snapshot until it finishes.
+                preparation->query->runtimeContentMounts = std::move(mounts);
             } catch (...) {
                 preparation->failure = std::current_exception();
             }
@@ -1352,30 +1419,25 @@ bool AssetDatabase::IsIgnoredImportPath(const std::filesystem::path &path)
 {
     if (IsAtomicTemporaryPath(path))
         return true;
-    const auto lowercase = [](std::string value) {
-        std::transform(value.begin(), value.end(), value.begin(),
-                       [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-        return value;
-    };
     for (const auto &component : path) {
-        const std::string name = lowercase(FromFsPath(component));
-        if (name == "__pycache__" || name == ".git" || name == ".hg" || name == ".svn")
+        const std::string name = FoldCaseOrdinalUpper(FromFsPath(component));
+        if (name == "__PYCACHE__" || name == ".GIT" || name == ".HG" || name == ".SVN")
             return true;
     }
 
-    const std::string extension = lowercase(FromFsPath(path.extension()));
-    if (extension == ".pyc" || extension == ".pyo")
+    const std::string extension = FoldCaseOrdinalUpper(FromFsPath(path.extension()));
+    if (extension == ".PYC" || extension == ".PYO")
         return true;
 
-    const std::string filename = lowercase(FromFsPath(path.filename()));
-    if (filename == ".gitignore" || filename == ".gitattributes" || filename == ".gitmodules" || filename == ".gitkeep")
+    const std::string filename = FoldCaseOrdinalUpper(FromFsPath(path.filename()));
+    if (filename == ".GITIGNORE" || filename == ".GITATTRIBUTES" || filename == ".GITMODULES" || filename == ".GITKEEP")
         return true;
 
     // Blender's normal save flow keeps numbered copies beside the source
     // (Model.blend1, Model.blend2, ...). They are file-history generations,
     // not importable assets. Registering one can move the live model GUID to
     // the backup when Blender atomically replaces Model.blend.
-    const size_t marker = filename.rfind(".blend");
+    const size_t marker = filename.rfind(".BLEND");
     if (marker != std::string::npos && marker + 6 < filename.size() &&
         std::all_of(filename.begin() + static_cast<std::ptrdiff_t>(marker + 6), filename.end(),
                     [](unsigned char character) { return std::isdigit(character) != 0; }))
@@ -1454,7 +1516,7 @@ void AssetDatabase::UpdateCachedFileState(const std::string &path, bool readOnly
 // Resource management
 // ============================================================================
 
-bool AssetDatabase::ReadFile(const std::string &filePath, std::vector<char> &content) const
+bool AssetDatabase::ReadFile(const std::string &filePath, std::vector<char> &content)
 {
     try {
         FileInput file(ToFsPath(filePath));
@@ -1523,12 +1585,13 @@ ResourceType AssetDatabase::GetResourceTypeForPath(const std::string &filePath) 
     return GetResourcesType(asset_formats::SourceExtension(filePath));
 }
 
-std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, ResourceType type, bool readOnly,
-                                                bool persistMetadata, const std::string &identityKey,
+std::string AssetDatabase::CreateOrLoadMetadata(AssetMutationResult &result, bool readOnly,
+                                                const std::string &identityKey,
                                                 std::optional<AtomicFileState> *expectedMetadata,
-                                                const PathWriteScope &writeScope, TextureSourceSnapshot *textureSource,
-                                                std::string *failure)
+                                                const PathWriteScope &writeScope, TextureSourceSnapshot *textureSource)
 {
+    const auto &filePath = result.path;
+    const auto type = result.resourceType;
     if (filePath.empty()) {
         INXLOG_ERROR("Received empty filePath!");
         return "";
@@ -1550,8 +1613,7 @@ std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, Res
     candidate.loader = loader->second;
     candidate.fallbackGuid = GetGuidFromPath(filePath);
     if (!ReadFingerprint(ToFsPath(filePath), candidate.file.source)) {
-        if (failure)
-            *failure = "Metadata preparation could not inspect source: " + filePath;
+        result.error = "Metadata preparation could not inspect source: " + filePath;
         INXLOG_ERROR("Failed to inspect source for resource registration: ", filePath);
         return "";
     }
@@ -1560,9 +1622,10 @@ std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, Res
         PrepareMetadata(candidate, textureSource);
     }
     if (!candidate.error.empty()) {
-        if (failure)
-            *failure = "Metadata preparation failed: " + candidate.error;
-        INXLOG_ERROR("Failed to prepare resource metadata: ", filePath, ": ", candidate.error);
+        result.error = "Metadata preparation failed: " + candidate.error;
+        result.shaderDiagnostics = std::move(candidate.shaderDiagnostics);
+        if (result.shaderDiagnostics.empty())
+            INXLOG_ERROR("Failed to prepare resource metadata: ", filePath, ": ", candidate.error);
         return "";
     }
     const std::string &preservedGuid = candidate.fallbackGuid;
@@ -1577,7 +1640,7 @@ std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, Res
     validateIdentity(candidate.metadata->GetGuid());
     if (textureSource && !textureSource->Reserve(m_frameWork))
         return "";
-    if (!readOnly && persistMetadata) {
+    if (!readOnly) {
         PublishMissingMetadata(candidate, m_projectRoot, textureSource);
         if (candidate.adoptingSidecar) {
             if (textureSource)
@@ -1586,7 +1649,10 @@ std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, Res
             FinishMetadataAdoption(candidate, textureSource);
         }
         if (!candidate.error.empty()) {
-            INXLOG_ERROR("Failed to publish resource metadata: ", filePath, ": ", candidate.error);
+            result.error = "Metadata publication failed: " + candidate.error;
+            result.shaderDiagnostics = std::move(candidate.shaderDiagnostics);
+            if (result.shaderDiagnostics.empty())
+                INXLOG_ERROR("Failed to publish resource metadata: ", filePath, ": ", candidate.error);
             return "";
         }
         if (textureSource && !textureSource->Reserve(m_frameWork))
@@ -1599,7 +1665,7 @@ std::string AssetDatabase::CreateOrLoadMetadata(const std::string &filePath, Res
     AtomicFileState metadataState = candidate.expectedMetadata.value_or(AtomicFileState{});
 
     // Validate ownership before the first durable write or live catalog edit.
-    if (!readOnly && persistMetadata) {
+    if (!readOnly) {
         auto content = metaFile.SerializeDocumentPortable(m_projectRoot).dump(4) + "\n";
         if (!MatchesConsumedDocument(content, metadataState)) {
             DocumentWriteOptions options;
@@ -1712,6 +1778,33 @@ std::string AssetDatabase::FindShaderPathById(const std::string &shaderId, const
     const auto guid = FindShaderGuidInCatalog(*snapshot, shaderId, shaderType);
     const auto path = snapshot->guidToPath.find(guid);
     return path == snapshot->guidToPath.end() ? std::string{} : path->second;
+}
+
+AssetDatabase::ShaderCatalog AssetDatabase::CaptureShaderCatalog() const
+{
+    return {m_projectRoot, LoadQuerySnapshot()};
+}
+
+std::string AssetDatabase::ShaderCatalog::GetGuidFromPath(const std::string &path) const
+{
+    const auto it = m_query->pathToGuid.find(AssetPathKey(path));
+    return it == m_query->pathToGuid.end() ? std::string{} : it->second;
+}
+
+std::string AssetDatabase::ShaderCatalog::GetPathFromGuid(const std::string &guid) const
+{
+    const auto it = m_query->guidToPath.find(guid);
+    return it == m_query->guidToPath.end() ? std::string{} : it->second;
+}
+
+std::string AssetDatabase::ShaderCatalog::FindShaderPathById(const std::string &id, const std::string &stage) const
+{
+    return GetPathFromGuid(FindShaderGuidInCatalog(*m_query, id, stage));
+}
+
+std::shared_ptr<const AssetCatalogSnapshot> AssetDatabase::ShaderCatalog::GetCatalogSnapshot() const
+{
+    return m_query->catalog;
 }
 
 std::string AssetDatabase::FindShaderGuidById(const std::string &shaderId, const std::string &shaderType) const

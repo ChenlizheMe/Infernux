@@ -54,6 +54,7 @@ SemanticTypeDescriptor DescribeSliderJoint()
     add("minimum_distance", "FLOAT", -1.0);
     add("maximum_distance", "FLOAT", 1.0);
     add("enable_collision", "BOOL", false);
+    Joint::DescribeReactionFields(type);
     return type;
 }
 

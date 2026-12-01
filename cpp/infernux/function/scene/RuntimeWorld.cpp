@@ -1,4 +1,5 @@
 #include "RuntimeWorld.h"
+#include "ComponentDataStore.h"
 #include "Scene.h"
 #include "physics/PhysicsDomain.h"
 #include "physics/PhysicsECSStore.h"
@@ -40,9 +41,9 @@ RuntimeWorld::RuntimeWorld(std::shared_ptr<RuntimeWorldHandle> reserved)
     : handle(reserved ? std::move(reserved) : ReserveHandle()), id(handle->id)
 {
     // Input must outlive every World, including the SceneManager default World.
-    (void)InputManager::Instance();
+    frame.inputReadState = InputManager::Instance().AcquireWorldReadState(id);
     physics = std::make_unique<PhysicsDomain>(*this);
-    PhysicsECSStore::Instance().RegisterRuntimeWorld(*this);
+    stores.physics->RegisterRuntimeWorld(*this);
 }
 PhysicsBackend RuntimeWorld::GetPhysicsBackend() const noexcept
 {
@@ -53,9 +54,10 @@ RuntimeWorld::~RuntimeWorld()
 {
     const WorldExecutionScope worldScope(this);
     scenes.Clear();
-    PhysicsECSStore::Instance().RetireRuntimeWorld(*this);
+    stores.physics->RetireRuntimeWorld(*this);
     PhysicsWorld::Instance().RetireDomain(*physics);
     physics.reset();
+    frame.inputReadState.reset();
     InputManager::Instance().RetireWorldInput(id);
 }
 
@@ -81,14 +83,16 @@ WorldExecutionScope::WorldExecutionScope(RuntimeWorld *world) noexcept : m_previ
         m_randomScope.emplace(world->random);
     }
     if (world && world != m_previous) {
-        m_inputScope.emplace(world->frame.input, world->id);
+        m_inputScope.emplace(world->frame.input, world->id, world->frame.inputReadState);
         s_currentWorld = world;
+        ComponentDataStore::SetThreadArenaId(world->stores.cdsArenaId);
     }
 }
 
 WorldExecutionScope::~WorldExecutionScope()
 {
     s_currentWorld = m_previous;
+    ComponentDataStore::SetThreadArenaId(m_previous ? m_previous->stores.cdsArenaId : UINT32_MAX);
     if (m_world)
         --m_world->executionScopes;
 }

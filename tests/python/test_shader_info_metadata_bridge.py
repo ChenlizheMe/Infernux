@@ -214,3 +214,130 @@ def test_shader_menu_groups_logical_ids_and_keeps_asset_identity():
     assert tree.folders["infernux"].folders["sprite"].leaves == [("lit", items[1][1])]
     assert tree.folders["my_game"].folders["surface"].leaves == [("paint", items[2][1])]
     assert _picker_menu_tree(items, inspector_shader_utils.shader_menu_folders) is tree
+
+
+def test_inspector_renders_inline_texture_choices_st_and_sections(monkeypatch):
+    from infernux.engine.ui import igui
+
+    class _MockInspectorCtx:
+        def __init__(self):
+            self.calls = []
+            self._x = 0.0
+            self.disabled = []
+
+        def inspector_label_width(self):
+            return 120.0
+
+        def get_dpi_scale(self):
+            return 1.0
+
+        def get_cursor_pos_x(self):
+            return self._x
+
+        def set_cursor_pos_x(self, x):
+            self._x = float(x)
+
+        def same_line(self, *_args):
+            pass
+
+        def dummy(self, *_args):
+            self.calls.append("dummy")
+
+        def begin_disabled(self, flag=True):
+            self.disabled.append(bool(flag))
+
+        def end_disabled(self):
+            self.disabled.pop()
+
+        def begin_group(self):
+            pass
+
+        def end_group(self):
+            pass
+
+        def push_id_str(self, *_args):
+            pass
+
+        def pop_id(self):
+            pass
+
+        def push_mono_font(self):
+            pass
+
+        def pop_font(self):
+            pass
+
+        def set_next_item_width(self, *_args):
+            pass
+
+        def inspector_field_label(self, label, width):
+            self.calls.append(("label", label, width))
+
+        def float_slider(self, wid, value, lo, hi, fmt):
+            self.calls.append(("float_slider", wid, value))
+            return 0.8
+
+        def drag_float(self, wid, value, *_args):
+            self.calls.append(("drag_float", wid, value))
+            return 1.5
+
+        def combo(self, wid, idx, items, *_args):
+            self.calls.append(("combo", wid, idx, tuple(items)))
+            return 1
+
+        def vector2(self, label, x, y, *_args):
+            self.calls.append(("vector2", label, x, y))
+            return (x, y)
+
+        def checkbox_field(self, wid, value):
+            self.calls.append(("checkbox", wid, value))
+            return not value
+
+        def is_item_edited(self):
+            return True
+
+        def is_item_hovered(self):
+            return False
+
+    monkeypatch.setattr(inspector_material, "render_compact_section_header", lambda *_a, **_k: True)
+    monkeypatch.setattr(inspector_material, "_apply_native_prop", lambda *_a, **_k: None)
+    monkeypatch.setattr(inspector_material, "_resolve_texture_slot_state", lambda *_a, **_k: ("", "None", ""))
+    monkeypatch.setattr(inspector_material, "_resolve_texture_thumbnail_id", lambda *_a, **_k: 0)
+    monkeypatch.setattr(inspector_material, "_get_material_layout_cache", lambda *_a, **_k: {
+        "properties_section_label": "Properties",
+        "no_properties_label": "None",
+    })
+    compact_slots = []
+    monkeypatch.setattr(
+        igui.IGUI, "compact_texture_slot",
+        lambda _ctx, fid, disp, **kw: compact_slots.append((fid, disp, kw.get("has_value"))) or False,
+    )
+
+    mat_data = {"properties": {}, "shaders": {"vertex": "", "fragment": ""}}
+    schema = [
+        {"name": "metallic_map", "type": "Texture2D", "default": "white", "label": "Metallic Map",
+         "section": "Surface Inputs", "inline": "metallic"},
+        {"name": "metallic", "type": "Float", "default": 0.2, "range": (0.0, 1.0)},
+        {"name": "smoothness_source", "type": "Int", "default": 0, "label": "Source",
+         "choices": ("Metallic Alpha", "Albedo Alpha"), "indent": 1},
+        {"name": "normal_map", "type": "Texture2D", "default": "normal", "label": "Normal Map", "inline": "normal_scale"},
+        {"name": "normal_scale", "type": "Float", "default": 1.0, "range": (0.0, 2.0), "slider": False, "visible_if": "normal_map"},
+        {"name": "albedo_map_st", "type": "Float4", "default": (1.0, 1.0, 0.0, 0.0), "st": True},
+        {"name": "internal_mask", "type": "Float4", "default": (1.0, 0.0, 0.0, 0.0), "hidden": True},
+    ]
+    inspector_shader_utils._apply_shader_props_to_mat(mat_data, schema)
+    assert "inline" not in mat_data["properties"]["metallic_map"]
+    assert "_shader_property_ui" in mat_data
+
+    class _State:
+        extra = {}
+
+    ctx = _MockInspectorCtx()
+    changed, change_key, _deser = inspector_material._render_properties_section(ctx, mat_data, _State(), False, True)
+    assert changed
+    assert mat_data["properties"]["metallic"]["value"] == 0.8
+    assert mat_data["properties"]["smoothness_source"]["value"] == 1
+    assert ("mp_metallic_map_tex", "None", False) in compact_slots
+    assert not any(c[0] == "drag_float" for c in ctx.calls if isinstance(c, tuple))
+    assert ("vector2", "Tiling", 1.0, 1.0) in ctx.calls
+    assert ("vector2", "Offset", 0.0, 0.0) in ctx.calls

@@ -7,7 +7,7 @@ import pytest
 
 from infernux.lib import CameraClearFlags, CameraProjection, InxMaterial, RenderPipelineCallback, SceneManager, Vector3, vec4f
 from infernux.renderstack import DefaultDeferredPipeline, DefaultForwardPipeline, DefaultForwardPlusPipeline, RenderStack
-from infernux.renderstack.forward_parameters import AntiAliasing
+from infernux.renderstack.forward_parameters import AntiAliasing, MSAASamples
 
 
 class _StackHost(RenderPipelineCallback):
@@ -24,7 +24,43 @@ class _StackHost(RenderPipelineCallback):
 def _configure_forward_anti_aliasing(pipeline, samples):
     # Forward pipelines select one anti-aliasing mode: built-in TAA single-sampled, or MSAA.
     pipeline.anti_aliasing = AntiAliasing.TAA if samples == 1 else AntiAliasing.MSAA
-    pipeline.msaa_samples = samples
+    pipeline.msaa_samples = MSAASamples(samples)
+
+
+def _warm_completed_frames(engine, world, tick, count, camera_id):
+    deadline = monotonic() + 30
+    graph = engine.get_camera_render_graph(camera_id)
+    while graph is None:
+        assert monotonic() < deadline, engine._game_screen_status(world)
+        tick()
+        graph = engine.get_camera_render_graph(camera_id)
+    # Output sequence numbers identify publications, including a previous
+    # camera's retained output. Warm this camera's actual graph executions.
+    target = graph.execution_count + count
+    while graph.execution_count < target:
+        assert monotonic() < deadline, engine._game_screen_status(world)
+        tick()
+    sequence = engine._game_screen_status(world)["accepted_sequence"]
+    while engine._game_screen_status(world)["completed_sequence"] < sequence:
+        assert monotonic() < deadline, engine._game_screen_status(world)
+        tick()
+
+
+def _read_new_game_frame(engine, world, tick, after_sequence=0):
+    # A host tick can prepare shaders or poll an occupied GPU slot without
+    # accepting a view. Drain every previously accepted view before sampling.
+    previous = max(after_sequence, engine._game_screen_status(world)["accepted_sequence"])
+    deadline = monotonic() + 30
+    while engine._game_screen_status(world)["completed_sequence"] <= previous:
+        assert monotonic() < deadline, engine._game_screen_status(world)
+        tick()
+    sequence = engine._game_screen_status(world)["completed_sequence"]
+    ticket = engine.request_render_target_readback(True)
+    while not ticket.done:
+        assert monotonic() < deadline, engine._game_screen_status(world)
+        tick()
+    assert not ticket.error, ticket.error
+    return ticket.result_numpy().copy(), sequence
 
 
 @pytest.mark.parametrize("pipeline_type,samples", [
@@ -78,6 +114,8 @@ def test_taa_retains_a_thin_gap_until_it_is_occluded(engine, scene, pipeline_typ
     pipeline = pipeline_type()
     if pipeline_type is not DefaultDeferredPipeline:
         _configure_forward_anti_aliasing(pipeline, samples)
+    else:
+        pipeline.temporal_aa = True
     host = _StackHost(pipeline)
     engine.resize_game_render_target(width, height)
     engine.set_game_camera_enabled(True)
@@ -88,23 +126,14 @@ def test_taa_retains_a_thin_gap_until_it_is_occluded(engine, scene, pipeline_typ
         engine.tick(1 / 60)
 
     def contrast(after_sequence=0):
-        deadline = monotonic() + 5
-        while engine._game_screen_status(world)["completed_sequence"] <= after_sequence:
-            assert monotonic() < deadline
-            tick()
-        ticket = engine.request_render_target_readback(True)
-        while not ticket.done:
-            assert monotonic() < deadline
-            tick()
-        assert not ticket.error, ticket.error
-        row = ticket.result_numpy()[height // 2, width // 2 - 6:width // 2 + 7, 0].astype(np.float32)
+        image, _ = _read_new_game_frame(engine, world, tick, after_sequence)
+        row = image[height // 2, width // 2 - 6:width // 2 + 7, 0].astype(np.float32)
         luminance = ((row + 0.055) / 1.055) ** 2.4
         assert luminance[0] > 0.1
         return float(1.0 - luminance.min() / luminance[0])
 
     try:
-        for _ in range(112):
-            tick()
+        _warm_completed_frames(engine, world, tick, 112, camera.component_id)
         static = np.array([contrast() for _ in range(16)])
         assert 0.32 < static.mean() < 0.65, static
         assert static.std() < 0.06, static
@@ -145,35 +174,26 @@ def test_taa_reprojects_clear_depth_sky_during_camera_pitch(engine, scene, recor
     scene.main_camera = camera
     engine.resize_game_render_target(width, height)
     engine.set_game_camera_enabled(True)
-    engine.set_render_pipeline(_StackHost(DefaultDeferredPipeline()))
+    pipeline = DefaultDeferredPipeline()
+    pipeline.temporal_aa = True
+    engine.set_render_pipeline(_StackHost(pipeline))
 
     def tick():
         engine.request_full_speed_frame()
         engine.tick(1 / 60)
 
     def readback():
-        deadline = monotonic() + 5
-        sequence = engine._game_screen_status(world)["accepted_sequence"]
-        while engine._game_screen_status(world)["completed_sequence"] < sequence:
-            assert monotonic() < deadline
-            tick()
-        ticket = engine.request_render_target_readback(True)
-        while not ticket.done:
-            assert monotonic() < deadline
-            tick()
-        assert not ticket.error, ticket.error
-        return ticket.result_numpy()[20:76, 40:88, :3].copy()
+        image, _ = _read_new_game_frame(engine, world, tick)
+        return image[20:76, 40:88, :3]
 
     try:
         eye.transform.euler_angles = Vector3(-20, 0, 0)
-        for _ in range(96):
-            tick()
+        _warm_completed_frames(engine, world, tick, 96, camera.component_id)
         for pitch in range(-18, 9, 2):
             eye.transform.euler_angles = Vector3(pitch, 0, 0)
-            tick()
+            _warm_completed_frames(engine, world, tick, 1, camera.component_id)
         moving = readback()
-        for _ in range(100):
-            tick()
+        _warm_completed_frames(engine, world, tick, 100, camera.component_id)
         settled = readback()
         assert float(np.ptp(settled[..., 2])) > 0.08, "The built-in sky gradient must render"
         error = float(np.abs(moving - settled).mean())
@@ -216,10 +236,13 @@ def test_taa_stabilizes_distant_slat_gaps_during_camera_pan(engine, scene, pipel
     slats = scene.create_game_object("Distant slats")
     slats.transform.position = Vector3(0, 0, distance)
     positions, indices = [], []
-    for x in range(-210, 211, period):
+    # Readback polling still permits genuine accepted views. Cover the whole
+    # constant-speed pan so a finite panel edge cannot masquerade as lost TAA.
+    for x in range(-2040, 2041, period):
         left, right = (x + 0.25) * pitch, (x + period - 0.25) * pitch
         base = len(positions)
-        positions.extend([[left, -210, 0], [right, -210, 0], [right, 210, 0], [left, 210, 0]])
+        positions.extend([[left, -2040 * pitch, 0], [right, -2040 * pitch, 0],
+                          [right, 2040 * pitch, 0], [left, 2040 * pitch, 0]])
         indices.extend(base + i for i in (0, 2, 1, 0, 3, 2))
     shape = slats.add_component("MeshRenderer")
     shape.set_inline_mesh_data(
@@ -235,38 +258,36 @@ def test_taa_stabilizes_distant_slat_gaps_during_camera_pan(engine, scene, pipel
     pipeline = pipeline_type()
     if pipeline_type is not DefaultDeferredPipeline:
         _configure_forward_anti_aliasing(pipeline, samples)
+    else:
+        pipeline.temporal_aa = True
     engine.set_render_pipeline(_StackHost(pipeline))
     position_pixels = 0
+    moved_after_sequence = -1
 
     def tick(speed):
-        nonlocal position_pixels
-        position_pixels += speed
-        eye.transform.position = Vector3(position_pixels * pitch, position_pixels * pitch * 0.5, 0)
+        nonlocal position_pixels, moved_after_sequence
+        sequence = engine._game_screen_status(world)["accepted_sequence"]
+        if sequence != moved_after_sequence:
+            # Motion is measured per accepted view, not per host poll while
+            # pipeline preparation/readback waits for the device.
+            position_pixels += speed
+            eye.transform.position = Vector3(position_pixels * pitch, position_pixels * pitch * 0.5, 0)
+            moved_after_sequence = sequence
         engine.request_full_speed_frame()
         engine.tick(1 / 60)
 
     def capture(speed):
-        deadline = monotonic() + 5
-        while engine._game_screen_status(world)["completed_sequence"] == 0:
-            assert monotonic() < deadline
-            tick(speed)
-        ticket = engine.request_render_target_readback(True)
-        while not ticket.done:
-            assert monotonic() < deadline
-            tick(speed)
-        assert not ticket.error, ticket.error
-        row = ticket.result_numpy()[height // 2, 36:108, 0].astype(np.float32)
+        image, _ = _read_new_game_frame(engine, world, lambda: tick(speed))
+        row = image[height // 2, 36:108, 0].astype(np.float32)
         luminance = ((row + 0.055) / 1.055) ** 2.4
         # A shift by any whole pixel changes only the phase. The first
         # spatial harmonic measures retained contrast through the pan.
         return float(np.abs(np.fft.rfft(luminance)[len(row) // period]) / luminance.sum())
 
     try:
-        for _ in range(88):
-            tick(0)
+        _warm_completed_frames(engine, world, lambda: tick(0), 88, camera.component_id)
         still = np.array([capture(0) for _ in range(16)])
-        for _ in range(8):
-            tick(2)
+        _warm_completed_frames(engine, world, lambda: tick(2), 8, camera.component_id)
         moving = np.array([capture(2) for _ in range(24)])
         record_property("stationary_contrast", float(still.mean()))
         record_property("moving_contrast", float(moving.mean()))

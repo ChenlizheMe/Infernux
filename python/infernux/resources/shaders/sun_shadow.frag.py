@@ -5,7 +5,7 @@ from infernux.shader.lib.surface import decode_octahedral_normal
 
 
 class SunShadow(shader.fullscreen):
-    """Primary directional visibility moments and their receiver depth."""
+    """Directional visibility moments and their receiver depth."""
 
     shader_id = "infernux/internal/sun_shadow"
     hidden = True
@@ -43,7 +43,7 @@ class SunShadow(shader.fullscreen):
                    shader.lighting._sun_shadow(surface.position_ws, shadow_plane, surface.view_depth,
                                                ctx.position.xy)))
         moments = shadow.xy
-        if self.contact_shadows and shadow.z > 0.0 and moments.x > 0.05:
+        if self.contact_shadows and shadow.w > 0.0 and moments.x > 0.05:
             sun = shader.lighting.sun()
             if sun.w >= 0.0:
                 lit = 1.0 - contact_occlusion(self.depth_tex, surface.position_ws, normal, sun.xyz, ctx.position.xy)

@@ -196,13 +196,11 @@ GpuParticleViewConstants ParticleGpuRenderer::DrawConstants(const GpuParticleVie
 }
 
 bool ParticleGpuRenderer::PrepareDrawPipeline(const MaterialPassPipelineDescriptor &pass,
-                                              rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth,
-                                              const rhi::GraphicsPipelinePreparer &prepare)
+                                              rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth)
 {
-    return m_program->Prepare(ParticleOutputPass(pass, m_semantics.receiveSceneLighting),
-                              m_surface.ResolveMaterialState(), perViewLayout,
-                              ParticleOutputDepthKind(pass.target, m_semantics.softParticles, sceneDepthIsDepth),
-                              prepare);
+    return m_program->Prepare(
+        ParticleOutputPass(pass, m_semantics.receiveSceneLighting), m_surface.ResolveMaterialState(), perViewLayout,
+        ParticleOutputDepthKind(pass.target, m_semantics.softParticles, sceneDepthIsDepth));
 }
 
 bool ParticleGpuRenderer::RecordDraw(const rhi::GraphicsCommandEncoder &encoder,

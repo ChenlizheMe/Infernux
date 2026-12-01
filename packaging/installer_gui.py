@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import subprocess
@@ -21,9 +22,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from deelevate import is_process_elevated, launch_deelevated, relaunch_elevated
 from installer.install_application import HubInstallTransaction
 from installer.install_python_runtime import install_runtime_for_app
-from installer_safety import install_target_error, is_recognized_install_dir
+from installer_safety import (
+    install_target_error,
+    is_recognized_install_dir,
+    write_install_marker,
+)
 from i18n import tr
 from python_runtime_catalog import DEFAULT_PYTHON_RUNTIME
 
@@ -38,13 +44,37 @@ def _hub_executable_name() -> str:
     return "Infernux Hub.exe" if sys.platform == "win32" else "Infernux Hub"
 
 
-def _default_install_dir() -> str:
+def _default_install_dir(*, all_users: bool = False) -> str:
     if sys.platform == "win32":
-        return os.path.join(
-            os.environ.get("ProgramFiles", r"C:\Program Files"), "Infernux Hub"
-        )
+        if all_users:
+            return os.path.join(
+                os.environ.get("ProgramFiles", r"C:\Program Files"), "Infernux Hub"
+            )
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_app_data:
+            local_app_data = os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(local_app_data, "Programs", "Infernux Hub")
     if sys.platform == "linux":
+        if all_users:
+            return "/opt/InfernuxHub"
         return os.path.expanduser("~/.local/opt/InfernuxHub")
+    raise RuntimeError(f"Infernux Hub has no installer contract for {sys.platform}")
+
+
+def _default_data_dir(*, all_users: bool = False) -> str:
+    if sys.platform == "win32":
+        if all_users:
+            return os.path.join(
+                os.environ.get("ProgramData", r"C:\ProgramData"), "InfernuxHubData"
+            )
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if not local_app_data:
+            local_app_data = os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(local_app_data, "InfernuxHubData")
+    if sys.platform == "linux":
+        if all_users:
+            return "/var/lib/InfernuxHubData"
+        return os.path.expanduser("~/.local/share/InfernuxHubData")
     raise RuntimeError(f"Infernux Hub has no installer contract for {sys.platform}")
 
 
@@ -60,37 +90,48 @@ def _payload_dir() -> str:
     )
 
 
-_UNINSTALL_REG_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\InfernuxHub"
+_UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\InfernuxHub"
 
 
-def _write_registry(install_dir: str) -> None:
-    """Register Infernux Hub in Windows Add/Remove Programs."""
+def _write_registry(install_dir: str, *, all_users: bool = False) -> None:
+    """Register Infernux Hub in Windows Add/Remove Programs (HKCU per-user or HKLM machine-wide)."""
     if sys.platform != "win32":
         return
     exe_path = os.path.join(install_dir, "Infernux Hub.exe")
-    uninstall_cmd = f'"{os.path.join(install_dir, "Infernux Hub.exe")}" --uninstall'
+    scope_flag = " --all-users" if all_users else ""
+    uninstall_cmd = f'"{exe_path}" --uninstall{scope_flag}'
     icon_path = os.path.join(install_dir, "InfernuxHubData", "runtime", "icon.png")
     if not os.path.isfile(icon_path):
         icon_path = exe_path
 
+    root_hive = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
     try:
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _UNINSTALL_REG_KEY, 0, winreg.KEY_WRITE) as key:
+        with winreg.CreateKeyEx(root_hive, _UNINSTALL_REG_KEY, 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "Infernux Hub")
             winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, uninstall_cmd)
             winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, icon_path)
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, install_dir)
             winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Infernux")
+            winreg.SetValueEx(key, "InstallScope", 0, winreg.REG_SZ, "perMachine" if all_users else "perUser")
             winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
             winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
     except OSError as _exc:
         logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-        pass
 
 
-def _create_start_menu_shortcut(install_dir: str) -> None:
-    """Register the installed Hub in the host desktop application menu."""
+def _create_start_menu_shortcut(
+    install_dir: str,
+    *,
+    all_users: bool = False,
+    create_desktop: bool = True,
+) -> None:
+    """Register the installed Hub in Start Menu and Desktop (user or machine-wide)."""
     if sys.platform == "linux":
-        applications_dir = os.path.expanduser("~/.local/share/applications")
+        applications_dir = (
+            "/usr/share/applications"
+            if all_users
+            else os.path.expanduser("~/.local/share/applications")
+        )
         os.makedirs(applications_dir, exist_ok=True)
         executable = os.path.join(install_dir, _hub_executable_name())
         icon = os.path.join(install_dir, "resources", "icon.png")
@@ -113,34 +154,47 @@ def _create_start_menu_shortcut(install_dir: str) -> None:
         return
     try:
         import ctypes.wintypes
-        CSIDL_PROGRAMS = 0x0002
-        buf = ctypes.create_unicode_buffer(ctypes.wintypes.MAX_PATH)
-        ctypes.windll.shell32.SHGetFolderPathW(None, CSIDL_PROGRAMS, None, 0, buf)
-        programs_dir = buf.value
-        if not programs_dir:
+        from hub_utils import merge_child_env_utf8
+
+        CSIDL_PROGRAMS = 0x0017 if all_users else 0x0002
+        CSIDL_DESKTOP = 0x0019 if all_users else 0x0010
+
+        def _folder_for_csidl(csidl: int) -> str:
+            buf = ctypes.create_unicode_buffer(ctypes.wintypes.MAX_PATH)
+            ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+            return buf.value or ""
+
+        shortcut_paths: list[str] = []
+        programs_dir = _folder_for_csidl(CSIDL_PROGRAMS)
+        if programs_dir:
+            shortcut_dir = os.path.join(programs_dir, "Infernux Hub")
+            os.makedirs(shortcut_dir, exist_ok=True)
+            shortcut_paths.append(os.path.join(shortcut_dir, "Infernux Hub.lnk"))
+
+        if create_desktop:
+            desktop_dir = _folder_for_csidl(CSIDL_DESKTOP)
+            if desktop_dir and os.path.isdir(desktop_dir):
+                shortcut_paths.append(os.path.join(desktop_dir, "Infernux Hub.lnk"))
+
+        if not shortcut_paths:
             return
 
-        shortcut_dir = os.path.join(programs_dir, "Infernux Hub")
-        os.makedirs(shortcut_dir, exist_ok=True)
-        shortcut_path = os.path.join(shortcut_dir, "Infernux Hub.lnk")
         exe_path = os.path.join(install_dir, "Infernux Hub.exe")
 
         # Paths are PowerShell literals, never expandable strings or code.
         def literal(value: str) -> str:
             return "'" + value.replace("'", "''") + "'"
 
-        # Use PowerShell to create .lnk — avoids pywin32 dependency
-        ps_script = (
-            f'$ws = New-Object -ComObject WScript.Shell; '
-            f'$s = $ws.CreateShortcut({literal(shortcut_path)}); '
-            f'$s.TargetPath = {literal(exe_path)}; '
-            f'$s.WorkingDirectory = {literal(install_dir)}; '
-            f'$s.Description = "Infernux Hub"; '
-            f'$s.Save()'
-        )
-        import subprocess
-
-        from hub_utils import merge_child_env_utf8
+        statements = ["$ws = New-Object -ComObject WScript.Shell"]
+        for shortcut_path in shortcut_paths:
+            statements.append(
+                f"$s = $ws.CreateShortcut({literal(shortcut_path)}); "
+                f"$s.TargetPath = {literal(exe_path)}; "
+                f"$s.WorkingDirectory = {literal(install_dir)}; "
+                f'$s.Description = "Infernux Hub"; '
+                f"$s.Save()"
+            )
+        ps_script = "; ".join(statements)
 
         subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_script],
@@ -153,7 +207,6 @@ def _create_start_menu_shortcut(install_dir: str) -> None:
         )
     except Exception as _exc:
         logging.getLogger(__name__).debug("[Suppressed] %s: %s", type(_exc).__name__, _exc)
-        pass
 
 
 class InstallWorker(QObject):
@@ -161,9 +214,17 @@ class InstallWorker(QObject):
     finished = Signal(str)
     error = Signal(str)
 
-    def __init__(self, install_dir: str):
+    def __init__(
+        self,
+        install_dir: str,
+        *,
+        all_users: bool = False,
+        data_root: str | None = None,
+    ):
         super().__init__()
         self.install_dir = install_dir
+        self.all_users = bool(all_users)
+        self.data_root = data_root
 
     def run(self) -> None:
         try:
@@ -178,17 +239,39 @@ class InstallWorker(QObject):
                 self.progress.emit(tr("Replacing the installed Infernux Hub..."))
                 installation.activate()
 
+                if self.all_users or self.data_root is not None:
+                    resolved_data_root = self.data_root or _default_data_dir(all_users=self.all_users)
+                    write_install_marker(
+                        self.install_dir,
+                        scope="machine" if self.all_users else "user",
+                        data_root=resolved_data_root,
+                    )
+
                 self.progress.emit(
                     tr(
                         "Deploying private Python {version} runtime...",
                         version=_BUNDLED_PYTHON_VERSION,
                     )
                 )
-                install_runtime_for_app(self.install_dir, progress_callback=self.progress.emit)
+                if self.all_users:
+                    install_runtime_for_app(
+                        self.install_dir,
+                        progress_callback=self.progress.emit,
+                        all_users=True,
+                    )
+                else:
+                    install_runtime_for_app(
+                        self.install_dir,
+                        progress_callback=self.progress.emit,
+                    )
 
                 self.progress.emit(tr("Registering Infernux Hub..."))
-                _write_registry(self.install_dir)
-                _create_start_menu_shortcut(self.install_dir)
+                if self.all_users:
+                    _write_registry(self.install_dir, all_users=True)
+                    _create_start_menu_shortcut(self.install_dir, all_users=True)
+                else:
+                    _write_registry(self.install_dir)
+                    _create_start_menu_shortcut(self.install_dir)
                 installation.commit()
 
             self.finished.emit(self.install_dir)
@@ -199,8 +282,9 @@ class InstallWorker(QObject):
 class _BrandRail(QWidget):
     """Left rail of the installer: icon, product plate and a hazard spine."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, all_users: bool = False):
         super().__init__(parent)
+        self._all_users = bool(all_users)
         self.setFixedWidth(220)
         icon_path = os.path.join(_resource_dir(), "icon.png")
         self._icon = QPixmap(icon_path) if os.path.isfile(icon_path) else QPixmap()
@@ -231,16 +315,18 @@ class _BrandRail(QWidget):
         painter.drawText(QRectF(24, 120, 180, 16), Qt.AlignmentFlag.AlignLeft, tr("HUB INSTALLER"))
         painter.setPen(qcolor(palette.text_muted, 220))
         painter.setFont(caps_font(9, tracking=1.0))
-        lines = (f"PYTHON {_BUNDLED_PYTHON_VERSION}", tr("ISOLATED RUNTIME"), tr("USER-SCOPE INSTALL"))
+        scope_text = tr("ALL-USERS INSTALL") if self._all_users else tr("USER-SCOPE INSTALL")
+        lines = (f"PYTHON {_BUNDLED_PYTHON_VERSION}", tr("ISOLATED RUNTIME"), scope_text)
         for index, line in enumerate(lines):
             painter.drawText(QRectF(24, rect.height() - 92 + index * 18, 180, 14), Qt.AlignmentFlag.AlignLeft, line)
         painter.end()
 
 
 class InstallerWindow(QWidget):
-    def __init__(self):
+    def __init__(self, *, all_users: bool = False, install_dir: str = ""):
         super().__init__()
         from view.forge import SegmentMeter, StatusLed, mono_label
+        self._all_users = bool(all_users)
         self._installed_dir = ""
         self._thread: QThread | None = None
         self._worker: InstallWorker | None = None
@@ -254,12 +340,12 @@ class InstallerWindow(QWidget):
         if os.path.isfile(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
-        default_dir = _default_install_dir()
+        default_dir = install_dir.strip() if install_dir.strip() else _default_install_dir(all_users=self._all_users)
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(_BrandRail())
+        outer.addWidget(_BrandRail(all_users=self._all_users))
         content = QWidget()
         root = QVBoxLayout(content)
         root.setContentsMargins(30, 26, 30, 22)
@@ -438,7 +524,11 @@ class InstallerWindow(QWidget):
         self._set_progress("busy")
 
         self._thread = QThread(self)
-        self._worker = InstallWorker(install_dir)
+        self._worker = InstallWorker(
+            install_dir,
+            all_users=self._all_users,
+            data_root=_default_data_dir(all_users=self._all_users),
+        )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self.status_label.setText)
@@ -483,14 +573,8 @@ class InstallerWindow(QWidget):
         if not os.path.isfile(exe_path):
             dialogs.warning(self, tr("Launch Failed"), tr("Hub executable not found: {path}", path=exe_path))
             return
-        if sys.platform == "win32":
-            os.startfile(exe_path)
-        elif sys.platform == "linux":
-            subprocess.Popen(
-                [exe_path],
-                cwd=self._installed_dir,
-                start_new_session=True,
-            )
+        if sys.platform in {"win32", "linux"}:
+            launch_deelevated(exe_path, cwd=self._installed_dir)
         else:
             raise RuntimeError(
                 f"Infernux Hub has no launch contract for {sys.platform}"
@@ -511,14 +595,44 @@ def _apply_installer_theme(app) -> None:
     app.setStyleSheet(StyleManager.get_stylesheet(True))
 
 
-def main() -> int:
+def parse_installer_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--all-users", action="store_true", default=False)
+    scope.add_argument("--current-user", action="store_true", default=False)
+    parser.add_argument("--install-dir", default="")
+    parsed, _unknown = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    return parsed
+
+
+def ensure_installer_scope_elevation(all_users: bool, argv: list[str] | None = None) -> bool:
+    """When ``--all-users`` is requested without admin rights, elevate via ShellExecuteW('runas').
+
+    Returns True if an elevated installer process was spawned and the caller should exit.
+    """
+    if not all_users or sys.platform != "win32" or is_process_elevated():
+        return False
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--all-users" not in raw_args:
+        raw_args.insert(0, "--all-users")
+    if "__compiled__" in globals():
+        relaunch_elevated(sys.executable, raw_args)
+    else:
+        relaunch_elevated(sys.executable, [os.path.abspath(__file__), *raw_args])
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parsed = parse_installer_args(argv)
+    if ensure_installer_scope_elevation(parsed.all_users, argv):
+        return 0
     from hub_logging import configure_logging
     from hub_network import configure_system_certificates
     configure_logging()
     configure_system_certificates()
     app = QApplication.instance() or QApplication(sys.argv)
     _apply_installer_theme(app)
-    window = InstallerWindow()
+    window = InstallerWindow(all_users=parsed.all_users, install_dir=parsed.install_dir)
     window.show()
     return app.exec()
 

@@ -76,6 +76,8 @@ class CpuRangeSlice
     INFERNUX_FOUNDATION_API void Append(CpuRangeEntry entry, const std::vector<CpuRangeSlot> &slots, int32_t count,
                                         int32_t begin, int32_t end);
     INFERNUX_FOUNDATION_API void Submit();
+    // Reuse a bound POD layout synchronously on its owning execution context.
+    [[nodiscard]] INFERNUX_FOUNDATION_API int32_t ExecuteInline();
     INFERNUX_FOUNDATION_API bool Cancel();
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsSubmitted() const noexcept;
     [[nodiscard]] INFERNUX_FOUNDATION_API bool IsComplete() const noexcept;

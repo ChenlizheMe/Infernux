@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace infernux
@@ -82,14 +83,27 @@ RhiUIMaterialCache::BindingGroup::~BindingGroup()
 
 struct RhiUIMaterialCache::Program
 {
+    struct Pipeline
+    {
+        rhi::GraphicsPipelineHandle handle;
+        rhi::GraphicsPipelinePreparation preparation;
+    };
+
     Program(rhi::Device &owner, bool worldSpace) : device(owner), world(worldSpace)
     {
     }
     ~Program()
     {
-        for (const auto &variant : pipelines)
-            for (auto pipeline : variant.second)
-                device.Release(pipeline);
+        for (auto &[_, variants] : pipelines) {
+            for (auto &pipeline : variants) {
+                auto &job = pipeline.preparation.completion;
+                if (job.IsValid() && !job.IsComplete()) {
+                    job.Cancel();
+                    JobSystem::Get().WaitPassiveCompletion(job);
+                }
+                device.Release(pipeline.handle);
+            }
+        }
         shaders.reset();
         device.Release(rootLayout);
     }
@@ -103,8 +117,7 @@ struct RhiUIMaterialCache::Program
     std::vector<uint32_t> resourceTextures;
     uint64_t uniformBytes = 0;
     uint64_t rootBytes = 0;
-    std::unordered_map<MaterialPassPipelineDescriptor, std::array<rhi::GraphicsPipelineHandle, 2>,
-                       MaterialPassPipelineDescriptorHash>
+    std::unordered_map<MaterialPassPipelineDescriptor, std::array<Pipeline, 2>, MaterialPassPipelineDescriptorHash>
         pipelines;
 };
 
@@ -198,7 +211,7 @@ void RhiUIMaterialCache::StageFrame(const EngineGlobalsUBO &frame, uint32_t widt
                   1.0f / static_cast<float>(height));
     m_device->WriteBuffer(m_globalsBuffer->GetBuffer(), 0, &m_frameGlobals, sizeof(m_frameGlobals));
     UniformBufferObject viewport{};
-    viewport.model = viewport.view = viewport.proj = viewport.previousViewProj = viewport.inverseViewProj =
+    viewport.viewProj = viewport.view = viewport.proj = viewport.previousViewProj = viewport.inverseViewProj =
         glm::mat4(1);
     m_device->WriteBuffer(m_cameraBuffer->GetBuffer(), 0, &viewport, sizeof(viewport));
 }
@@ -206,11 +219,10 @@ void RhiUIMaterialCache::StageFrame(const EngineGlobalsUBO &frame, uint32_t widt
 void RhiUIMaterialCache::StageCamera(const RenderViewData &camera)
 {
     UniformBufferObject view{};
-    view.model = glm::mat4(1);
     view.view = camera.view;
     view.proj = camera.projection;
-    view.previousViewProj = camera.viewProjection;
-    view.inverseViewProj = glm::inverse(view.previousViewProj);
+    view.viewProj = view.previousViewProj = camera.viewProjection;
+    view.inverseViewProj = glm::inverse(view.viewProj);
     const float nearClip = camera.nearClip;
     const float farClip = camera.farClip;
     view.projectionParams = glm::vec4(nearClip, farClip, 1.0f / farClip, nearClip / farClip);
@@ -275,7 +287,9 @@ RhiUIMaterialCache::Material RhiUIMaterialCache::Resolve(const UIShaderMaterialB
     if (binding.materialGuid.empty())
         return m_defaults[world ? 1 : 0];
     auto &registry = AssetRegistry::Instance();
-    const auto material = registry.GetAsset<InxMaterial>(binding.materialGuid);
+    auto material = registry.GetAsset<InxMaterial>(binding.materialGuid);
+    if (!material && binding.materialGuid.rfind("runtime-material:", 0) == 0)
+        material = InxMaterial::FindRuntimeMaterial(binding.materialGuid);
     if (!material || material->IsDeleted() || material->GetVersion() != binding.generation)
         throw UIShaderMaterialError("UI material generation changed: " + binding.materialGuid);
     const auto found = m_prepared.find(binding.materialGuid);
@@ -293,9 +307,13 @@ RhiUIMaterialCache::Material RhiUIMaterialCache::Resolve(const UIShaderMaterialB
     if (reference.guid.empty() && reference.shaderId.empty())
         return m_defaults[world ? 1 : 0];
     auto *database = registry.GetAssetDatabase();
+    if (!database)
+        return m_defaults[world ? 1 : 0];
     const auto path = reference.guid.empty() ? database->FindShaderPathById(reference.shaderId, "fragment")
                                              : database->GetPathFromGuid(reference.guid);
     const auto shaderGuid = reference.guid.empty() ? database->GetGuidFromPath(path) : reference.guid;
+    if (shaderGuid.empty())
+        return m_defaults[world ? 1 : 0];
     const auto shader = registry.LoadAsset<ShaderAsset>(shaderGuid, ResourceType::Shader);
     if (!shader)
         throw UIShaderMaterialError("UI fragment asset is unavailable: " + path);
@@ -338,19 +356,27 @@ RhiUIMaterialCache::Material RhiUIMaterialCache::Resolve(const UIShaderMaterialB
     return accepted.first->second;
 }
 
-rhi::GraphicsPipelineHandle RhiUIMaterialCache::CreatePipeline(const Program &program, bool alwaysOnTop,
-                                                               const MaterialPassPipelineDescriptor &target)
+bool RhiUIMaterialCache::PreparePipeline(Prepared &prepared, bool alwaysOnTop,
+                                        const MaterialPassPipelineDescriptor &target)
 {
-    auto desc = DescribeUIRasterPipeline(target.RenderingSignature(), program.world, alwaysOnTop);
-    program.shaders->Apply(desc);
-    desc.pushConstantBytes = 0;
-    desc.pushConstantStages = rhi::ShaderStage::None;
-    desc.bindingLayouts = {program.rootLayout, m_sharedLayouts[0], m_sharedLayouts[1], m_sharedLayouts[2]};
-    desc.bindingLayoutCount = 4;
-    const auto pipeline = m_device->CreateGraphicsPipeline(desc);
-    if (!pipeline.IsValid())
-        throw UIShaderMaterialError("Failed to create reflected UI RHI graphics pipeline");
-    return pipeline;
+    auto &program = *prepared.program;
+    auto &pipeline = program.pipelines[target][alwaysOnTop ? 1 : 0];
+    if (pipeline.handle.IsValid())
+        return true;
+    if (!pipeline.preparation.publish) {
+        auto desc = DescribeUIRasterPipeline(target.RenderingSignature(), program.world, alwaysOnTop);
+        program.shaders->Apply(desc);
+        desc.pushConstantBytes = 0;
+        desc.pushConstantStages = rhi::ShaderStage::None;
+        pipeline.preparation = m_device->PrepareGraphicsPipeline(desc);
+    }
+    if (!pipeline.preparation.IsReady())
+        return false;
+    if (auto finished = std::exchange(pipeline.preparation, {}); finished.publish)
+        pipeline.handle = finished.publish();
+    if (!pipeline.handle.IsValid())
+        throw UIShaderMaterialError("Failed to prepare reflected UI graphics pipeline");
+    return true;
 }
 
 RhiUIMaterialCache::Material RhiUIMaterialCache::Capture(const UIShaderMaterialBinding &binding, bool world)
@@ -411,9 +437,9 @@ void RhiUIMaterialCache::Bind(const rhi::GraphicsCommandEncoder &commands, Prepa
                               rhi::BufferHandle constants, uint32_t rootOwner, uint32_t dynamicOffset,
                               const MaterialPassPipelineDescriptor &target, rhi::BindGroupHandle texture)
 {
-    auto &pipeline = prepared.program->pipelines[target][alwaysOnTop ? 1 : 0];
+    const auto pipeline = prepared.program->pipelines.at(target)[alwaysOnTop ? 1 : 0].handle;
     if (!pipeline.IsValid())
-        pipeline = CreatePipeline(*prepared.program, alwaysOnTop, target);
+        throw std::logic_error("UI draw reached recording before its pipeline was ready");
     commands.BindPipeline(pipeline);
     commands.BindGroup(pipeline, 0, RootGroup(prepared, constants, rootOwner), dynamicOffset);
     commands.BindGroup(pipeline, 1, m_cameraGroup->handle);

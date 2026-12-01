@@ -167,6 +167,9 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         assert component.game_object.scene.world_id == runtime_scene.world_id
         apply_phase(0)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
+        # The renderer counter spans test worlds. Measure this world's warmup
+        # from its publication rather than from process startup.
+        changed = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
 
         @particle_callback(authoring_project)
         def after_draw():

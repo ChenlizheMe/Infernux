@@ -52,6 +52,10 @@ class SceneRenderExtractor final
         MeshRenderer *meshRenderer = nullptr;
         Transform *transform = nullptr;
         SkinnedMeshRenderer *skinnedRenderer = nullptr;
+        const RenderPoseBuffer *cachedPoseSource = nullptr;
+        uint32_t cachedPoseElement = 0;
+        uint64_t cachedPoseContinuity = 0;
+        bool cachedIsStatic = false;
         std::shared_ptr<const void> inlineMeshOwner;
         const std::vector<Vertex> *inlineVertices = nullptr;
         const std::vector<uint32_t> *inlineIndices = nullptr;
@@ -61,6 +65,8 @@ class SceneRenderExtractor final
 
     void CollectRenderables(RenderWorldFrame &frame);
     RenderPoseBinding CaptureDevicePose(const MeshRenderer &renderer);
+    void CaptureDevicePoseInto(const MeshRenderer &renderer, RenderPoseBinding &out);
+    void CaptureCachedDevicePoseInto(const SceneRenderSource &source, RenderPoseBinding &out);
     void CapturePrimaryView(RenderWorldFrame &frame, Camera *camera);
     void CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView);
     bool CaptureMeshPublications(RenderWorldFrame &frame);
@@ -80,6 +86,13 @@ class SceneRenderExtractor final
     size_t m_visibleCount = 0;
     bool m_allRenderersStatic = false;
     bool m_hasDynamicGeometryRenderers = false;
+    bool m_hasSkinnedRenderers = false;
+    bool m_hasDeviceVertexStreams = false;
+    bool m_uniformPoseContinuity = false;
+    bool m_nonPoseRenderableIndicesValid = false;
+    uint64_t m_poseBindingRevision = 1;
+    uint64_t m_observedMeshBufferDirtyRevision = 0;
+    std::vector<size_t> m_nonPoseRenderableIndices;
     std::vector<std::shared_ptr<InxMaterial>> m_cachedUniqueMaterials;
     uint64_t m_cachedMaterialListStructure = 0;
     uint64_t m_cachedMaterialListContent = 0;

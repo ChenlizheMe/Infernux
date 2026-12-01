@@ -16,22 +16,25 @@ from infernux.debug import Debug
 
 from .editor_modal import (
     EditorModalAction,
+    PROGRESS_MODAL_HEIGHT,
+    PROGRESS_MODAL_WIDTH,
     begin_editor_modal,
     end_editor_modal,
+    render_editor_activity_progress,
+    render_editor_activity_status,
     render_editor_modal_actions,
 )
 
 
 @dataclass(slots=True)
 class _BuildPreflightTransaction:
-    begin_scan: Callable[[], object]
-    poll_scan: Callable[[object], object | None]
     complete: Callable[[bool, object, str], None]
     phase: str = "opening"
     message: str = "Preparing Player build..."
     progress: float = 0.02
     presented_phase: str = ""
     cancelled: bool = False
+    catalog: object = None
     result: object = None
 
 
@@ -80,18 +83,12 @@ class BuildPreflightProgressService:
     def begin(
         self,
         *,
-        begin_scan: Callable[[], object],
-        poll_scan: Callable[[object], object | None],
         complete: Callable[[bool, object, str], None],
     ) -> bool:
         if self._transaction is not None:
             return False
         modals = self._ensure_registered()
-        self._transaction = _BuildPreflightTransaction(
-            begin_scan=begin_scan,
-            poll_scan=poll_scan,
-            complete=complete,
-        )
+        self._transaction = _BuildPreflightTransaction(complete=complete)
         if not modals.activate(self.MODAL_ID, owner_id="build_settings"):
             self._transaction = None
             return False
@@ -101,6 +98,8 @@ class BuildPreflightProgressService:
         transaction = self._transaction
         if transaction is not None:
             transaction.cancelled = True
+            if transaction.catalog is not None:
+                transaction.catalog.cancel()
 
     def post_present_tick(self) -> None:
         """Advance only a phase that was visibly presented to the user."""
@@ -117,26 +116,25 @@ class BuildPreflightProgressService:
                 transaction.progress = 0.12
                 return
             if transaction.phase == "starting_scan":
-                transaction.result = transaction.begin_scan()
+                from infernux.engine.resources_manager import ResourcesManager
+
+                transaction.catalog = ResourcesManager.instance().request_player_asset_catalog()
                 transaction.phase = "scanning"
                 transaction.message = "Scanning project resources..."
                 transaction.progress = 0.28
                 return
             if transaction.phase == "scanning":
-                result = transaction.poll_scan(transaction.result)
-                if result is None:
-                    stage = ""
-                    if isinstance(transaction.result, dict):
-                        stage = str(transaction.result.get("stage", "") or "")
-                    if stage == "writes":
+                catalog = transaction.catalog
+                if not catalog.result.done():
+                    if catalog.stage == "writes":
                         transaction.message = "Saving pending asset changes..."
-                    elif stage == "index":
-                        transaction.message = "Publishing the Player asset catalog..."
+                    elif catalog.stage == "scripts":
+                        transaction.message = "Preparing gameplay scripts for the Player..."
                     else:
                         transaction.message = "Scanning and importing project resources..."
                     transaction.progress = min(0.88, transaction.progress + 0.035)
                     return
-                transaction.result = result
+                transaction.result = catalog.result.result()
                 transaction.phase = "complete"
                 transaction.message = "Asset catalog is ready. Starting build..."
                 transaction.progress = 1.0
@@ -152,11 +150,9 @@ class BuildPreflightProgressService:
         if transaction is None:
             return
         self._transaction = None
-        try:
-            transaction.complete(bool(ok), result, str(message or ""))
-        finally:
-            if self._registered_service is not None:
-                self._registered_service.deactivate(self.MODAL_ID)
+        if self._registered_service is not None:
+            self._registered_service.deactivate(self.MODAL_ID)
+        transaction.complete(bool(ok), result, str(message or ""))
 
     def render(self, ctx) -> bool:
         transaction = self._transaction
@@ -168,15 +164,15 @@ class BuildPreflightProgressService:
             title="Preparing Player Build",
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=560.0,
-            height=205.0,
+            width=PROGRESS_MODAL_WIDTH,
+            height=PROGRESS_MODAL_HEIGHT,
         ):
             return False
         ctx.text_wrapped(transaction.message)
         ctx.spacing()
-        ctx.progress_bar(float(transaction.progress), -1.0, 22.0, "")
+        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0)
         ctx.spacing()
-        ctx.text_wrapped("The editor is temporarily locked while the asset catalog is made consistent.")
+        render_editor_activity_status(ctx, "The editor is temporarily locked while the asset catalog is made consistent.")
         render_editor_modal_actions(
             ctx,
             (

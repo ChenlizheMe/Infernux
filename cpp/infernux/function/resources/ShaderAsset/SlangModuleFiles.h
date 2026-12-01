@@ -7,6 +7,7 @@
 #include "SlangLightingModule.h"
 #include "SlangLitScatteringModule.h"
 #include "SlangMathModule.h"
+#include "SlangNeuralCoopVecModule.h"
 #include "SlangParticleLightingModule.h"
 #include "SlangParticleModule.h"
 #include "SlangUIModule.h"
@@ -25,11 +26,12 @@ namespace infernux
 
 inline const auto &SlangBuiltinModules()
 {
-    static const std::array modules{&GetSlangGeometryModule(), &GetSlangMathModule(), &GetSlangCameraModule(),
-                                    &GetSlangLitScatteringModule(), &GetSlangLightingModule(), &GetSlangFrameModule(),
-                                    &GetSlangParticleModule(), &GetSlangParticleLightingModule(), &GetSlangUIContextModule(),
-                                    &GetSlangRayLayoutModule(), &GetSlangRayTraversalModule(), &GetSlangRayTransportModule(),
-                                    &GetSlangRayScreenTraceModule(), &GetSlangRayBsdfModule()};
+    static const std::array modules{
+        &GetSlangGeometryModule(),     &GetSlangMathModule(),           &GetSlangNeuralCoopVecModule(),
+        &GetSlangCameraModule(),       &GetSlangLitScatteringModule(),  &GetSlangLightingModule(),
+        &GetSlangFrameModule(),        &GetSlangParticleModule(),       &GetSlangParticleLightingModule(),
+        &GetSlangUIContextModule(),    &GetSlangRayLayoutModule(),      &GetSlangRayTraversalModule(),
+        &GetSlangRayTransportModule(), &GetSlangRayBsdfModule()};
     return modules;
 }
 

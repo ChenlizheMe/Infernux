@@ -165,7 +165,8 @@ void collideHeightfieldPair(uint world, uint4 pair, CollisionShape terrain, Coll
     const float3 lower = float3(convexSupport(shape, -x, convexModel).point.x,
                                convexSupport(shape, -y, convexModel).point.y,
                                convexSupport(shape, -z, convexModel).point.z);
-    const float filterMargin = materials[pair.x].parameters.x + materials[pair.y].parameters.x;
+    const float filterMargin = worldMaterial(world, pair.x, contactSettings[1].w).parameters.x +
+                              worldMaterial(world, pair.y, contactSettings[1].w).parameters.x;
     if (any(lower - filterMargin > size.xyz) || any(upper + filterMargin < -float3(size.xy, size.w)))
         return;
 
@@ -176,7 +177,7 @@ void collideHeightfieldPair(uint world, uint4 pair, CollisionShape terrain, Coll
     if (any(begin >= end))
         return;
     const float2 step = 2.0 * size.xy / intervals;
-    const ContactMaterial material = resolveMaterial(pair, settings.x);
+    const ContactMaterial material = resolveMaterial(world, pair, settings.x, contactSettings[1].w);
     const float margin = material.parameters.x;
     shape.margin = margin;
     float minimum = ConvexFarDistance;

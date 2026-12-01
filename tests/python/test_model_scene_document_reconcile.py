@@ -7,6 +7,7 @@ import pytest
 from infernux.engine.model_instance_sync import (
     reconcile_scene_document_model_instances,
     reconcile_scene_document_model_source_graphs,
+    retire_copied_model_source_links,
 )
 
 
@@ -114,7 +115,8 @@ def _source(name, parent_index, node_group, *, tx=0.0):
 
 def test_deleted_generated_identity_is_removed_even_when_path_is_recreated():
     old = _node("AddedFromBlender", "old-id", ["Root", "AddedFromBlender"])
-    document = {"objects": [old]}
+    root = _root(old)
+    document = {"objects": [root]}
 
     changed = reconcile_scene_document_model_instances(
         document,
@@ -129,7 +131,40 @@ def test_deleted_generated_identity_is_removed_even_when_path_is_recreated():
     )
 
     assert changed == 1
-    assert document["objects"] == []
+    assert root["children"] == []
+
+
+def test_reconciliation_preserves_explicit_missing_mesh_reference():
+    old = _node("AuthoredInstance", "old-id", ["Root", "Recess"])
+    del old["model_source"]
+    document = {"objects": [old]}
+    expected = json.loads(json.dumps(document))
+    current = _Database([{"path": ["Root", "Recess"], "subresource_id": "other-id"}])
+
+    assert reconcile_scene_document_model_instances(document, current) == 0
+    assert document == expected
+
+
+def test_reconciliation_preserves_model_nodes_moved_out_of_their_instance():
+    mesh = _scene_node(
+        "Fern", 7, ["Root", "Fern"], components=(_renderer("fern-id", ["Root", "Fern"]),)
+    )
+    mesh["components"][0]["data"]["materials"] = ["authored-material"]
+    parent = _scene_node("Window", 3, [], children=(mesh,))
+    del parent["model_source"]
+    document = {"objects": [parent]}
+    expected = json.loads(json.dumps(document))
+
+    assert reconcile_scene_document_model_instances(document, _Database([])) == 0
+    assert document == expected
+
+    published = _Database([{"path": ["NewRoot", "Fern"], "subresource_id": "fern-id"}])
+    assert reconcile_scene_document_model_instances(document, published) == 1
+    assert parent["children"] == [mesh]
+    assert mesh["id"] == 7
+    assert mesh["transform"] == expected["objects"][0]["children"][0]["transform"]
+    assert mesh["components"][0]["data"]["modelNodePath"] == ["NewRoot", "Fern"]
+    assert mesh["components"][0]["data"]["materials"] == ["authored-material"]
 
 
 def test_deleted_generated_parent_does_not_delete_surviving_child_identity():
@@ -140,7 +175,8 @@ def test_deleted_generated_parent_does_not_delete_surviving_child_identity():
         ["OldParent"],
         children=(child,),
     )
-    document = {"objects": [parent]}
+    root = _root(parent)
+    document = {"objects": [root]}
 
     changed = reconcile_scene_document_model_instances(
         document,
@@ -152,7 +188,7 @@ def test_deleted_generated_parent_does_not_delete_surviving_child_identity():
     )
 
     assert changed == 2
-    assert document["objects"] == [child]
+    assert root["children"] == [child]
     assert child["components"][0]["data"]["modelNodePath"] == [
         "NewParent",
         "MovedChild",
@@ -169,7 +205,8 @@ def test_deleted_identity_keeps_authored_object_but_retires_imported_geometry():
         ["Root", "Deleted"],
         components=(collider, authored),
     )
-    document = {"objects": [old]}
+    root = _root(old)
+    document = {"objects": [root]}
 
     changed = reconcile_scene_document_model_instances(
         document,
@@ -177,7 +214,7 @@ def test_deleted_identity_keeps_authored_object_but_retires_imported_geometry():
     )
 
     assert changed == 3
-    assert document["objects"] == [old]
+    assert root["children"] == [old]
     assert old["components"] == [authored]
     assert "model_source" not in old
 
@@ -215,6 +252,49 @@ def test_malformed_manifest_fails_instead_of_retiring_scene_content(manifest, di
         reconcile_scene_document_model_instances(document, _Database(manifest))
 
     assert document["objects"] == [old]
+
+
+def test_legacy_copied_model_node_is_detached_without_losing_authored_data(monkeypatch):
+    generated = _scene_node("Mesh", 3, ["Mesh"], components=(_renderer("stable", ["Mesh"]),))
+    authored = {"type_id": "python:gameplay.Marker", "data": {"value": 9}}
+    renderer = _renderer("stable", ["Mesh"])
+    duplicate = _scene_node("Authored Copy", 4, ["Mesh"], components=(renderer, authored))
+    duplicate["transform"]["position"] = [2.0, 0.0, 0.0]
+    root = _root(generated, duplicate)
+    document = {"objects": [root]}
+    database = _Database([{"path": ["Mesh"], "subresource_id": "stable"}])
+    monkeypatch.setattr(
+        "infernux.engine.model_instance_sync._load_model_source_nodes",
+        lambda guid: (_source("Mesh", -1, 0),),
+    )
+
+    assert reconcile_scene_document_model_source_graphs(document, database) == 1
+    assert reconcile_scene_document_model_source_graphs(document, database) == 0
+    assert root["children"] == [generated, duplicate]
+    assert generated["model_source"]["path"] == ["Mesh"]
+    assert "model_source" not in duplicate
+    assert duplicate["id"] == 4 and duplicate["transform"]["position"] == [2.0, 0.0, 0.0]
+    assert duplicate["components"] == [renderer, authored]
+    assert renderer["data"]["modelSubresourceId"] == "stable"
+
+
+def test_nested_instances_of_same_asset_keep_their_own_model_source(monkeypatch):
+    outer_mesh = _scene_node("Mesh", 3, ["Mesh"], components=(_renderer("stable", ["Mesh"]),))
+    inner_mesh = _scene_node("Mesh", 5, ["Mesh"], components=(_renderer("stable", ["Mesh"]),))
+    inner = _scene_node("Nested Instance", 4, [], children=(inner_mesh,))
+    outer = _root(outer_mesh, inner)
+    database = _Database([{"path": ["Mesh"], "subresource_id": "stable"}])
+    monkeypatch.setattr(
+        "infernux.engine.model_instance_sync._load_model_source_nodes",
+        lambda guid: (_source("Mesh", -1, 0),),
+    )
+
+    assert reconcile_scene_document_model_source_graphs({"objects": [outer]}, database) == 0
+    assert retire_copied_model_source_links(outer) == 0
+    partial = _scene_node("Copied Node", 6, ["Pivot"], children=(outer_mesh, inner))
+    assert retire_copied_model_source_links(partial) == 2
+    assert "model_source" not in partial and "model_source" not in outer_mesh
+    assert inner["model_source"]["path"] == [] and inner_mesh["model_source"]["path"] == ["Mesh"]
 
 
 def test_source_graph_reparent_and_pivot_rename_are_atomic_and_preserve_authored_state(monkeypatch):

@@ -27,6 +27,9 @@ struct SceneVisibilityView {
     uint has_device_bounds;
     uint instance_count;
     uint instance_groups_x;
+    uint pose_first_model;
+    uint pose_prev_first_model;
+    uint pose_first_bounds;
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<SceneVisibilityView> view;
@@ -65,8 +68,19 @@ void initialize_instances(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         instance_aux[index * 6u + column] = asuint(float4(seed.previous[0][column], seed.previous[1][column], seed.previous[2][column], w));
     }
     instance_skins[index] = uint4(0u);
-    instance_aux[index * 6u + 4u] = seed.object;
-    instance_aux[index * 6u + 5u] = seed.pose;
+    uint4 object = seed.object;
+    uint4 pose = seed.pose;
+    if ((object.z & 4u) != 0u && (view.pose_first_bounds & 0x80000000u) != 0u) {
+        if ((view.pose_prev_first_model & 0x80000000u) != 0u)
+            object.z |= 1u;
+        else
+            object.z &= ~1u;
+        pose.x += view.pose_first_model;
+        pose.y += view.pose_prev_first_model & 0x7fffffffu;
+        pose.z += view.pose_first_bounds & 0x7fffffffu;
+    }
+    instance_aux[index * 6u + 4u] = object;
+    instance_aux[index * 6u + 5u] = pose;
 }
 
 static const uint tile_size = 64u;
@@ -155,7 +169,7 @@ void classify_pose_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane < tile.y) {
         SceneCandidate candidate = candidates[tile.x + lane];
         if (view.plane_mask != 0u && (view.layer_mask & candidate.source.y) != 0u) {
-            PoseBounds bounds = pose_bounds[candidate.source.w];
+            PoseBounds bounds = pose_bounds[(view.pose_first_bounds & 0x7fffffffu) + candidate.source.w];
             candidate.bounds_min = bounds.minimum;
             candidate.bounds_max = bounds.maximum;
             // Invalid bounds keep the instance available for the graphics pass.

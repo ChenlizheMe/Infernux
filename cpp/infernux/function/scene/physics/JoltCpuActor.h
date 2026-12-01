@@ -11,6 +11,7 @@
 
 namespace infernux
 {
+class JoltCpuBodyReservation;
 
 /// Prepared authoring for the native CPU solver.
 /// Geometry, COM and inertia use the same authoring functions as GPU actors.
@@ -27,8 +28,9 @@ struct PreparedCpuActor
     bool authoredDynamic = false;
     PhysicsTargetReference bodyTarget;
     PhysicsActorPublication publication;
+    std::shared_ptr<JoltCpuBodyReservation> reservedCreation;
 };
 
-[[nodiscard]] PreparedCpuActor PrepareJoltCpuActor(PhysicsActorAuthoring actor);
+[[nodiscard]] PreparedCpuActor PrepareJoltCpuActor(PhysicsActorAuthoring actor, bool authoring = false);
 
 } // namespace infernux

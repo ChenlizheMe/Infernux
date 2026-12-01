@@ -240,7 +240,7 @@ inline std::unordered_set<ImFont *> &GetEngineFonts()
 }
 
 // Remove path aliases immediately, but keep atlas-owned font storage alive
-// until the GUI's next frame boundary has drained its submitted GPU work.
+// until submitted GPU work and cached GUI draw data no longer use it.
 inline bool InvalidateFontPath(const std::string &path)
 {
     const std::string requestKey = LexicalFilesystemPathKey(path);
@@ -272,10 +272,12 @@ inline bool InvalidateFontPath(const std::string &path)
 
 inline void CollectRetiredFonts()
 {
-    // Caller owns the main-thread, between-frame and GPU-completion boundary.
-    for (ImFont *font : GetRetiredFonts())
-        font->OwnerAtlas->RemoveFont(font);
-    GetRetiredFonts().clear();
+    auto &retired = GetRetiredFonts();
+    for (ImFont *font : retired) {
+        if (font != nullptr && font->OwnerAtlas != nullptr && !GetEngineFonts().count(font))
+            font->OwnerAtlas->RemoveFont(font);
+    }
+    retired.clear();
 }
 
 // The editor/player GUI installs one authoritative engine font at startup.
@@ -520,6 +522,7 @@ inline void PushLine(TextLayoutResult &result, const char *textBegin, const char
 }
 
 TextLayoutResult LayoutText(const TextLayoutParams &params);
+TextLayoutResult LayoutTextIncremental(const TextLayoutParams &params, const TextLayoutResult *previous);
 std::shared_ptr<TextLayoutResult> CreateTextLayout(const TextLayoutParams &params);
 
 void RenderLine(ImDrawList *drawList, const TextLayoutResult &layout, const TextLine &line, float x, float y,

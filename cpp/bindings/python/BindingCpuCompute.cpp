@@ -1,5 +1,7 @@
 #include "BindingRegistration.h"
 #include <core/compute/CpuRangeSlice.h>
+#include <function/renderer/rhi/RhiCpuComputeWork.h>
+#include <platform/filesystem/NativeModule.h>
 #include <cstring>
 #include <limits>
 #include <pybind11/numpy.h>
@@ -152,5 +154,58 @@ void RegisterCpuComputeBindings(pybind11::module_ &m)
                 return py::make_tuple(result.result, result.nanoseconds, result.operationNanoseconds);
             },
             py::arg("values"), py::arg("ranges") = Selections{});
+#if defined(INX_PLATFORM_WINDOWS) || defined(INX_PLATFORM_LINUX) || defined(INX_PLATFORM_ANDROID) ||                   \
+    defined(INX_PLATFORM_MACOS) || defined(__EMSCRIPTEN__)
+    using WorkSlots = std::vector<std::pair<std::shared_ptr<rhi::TensorBuffer>, bool>>;
+    using WorkPorts = std::vector<std::tuple<std::string, uint32_t, uint64_t, uint64_t, bool>>;
+    using WorkOperations = std::vector<std::tuple<std::shared_ptr<NativeModule>, std::string,
+                                                  std::vector<std::pair<uint32_t, bool>>, uint32_t,
+                                                  std::vector<uint32_t>>>;
+    py::class_<CpuWorkRecipe, std::shared_ptr<CpuWorkRecipe>>(m, "_CpuWorkRecipe")
+        .def(py::init([](const WorkSlots &prototypes, const WorkPorts &portValues,
+                         const std::vector<uint32_t> &kindValues, const WorkOperations &values) {
+            std::vector<CpuWorkSlot> allocations;
+            allocations.reserve(prototypes.size());
+            for (const auto &[prototype, privateAllocation] : prototypes) {
+                if (!prototype || prototype->GetDevice() != rhi::TensorDevice::Cpu || !prototype->IsContiguous())
+                    throw py::value_error("CPU Work requires contiguous CPU allocations");
+                auto external = privateAllocation ? nullptr : rhi::TensorBuffer::CreateCpu(
+                    prototype->GetShape(), prototype->GetDType(),
+                    static_cast<const rhi::TensorBuffer &>(*prototype).GetCpuDataPtr());
+                allocations.push_back({prototype->GetShape(), prototype->GetDType(), std::move(external)});
+            }
+            std::vector<rhi::ComputeWorkPort> ports;
+            ports.reserve(portValues.size());
+            for (const auto &[name, slot, offset, bytes, input] : portValues)
+                ports.push_back({name, {slot, offset, bytes}, input});
+            std::vector<CpuRangeValueKind> kinds;
+            kinds.reserve(kindValues.size());
+            for (const auto kind : kindValues) {
+                if (kind > static_cast<uint32_t>(CpuRangeValueKind::Int32))
+                    throw py::value_error("unknown CPU Work operand kind");
+                kinds.push_back(static_cast<CpuRangeValueKind>(kind));
+            }
+            std::vector<CpuWorkOperation> operations;
+            operations.reserve(values.size());
+            for (const auto &[module, symbol, arguments, domain, completeWrites] : values) {
+                if (!module)
+                    throw py::value_error("CPU Work requires a native module");
+                module->RequirePublished();
+                CpuRangeOperation range{reinterpret_cast<CpuRangeEntry>(module->Address(symbol)), {}, domain};
+                range.operands.reserve(arguments.size());
+                for (const auto &[binding, writable] : arguments)
+                    range.operands.push_back({binding, writable});
+                operations.push_back({module, std::move(range), completeWrites});
+            }
+            return std::make_shared<CpuWorkRecipe>(std::move(allocations), std::move(ports), std::move(kinds),
+                                                    std::move(operations));
+        }))
+        .def_property_readonly("ports", [](const CpuWorkRecipe &recipe) {
+            WorkPorts result;
+            for (const auto &port : recipe.GetPorts())
+                result.emplace_back(port.name, port.range.slot, port.range.offset, port.range.byteSize, port.input);
+            return result;
+        });
+#endif
 }
 } // namespace infernux

@@ -25,6 +25,9 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"contact_adhesion"},
     {"contact_cg"},
     {"contact_constraints"},
+    {"contact_force_adjoint"},
+    {"constraint_adjoint"},
+    {"constraint_pcg"},
     {"contact_newton"},
     {"contact_reports"},
     {"convex_contacts"},
@@ -48,6 +51,8 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"render_poses"},
     {"rk4"},
     {"scene_ccd"},
+    {"scene_joint_reactions"},
+    {"scene_step_adjoint"},
     {"shape_cast"},
     {"sleep"},
     {"spatial_constraints"},
@@ -71,6 +76,7 @@ inline constexpr InxPhyGpuProgramSource InxPhyGpuProgramSources[] = {
     {"position", true},
     {"sleep", true},
     {"spatial_constraints", true},
+    {"scene_joint_reactions", true},
     {"wrench", true},
 };
 

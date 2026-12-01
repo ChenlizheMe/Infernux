@@ -161,8 +161,8 @@ _PARTICLE_COLLISION_ROOT_TYPES = frozenset(
     }
 )
 
-# Wait and Until are first-class lifecycle operations backed by independent
-# Vulkan continuation lanes for Init, Update, Rendering, and Collision.
+# Wait and Until use separate continuation state for Init, Update,
+# Rendering, and Collision.
 _PROPERTY_ENUM_VALUES = {
     "alignment": ("camera_plane", "camera_position", "axis", "velocity"),
     "sort": ("none", "back_to_front", "front_to_back"),
@@ -279,8 +279,7 @@ def _canvas_definition(
             ),
         )
         for item in definition.properties
-        if item.id not in hidden_property_ids | {"composition"}
-        if item.value_type.value_type not in {ValueType.CURVE, ValueType.GRADIENT}
+        if item.id not in hidden_property_ids
     ]
     for port in definition.ports:
         if (
@@ -294,12 +293,6 @@ def _canvas_definition(
                 or port_type_overrides.get(port.id)
                 or port.value_type
             )
-            if (
-                resolved_type is not None
-                and resolved_type.value_type
-                in {ValueType.CURVE, ValueType.GRADIENT}
-            ):
-                continue
             resolved_type_name = (
                 resolved_type.value_type.value if resolved_type is not None else "f32"
             )
@@ -331,10 +324,11 @@ def _canvas_definition(
     elif is_event_root:
         root_header = Theme.GRAPH_STAGE_EVENT
     presentation = definition.presentation
+    is_reroute = definition.type_id == "common.reroute"
     default_header = root_header if is_root else Theme.GRAPH_NODE_HEADER
-    default_min_width = 248.0 if is_root else 210.0
+    default_min_width = 84.0 if is_reroute else (248.0 if is_root else 210.0)
     default_deletable = not is_mandatory_root
-    default_body_bottom_pad = detached_fields * 24.0
+    default_body_bottom_pad = 0.0 if is_reroute else detached_fields * 24.0
     default_visual_style = "context" if is_root else "graph"
     return NodeTypeDef(
         type_id=definition.type_id,
@@ -734,7 +728,96 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
     @staticmethod
     def _is_portable_operator(node) -> bool:
         """Return whether a node is a stage-neutral authoring expression."""
-        return bool(node is not None and str(node.type_id).startswith("common."))
+        return bool(
+            node is not None
+            and (
+                str(node.type_id).startswith("common.")
+                or str(node.type_id) == "particle.parameter"
+            )
+        )
+
+    def _upstream_pure_closure(self, node_uid: str) -> set[str] | None:
+        """Return all upstream nodes feeding *node_uid* if all are pure portable expressions."""
+        start = self.find_node(node_uid)
+        if not self._is_portable_operator(start):
+            return None
+        visited: set[str] = set()
+        stack = [str(node_uid)]
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            node = self.find_node(current)
+            if not self._is_portable_operator(node):
+                return None
+            visited.add(current)
+            for link in self.links:
+                if link.target_node == current and link.source_node not in visited:
+                    stack.append(link.source_node)
+        return visited
+
+    def _can_share_cross_stage_value(self, src_node: str, dst_node: str) -> bool:
+        """Return whether *src_node* is a pure expression DAG that can feed *dst_node* across stages."""
+        src_stage = self.stage_for_uid(src_node)
+        dst_stage = self.stage_for_uid(dst_node)
+        if not src_stage or not dst_stage:
+            return False
+        closure = self._upstream_pure_closure(src_node)
+        if not closure:
+            return False
+        target = self.find_node(dst_node)
+        if target is None:
+            return False
+        return all(
+            dst_stage in self._allowed_stages.get(self.find_node(uid).type_id, set())
+            for uid in closure
+            if self.find_node(uid) is not None
+        )
+
+    def stage_swimlanes(self) -> tuple[dict[str, object], ...]:
+        """Return visual stage container bands for canvas background rendering."""
+        titles = {
+            "init": "Initialize",
+            "update": "Update",
+            "collision_enter": "Collision Enter",
+            "collision_stay": "Collision Stay",
+            "collision_exit": "Collision Exit",
+            "rendering": "Output / Rendering",
+        }
+        colors = {
+            "init": Theme.GRAPH_STAGE_INIT,
+            "update": Theme.GRAPH_STAGE_UPDATE,
+            "collision_enter": Theme.GRAPH_STAGE_SPAWN,
+            "collision_stay": Theme.GRAPH_STAGE_SPAWN,
+            "collision_exit": Theme.GRAPH_STAGE_SPAWN,
+            "rendering": Theme.GRAPH_STAGE_OUTPUT,
+        }
+        lanes: list[dict[str, object]] = []
+        for stage in self._visible_stage_ids():
+            base_y = float(self._stage_y.get(stage, 0.0))
+            stage_nodes = [
+                node for node in self.nodes if self.stage_for_uid(node.uid) == stage
+            ]
+            if stage_nodes:
+                x_min = min(float(node.pos_x) for node in stage_nodes) - 48.0
+                x_max = max(float(node.pos_x) + 280.0 for node in stage_nodes) + 48.0
+                y_min = min(base_y - 28.0, min(float(node.pos_y) for node in stage_nodes) - 28.0)
+                y_max = max(base_y + 172.0, max(float(node.pos_y) + 140.0 for node in stage_nodes) + 24.0)
+            else:
+                x_min, x_max = -48.0, 520.0
+                y_min, y_max = base_y - 28.0, base_y + 172.0
+            lanes.append(
+                {
+                    "stage": stage,
+                    "title": titles.get(stage, f"Event ({stage.removeprefix('event.')[:8]})"),
+                    "color": colors.get(stage, Theme.GRAPH_STAGE_EVENT),
+                    "x_min": x_min,
+                    "y_min": y_min,
+                    "x_max": x_max,
+                    "y_max": y_max,
+                }
+            )
+        return tuple(lanes)
 
     def _portable_component(self, node_uid: str) -> set[str]:
         """Collect the connected pure-operator island containing *node_uid*."""
@@ -927,10 +1010,28 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
             particle_attribute_cache_id,
             particle_attribute_capture_id,
             particle_attribute_zero,
+            particle_named_attribute_id,
         )
 
         attributes = dict(self._base_attribute_catalog)
         for node in self.nodes:
+            if node.type_id == "particle.attribute.set_named":
+                try:
+                    value_type = TypeRef(
+                        ValueType(str(node.data.get("value_type", "f32"))),
+                        CoordinateSpace(str(node.data.get("value_space", "none"))),
+                    )
+                    name = str(node.data.get("name", "custom_attr")).strip() or "custom_attr"
+                    attribute = ParticleAttribute(
+                        particle_named_attribute_id(name),
+                        name,
+                        value_type,
+                        particle_attribute_zero(value_type),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                attributes.setdefault(attribute.stable_id, attribute)
+                continue
             if node.type_id != "particle.attribute.cache":
                 continue
             stage = self.stage_for_uid(node.uid)
@@ -988,6 +1089,19 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
 
         self._attribute_catalog = attributes
         self._attribute_catalog_dirty = False
+
+    def _named_attribute_for_node(self, node):
+        if node is None or node.type_id != "particle.attribute.set_named":
+            return None
+        from infernux.particle.asset import particle_named_attribute_id
+
+        self._ensure_attribute_catalog()
+        name = str(node.data.get("name", "custom_attr")).strip() or "custom_attr"
+        try:
+            stable_id = particle_named_attribute_id(name)
+        except ValueError:
+            return None
+        return self._attribute_catalog.get(stable_id)
 
     def _cache_attribute_for_node(self, node):
         if node is None or node.type_id != "particle.attribute.cache":
@@ -1289,9 +1403,13 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
         attribute_name = ATTRIBUTE_NODE_NAMES.get(node.type_id)
         if attribute_name is not None:
             composition = str(node.data.get("composition", "set"))
-            selected_cache = self._cache_attribute_for_node(node)
+            selected_cache = (
+                self._cache_attribute_for_node(node)
+                or self._named_attribute_for_node(node)
+            )
             cache_value_connected = (
-                node.type_id == "particle.attribute.cache"
+                node.type_id
+                in {"particle.attribute.cache", "particle.attribute.set_named"}
                 and any(
                     link.target_node == node.uid and link.target_pin == "value"
                     for link in self.links
@@ -1329,6 +1447,8 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
                 hidden_property_ids=(
                     {"value_type", "value_space"}
                     if node.type_id == "particle.attribute.cache"
+                    else {"value_space"}
+                    if node.type_id == "particle.attribute.set_named"
                     else ()
                 ),
             )
@@ -1588,10 +1708,19 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
         source_stage = self.stage_for_uid(src_node)
         target_stage = self.stage_for_uid(dst_node)
         rehome_plan = self._portable_rehome_plan(src_node, dst_node)
+        can_share_pure = (
+            source_stage != target_stage
+            and rehome_plan is None
+            and self._can_share_cross_stage_value(src_node, dst_node)
+        )
         if (
             not source_stage
             or not target_stage
-            or (source_stage != target_stage and rehome_plan is None)
+            or (
+                source_stage != target_stage
+                and rehome_plan is None
+                and not can_share_pure
+            )
         ):
             return LinkValidationResult(
                 False, "cross_stage", "Particle stage chains cannot be connected"
@@ -1607,7 +1736,8 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
         cache_type_inference = (
             basic.code == "type_mismatch"
             and inference_target is not None
-            and inference_target.type_id == "particle.attribute.cache"
+            and inference_target.type_id
+            in {"particle.attribute.cache", "particle.attribute.set_named"}
             and dst_pin == "value"
         )
         if not basic and basic.code != "type_mismatch" and not cache_type_inference:
@@ -1622,6 +1752,10 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
             return LinkValidationResult(False, "missing_port", "Link endpoint port does not exist")
         if source_port.kind is not target_port.kind:
             return LinkValidationResult(False, "kind_mismatch", "Graph port kinds do not match")
+        if can_share_pure and target_port.kind is not PortKind.VALUE:
+            return LinkValidationResult(
+                False, "cross_stage", "Particle stage chains cannot be connected"
+            )
         source_type = self._effective_port_type(source, source_port)
         target_type = self._effective_port_type(target, target_port)
         if (
@@ -1647,7 +1781,8 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
                 )
         cache_type_inference = (
             target is not None
-            and target.type_id == "particle.attribute.cache"
+            and target.type_id
+            in {"particle.attribute.cache", "particle.attribute.set_named"}
             and dst_pin == "value"
         )
         if cache_type_inference and source_type is not None:
@@ -1680,7 +1815,12 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
 
     def _infer_cache_type(self, src_node: str, src_pin: str, dst_node: str, dst_pin: str) -> None:
         target = self.find_node(dst_node)
-        if target is None or target.type_id != "particle.attribute.cache" or dst_pin != "value":
+        if (
+            target is None
+            or target.type_id
+            not in {"particle.attribute.cache", "particle.attribute.set_named"}
+            or dst_pin != "value"
+        ):
             return
         source = self.find_node(src_node)
         definition = self._definitions.get(source.type_id) if source else None
@@ -1691,16 +1831,21 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
         from infernux.particle.asset import (
             particle_attribute_cache_id,
             particle_attribute_zero,
+            particle_named_attribute_id,
         )
 
-        cache_id = particle_attribute_cache_id(
-            self.stage_for_uid(target.uid), self._document_uid(target.uid)
-        )
+        if target.type_id == "particle.attribute.set_named":
+            name = str(target.data.get("name", "custom_attr")).strip() or "custom_attr"
+            target_attr_id = particle_named_attribute_id(name)
+        else:
+            target_attr_id = particle_attribute_cache_id(
+                self.stage_for_uid(target.uid), self._document_uid(target.uid)
+            )
         dependents = [
             node.uid
             for node in self.nodes
             if node.type_id == "particle.attribute.get"
-            and str(node.data.get("attribute", "")) == cache_id
+            and str(node.data.get("attribute", "")) == target_attr_id
         ]
         self.rebuild_nodes(
             {
@@ -1717,13 +1862,21 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
         checkpoint = self.capture_authoring_state()
         try:
             rehome_plan = self._portable_rehome_plan(src_node, dst_node)
+            shared_cross_stage = False
             if self.stage_for_uid(src_node) != self.stage_for_uid(dst_node):
-                if rehome_plan is None:
+                if rehome_plan is not None:
+                    node_ids = self._apply_portable_rehome(rehome_plan)
+                    src_node = node_ids.get(src_node, src_node)
+                    dst_node = node_ids.get(dst_node, dst_node)
+                elif self._can_share_cross_stage_value(src_node, dst_node):
+                    shared_cross_stage = True
+                else:
                     return None
-                node_ids = self._apply_portable_rehome(rehome_plan)
-                src_node = node_ids.get(src_node, src_node)
-                dst_node = node_ids.get(dst_node, dst_node)
-            stage = self.stage_for_uid(src_node)
+            stage = (
+                self.stage_for_uid(dst_node)
+                if shared_cross_stage
+                else self.stage_for_uid(src_node)
+            )
             raw_uid = str(uid) if uid else uuid.uuid4().hex[:8]
             canvas_uid = (
                 raw_uid
@@ -1747,14 +1900,19 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
             raw_link_uid = self._document_uid(link_uid)
             rehome_plan = self._portable_rehome_plan(src_node, dst_node)
             if self.stage_for_uid(src_node) != self.stage_for_uid(dst_node):
-                if rehome_plan is None:
+                if rehome_plan is not None:
+                    node_ids = self._apply_portable_rehome(rehome_plan)
+                    src_node = node_ids.get(src_node, src_node)
+                    dst_node = node_ids.get(dst_node, dst_node)
+                    link_uid = self._canvas_uid(
+                        self.stage_for_uid(src_node), raw_link_uid
+                    )
+                elif self._can_share_cross_stage_value(src_node, dst_node):
+                    link_uid = self._canvas_uid(
+                        self.stage_for_uid(dst_node), raw_link_uid
+                    )
+                else:
                     return None
-                node_ids = self._apply_portable_rehome(rehome_plan)
-                src_node = node_ids.get(src_node, src_node)
-                dst_node = node_ids.get(dst_node, dst_node)
-                link_uid = self._canvas_uid(
-                    self.stage_for_uid(src_node), raw_link_uid
-                )
             link = super().replace_link(
                 link_uid, src_node, src_pin, dst_node, dst_pin
             )
@@ -1794,37 +1952,86 @@ class ParticleEmitterGraphAuthoringModel(NodeGraph):
     def to_documents(self) -> dict[str, GraphDocument | None]:
         result = {}
         for stage in self._stages:
+            stage_nodes = [
+                node for node in self.nodes if self.stage_for_uid(node.uid) == stage
+            ]
+            stage_links = [
+                link for link in self.links if self.stage_for_uid(link.uid) == stage
+            ]
+            # Materialize any upstream cross-stage pure expression subgraph
+            # referenced by links targeting this stage.
+            uid_map: dict[str, str] = {
+                node.uid: self._document_uid(node.uid) for node in stage_nodes
+            }
+            used_doc_uids: set[str] = set(uid_map.values())
+            extra_canvas_uids: list[str] = []
+            extra_seen: set[str] = set()
+            pending_links = list(stage_links)
+            extra_links: list = []
+            visited_link_uids: set[str] = {lk.uid for lk in stage_links}
+            while pending_links:
+                lk = pending_links.pop(0)
+                src_uid = lk.source_node
+                if src_uid not in uid_map and src_uid not in extra_seen:
+                    src_node = self.find_node(src_uid)
+                    if src_node is not None and self._is_portable_operator(src_node):
+                        extra_seen.add(src_uid)
+                        extra_canvas_uids.append(src_uid)
+                        candidate_doc_uid = self._document_uid(src_uid)
+                        if candidate_doc_uid in used_doc_uids:
+                            src_stage_slug = self.stage_for_uid(src_uid).replace(".", "_")
+                            candidate_doc_uid = f"shared_{src_stage_slug}_{candidate_doc_uid}"
+                        used_doc_uids.add(candidate_doc_uid)
+                        uid_map[src_uid] = candidate_doc_uid
+                        for upstream_lk in self.links:
+                            if (
+                                upstream_lk.target_node == src_uid
+                                and upstream_lk.uid not in visited_link_uids
+                            ):
+                                visited_link_uids.add(upstream_lk.uid)
+                                extra_links.append(upstream_lk)
+                                pending_links.append(upstream_lk)
+
+            all_canvas_nodes = stage_nodes + [
+                self.find_node(uid)
+                for uid in extra_canvas_uids
+                if self.find_node(uid) is not None
+            ]
             nodes = tuple(
                 GraphNodeRecord(
-                    self._document_uid(node.uid),
+                    uid_map[node.uid],
                     node.type_id,
                     (node.pos_x, node.pos_y - self._stage_y[stage]),
                     copy.deepcopy(node.data),
                 )
-                for node in self.nodes
-                if self.stage_for_uid(node.uid) == stage
+                for node in all_canvas_nodes
             )
             links = []
-            for link in self.links:
-                if self.stage_for_uid(link.uid) != stage:
+            used_link_uids: set[str] = set()
+            for link in (*stage_links, *extra_links):
+                if link.source_node not in uid_map or link.target_node not in uid_map:
                     continue
                 source = self.find_node(link.source_node)
                 definition = self.definition_for_node(source)
                 port = definition.port(link.source_pin) if definition else None
                 if port is None:
                     raise ValueError(f"link {link.uid!r} has an unknown source port")
+                doc_link_uid = self._document_uid(link.uid)
+                if doc_link_uid in used_link_uids:
+                    doc_link_uid = f"shared_{doc_link_uid}"
+                used_link_uids.add(doc_link_uid)
                 links.append(
                     GraphLinkRecord(
-                        self._document_uid(link.uid),
-                        self._document_uid(link.source_node),
+                        doc_link_uid,
+                        uid_map[link.source_node],
                         link.source_pin,
-                        self._document_uid(link.target_node),
+                        uid_map[link.target_node],
                         link.target_pin,
                         port.kind,
                     )
                 )
             original = self._documents[stage]
-            if not nodes and stage in {
+            if not stage_nodes and stage in {
                 "collision_enter",
                 "collision_stay",
                 "collision_exit",

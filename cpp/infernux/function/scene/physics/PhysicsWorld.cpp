@@ -54,8 +54,7 @@ class JoltAuthoringRuntime final
     JPH::Factory *m_ownedFactory = nullptr;
 };
 
-
-}
+} // namespace
 
 PhysicsWorld &PhysicsWorld::Instance()
 {
@@ -72,8 +71,10 @@ PhysicsWorld::~PhysicsWorld()
 }
 void PhysicsWorld::RequireOwnerThread() const
 {
-    if (m_ownerThreadId != std::thread::id{} && m_ownerThreadId != std::this_thread::get_id())
-        throw std::logic_error("Physics requires its engine owner thread");
+    const auto caller = std::this_thread::get_id();
+    if (m_ownerThreadId == std::thread::id{} || m_ownerThreadId == caller)
+        return;
+    throw std::logic_error("Physics requires its engine owner thread");
 }
 void PhysicsWorld::BindGpuServices(std::unique_ptr<rhi::ComputeHost> host, FrameWorkOwner *work)
 {
@@ -110,8 +111,11 @@ bool PhysicsDomain::UsesGpu() const noexcept
 }
 void PhysicsWorld::RegisterDomain(PhysicsDomain &domain)
 {
-    m_domains.insert(&domain);
-    auto &store = PhysicsECSStore::Instance();
+    {
+        std::lock_guard lock(m_domainsMutex);
+        m_domains.insert(&domain);
+    }
+    auto &store = *domain.owner.stores.physics;
     for (const auto handle : domain.recreateActors) {
         if (!store.IsValid(handle))
             continue;
@@ -127,8 +131,11 @@ void PhysicsWorld::EnsureCpuReady(PhysicsDomain &domain)
     RequireHealthyStep(domain);
     if (!m_initialized || domain.retiring || domain.UsesGpu())
         throw std::logic_error("CPU physics requires a live CPU physics scene");
-    if (!m_cpuServices)
-        m_cpuServices = std::make_unique<CpuServices>(EngineConfig::Get());
+    {
+        std::lock_guard lock(m_domainsMutex);
+        if (!m_cpuServices)
+            m_cpuServices = std::make_unique<CpuServices>(EngineConfig::Get());
+    }
     if (!domain.cpuScene) {
         auto scene = std::make_shared<JoltCpuScene>(EngineConfig::Get(), m_cpuServices->layers,
                                                     m_cpuServices->broadphaseFilter, m_cpuServices->pairFilter);
@@ -149,7 +156,12 @@ PhysicsWorld::GpuPublicationReader &PhysicsWorld::EnsureGpuPublicationReader()
 }
 void PhysicsWorld::Shutdown()
 {
-    for (auto *domain : m_domains) {
+    std::vector<PhysicsDomain *> domainsSnapshot;
+    {
+        std::lock_guard lock(m_domainsMutex);
+        domainsSnapshot.assign(m_domains.begin(), m_domains.end());
+    }
+    for (auto *domain : domainsSnapshot) {
         domain->RetireInxPhyGpuFixed();
         domain->nativeTopology.reset();
         domain->nativeRuntime.reset();
@@ -159,7 +171,6 @@ void PhysicsWorld::Shutdown()
         domain->rendering.ready.reset();
         if (auto pose = std::exchange(domain->presentationPoseReads, {}))
             GpuPublicationReader::Cancel(pose->request);
-        GpuPublicationReader::Cancel(domain->participantOutput);
         if (domain->pointerHover)
             GpuPublicationReader::Cancel(domain->pointerHover->request);
         domain->pointerHover.reset();
@@ -175,9 +186,16 @@ void PhysicsWorld::Shutdown()
         domain->cpuFixedAdmitted = false;
         domain->requestedMotion.clear();
     }
-    m_bodyActors.clear();
-    m_bodyDirectory.clear();
-    for (auto *domain : m_domains) {
+    for (auto &chunkSlot : m_bodyChunks) {
+        if (auto *chunk = chunkSlot.exchange(nullptr, std::memory_order_acq_rel))
+            delete chunk;
+    }
+    {
+        std::unique_lock overflowLock(m_overflowBodyMutex);
+        m_overflowBodies.clear();
+    }
+    for (auto *domain : domainsSnapshot) {
+        domain->bodyActors.clear();
         domain->bodyIds.clear();
         domain->pendingStatic.clear();
         domain->pendingStaticMoves.clear();
@@ -189,7 +207,10 @@ void PhysicsWorld::Shutdown()
     m_gpuPairQuery.reset();
     m_gpuPublicationReader.reset();
     m_cpuServices.reset();
-    m_domains.clear();
+    {
+        std::lock_guard lock(m_domainsMutex);
+        m_domains.clear();
+    }
     m_runningGpuBatches.clear();
     m_gpuHost.reset();
     m_gpuWork = nullptr;
@@ -221,7 +242,7 @@ PhysicsContactPublication::Policy PhysicsWorld::CaptureContactPolicy(const Physi
 {
     PhysicsContactPublication::Policy policy{
         domain.contactEventStreamEnabled, domain.contactIncludeTriggers, domain.contactImpulseStreamEnabled, {}};
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = *domain.owner.stores.physics;
     std::vector<uint32_t> bodies;
     const auto addActor = [&](PhysicsActorHandle handle) {
         if (!store.IsValid(handle))
@@ -256,7 +277,6 @@ PhysicsContactPublication::Policy PhysicsWorld::CaptureContactPolicy(const Physi
     return policy;
 }
 
-
 bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
 {
     if (!EnsureStaticBoundaries(domain))
@@ -271,9 +291,25 @@ bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
         SealStaticFixedMoves(domain);
         return true;
     }
+    PrepareCpuFixed(domain);
+    if (domain.cpuFixedAdmitted)
+        SolveCpuFixed(domain);
+    return true;
+}
+
+void PhysicsWorld::PrepareCpuFixed(PhysicsDomain &domain)
+{
+    domain.cpuParticipants.clear();
+    if (!domain.participants.empty()) {
+        if (!ServiceParticipantPreparation())
+            throw std::runtime_error("CPU physics participant initialization is still pending");
+        FreezeParticipantOutputs(domain);
+        for (const auto &reference : domain.participants)
+            if (auto participant = reference.lock(); participant && participant->IsActive())
+                domain.cpuParticipants.emplace_back(participant, participant->CapturePrefix());
+    }
     QueueStaticFixedMoves(domain);
-    auto policy = CaptureContactPolicy(domain);
-    domain.admittedContactPolicy = std::move(policy);
+    domain.admittedContactPolicy = CaptureContactPolicy(domain);
     SealStaticFixedMoves(domain);
     domain.cpuFixedAdmitted = bool(domain.cpuControl);
     if (domain.cpuFixedAdmitted) {
@@ -284,13 +320,97 @@ bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
         system.SetGravity(domain.admittedGravity);
         system.SetPhysicsSettings(domain.admittedCpuSettings);
         domain.cpuScene->SetIgnoredPairs(CaptureColliderPairs(domain));
-        const ContactStreamIdentity identity{domain.owner.id, domain.stepEpoch, domain.stepIndex};
+    } else {
+        const auto nowNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        domain.lastStepSubmitNs = domain.lastStepCompleteNs = nowNs;
+        domain.lastStepDeviceNs = 0;
+    }
+}
+
+void PhysicsWorld::SolveCpuFixed(PhysicsDomain &domain)
+{
+    const ContactStreamIdentity identity{domain.owner.id, domain.stepEpoch, domain.stepIndex};
+    const auto nowNs = [] {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    };
+    domain.lastStepSubmitNs = nowNs();
+    auto &constraints = domain.cpuScene->Constraints();
+    constraints.BeginReactionStep();
+    const float substepDt = domain.admittedDeltaTime / static_cast<float>(domain.admittedSubsteps);
+    const auto stage = [&](PhysicsParticipantStage phase, uint32_t substep, float duration) {
+        const PhysicsParticipantStageInputs inputs{
+            {duration, domain.admittedDeltaTime}, substep, domain.admittedSubsteps, 0, 1};
+        for (const auto &[participant, prefix] : domain.cpuParticipants)
+            participant->ExecuteCpuStage(phase, inputs, prefix);
+    };
+    std::optional<JoltCpuScene::StepListenerScope> beforeSubstep;
+    std::function<void(uint32_t)> afterSubstep;
+    if (constraints.HasReactionCapture() || !domain.cpuParticipants.empty())
+        afterSubstep = [&, substepDt](uint32_t substep) {
+            const WorldExecutionScope scope(&domain.owner);
+            try {
+                if (beforeSubstep)
+                    beforeSubstep->RethrowIfFailed();
+                if (constraints.HasReactionCapture())
+                    constraints.CaptureReactionSubstep(substepDt, substep);
+                stage(PhysicsParticipantStage::Accept, substep, substepDt);
+            } catch (...) {
+                if (beforeSubstep)
+                    beforeSubstep->RetainFailure(std::current_exception());
+                throw;
+            }
+        };
+    try {
+        struct RigidExchange
+        {
+            const std::vector<uint32_t> *bodyIds;
+            PhysicsParticipant::CpuRigidExchangeBuffers buffers;
+        };
+        std::vector<RigidExchange> exchanges;
+        constexpr auto beforeStages = PhysicsParticipantStageBit(PhysicsParticipantStage::Predict) |
+                                      PhysicsParticipantStageBit(PhysicsParticipantStage::Prepare) |
+                                      PhysicsParticipantStageBit(PhysicsParticipantStage::Exchange);
+        bool needsListener = false;
+        for (const auto &[participant, prefix] : domain.cpuParticipants) {
+            // Predict also installs the captured controls once, even when the
+            // participant has only an Accept recipe.
+            needsListener |= (prefix.stages & beforeStages) != 0 || !prefix.controls.empty();
+            if (!prefix.rigidBodyIds.empty() &&
+                (prefix.stages & PhysicsParticipantStageBit(PhysicsParticipantStage::Exchange)))
+                exchanges.push_back({&prefix.rigidBodyIds, participant->GetCpuRigidExchangeBuffers()});
+        }
+        if (needsListener)
+            beforeSubstep.emplace(*domain.cpuScene, [&](uint32_t substep, float duration) {
+                const WorldExecutionScope scope(&domain.owner);
+                stage(PhysicsParticipantStage::Predict, substep, duration);
+                for (const auto &exchange : exchanges)
+                    domain.cpuScene->CaptureParticipantMotion(*exchange.bodyIds, exchange.buffers.motion);
+                stage(PhysicsParticipantStage::Prepare, substep, duration);
+                stage(PhysicsParticipantStage::Exchange, substep, duration);
+                // Check every response before any target is changed. The
+                // complete-write proof supplies fresh deltas for each call.
+                for (const auto &exchange : exchanges)
+                    domain.cpuScene->ValidateParticipantImpulses(*exchange.bodyIds, exchange.buffers.impulses);
+                for (const auto &exchange : exchanges)
+                    domain.cpuScene->ApplyParticipantImpulses(*exchange.bodyIds, exchange.buffers.impulses);
+            });
         const auto error = domain.cpuContacts.Step(m_cpuServices->execution, *domain.cpuScene, domain.admittedDeltaTime,
-                                                   domain.admittedSubsteps, identity, domain.admittedContactPolicy, {});
+                                                   domain.admittedSubsteps, identity, domain.admittedContactPolicy,
+                                                   std::move(afterSubstep));
+        if (beforeSubstep)
+            beforeSubstep->RethrowIfFailed();
+        domain.lastStepCompleteNs = nowNs();
+        domain.lastStepDeviceNs = domain.lastStepCompleteNs - domain.lastStepSubmitNs;
         if (error != JPH::EPhysicsUpdateError::None)
             throw std::runtime_error("CPU physics exceeded its configured native capacity");
+    } catch (...) {
+        constraints.DiscardReactionStep();
+        throw;
     }
-    return true;
 }
 
 void PhysicsWorld::FinishFixed(PhysicsDomain &domain)
@@ -310,10 +430,14 @@ void PhysicsWorld::FinishFixed(PhysicsDomain &domain)
     if (domain.cpuFixedAdmitted) {
         domain.cpuContacts.AcceptCompleted();
         domain.cpuControl->PublishApplied();
+        domain.AcceptJointReactions(domain.cpuScene->Constraints().TakeReactionResults());
         domain.cpuPublication = identity;
         CaptureCpuPoses(domain, true);
     }
     domain.queryGeneration.fetch_add(1, std::memory_order_release);
+    for (const auto &[participant, prefix] : domain.cpuParticipants)
+        participant->AcceptControls(prefix.controls);
+    domain.cpuParticipants.clear();
     domain.requestedMotion.clear();
     domain.stepCompleted = true;
     domain.cpuFixedQueryWrite.reset();
@@ -346,17 +470,17 @@ Rigidbody *PhysicsWorld::FindCpuPoseBody(const PhysicsDomain &domain, uint32_t i
 }
 
 Rigidbody *PhysicsWorld::ResolveCpuPoseBody(const PhysicsDomain &domain, uint32_t id, PhysicsActorHandle actorHandle,
-                                           PhysicsECSStore::RigidbodyHandle rigidbodyHandle) const
+                                            PhysicsECSStore::RigidbodyHandle rigidbodyHandle) const
 {
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = *domain.owner.stores.physics;
     if (!store.IsValid(actorHandle))
         return nullptr;
     const auto &actor = store.GetActor(actorHandle);
     const auto *owner = actor.owner;
     auto *body = actor.rigidbody;
-    if (actor.bodyId != id || actor.runtimeWorld != &domain.owner || actor.sceneSuspended || !owner || owner->IsDestroying() ||
-        !owner->IsActiveInHierarchy() || !body || !body->IsEnabled() || body->IsBeingDestroyed() ||
-        body->IsDestroyed() || body->GetECSHandle() != rigidbodyHandle)
+    if (actor.bodyId != id || actor.runtimeWorld != &domain.owner || actor.sceneSuspended || !owner ||
+        owner->IsDestroying() || !owner->IsActiveInHierarchy() || !body || !body->IsEnabled() ||
+        body->IsBeingDestroyed() || body->IsDestroyed() || body->GetECSHandle() != rigidbodyHandle)
         return nullptr;
     return body;
 }
@@ -366,7 +490,7 @@ void PhysicsWorld::RebaseCpuPoseDescendants(const GameObject &parent) const
     const auto &domain = CurrentDomain();
     if (!domain.cpuScene)
         return;
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *domain.owner.stores.physics;
     const auto rebase = [&](auto &&self, const GameObject &object) -> void {
         const auto handle = store.FindActor(&object);
         if (store.IsValid(handle))
@@ -390,8 +514,8 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
     if (domain.cpuPoses.empty() && (domain.cpuInterpolated.empty() || !advanceInterpolation))
         return {};
 
-    auto &store = PhysicsECSStore::Instance();
-    TransformECSStore::PhysicsPoseReadScope publishing(TransformECSStore::Instance());
+    auto &store = *domain.owner.stores.physics;
+    TransformECSStore::PhysicsPoseReadScope publishing(*domain.owner.stores.transforms);
     using PoseTarget = PhysicsDomain::CpuPoseTarget;
     // Depth buckets persist across publications so a large root-only scene
     // reuses their capacity instead of reallocating every Fixed.
@@ -400,6 +524,7 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
         level.clear();
     if (byDepth.empty())
         byDepth.resize(1);
+    PhysicsPosePublication publication;
     const auto collect = [&](PoseTarget target) {
         size_t depth = 0;
         for (auto *parent = target.body->GetGameObject()->GetParent(); parent; parent = parent->GetParent())
@@ -409,25 +534,73 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
         byDepth[depth].push_back(target);
     };
     const auto pending = [&](uint32_t id) -> const PhysicsDomain::CpuPose * {
-        const auto index = m_bodyActors.at(id).cpuPoseIndex;
+        const auto index = domain.bodyActors.at(id).cpuPoseIndex;
         return index < domain.cpuPoses.size() && domain.cpuPoses[index].pose.bodyId == id ? &domain.cpuPoses[index]
                                                                                           : nullptr;
     };
-    for (const auto &sample : domain.cpuPoses)
-        if (auto *body = ResolveCpuPoseBody(domain, sample.pose.bodyId, sample.actor, sample.rigidbody))
+    for (const auto &sample : domain.cpuPoses) {
+        auto *body = ResolveCpuPoseBody(domain, sample.pose.bodyId, sample.actor, sample.rigidbody);
+        if (!body)
+            continue;
+        GameObject *object = body->GetGameObject();
+        if (object && !object->GetParent() && object->GetChildren().empty()) {
+            const auto id = sample.pose.bodyId;
+            const bool interpolate = body->GetInterpolation() == static_cast<int>(RigidbodyInterpolation::Interpolate);
+            ++publication.syncedBodies;
+            PhysicsBodyMotionState state;
+            state.bodyId = id;
+            state.position = sample.pose.position;
+            state.rotation = sample.pose.rotation;
+            bool moved = body->SyncPhysicsToTransform(state, sample.sleeping, !sample.fixed);
+            const bool applyInterpolation = sample.fixed && !sample.sleeping && interpolate;
+            if (applyInterpolation) {
+                domain.cpuInterpolated.insert(id);
+                ++publication.interpolatedBodies;
+                moved |= body->ApplyInterpolatedTransform(alpha);
+            } else if (!domain.cpuInterpolated.empty()) {
+                domain.cpuInterpolated.erase(id);
+            }
+            publication.changed |= moved;
+        } else {
             collect({body, sample.pose.bodyId, &sample});
+        }
+    }
     if (advanceInterpolation) {
         for (auto it = domain.cpuInterpolated.begin(); it != domain.cpuInterpolated.end();) {
             if (auto *body = FindCpuPoseBody(domain, *it)) {
-                if (!pending(*it))
-                    collect({body, *it});
+                if (!pending(*it)) {
+                    GameObject *object = body->GetGameObject();
+                    if (object && !object->GetParent() && object->GetChildren().empty()) {
+                        const bool interpolate =
+                            body->GetInterpolation() == static_cast<int>(RigidbodyInterpolation::Interpolate);
+                        ++publication.interpolatedBodies;
+                        publication.changed |= body->ApplyInterpolatedTransform(alpha);
+                        if (!interpolate) {
+                            it = domain.cpuInterpolated.erase(it);
+                            continue;
+                        }
+                    } else {
+                        collect({body, *it});
+                    }
+                }
                 ++it;
             } else {
                 it = domain.cpuInterpolated.erase(it);
             }
         }
     }
-    PhysicsPosePublication publication;
+    bool hasHierarchyTargets = false;
+    for (const auto &level : byDepth) {
+        if (!level.empty()) {
+            hasHierarchyTargets = true;
+            break;
+        }
+    }
+    if (!hasHierarchyTargets) {
+        domain.cpuPoses.clear();
+        domain.publishedCpuInterpolationAlpha = alpha;
+        return publication;
+    }
     std::unordered_set<GameObject *> visited;
     if (byDepth.size() > 1)
         visited.reserve(domain.cpuPoses.size() + domain.cpuInterpolated.size());
@@ -460,7 +633,7 @@ PhysicsPosePublication PhysicsWorld::PublishCpuPoses(PhysicsDomain &domain, floa
                 applyInterpolation = sample->fixed && !sample->sleeping && interpolate;
                 if (applyInterpolation)
                     domain.cpuInterpolated.insert(id);
-                else
+                else if (!domain.cpuInterpolated.empty())
                     domain.cpuInterpolated.erase(id);
             } else {
                 applyInterpolation = advanceInterpolation && domain.cpuInterpolated.count(id) != 0;
@@ -502,6 +675,8 @@ PhysicsPosePublication PhysicsWorld::PublishRenderPoses() const
                 manager.NotifyPhysicsPresentation();
             return publication;
         }
+        if (rendering.pendingAsync && !rendering.pendingAsync->pendingAsyncSeal)
+            rendering.ready = std::exchange(rendering.pendingAsync, {});
         const auto &job = rendering.ready;
         if (!job)
             return {};
@@ -509,12 +684,15 @@ PhysicsPosePublication PhysicsWorld::PublishRenderPoses() const
         const bool authorUnchanged = job->keys == CaptureRenderKeys() &&
                                      job->bodyIdentityRevision == domain.bodyIdentityRevision &&
                                      RenderAuthorsCommitted(domain);
-        const bool gpuPublished = rendering.bindings.Publish(*job->output, job->numericalGeneration, authorUnchanged);
+        bool reboundTargets = false;
+        const bool gpuPublished =
+            rendering.bindings.Publish(*job->output, job->numericalGeneration, authorUnchanged, &reboundTargets);
         rendering.acceptedKeys.reset();
         // Record the state after our own publication changes the render revision.
-        // An older export can still publish valid rows without certifying the current author set.
+        // In-place RenderPoseBuffer updates advance PoseRevision directly without
+        // invalidating CPU transform culling caches across thousands of static bounds.
         if (gpuPublished) {
-            manager.NotifyPhysicsPresentation();
+            manager.NotifyPhysicsPresentation(reboundTargets);
             if (authorUnchanged)
                 rendering.acceptedKeys = CaptureRenderKeys();
         }
@@ -533,21 +711,24 @@ void PhysicsWorld::RequireHealthyStep(PhysicsDomain &domain) const
 }
 void PhysicsWorld::FailStep(PhysicsDomain &domain) noexcept
 {
+    auto accepted = std::move(domain.nativeFixedPublication);
     domain.RetireInxPhyGpuFixed();
+    domain.nativeFixedPublication = std::move(accepted);
     GpuPublicationReader::Cancel(domain.participantInitialization);
     domain.cpuContacts.CancelPending();
+    domain.cpuFixedQueryWrite.reset();
     domain.fixedGpuPhase = PhysicsDomain::FixedGpuPhase::Failed;
-    domain.stepCompleted = false;
+    domain.stepPending = domain.stepCompleted = domain.solverStarted = false;
 }
 void PhysicsWorld::RefreshBodySurfaces(PhysicsDomain &domain)
 {
     const auto revision = PhysicMaterial::GetSurfaceRevision();
     if (revision == domain.surfaceRevision)
         return;
-    auto &store = PhysicsECSStore::Instance();
-    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
+    auto &store = *domain.owner.stores.physics;
+    TransformECSStore::PhysicsPoseReadScope authored(*domain.owner.stores.transforms);
     for (const auto id : domain.bodyIds) {
-        auto &actor = store.GetActor(m_bodyActors.at(id).actor);
+        auto &actor = store.GetActor(domain.bodyActors.at(id).actor);
         StageActorModel(actor, actor);
     }
     domain.surfaceRevision = revision;
@@ -572,6 +753,24 @@ PhysicsWorld::RegisterParticipant(const Component &component, PhysicsParticipant
     domain.participants.push_back(participant);
     return participant;
 }
+std::shared_ptr<PhysicsParticipant> PhysicsWorld::RegisterCpuParticipant(
+    const Component &component, PhysicsParticipant::CpuRecipes recipes, PhysicsParticipant::CpuControls controls,
+    uint32_t count, const std::vector<Rigidbody *> &rigidbodies,
+    const PhysicsParticipant::ExchangeStates &exchangeStates)
+{
+    RequireOwnerThread();
+    auto &domain = DomainForComponent(component);
+    RequireHealthyStep(domain);
+    if (domain.UsesGpu())
+        throw std::invalid_argument("CPU physics participants require a CPU physics scene");
+    if (domain.retiring)
+        throw std::logic_error("CPU physics participant owner is retiring");
+    auto participant = std::make_shared<PhysicsParticipant>(component, std::move(recipes), std::move(controls), count,
+                                                          rigidbodies, exchangeStates);
+    EnsureCpuReady(domain);
+    domain.participants.push_back(participant);
+    return participant;
+}
 bool PhysicsWorld::HasActiveParticipants() const
 {
     const auto &values = CurrentDomain().participants;
@@ -587,6 +786,17 @@ bool PhysicsWorld::ServiceParticipantPreparation()
     if (domain.retiring || domain.owner.handle->destroyRequested)
         return true;
     RequireHealthyStep(domain);
+    if (!domain.UsesGpu()) {
+        auto &participants = domain.participants;
+        participants.erase(std::remove_if(participants.begin(), participants.end(), [](const auto &entry) {
+            const auto owner = entry.lock();
+            return !owner || owner->IsRetired();
+        }), participants.end());
+        for (const auto &entry : participants)
+            if (const auto owner = entry.lock(); owner && !owner->IsReady())
+                owner->InitializeCpu();
+        return true;
+    }
     if (domain.participantInitialization) {
         if (!GpuPublicationReader::Ready(*domain.participantInitialization))
             return false;
@@ -610,36 +820,39 @@ bool PhysicsWorld::ServiceParticipantPreparation()
             {nullptr, [owner = std::move(owner)] { return owner->PrepareInitialize(); }});
         return false;
     }
+    if (!values.empty() && !domain.nativeFixedPublication) {
+        // Play waits for participants before Start can flush the authoring queues.
+        FlushAuthoring(domain);
+        const auto substeps = EngineConfig::Get().physicsCollisionSteps;
+        if (substeps <= 0)
+            throw std::invalid_argument("Physics substeps must be positive");
+        // Preparing Worlds are not eligible for ordinary simulation frames.
+        // A subsequent readiness poll seals their previously queued topology;
+        // its normal FrameWork source then prepares and publishes the state.
+        if (domain.nativeTopologyQueued)
+            (void)DispatchInxPhyGpuTopologies();
+        return EnsureStaticBoundaries(domain) &&
+               PrepareInxPhyGpuTopology(domain, static_cast<uint32_t>(substeps), false);
+    }
     return true;
 }
 
-bool PhysicsWorld::ServiceParticipantOutputs()
+void PhysicsWorld::ServiceParticipantOutputs()
 {
     RequireOwnerThread();
     auto &domain = CurrentDomain();
     if (domain.retiring || domain.owner.handle->destroyRequested)
-        return true; // The existing retirement chain synchronously cancels leases.
+        return;
     RequireHealthyStep(domain);
-    std::vector<std::shared_ptr<PhysicsParticipant>> observers;
-    for (const auto &entry : domain.participants)
-        if (const auto owner = entry.lock(); owner && owner->HasPendingOutputs())
-            observers.push_back(owner);
-    if (observers.empty() && !domain.participantOutput)
-        return true;
-    if (domain.participantOutput) {
-        if (!GpuPublicationReader::Ready(*domain.participantOutput))
-            return false;
-        domain.participantOutput.reset();
-    }
     // Observe a previously admitted solver without advancing it from an output reader.
     if (domain.stepPending && !domain.stepCompleted)
-        return false;
-    if (std::any_of(observers.begin(), observers.end(), [](const auto &owner) { return !owner->IsReady(); })) {
-        (void)ServiceParticipantPreparation();
-        return false;
-    }
-    if (observers.empty())
-        return true;
+        return;
+    (void)ServiceParticipantPreparation();
+    FreezeParticipantOutputs(domain);
+}
+
+void PhysicsWorld::FreezeParticipantOutputs(PhysicsDomain &domain)
+{
     const auto &clock = domain.owner.simulation;
     auto epoch = clock.simulationEpoch, step = clock.publishedFixedStepIndex;
     bool fixed = false;
@@ -647,21 +860,20 @@ bool PhysicsWorld::ServiceParticipantOutputs()
         const auto &publication = domain.nativeFixedPublication->WorldState(domain.owner.id);
         step = publication.identity.fixedStepIndex;
         fixed = domain.nativeFixedPublication->IsFixed();
+    } else if (!domain.UsesGpu() && domain.cpuPublication.worldId == domain.owner.id &&
+               domain.cpuPublication.simulationEpoch == epoch) {
+        step = domain.cpuPublication.fixedStepIndex;
+        fixed = step != 0;
     }
-    PhysicsGpuWork copies;
-    for (auto it = observers.rbegin(); it != observers.rend(); ++it) {
-        if (!(*it)->PublishResidentOutputs(epoch, step, fixed))
-            continue;
-        auto tail = std::move(copies);
-        copies = {nullptr, [owner = *it, epoch, step, fixed, tail = std::move(tail)]() mutable {
-                      return ContinuePhysicsGpuWork(owner->PrepareOutputs(epoch, step, fixed),
-                                                    [tail = std::move(tail)]() mutable { return std::move(tail); });
-                  }};
-    }
-    if (!copies.continueWork)
-        return true;
-    domain.participantOutput = EnsureGpuPublicationReader().Enqueue(std::move(copies));
-    return false;
+    for (const auto &entry : domain.participants)
+        if (const auto owner = entry.lock())
+            for (const auto &output : owner->FreezeOutputs(epoch, step, fixed)) {
+                const std::weak_ptr<PhysicsParticipantOutput> observation = output;
+                (void)EnsureGpuPublicationReader().Enqueue({nullptr, [owner, observation] {
+                    const auto output = observation.lock();
+                    return output ? owner->PrepareOutput(output) : PhysicsGpuWork{};
+                }}, output);
+            }
 }
 bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requestedFixedTicks)
 {
@@ -684,10 +896,17 @@ bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requeste
             }
         } else {
             domain.completedFixedTicks = 0;
-            // A registered observation owns the earliest safe state before any
-            // later numerical writer, including the next fixed integration.
-            if ((domain.UsesGpu() && !ServiceParticipantPreparation()) || !ServiceParticipantOutputs())
-                return false;
+            if (domain.UsesGpu()) {
+                if (!ServiceParticipantPreparation())
+                    return false;
+                auto &rendering = domain.rendering;
+                if (rendering.ready || (rendering.pendingAsync && !rendering.pendingAsync->pendingAsyncSeal))
+                    SceneManager::Instance().PublishPhysicsStateToRenderer();
+                // Retain the observed value before the next writer. Observation copies
+                // are host work and do not gate the integration that follows.
+                if (!domain.participants.empty())
+                    FreezeParticipantOutputs(domain);
+            }
             RefreshBodySurfaces(domain);
             domain.stepEpoch = epoch;
             domain.stepIndex = index;
@@ -708,6 +927,8 @@ bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requeste
         }
         if (!AdvanceFixedStep(domain, false))
             return false;
+        if (profile)
+            profile->joltNs = domain.lastStepDeviceNs;
         domain.stepPending = domain.stepCompleted = false;
         domain.fixedGpuPhase = PhysicsDomain::FixedGpuPhase::Idle;
         return true;
@@ -716,23 +937,251 @@ bool PhysicsWorld::Step(float dt, PhysicsStepProfile *profile, uint32_t requeste
         throw;
     }
 }
-bool PhysicsWorld::AdvanceFixedStep(PhysicsDomain &domain, bool synchronous)
+
+std::vector<PhysicsWorld::DomainStepFailure>
+PhysicsWorld::StepDomainsParallel(const std::vector<PhysicsDomain *> &domains, float dt,
+                                  const std::function<void(RuntimeWorld &)> &publish)
+{
+    RequireOwnerThread();
+    if (!std::isfinite(dt) || dt <= 0.0f)
+        throw std::invalid_argument("Fixed physics dt must be positive and finite");
+    if (domains.empty())
+        return {};
+
+    const auto &config = EngineConfig::Get();
+    if (config.physicsVelocitySteps < 0 || config.physicsPositionSteps < 0 || config.physicsCollisionSteps <= 0)
+        throw std::invalid_argument("Physics iterations and substeps are invalid");
+    const auto substeps = static_cast<uint32_t>(config.physicsCollisionSteps);
+
+    std::vector<PhysicsDomain *> cpuDomains;
+    std::vector<PhysicsDomain *> gpuDomains;
+    cpuDomains.reserve(domains.size());
+    gpuDomains.reserve(domains.size());
+    const auto live = [](const PhysicsDomain &domain) {
+        return !domain.retiring && domain.owner.simulation.isPlaying && !domain.owner.handle->destroyRequested;
+    };
+    for (auto *domain : domains) {
+        if (!live(*domain))
+            continue;
+        RequireHealthyStep(*domain);
+        if (domain->stepPending)
+            throw std::logic_error("StepDomainsParallel requires idle PhysicsDomains without an in-flight step");
+        (domain->UsesGpu() ? gpuDomains : cpuDomains).push_back(domain);
+    }
+
+    std::vector<DomainStepFailure> failures;
+    const auto fail = [&](PhysicsDomain &domain, std::exception_ptr error) {
+        if (!live(domain))
+            return;
+        if (domain.fixedGpuPhase != PhysicsDomain::FixedGpuPhase::Failed)
+            FailStep(domain);
+        failures.push_back({&domain, std::move(error)});
+    };
+    const auto service = [&](PhysicsDomain &domain, const auto &action) {
+        if (!live(domain))
+            return;
+        const auto epoch = domain.owner.simulation.simulationEpoch;
+        try {
+            const WorldExecutionScope scope(&domain.owner);
+            action();
+        } catch (...) {
+            if (domain.owner.simulation.simulationEpoch == epoch)
+                fail(domain, std::current_exception());
+        }
+    };
+    const auto admit = [this, dt, substeps](PhysicsDomain &domain) {
+        RefreshBodySurfaces(domain);
+        domain.stepEpoch = domain.owner.simulation.simulationEpoch;
+        domain.stepIndex = domain.owner.simulation.fixedStepIndex;
+        domain.admittedDeltaTime = dt;
+        domain.requestedFixedTicks = 1;
+        domain.admittedGravity = JPH::Vec3(domain.gravity.x, domain.gravity.y, domain.gravity.z);
+        domain.admittedSubsteps = substeps;
+        domain.stepPending = true;
+        domain.fixedGpuPhase = PhysicsDomain::FixedGpuPhase::Solver;
+    };
+    const auto complete = [&](PhysicsDomain &domain) {
+        domain.stepPending = domain.stepCompleted = false;
+        domain.fixedGpuPhase = PhysicsDomain::FixedGpuPhase::Idle;
+        publish(domain.owner);
+        if (auto failure = std::exchange(domain.deferredFixedFailure, {}))
+            std::rethrow_exception(failure);
+    };
+
+    if (!cpuDomains.empty()) {
+        const auto cpuSettings = JoltCpuScene::CaptureSettings(config);
+        struct CpuSolve
+        {
+            PhysicsDomain *domain;
+            std::exception_ptr failure;
+        };
+        std::vector<CpuSolve> solves;
+        solves.reserve(cpuDomains.size());
+        for (auto *domain : cpuDomains) {
+            domain->completedFixedTicks = 0;
+            service(*domain, [&] {
+                if (!m_cpuServices) {
+                    std::lock_guard lock(m_domainsMutex);
+                    m_cpuServices = std::make_unique<CpuServices>(config);
+                }
+                admit(*domain);
+                domain->admittedCpuSettings = cpuSettings;
+                domain->solverStarted = true;
+                if (!EnsureStaticBoundaries(*domain))
+                    throw std::runtime_error("CPU physics static boundary preparation did not complete");
+                PrepareCpuFixed(*domain);
+                if (domain->cpuFixedAdmitted)
+                    solves.push_back({domain, {}});
+            });
+        }
+
+        const auto solve = [&](uint32_t index) {
+            auto &task = solves[index];
+            try {
+                const WorldExecutionScope scope(&task.domain->owner);
+                SolveCpuFixed(*task.domain);
+            } catch (...) {
+                task.failure = std::current_exception();
+            }
+        };
+        if (solves.size() > 1 && JobSystem::IsAvailable()) {
+            JobSystem::Get().ParallelFor(static_cast<uint32_t>(solves.size()), solve,
+                                         JobDomain::Physics, JobPriority::Critical);
+        } else {
+            for (uint32_t i = 0; i < static_cast<uint32_t>(solves.size()); ++i)
+                solve(i);
+        }
+        for (auto &task : solves)
+            if (task.failure)
+                fail(*task.domain, std::move(task.failure));
+
+        if (cpuDomains.size() > 1 && JobSystem::IsAvailable()) {
+            std::vector<std::exception_ptr> finishFailures(cpuDomains.size());
+            std::vector<uint8_t> poseChanged(cpuDomains.size(), 0);
+            JobSystem::Get().ParallelFor(
+                static_cast<uint32_t>(cpuDomains.size()),
+                [&](uint32_t index) {
+                    auto *domain = cpuDomains[index];
+                    if (!live(*domain) || domain->fixedGpuPhase == PhysicsDomain::FixedGpuPhase::Failed)
+                        return;
+                    const auto epoch = domain->owner.simulation.simulationEpoch;
+                    try {
+                        const WorldExecutionScope scope(&domain->owner);
+                        FinishFixed(*domain);
+                        domain->completedFixedTicks = 1;
+                        const auto pub = PublishCpuPoses(*domain, CpuPresentationAlpha(*domain));
+                        poseChanged[index] = pub.changed ? 1u : 0u;
+                    } catch (...) {
+                        if (domain->owner.simulation.simulationEpoch == epoch)
+                            finishFailures[index] = std::current_exception();
+                    }
+                },
+                JobDomain::Physics, JobPriority::Critical);
+            for (size_t i = 0; i < cpuDomains.size(); ++i) {
+                auto *domain = cpuDomains[i];
+                if (finishFailures[i]) {
+                    fail(*domain, std::move(finishFailures[i]));
+                    continue;
+                }
+                if (domain->fixedGpuPhase == PhysicsDomain::FixedGpuPhase::Failed)
+                    continue;
+                service(*domain, [&] {
+                    if (poseChanged[i])
+                        SceneManager::Instance().NotifyPhysicsPresentation();
+                    complete(*domain);
+                });
+            }
+        } else {
+            for (auto *domain : cpuDomains) {
+                if (domain->fixedGpuPhase == PhysicsDomain::FixedGpuPhase::Failed)
+                    continue;
+                service(*domain, [&] {
+                    FinishFixed(*domain);
+                    domain->completedFixedTicks = 1;
+                    complete(*domain);
+                });
+            }
+        }
+    }
+
+    if (!gpuDomains.empty()) {
+        for (auto *domain : gpuDomains) {
+            domain->completedFixedTicks = 0;
+            service(*domain, [&] {
+                if (!ServiceParticipantPreparation())
+                    throw std::runtime_error("GPU physics participant initialization is still pending");
+                auto &rendering = domain->rendering;
+                if (rendering.ready || (rendering.pendingAsync && !rendering.pendingAsync->pendingAsyncSeal))
+                    SceneManager::Instance().PublishPhysicsStateToRenderer();
+                if (!domain->participants.empty())
+                    FreezeParticipantOutputs(*domain);
+                admit(*domain);
+                domain->solverStarted = false;
+                if (!TryBeginFixed(*domain, true))
+                    throw std::runtime_error("GPU physics fixed-step admission could not start");
+                domain->solverStarted = true;
+            });
+        }
+
+        // Failed device work is retained by the batch and observed by its own worlds.
+        (void)DispatchInxPhyGpuFixed(false);
+        std::vector<PhysicsDomain *> continuations;
+        for (auto *domain : gpuDomains) {
+            if (domain->fixedGpuPhase == PhysicsDomain::FixedGpuPhase::Failed)
+                continue;
+            service(*domain, [&] {
+                if (AdvanceFixedStep(*domain, true, true))
+                    complete(*domain);
+                else
+                    continuations.push_back(domain);
+            });
+        }
+        // Accept and publish the original batch before waiting for member-local
+        // replacements to copy state and finish their remaining ticks.
+        for (auto *domain : continuations) {
+            service(*domain, [&] {
+                if (!AdvanceFixedStep(*domain, true))
+                    throw std::runtime_error("GPU physics fixed-step batch did not complete");
+                complete(*domain);
+            });
+        }
+    }
+    return failures;
+}
+
+bool PhysicsWorld::AdvanceFixedStep(PhysicsDomain &domain, bool synchronous, bool stopAfterAttempt)
 {
     RequireHealthyStep(domain);
     try {
-        if (!domain.solverStarted && !(domain.solverStarted = TryBeginFixed(domain, synchronous)))
-            return false;
-        if (domain.UsesGpu()) {
-            if (!AdvanceGpuJob(domain, synchronous) || !domain.PublishInxPhyGpuFixed())
+        for (;;) {
+            if (!domain.solverStarted && !(domain.solverStarted = TryBeginFixed(domain, synchronous)))
                 return false;
+            if (domain.UsesGpu()) {
+                if (!AdvanceGpuJob(domain, synchronous) || !domain.PublishInxPhyGpuFixed())
+                    return false;
+                if (domain.nativeFixedAdmission) {
+                    if (stopAfterAttempt)
+                        return false;
+                    continue;
+                }
+                AcceptStaticFixedMoves(domain);
+                domain.stepCompleted = true;
+            } else {
+                FinishFixed(domain);
+                domain.completedFixedTicks = 1;
+            }
+            return true;
+        }
+    } catch (...) {
+        if (domain.UsesGpu() && domain.completedFixedTicks && domain.nativeFixedAdmission) {
+            // A later attempt could fail while preparing the larger device
+            // allocation. The earlier accepted publication still owns its state.
+            domain.deferredFixedFailure = std::current_exception();
+            domain.RetireInxPhyGpuFixedAdmission();
             AcceptStaticFixedMoves(domain);
             domain.stepCompleted = true;
-        } else {
-            FinishFixed(domain);
-            domain.completedFixedTicks = 1;
+            return true;
         }
-        return true;
-    } catch (...) {
         FailStep(domain);
         throw;
     }
@@ -771,6 +1220,50 @@ bool PhysicsWorld::HasRunningGpuFixed(const PhysicsDomain &domain) const noexcep
            domain.nativeFixedAdmission->batch->InFlight();
 }
 
+void PhysicsWorld::EnrollHotTrackedBody(PhysicsDomain &domain, uint32_t bodyId) const
+{
+    if (!domain.UsesGpu() || !domain.owner.simulation.isPlaying)
+        return;
+    const auto epoch = domain.owner.simulation.simulationEpoch;
+    const auto revision = domain.bodyIdentityRevision;
+    if (domain.hotTrackedEpoch != epoch || domain.hotTrackedRevision != revision) {
+        domain.hotTrackedBodies.clear();
+        domain.hotTrackedEpoch = epoch;
+        domain.hotTrackedRevision = revision;
+    }
+    auto &tracked = domain.hotTrackedBodies;
+    const auto pos = std::lower_bound(tracked.begin(), tracked.end(), bodyId);
+    if (pos == tracked.end() || *pos != bodyId) {
+        if (tracked.size() >= 512)
+            return;
+        tracked.insert(pos, bodyId);
+        domain.stickyFixedMotion =
+            std::make_shared<PhysicsFixedMotionRows>(PhysicsFixedMotionRows{tracked, PhysicsStateFields::All});
+        domain.stickyFixedMotionEpoch = epoch;
+        domain.stickyFixedMotionRevision = revision;
+    }
+    domain.stickyFixedMotionSteps = 100;
+}
+
+void PhysicsWorld::EnrollHotTrackedJoint(PhysicsDomain &domain, uint64_t jointId) const
+{
+    if (!domain.UsesGpu() || !domain.owner.simulation.isPlaying)
+        return;
+    const auto epoch = domain.owner.simulation.simulationEpoch;
+    if (domain.hotTrackedJointsEpoch != epoch) {
+        domain.hotTrackedJoints.clear();
+        domain.hotTrackedJointsEpoch = epoch;
+    }
+    auto &tracked = domain.hotTrackedJoints;
+    const auto pos = std::lower_bound(tracked.begin(), tracked.end(), jointId);
+    if (pos == tracked.end() || *pos != jointId) {
+        if (tracked.size() >= 256)
+            return;
+        tracked.insert(pos, jointId);
+    }
+    domain.stickyFixedJointsSteps = 300;
+}
+
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
 {
     return HasDomainControl(domain, false);
@@ -779,11 +1272,11 @@ bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain) const
 bool PhysicsWorld::HasDomainControl(PhysicsDomain &domain, bool poseOnly) const
 {
     const auto &world = domain.owner;
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = *world.stores.physics;
     return domain.pendingRagdollHead || HasCpuControl(domain) || domain.nativeEdit || domain.nativeTopology ||
            domain.nativeBodyLayoutDirty || domain.gpuJointLayoutDirty ||
            (!domain.gpuBodyCommands.empty() && !(poseOnly && CanDeferFixedForces(domain))) ||
-           !domain.gpuJointEdits.empty() || store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
+           domain.HasGpuJointEdits() || store.HasDirtyColliders(world) || store.HasPendingBodyCreations(world) ||
            store.HasPendingBroadphaseAdds(world) || store.HasPendingBroadphaseRemoves(world) ||
            store.HasPendingJointDependencies(world) || (PhysicMaterial::GetSurfaceRevision() != domain.surfaceRevision);
 }
@@ -797,6 +1290,12 @@ void PhysicsWorld::RefreshRenderPoses()
     auto &manager = SceneManager::Instance();
     if (!domain.stepPending && !manager.HasPendingFixedStep() && !IsFixedPublicationHeld(domain)) {
         try {
+            if (domain.UsesGpu()) {
+                auto &rendering = domain.rendering;
+                if (rendering.ready || (rendering.pendingAsync && !rendering.pendingAsync->pendingAsyncSeal))
+                    manager.PublishPhysicsStateToRenderer();
+                return;
+            }
             if (domain.cpuControl) {
                 RefreshBodySurfaces(domain);
                 if (HasCpuControl(domain))
@@ -815,8 +1314,7 @@ bool PhysicsWorld::ServiceInitialRenderPoses()
 {
     auto &domain = CurrentDomain();
     auto &manager = SceneManager::Instance();
-    if (!m_initialized || !domain.UsesGpu() ||
-        PhysicsECSStore::Instance().GetAliveRigidbodyCount(domain.owner) == 0 ||
+    if (!m_initialized || !domain.UsesGpu() || domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 ||
         manager.GetActiveMeshRenderers().empty())
         return true;
     if (!ServiceInxPhyGpuEdits(domain))
@@ -828,14 +1326,13 @@ bool PhysicsWorld::ServiceInitialRenderPoses()
 bool PhysicsWorld::PrepareInitialGpuFixed()
 {
     auto &domain = CurrentDomain();
-    if (!domain.UsesGpu() || (PhysicsECSStore::Instance().GetAliveRigidbodyCount(domain.owner) == 0 &&
-                             !HasActiveParticipants()))
+    if (!domain.UsesGpu() ||
+        (domain.owner.stores.physics->GetAliveRigidbodyCount(domain.owner) == 0 && !HasActiveParticipants()))
         return true;
     const auto substeps = EngineConfig::Get().physicsCollisionSteps;
     if (substeps <= 0)
         throw std::invalid_argument("Physics substeps must be positive");
-    return EnsureStaticBoundaries(domain) && PrepareInxPhyGpuTopology(domain, static_cast<uint32_t>(substeps), false) &&
-           domain.nativeRuntime->PrepareFixedPipelines();
+    return EnsureStaticBoundaries(domain) && PrepareInxPhyGpuTopology(domain, static_cast<uint32_t>(substeps), false);
 }
 
 bool PhysicsWorld::IsFixedPublicationHeld(const PhysicsDomain &domain) const noexcept
@@ -855,7 +1352,7 @@ bool PhysicsWorld::ServicePausedAuthorPresentation()
     if (domain.retiring)
         return false;
     const auto applyAuthors = [&] {
-        TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
+        TransformECSStore::PhysicsPoseReadScope authored(*domain.owner.stores.transforms);
         SceneManager::Instance().SyncDraggedTransforms(0.0f, false);
         RefreshBodySurfaces(domain);
         ApplyCpuControl(domain);
@@ -884,10 +1381,10 @@ void PhysicsWorld::CancelPendingStep() noexcept
         auto &rendering = domain.rendering;
         rendering.bindings.Clear();
         rendering.ready.reset();
+        rendering.pendingAsync.reset();
         rendering.acceptedKeys.reset();
     }
     GpuPublicationReader::Cancel(domain.participantInitialization);
-    GpuPublicationReader::Cancel(domain.participantOutput);
     CancelPointerHover();
     while (!domain.gpuJointAuthors.empty())
         domain.RetireGpuJoint(domain.gpuJointAuthors.begin()->first);
@@ -900,6 +1397,7 @@ void PhysicsWorld::CancelPendingStep() noexcept
     domain.cpuScene.reset();
     domain.cpuPublication = {};
     domain.cpuFixedAdmitted = false;
+    domain.cpuParticipants.clear();
     domain.pendingStaticMoves.clear();
     domain.admittedStaticMoves.clear();
     if (auto pose = std::exchange(domain.presentationPoseReads, {}))
@@ -907,7 +1405,7 @@ void PhysicsWorld::CancelPendingStep() noexcept
     domain.cpuPoses.clear();
     domain.cpuInterpolated.clear();
     auto &world = domain.owner;
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *world.stores.physics;
     store.ForEachAliveActor([&](PhysicsActorData &actor) {
         if (actor.runtimeWorld != &world || actor.bodyId == UINT32_MAX)
             return;
@@ -929,6 +1427,7 @@ void PhysicsWorld::CancelPendingStep() noexcept
         if (store.IsValid(body.actorHandle) && store.GetActor(body.actorHandle).runtimeWorld == &world)
             body.physicsTargetSources = {};
     });
+    domain.bodyActors.clear();
     domain.stepPending = domain.stepCompleted = false;
     domain.fixedGpuPhase = PhysicsDomain::FixedGpuPhase::Idle;
     domain.requestedMotion.clear();
@@ -939,7 +1438,7 @@ void PhysicsWorld::FlushAuthoring(PhysicsDomain &domain) const
     if (domain.flushingAuthoring)
         return;
     FlagScope flushing(domain.flushingAuthoring);
-    TransformECSStore::PhysicsPoseReadScope authored(TransformECSStore::Instance());
+    TransformECSStore::PhysicsPoseReadScope authored(*domain.owner.stores.transforms);
     SceneManager::Instance().EnsurePhysicsQueriesCurrent();
     const_cast<PhysicsWorld *>(this)->RefreshBodySurfaces(domain);
 }
@@ -1004,7 +1503,6 @@ PhysicsWorld::ReadInxPhyGpuQueryPublication(PhysicsDomain &domain) const
     return InxPhyGpuQueryPublication(domain);
 }
 
-
 } // namespace infernux
 
 namespace infernux
@@ -1048,23 +1546,45 @@ void PhysicsWorld::RegisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId, 
     const size_t required = domain.recreateActors.size() + domain.bodyIds.size() + 1;
     if (required > domain.recreateActors.capacity())
         domain.recreateActors.reserve(std::max(required, 2 * domain.recreateActors.capacity()));
-    const auto [insertedIt, insertedOk] = m_bodyActors.emplace(bodyId, BodyRegistration{actor, backend});
+    const auto [insertedIt, insertedOk] = domain.bodyActors.emplace(bodyId, BodyRegistration{actor, backend});
     if (!insertedOk)
         throw std::logic_error("Duplicate physics body identity");
     try {
         if (bodyId < kFastBodyDirectoryLimit) {
-            if (bodyId >= m_bodyDirectory.size())
-                m_bodyDirectory.resize(std::max<size_t>(static_cast<size_t>(bodyId) + 1, m_bodyDirectory.size() * 2), nullptr);
-            m_bodyDirectory[bodyId] = &insertedIt->second;
+            const uint32_t chunkIdx = bodyId >> kBodyChunkBits;
+            const uint32_t slotIdx = bodyId & (kBodyChunkSize - 1u);
+            BodyDirectoryChunk *chunk = m_bodyChunks[chunkIdx].load(std::memory_order_acquire);
+            if (!chunk) {
+                auto *candidate = new BodyDirectoryChunk();
+                if (m_bodyChunks[chunkIdx].compare_exchange_strong(chunk, candidate, std::memory_order_acq_rel,
+                                                                   std::memory_order_acquire)) {
+                    chunk = candidate;
+                } else {
+                    delete candidate;
+                }
+            }
+            chunk->slots[slotIdx].domain.store(&domain, std::memory_order_relaxed);
+            chunk->slots[slotIdx].registration.store(&insertedIt->second, std::memory_order_release);
+        } else {
+            std::unique_lock overflowLock(m_overflowBodyMutex);
+            m_overflowBodies[bodyId] = {&domain, &insertedIt->second};
         }
         domain.bodyIds.insert(bodyId);
         if (backend == Backend::StaticBoundary) {
             domain.pendingStatic.insert(bodyId);
         }
     } catch (...) {
-        if (bodyId < m_bodyDirectory.size())
-            m_bodyDirectory[bodyId] = nullptr;
-        m_bodyActors.erase(bodyId);
+        if (bodyId < kFastBodyDirectoryLimit) {
+            if (auto *chunk = m_bodyChunks[bodyId >> kBodyChunkBits].load(std::memory_order_acquire)) {
+                auto &slot = chunk->slots[bodyId & (kBodyChunkSize - 1u)];
+                slot.registration.store(nullptr, std::memory_order_release);
+                slot.domain.store(nullptr, std::memory_order_release);
+            }
+        } else {
+            std::unique_lock overflowLock(m_overflowBodyMutex);
+            m_overflowBodies.erase(bodyId);
+        }
+        domain.bodyActors.erase(bodyId);
         domain.bodyIds.erase(bodyId);
         domain.pendingStatic.erase(bodyId);
         throw;
@@ -1074,9 +1594,17 @@ void PhysicsWorld::RegisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId, 
 }
 void PhysicsWorld::UnregisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId) noexcept
 {
-    if (bodyId < m_bodyDirectory.size())
-        m_bodyDirectory[bodyId] = nullptr;
-    m_bodyActors.erase(bodyId);
+    if (bodyId < kFastBodyDirectoryLimit) {
+        if (auto *chunk = m_bodyChunks[bodyId >> kBodyChunkBits].load(std::memory_order_acquire)) {
+            auto &slot = chunk->slots[bodyId & (kBodyChunkSize - 1u)];
+            slot.registration.store(nullptr, std::memory_order_release);
+            slot.domain.store(nullptr, std::memory_order_release);
+        }
+    } else {
+        std::unique_lock overflowLock(m_overflowBodyMutex);
+        m_overflowBodies.erase(bodyId);
+    }
+    domain.bodyActors.erase(bodyId);
     domain.bodyIds.erase(bodyId);
     ++domain.bodyIdentityRevision;
     domain.pendingStatic.erase(bodyId);
@@ -1089,23 +1617,37 @@ void PhysicsWorld::UnregisterBodyIdentity(PhysicsDomain &domain, uint32_t bodyId
         domain.MarkInxPhyGpuTopology();
     }
 }
-const PhysicsWorld::BodyRegistration *PhysicsWorld::FindBodyRegistration(uint32_t bodyId) const noexcept
+std::pair<PhysicsDomain *, const PhysicsWorld::BodyRegistration *>
+PhysicsWorld::FindBodyEntry(uint32_t bodyId) const noexcept
 {
+    PhysicsDomain *domain = nullptr;
     const BodyRegistration *reg = nullptr;
-    if (bodyId < m_bodyDirectory.size()) {
-        reg = m_bodyDirectory[bodyId];
-    } else if (bodyId >= kFastBodyDirectoryLimit) {
-        const auto entry = m_bodyActors.find(bodyId);
-        if (entry != m_bodyActors.end())
-            reg = &entry->second;
+    if (bodyId < kFastBodyDirectoryLimit) {
+        if (const auto *chunk = m_bodyChunks[bodyId >> kBodyChunkBits].load(std::memory_order_acquire)) {
+            const auto &slot = chunk->slots[bodyId & (kBodyChunkSize - 1u)];
+            reg = slot.registration.load(std::memory_order_acquire);
+            if (reg)
+                domain = slot.domain.load(std::memory_order_relaxed);
+        }
+    } else {
+        std::shared_lock overflowLock(m_overflowBodyMutex);
+        const auto entry = m_overflowBodies.find(bodyId);
+        if (entry != m_overflowBodies.end()) {
+            domain = entry->second.first;
+            reg = entry->second.second;
+        }
     }
-    if (!reg)
-        return nullptr;
-    const auto &store = PhysicsECSStore::Instance();
+    if (!domain || !reg)
+        return {nullptr, nullptr};
+    const auto &store = *domain->owner.stores.physics;
     const auto handle = reg->actor;
     if (!store.IsValid(handle) || store.GetActor(handle).bodyId != bodyId)
-        return nullptr;
-    return reg;
+        return {nullptr, nullptr};
+    return {domain, reg};
+}
+const PhysicsWorld::BodyRegistration *PhysicsWorld::FindBodyRegistration(uint32_t bodyId) const noexcept
+{
+    return FindBodyEntry(bodyId).second;
 }
 PhysicsWorld::Backend PhysicsWorld::ReadBodyBackend(PhysicsDomain &domain, uint32_t bodyId) const
 {
@@ -1133,11 +1675,10 @@ PhysicsActorHandle PhysicsWorld::FindBodyActor(uint32_t bodyId) const noexcept
 }
 PhysicsActorData &PhysicsWorld::ActorForBody(uint32_t bodyId) const
 {
-    auto &store = PhysicsECSStore::Instance();
-    const auto handle = FindBodyActor(bodyId);
-    if (!store.IsValid(handle))
+    const auto [domain, registration] = FindBodyEntry(bodyId);
+    if (!domain || !registration)
         throw std::invalid_argument("Physics body identity is invalid or retired");
-    return store.GetActor(handle);
+    return domain->owner.stores.physics->GetActor(registration->actor);
 }
 PhysicsDomain &PhysicsWorld::DomainForBody(uint32_t bodyId) const
 {
@@ -1146,13 +1687,18 @@ PhysicsDomain &PhysicsWorld::DomainForBody(uint32_t bodyId) const
 PhysicsDomain &PhysicsWorld::DomainForComponent(const Component &component) const
 {
     auto *object = component.GetGameObject();
+    if (auto *world = (object && object->GetScene()) ? object->GetScene()->GetRuntimeWorld() : nullptr) {
+        const auto &store = *world->stores.physics;
+        const auto actor = store.FindActor(object);
+        if (store.IsValid(actor))
+            return DomainForActor(store.GetActor(actor));
+        return *world->physics;
+    }
     const auto &store = PhysicsECSStore::Instance();
     const auto actor = store.FindActor(object);
     if (store.IsValid(actor))
         return DomainForActor(store.GetActor(actor));
-    if (!object || !object->GetScene() || !object->GetScene()->GetRuntimeWorld())
-        throw std::logic_error("Physics component has no published RuntimeWorld owner");
-    return *object->GetScene()->GetRuntimeWorld()->physics;
+    throw std::logic_error("Physics component has no published RuntimeWorld owner");
 }
 uint64_t PhysicsWorld::GetQueryGeneration() const noexcept
 {
@@ -1187,12 +1733,15 @@ bool PhysicsWorld::CanRetireDomain(const RuntimeWorld &world) const noexcept
 {
     const auto &native = world.physics->nativeRuntime;
     const auto &topology = world.physics->nativeTopology;
+    const auto candidate = world.physics->retiringFixedCandidate.lock();
     return (!native || native->CanRetire()) &&
+           (!candidate || candidate->CanRetire()) &&
            (!topology || !topology->batch->runtime || topology->batch->runtime->CanRetire());
 }
 void PhysicsWorld::RetireDomain(PhysicsDomain &domain) noexcept
 {
     RetireRagdolls(domain);
+    std::lock_guard lock(m_domainsMutex);
     m_domains.erase(&domain);
 }
 } // namespace infernux

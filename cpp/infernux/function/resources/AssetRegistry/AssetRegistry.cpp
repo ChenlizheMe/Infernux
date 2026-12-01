@@ -97,6 +97,9 @@ void AssetRegistry::Shutdown()
     m_loaders.clear();
     m_builtinMaterials.clear();
     m_runtimeMaterials.clear();
+    m_handleSlots.clear();
+    m_freeHandleIndices.clear();
+    m_guidToHandle.clear();
     if (graph) {
         graph->Clear();
         AssetDependencyGraph::SetCurrent(nullptr);
@@ -435,7 +438,8 @@ bool AssetRegistry::ReloadAsset(const std::string &guid)
         // RenderTexture validates and prepares its replacement before changing
         // either live generation. Keep that owner and its camera attachments.
         const bool keepPublished = it->second.type == ResourceType::RenderTexture;
-        m_assetDb->ReportRuntimeAssetFailure(guid, std::string("Runtime reload failed: ") + error.what(), keepPublished);
+        m_assetDb->ReportRuntimeAssetFailure(guid, std::string("Runtime reload failed: ") + error.what(),
+                                             keepPublished);
         return false;
     }
     RefreshEntryBytes(it->second);
@@ -608,6 +612,79 @@ void AssetRegistry::RemoveAsset(const std::string &guid)
     const auto entry = m_loadedAssets.find(guid);
     if (entry != m_loadedAssets.end())
         RemoveEntry(entry);
+    ReleaseAssetHandleForGuid(guid);
+}
+
+AssetHandle32 AssetRegistry::ResolveAssetHandle(const std::string &guid)
+{
+    if (guid.empty())
+        return {};
+    const auto found = m_guidToHandle.find(guid);
+    if (found != m_guidToHandle.end())
+        return found->second;
+
+    uint32_t index = 0;
+    uint8_t generation = 1;
+    if (!m_freeHandleIndices.empty()) {
+        index = m_freeHandleIndices.back();
+        m_freeHandleIndices.pop_back();
+        auto &slot = m_handleSlots[index];
+        slot.guid = guid;
+        slot.alive = true;
+        generation = slot.generation;
+    } else {
+        if (m_handleSlots.size() >= static_cast<size_t>(AssetHandle32::kIndexMask))
+            throw std::overflow_error("AssetRegistry: AssetHandle32 slot table exhausted");
+        index = static_cast<uint32_t>(m_handleSlots.size());
+        HandleSlot slot;
+        slot.guid = guid;
+        slot.generation = 1;
+        slot.alive = true;
+        if (guid.size() >= 32) {
+            try {
+                slot.guid128 = AssetGuid128::FromHex(guid);
+            } catch (const std::invalid_argument &) {
+                slot.guid128 = {};
+            }
+        }
+        m_handleSlots.push_back(std::move(slot));
+        generation = 1;
+    }
+    const AssetHandle32 handle = AssetHandle32::Pack(index, generation);
+    m_guidToHandle.emplace(guid, handle);
+    return handle;
+}
+
+std::string AssetRegistry::GetGuidByHandle(AssetHandle32 handle) const
+{
+    if (!handle.IsValid())
+        return {};
+    const uint32_t idx = handle.Index();
+    if (idx >= m_handleSlots.size())
+        return {};
+    const auto &slot = m_handleSlots[idx];
+    if (!slot.alive || slot.generation != handle.Generation())
+        return {};
+    return slot.guid;
+}
+
+void AssetRegistry::ReleaseAssetHandleForGuid(const std::string &guid) noexcept
+{
+    const auto it = m_guidToHandle.find(guid);
+    if (it == m_guidToHandle.end())
+        return;
+    const AssetHandle32 handle = it->second;
+    m_guidToHandle.erase(it);
+    const uint32_t idx = handle.Index();
+    if (idx < m_handleSlots.size()) {
+        auto &slot = m_handleSlots[idx];
+        slot.alive = false;
+        slot.guid.clear();
+        slot.guid128 = {};
+        if (++slot.generation == 0)
+            slot.generation = 1;
+        m_freeHandleIndices.push_back(idx);
+    }
 }
 
 std::shared_ptr<AssetLoadTicket> AssetRegistry::BeginLoadAsset(const std::string &guid, ResourceType type,
@@ -1044,6 +1121,30 @@ bool AssetRegistry::IsAssetLoadContentCurrent(const std::shared_ptr<AssetLoadTic
     return ticket->m_expectedContentGeneration == (content == m_assetContentGenerations.end() ? 0 : content->second);
 }
 
+PreparedMaterialLoad AssetRegistry::GetPreparedMaterial(const std::shared_ptr<AssetLoadTicket> &ticket) const
+{
+    if (!m_initialized || std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Prepared materials require the initialized registry owner thread");
+    if (!ticket || ticket->m_registry != this || ticket->m_resourceType != ResourceType::Material)
+        throw std::invalid_argument("Prepared material requires a Material load ticket from this registry");
+    const auto mutation = m_assetMutationGenerations.find(ticket->m_guid);
+    if (!IsAssetLoadContentCurrent(ticket) || ticket->m_committed ||
+        ticket->m_expectedMutationGeneration !=
+            (mutation == m_assetMutationGenerations.end() ? 0 : mutation->second) ||
+        m_assetDb->IsStagingRuntimeArtifact(ticket->m_guid, ResourceType::Material))
+        throw AssetLoadSuperseded("Prepared material load is no longer current: " + ticket->m_guid);
+    if (!ticket->IsComplete())
+        throw std::logic_error("Prepared material requires a completed load ticket");
+    if (ticket->m_failure)
+        std::rethrow_exception(ticket->m_failure);
+    if (ticket->m_rejected || !ticket->m_payload)
+        throw std::logic_error("Prepared material load has no accepted payload");
+    auto material = ticket->m_payload.Get<InxMaterial>();
+    if (!material || material->GetGuid() != ticket->m_guid)
+        throw std::logic_error("Prepared material payload differs from its load identity");
+    return {std::move(material), ticket->m_expectedContentGeneration, ticket->m_expectedMutationGeneration};
+}
+
 bool AssetRegistry::TryCommitAssetLoad(const std::shared_ptr<AssetLoadTicket> &ticket, bool allowStaleIfUnloaded)
 {
     return CommitAssetLoad(ticket, allowStaleIfUnloaded, !m_frameWork || !m_frameWork->IsActive());
@@ -1272,13 +1373,11 @@ bool AssetRegistry::LoadBuiltinMaterialFromFile(const std::string &key, const st
     if (matFilePath.empty())
         return false;
 
-    std::ifstream file(ToFsPath(matFilePath));
-    if (!file.is_open()) {
+    std::string jsonStr;
+    if (!ReadFileText(matFilePath, jsonStr)) {
         INXLOG_WARN("AssetRegistry::LoadBuiltinMaterialFromFile: cannot open '", matFilePath, "'");
         return false;
     }
-    std::string jsonStr((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    file.close();
 
     auto material = std::make_shared<InxMaterial>();
     if (!material->Deserialize(jsonStr)) {

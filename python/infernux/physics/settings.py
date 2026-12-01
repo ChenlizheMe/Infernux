@@ -24,23 +24,26 @@ DEFAULT_PHYSICS_SETTINGS: Dict[str, object] = {
     "velocity_steps": 10,
     "position_steps": 3,
     "penetration_slop": 0.002,
-    "speculative_contact_distance": 0.01,
+    "speculative_contact_distance": 0.02,
     "linear_cast_max_penetration": 0.1,
-    "baumgarte": 0.15,
+    "baumgarte": 0.2,
     "max_penetration_distance": 0.05,
+    "max_depenetration_velocity": 10.0,
     "linear_cast_threshold": 0.5,
     "min_velocity_for_restitution": 2.0,
     "time_before_sleep": 0.5,
     "point_velocity_sleep_threshold": 0.005,
+    "deterministic": True,
     "temp_allocator_mb": 256,
     "max_jobs": 4096,
     "max_barriers": 16,
-    "max_bodies": 65536,
+    "max_bodies": 0,
     "max_body_pairs": 65536,
     "max_contact_constraints": 65536,
     "max_concurrency": 0,
 }
 
+_OPTIONAL_WITH_DEFAULT_KEYS = {"max_depenetration_velocity", "deterministic"}
 _DOCUMENT_KEYS = set(DEFAULT_PHYSICS_SETTINGS)
 
 
@@ -73,7 +76,7 @@ def normalize(data: object) -> dict:
     if unknown:
         raise PhysicsSettingsError(f"unknown physics settings fields: {', '.join(sorted(unknown))}")
 
-    required = set(DEFAULT_PHYSICS_SETTINGS)
+    required = set(DEFAULT_PHYSICS_SETTINGS) - _OPTIONAL_WITH_DEFAULT_KEYS
     missing = required - set(data)
     if missing:
         raise PhysicsSettingsError(f"missing physics settings fields: {', '.join(sorted(missing))}")
@@ -102,7 +105,7 @@ def normalize(data: object) -> dict:
         temp_allocator_mb=_integer(data["temp_allocator_mb"], "temp_allocator_mb", 16, 4096),
         max_jobs=_integer(data["max_jobs"], "max_jobs", 64, 1_000_000),
         max_barriers=_integer(data["max_barriers"], "max_barriers", 1, 4096),
-        max_bodies=_integer(data["max_bodies"], "max_bodies", 1024, 10_000_000),
+        max_bodies=_integer(data["max_bodies"], "max_bodies", 0, 1 << 23),
         max_body_pairs=_integer(data["max_body_pairs"], "max_body_pairs", 1024, 10_000_000),
         max_contact_constraints=_integer(
             data["max_contact_constraints"], "max_contact_constraints", 1024, 10_000_000
@@ -140,6 +143,19 @@ def normalize(data: object) -> dict:
     if sleep_threshold <= 0.0 or sleep_threshold > 100.0:
         raise PhysicsSettingsError("point_velocity_sleep_threshold must be in (0, 100]")
     result["point_velocity_sleep_threshold"] = sleep_threshold
+
+    max_depen_vel = _finite_number(
+        data.get("max_depenetration_velocity", DEFAULT_PHYSICS_SETTINGS["max_depenetration_velocity"]),
+        "max_depenetration_velocity",
+    )
+    if max_depen_vel <= 0.0 or max_depen_vel > 10000.0:
+        raise PhysicsSettingsError("max_depenetration_velocity must be in (0, 10000]")
+    result["max_depenetration_velocity"] = max_depen_vel
+
+    deterministic = data.get("deterministic", DEFAULT_PHYSICS_SETTINGS["deterministic"])
+    if not isinstance(deterministic, bool):
+        raise PhysicsSettingsError("deterministic must be a boolean")
+    result["deterministic"] = deterministic
     return result
 
 
@@ -150,16 +166,17 @@ def settings_path(project_path: str) -> str:
 
 def load(project_path: str) -> dict:
     """Load and strictly validate the current physics settings schema."""
+    from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
     if not project_path:
         return dict(DEFAULT_PHYSICS_SETTINGS)
 
     path = settings_path(project_path)
-    if not os.path.isfile(path):
+    if not project_file_exists(path):
         return dict(DEFAULT_PHYSICS_SETTINGS)
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_project_json(path)
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         raise PhysicsSettingsError(f"failed to read {path}: {exc}") from exc
     return normalize(data)
@@ -196,10 +213,12 @@ def apply(settings: dict) -> None:
     config.physics_linear_cast_max_penetration = validated["linear_cast_max_penetration"]
     config.physics_baumgarte = validated["baumgarte"]
     config.physics_max_penetration_distance = validated["max_penetration_distance"]
+    config.physics_max_depenetration_velocity = validated["max_depenetration_velocity"]
     config.physics_linear_cast_threshold = validated["linear_cast_threshold"]
     config.physics_min_velocity_for_restitution = validated["min_velocity_for_restitution"]
     config.physics_time_before_sleep = validated["time_before_sleep"]
     config.physics_point_velocity_sleep_threshold = validated["point_velocity_sleep_threshold"]
+    config.physics_deterministic = validated["deterministic"]
     config.physics_temp_allocator_size = validated["temp_allocator_mb"] * 1024 * 1024
     config.physics_max_jobs = validated["max_jobs"]
     config.physics_max_barriers = validated["max_barriers"]

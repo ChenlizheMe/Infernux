@@ -73,14 +73,14 @@ class WarmSurface(shader.surface):
 导入后，在普通 Python 工具或组件代码中创建材质：
 
 ```python
-from infernux.core import Material, Shader
+import infernux as inx
 
 path = "Assets/Shaders/warm_surface.frag.py"
-report = Shader.check(path)
+report = inx.Shader.check(path)
 print(report["valid"], report["diagnostics"])
 
-material = Material.from_shader(path, "暖色材质")
-smoothness_id = Shader.property_to_id("smoothness")
+material = inx.Material.from_shader(path, "暖色材质")
+smoothness_id = inx.Shader.property_to_id("smoothness")
 material.set_float(smoothness_id, 0.7)
 ```
 
@@ -94,6 +94,6 @@ material.set_float(smoothness_id, 0.7)
 
 <!-- USER CONTENT START --> see_also
 
-[Material](Material.md) · [顶点阶段](../../../../learn/vertex-stage.html) · [片元与材质](../../../../learn/fragment-materials.html)
+[Material](Material.md) · [RenderEffect](RenderEffect.md) · [RenderStack](RenderStack.md)
 
 <!-- USER CONTENT END -->

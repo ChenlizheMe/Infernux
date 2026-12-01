@@ -241,6 +241,8 @@ class InxGUIContext
 
     /* progress & indicators */
     void ProgressBar(float fraction, float width = 0.0f, float height = 0.0f, const std::string &overlay = "");
+    void EditorActivityProgressBar(float fraction, float height = 22.0f, const std::string &overlay = "");
+    void EditorActivityStatusRow(const std::string &status);
 
     /* layout helpers */
     void BeginGroup(const std::string &name = "");
@@ -555,6 +557,8 @@ class InxGUIContext
 
     // Infinite-drag helper: warps cursor to opposite screen edge when it
     // reaches the boundary, giving a Unity-style infinite-drag feel.
+    void DrawRangedScalar(const char *id, ImGuiDataType type, void *value, const void *min, const void *max,
+                          float speed, const char *format = nullptr);
     void HandleDragCapture(); // call after every ImGui::DragXXX
     void CompensateWarp();    // call before every ImGui::DragXXX to fix delta
 

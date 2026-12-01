@@ -79,7 +79,8 @@ def draw_field(
     Value fields call ``on_change(new_value)`` once per edit. Reference fields
     (GameObject / Component / asset refs) commit through the owning
     *component*'s reference transaction instead, so *component* is required
-    for them and ``on_change`` is not invoked.
+    for them and ``on_change`` is not invoked. Numeric fields use the drag
+    control or the slider declared by their metadata.
     """
     ft = metadata.field_type
     label = display_name if display_name is not None else serialized_field_label(metadata.name, metadata)
@@ -189,7 +190,7 @@ def _draw_value_widget(ctx, metadata, value, label, label_width, wid):
 
 def _draw_float(ctx, wid, metadata, value) -> float:
     current = float(value)
-    speed = metadata.drag_speed or DRAG_SPEED_DEFAULT
+    speed = DRAG_SPEED_DEFAULT if metadata.drag_speed is None else metadata.drag_speed
     with IGUI.mono_font(ctx):
         if metadata.range:
             lo, hi = float(metadata.range[0]), float(metadata.range[1])
@@ -206,7 +207,7 @@ def _draw_float(ctx, wid, metadata, value) -> float:
 
 def _draw_int(ctx, wid, metadata, value) -> int:
     current = int(value)
-    speed = metadata.drag_speed or DRAG_SPEED_INT
+    speed = DRAG_SPEED_INT if metadata.drag_speed is None else metadata.drag_speed
     with IGUI.mono_font(ctx):
         if metadata.range:
             lo, hi = int(metadata.range[0]), int(metadata.range[1])
@@ -238,7 +239,7 @@ def _make_vector(arity: int, components: list[float]):
 def _draw_vector(ctx, wid, metadata, value, arity: int, label, label_width):
     """N equal-width drag boxes; no axis tags or axis colours."""
     current = _vector_components(value, arity)
-    speed = metadata.drag_speed or DRAG_SPEED_DEFAULT
+    speed = DRAG_SPEED_DEFAULT if metadata.drag_speed is None else metadata.drag_speed
     ctx.push_id_str(wid)
     try:
         edited = getattr(ctx, f"vector{arity}")(label or wid, *current, speed, label_width)

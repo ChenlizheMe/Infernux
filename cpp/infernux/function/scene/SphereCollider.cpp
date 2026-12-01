@@ -3,7 +3,7 @@
  * @brief SphereCollider implementation — Jolt SphereShape creation & serialization.
  */
 
-// Jolt/Jolt.h MUST be the very first include in this TU
+// Include Jolt/Jolt.h before the other Jolt headers.
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>

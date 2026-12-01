@@ -16,7 +16,7 @@ Usage:
     comp = self.game_object.get_component(T.testcache)
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ast
 import importlib
 import os
@@ -46,6 +46,13 @@ class ComponentRegistration:
     incompatible_types: tuple[object, ...] = ()
     exclusive_groups: tuple[str, ...] = ()
     satisfied_types: tuple[str, ...] = ()
+    _script_key: str = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        from infernux.engine.path_utils import lexical_path_key
+
+        # Both publishers resolve script_path before creating a record.
+        object.__setattr__(self, "_script_key", lexical_path_key(self.script_path))
 
 
 @dataclass(frozen=True)
@@ -192,14 +199,14 @@ def register_component_type(component_type: Type['InxComponent'], *, script_path
         before_types = tuple(_type_table().items())
         before_scripts = tuple(_script_table().items())
         before_revision = _registration_revision
-        if registration.project_script and registration.script_path:
-            normalized = _normalized_path(registration.script_path)
+        if registration._script_key:
+            normalized = registration._script_key
             for key, previous in tuple(_type_table().items()):
-                if previous.project_script and _normalized_path(previous.script_path) == normalized:
+                if previous._script_key == normalized:
                     _type_table().pop(key, None)
         _type_table()[type_key] = registration
-        if registration.project_script and registration.script_path:
-            _script_table()[_normalized_path(registration.script_path)] = registration
+        if registration._script_key:
+            _script_table()[registration._script_key] = registration
         _bump_revision()
     from infernux.engine.runtime_dispatch import publish_runtime_dispatch_epoch
 
@@ -223,8 +230,7 @@ def snapshot_component_script_registry(file_path: str) -> ComponentScriptRegistr
         type_entries = tuple(
             (key, registration)
             for key, registration in _type_table().items()
-            if registration.project_script
-            and _normalized_path(registration.script_path) == normalized
+            if registration.project_script and registration._script_key == normalized
         )
         script_entry = _script_table().get(normalized)
     return ComponentScriptRegistrySnapshot(type_entries, script_entry)
@@ -238,7 +244,7 @@ def restore_component_script_registry(
     normalized = _normalized_path(file_path)
     with _registration_lock:
         for key, registration in tuple(_type_table().items()):
-            if registration.project_script and _normalized_path(registration.script_path) == normalized:
+            if registration.project_script and registration._script_key == normalized:
                 _type_table().pop(key, None)
         _type_table().update(snapshot.type_registrations)
         if snapshot.script_registration is None:
@@ -325,14 +331,14 @@ def publish_component_script_types_batch(
                 for registration in _type_table().values()
                 if registration.project_script
                 and registration.component_type is not None
-                and _normalized_path(registration.script_path) in paths
+                and registration._script_key in paths
                 and registration.component_type not in publish_types
             )
         )
         for key, registration in tuple(_type_table().items()):
             if (
                 registration.project_script
-                and _normalized_path(registration.script_path) in paths
+                and registration._script_key in paths
             ):
                 _type_table().pop(key, None)
 
@@ -439,7 +445,7 @@ def component_types_for_script_path(
                 for registration in _type_table().values()
                 if registration.project_script
                 and registration.component_type is not None
-                and _normalized_path(registration.script_path) == normalized
+                and registration._script_key == normalized
             )
         )
     if len(types) < 2:
@@ -475,7 +481,7 @@ def unregister_component_script(
     with _registration_lock:
         changed = _script_table().pop(key, None) is not None
         for type_key, registration in tuple(_type_table().items()):
-            if registration.project_script and _normalized_path(registration.script_path) == key:
+            if registration.project_script and registration._script_key == key:
                 _type_table().pop(type_key, None)
                 changed = True
         if changed:
@@ -712,7 +718,7 @@ def resolve_published_type(component_type: Type['InxComponent']) -> Type['InxCom
                 for registration in _type_table().values():
                     current = registration.component_type
                     if (registration.project_script and current is not None and current._asset_script_guid_
-                            and _normalized_path(registration.script_path) == normalized
+                            and registration._script_key == normalized
                             and current.__qualname__ == component_type.__qualname__):
                         return current
             from infernux.core.assets import AssetManager

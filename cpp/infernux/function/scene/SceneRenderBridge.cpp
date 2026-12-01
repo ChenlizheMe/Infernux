@@ -1,6 +1,7 @@
 #include "SceneRenderBridge.h"
 
 #include "SceneManager.h"
+#include "SceneManagerInternal.h"
 #include "physics/PhysicsWorld.h"
 #include <algorithm>
 #include <core/types/ShaderTypes.h>
@@ -82,6 +83,8 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
                                             uint64_t renderPolicyRevision,
                                             const std::optional<GameScreenSourceConfig> &screenConfig)
 {
+    auto &manager = SceneManager::Instance();
+    auto *profile = manager.IsOwnerThreadOrUnset() ? &manager.m_lastFrameProfile : nullptr;
     WorldExecutionScope scope(&world);
     auto &slot = m_runtimePublications[world.id];
     if (!slot)
@@ -89,10 +92,11 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
     // View delegates may Stop this World and erase its publication index.
     const auto state = slot;
     state->assetGraph = AssetDependencyGraph::Current();
-    const bool automaticFrame = world.inputTimeline && world.inputTimeline->automaticFrame &&
-                                !world.simulation.stepFrameOpen;
+    const bool automaticFrame =
+        world.inputTimeline && world.inputTimeline->automaticFrame && !world.simulation.stepFrameOpen;
     try {
         if (!state->pending) {
+            const ScenePhaseTimer timer{profile ? &profile->renderWorldExtractionMs : nullptr};
             (void)state->extractor.ExtractRuntimeFrame(state->staging, world);
             state->pending = std::make_shared<RenderWorldPublication>();
             state->pending->world = state->staging.Acquire();
@@ -115,10 +119,13 @@ bool SceneRenderBridge::PublishRuntimeFrame(RuntimeWorld &world, const CaptureVi
                     raster.generation = screenConfig->generation;
             }
         }
-        if (!capture(*state->pending, retained.get())) {
-            if (automaticFrame)
-                state->pending.reset();
-            return automaticFrame;
+        {
+            const ScenePhaseTimer timer{profile ? &profile->renderViewCaptureMs : nullptr};
+            if (!capture(*state->pending, retained.get())) {
+                if (automaticFrame)
+                    state->pending.reset();
+                return automaticFrame;
+            }
         }
         const std::shared_ptr<const RenderWorldPublication> completed = std::move(state->pending);
         std::atomic_store_explicit(&state->completed, completed, std::memory_order_release);
@@ -170,8 +177,9 @@ bool SceneRenderBridge::PublishPausedAuthorPresentation(RuntimeWorld &world, con
             append(objects.first, transforms);
             if (world.scenes.active) {
                 const auto cameras = world.scenes.active->GetActiveGameCameras(GetEditorCamera());
-                if (std::any_of(cameras.begin(), cameras.end(),
-                                [](const Camera *camera) { return camera->GetPixelWidth() && camera->GetPixelHeight(); }))
+                if (std::any_of(cameras.begin(), cameras.end(), [](const Camera *camera) {
+                        return camera->GetPixelWidth() && camera->GetPixelHeight();
+                    }))
                     append(objects.second, localTransforms);
             }
             if (!PhysicsWorld::Instance().ServicePresentationPoseReads(transforms, localTransforms))
@@ -280,10 +288,10 @@ void SceneRenderBridge::RetireRuntimeWorld(uint64_t worldId)
         std::remove_if(m_preparedRuntimePublications.begin(), m_preparedRuntimePublications.end(),
                        [worldId](const auto &entry) { return entry->world->WorldId() == worldId; }),
         m_preparedRuntimePublications.end());
-    if ((m_preparedEditor && m_preparedEditor->WorldId() == worldId) || m_editorPublication.WorldId() == worldId) {
+    if ((m_preparedEditor && m_preparedEditor->WorldId() == worldId) || m_authoringPublication.WorldId() == worldId) {
         m_preparedEditor.reset();
         m_preparedEditorPublication.reset();
-        m_editorPublication.Reset();
+        m_authoringPublication.Reset();
         m_extractor = SceneRenderExtractor{};
         m_editorCameraId = 0;
     }
@@ -350,6 +358,7 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
             RetireRuntimeWorld(m_runtimePublications.begin()->first);
     }
     m_preparedEditor.reset();
+    std::shared_ptr<const RenderWorldFrame> authoringFrame;
     if (m_runtimePrepared) {
         const auto *viewed = GetEditorViewedWorld();
         if (!reuseEditorPublication)
@@ -364,6 +373,7 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
             frame->m_completedWorldFrame = world->CompletedWorldFrame();
             frame->m_pausedAuthor = world->PausedAuthor();
             frame->m_simulationEpoch = world->SimulationEpoch();
+            frame->m_activeSceneId = world->ActiveSceneId();
             frame->m_structuralRevision = world->StructuralRevision();
             frame->m_transformRevision = world->TransformRevision();
             frame->m_contentRevision = world->ContentRevision();
@@ -380,13 +390,16 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
             frame->m_views.push_back(std::move(view));
             m_preparedEditor = std::move(frame);
         }
-    } else if (GetEditorViewedWorld()) {
+    } else {
+        // Game cameras consume the authoring World even while the Scene panel has no selection.
         try {
-            (void)m_extractor.ExtractEditorFrame(m_editorPublication, useActiveCameraCulling);
+            (void)m_extractor.ExtractEditorFrame(m_authoringPublication, useActiveCameraCulling);
         } catch (const ShaderProgramSelectionError &) {
             // Keep the last completed authoring frame while its source is repaired.
         }
-        m_preparedEditor = m_editorPublication.Acquire();
+        authoringFrame = m_authoringPublication.Acquire();
+        if (GetEditorViewedWorld())
+            m_preparedEditor = authoringFrame;
     }
     const Camera *editorCamera = GetEditorCamera();
     m_editorCameraId = editorCamera ? editorCamera->GetComponentID() : 0;
@@ -401,7 +414,7 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
         const auto owner = m_preparedRuntimeByWorld.find(it->second->worldId);
         const bool runtimeRetains =
             owner != m_preparedRuntimeByWorld.end() && retainedBy(owner->second->world, it->first, *it->second);
-        if (!retainedBy(m_preparedEditor, it->first, *it->second) && !runtimeRetains)
+        if (!retainedBy(authoringFrame ? authoringFrame : m_preparedEditor, it->first, *it->second) && !runtimeRetains)
             it = caches.erase(it);
         else
             ++it;
@@ -414,7 +427,8 @@ void SceneRenderBridge::PrepareFrame(bool useActiveCameraCulling, bool reuseEdit
 
 std::shared_ptr<const RenderWorldFrame> SceneRenderBridge::AcquirePreparedGameFrame() const
 {
-    return SceneManager::Instance().IsRuntimeWorldManagementActive() ? m_preparedRuntime : m_preparedEditor;
+    return SceneManager::Instance().IsRuntimeWorldManagementActive() ? m_preparedRuntime
+                                                                     : m_authoringPublication.Acquire();
 }
 
 std::shared_ptr<const RenderWorldFrame> SceneRenderBridge::CapturePreview(Camera &camera)

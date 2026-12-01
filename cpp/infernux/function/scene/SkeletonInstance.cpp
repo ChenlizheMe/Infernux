@@ -111,10 +111,18 @@ void SkeletonInstance::OnHierarchyPublished()
 
 SkeletonInstance::~SkeletonInstance()
 {
-    SceneManager::Instance().ReleaseSkeletonBones(this, m_registeredBones);
+    ReleasePoseBindings();
     for (auto *renderer : m_renderers)
         renderer->ForgetSkeleton(this);
     AssetDependencyGraph::Instance().ClearRuntimeDependenciesOf(GetInstanceGuid());
+}
+
+void SkeletonInstance::ReleasePoseBindings()
+{
+    SceneManager::Instance().ReleaseSkeletonBones(this, m_registeredBones);
+    m_registeredBones.clear();
+    m_nodes.clear();
+    m_poseDirty = false;
 }
 
 void SkeletonInstance::OnModelAssetEvent(const std::string &guid, AssetEvent event)

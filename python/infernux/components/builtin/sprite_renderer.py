@@ -62,9 +62,8 @@ class SpriteRenderer(BuiltinComponent):
 
     # ── CppProperty descriptors (scalar fields → C++) ───────────────
     #
-    # IMPORTANT: Python descriptor names MUST match ``cpp_attr`` so that
-    # ``_record_builtin_property(comp, cpp_attr, ...)`` → ``setattr``
-    # goes through the CppProperty descriptor and reaches C++.
+    # Match each Python descriptor name to cpp_attr so undo and redo
+    # reach the native setter through CppProperty.
 
     sprite_guid = CppProperty(
         "sprite_guid",

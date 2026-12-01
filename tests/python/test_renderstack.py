@@ -68,7 +68,7 @@ def test_pipeline_file_callback_adopts_transactionally_published_module(monkeypa
     monkeypatch.setattr(
         discovery,
         "invalidate_discovery_cache",
-        lambda: invalidations.append("discovery"),
+        invalidations.append,
     )
 
     class Subject(PipelineReloadMixin):
@@ -91,7 +91,7 @@ def test_pipeline_file_callback_adopts_transactionally_published_module(monkeypa
     assert subject._pipeline is None
     assert subject.saved == 1
     assert subject.invalidated == 1
-    assert invalidations == ["discovery"]
+    assert invalidations == ["pipeline.py"]
 
 
 def test_player_missing_custom_pipeline_is_not_silently_replaced(monkeypatch):

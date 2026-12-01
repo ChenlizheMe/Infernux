@@ -756,7 +756,7 @@ inline InxResourceMeta LoadMetadataDocument(const std::string &path, AtomicFileS
     if (!(input.InspectRevision() == revision) || !IsFileRevisionCurrent(target, revision))
         throw std::runtime_error("metadata source changed while reading: " + path);
     if (consumedState)
-        *consumedState = {true, revision.data.size, static_cast<int64_t>(modified), fingerprint.Value()};
+        *consumedState = {true, revision.data.size, static_cast<int64_t>(modified), fingerprint.Value(), revision};
     return metadata;
 }
 
@@ -879,36 +879,35 @@ inline std::string ShaderPathIndexKey(const InxResourceMeta &metadata)
 
 inline bool HasCurrentShaderSourceMetadata(const InxResourceMeta &metadata, const std::string &path)
 {
-    return !asset_formats::FindShaderSourceKind(path) || metadata.HasKey("shader_domain");
+    const auto *kind = asset_formats::FindShaderSourceKind(path);
+    return !kind || (metadata.HasKey("shader_domain") &&
+                     (kind->stage != "fragment" || metadata.HasKey("shader_surface")));
 }
 
-inline std::ifstream OpenRuntimeCatalogDocument(const std::filesystem::path &path)
+inline bool IsRaySurfaceCandidate(const InxResourceMeta &metadata)
 {
-    std::ifstream stream(NativeFilePath(path), std::ios::binary);
-    if (!stream)
-        throw std::runtime_error("runtime catalog document cannot be opened: " + FromFsPath(path));
-    return stream;
+    return metadata.HasKey("shader_surface") && metadata.GetDataAs<bool>("shader_surface") &&
+           metadata.GetDataAs<std::string>("shader_surface_type") == "opaque";
 }
 
 inline nlohmann::json ReadRuntimeCatalogDocument(const std::filesystem::path &path)
 {
-    auto stream = OpenRuntimeCatalogDocument(path);
-    return nlohmann::json::parse(stream);
+    std::string content;
+    if (!ReadFileText(path, content))
+        throw std::runtime_error("runtime catalog document cannot be opened: " + FromFsPath(path));
+    return nlohmann::json::parse(content);
 }
 
 inline bool HasCurrentRuntimeArtifactHeader(const std::filesystem::path &path, ResourceType type,
                                             ImportArtifact::RuntimeArtifactKind kind)
 {
-    const auto nativePath = NativeFilePath(path);
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(nativePath, error))
-        return false;
-    std::ifstream stream(nativePath, std::ios::binary);
-    if (!stream)
+    if (!InputFileExists(path))
         return false;
     char buffer[32]{};
-    stream.read(buffer, sizeof(buffer));
-    const std::string_view header(buffer, static_cast<size_t>(stream.gcount()));
+    size_t got = 0;
+    if (!ReadFilePrefix(path, buffer, sizeof(buffer), got))
+        return false;
+    const std::string_view header(buffer, got);
     if (type == ResourceType::RenderTexture)
         return kind == ImportArtifact::RuntimeArtifactKind::Primary && RenderTextureArtifact::HasCurrentHeader(header);
     if (type == ResourceType::Texture)
@@ -1214,7 +1213,7 @@ struct AssetDatabase::MetadataReadCursor
             if (written != normalizedBytes)
                 throw std::runtime_error("metadata content changed since planning: " + path);
             const auto modified = std::filesystem::last_write_time(target).time_since_epoch().count();
-            state = {true, revision.data.size, static_cast<int64_t>(modified), fingerprint.Value()};
+            state = {true, revision.data.size, static_cast<int64_t>(modified), fingerprint.Value(), revision};
         }
         if (!(input.InspectRevision() == revision) || !IsFileRevisionCurrent(target, revision))
             throw std::runtime_error("metadata source changed while reading: " + path);
@@ -1336,6 +1335,7 @@ struct AssetDatabase::PendingWatcherImport
     bool writing = false;
     bool preparing = false;
     bool persisted = false;
+    bool retrySourceFailure = false;
 };
 
 } // namespace infernux

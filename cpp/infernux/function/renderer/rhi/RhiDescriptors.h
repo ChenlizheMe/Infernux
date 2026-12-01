@@ -280,6 +280,12 @@ struct TextureViewDesc
     TextureUsageFlags usage = TextureUsageFlags::None;
 };
 
+struct TextureAllocation
+{
+    TextureHandle texture;
+    TextureViewHandle view;
+};
+
 enum class ShaderSourceLanguage : uint8_t
 {
     SpirV,

@@ -91,6 +91,7 @@ class PyComponentProxy : public Component
     void OnTriggerEnter(Collider *other) override;
     void OnTriggerStay(Collider *other) override;
     void OnTriggerExit(Collider *other) override;
+    void OnJointBreak(Joint &joint) override;
 
     // ========================================================================
     // Accessors
@@ -153,6 +154,7 @@ class PyComponentProxy : public Component
     {
         return m_overridesTriggerExit;
     }
+    [[nodiscard]] bool WantsJointBreakCallbacks() const override { return m_overridesJointBreak; }
 
     /// Bridge Python @require_component decorator to C++ RequireComponent system.
     [[nodiscard]] std::vector<std::string> GetRequiredComponentTypes() const override;
@@ -263,6 +265,7 @@ class PyComponentProxy : public Component
     bool m_overridesTriggerEnter = true;
     bool m_overridesTriggerStay = true;
     bool m_overridesTriggerExit = true;
+    bool m_overridesJointBreak = false;
 };
 
 } // namespace infernux

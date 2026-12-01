@@ -52,7 +52,7 @@ void differentiate_rne(uint3 id : SV_DispatchThreadID)
     // the acceleration derivative is ready when visiting each descendant.
     for (uint index = owner; index < end; ++index)
     {
-        const BodyModel body = bodies[index];
+        const BodyModel body = worldBody(bodies, id.y, index);
         const uint slot = derivativeBase + index - owner;
         SpatialMotion derivative = spatial(float3(0.0), float3(0.0));
         if (index != owner)

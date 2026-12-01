@@ -89,7 +89,7 @@ RuntimeAssetPayload MaterialLoader::Load(const std::string &filePath, const std:
     material->SetGuid(guid);
     PrepareDocument(*material, filePath, adb);
 
-    // Identity — authoritative source is .meta / AssetDatabase, NOT JSON
+    // Read the asset GUID from the load context and its metadata.
     material->SetFilePath(filePath);
     material->SetName(FromFsPath(ToFsPath(filePath).stem()));
 

@@ -1,6 +1,7 @@
 """The public Host works without an MCP plugin and uses real signal delivery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Condition, Event
 
 from infernux.host.bridge import AutomationBridge
@@ -10,18 +11,20 @@ from infernux.host.queries import emit_signal
 from infernux_automation import AutomationClient, AutomationError
 import pytest
 
+worker_operation = partial(operation, thread="mixed")
+
 
 def test_batches_signal_queries_and_a_self_retiring_command_returns_its_result(engine, tmp_path):
     from dataclasses import replace
     registry = OperationRegistry()
     state = {"value": 1}
-    registry.register(operation("test.batch.read", OperationKind.QUERY, "Read batch state",
+    registry.register(worker_operation("test.batch.read", OperationKind.QUERY, "Read batch state",
                                 lambda: dict(state), capability="test.read"))
     def retire():
         state["value"] = 9
         registry.unregister_owner("self-retiring")
         return {"finished": True}
-    registry.register(replace(operation("test.batch.retire", OperationKind.COMMAND, "Retire this provider",
+    registry.register(replace(worker_operation("test.batch.retire", OperationKind.COMMAND, "Retire this provider",
                                         retire, capability="test.write"), owner="self-retiring"))
     bridge = AutomationBridge(tmp_path, registry=registry)
     try:
@@ -40,11 +43,11 @@ def test_bridge_grants_read_and_write_tiers_but_no_other_capability(engine, tmp_
     from infernux.host.operations import AUTOMATION_CAPABILITIES, AUTOMATION_READ_CAPABILITIES
     assert "*" not in AUTOMATION_CAPABILITIES and "*" not in AUTOMATION_READ_CAPABILITIES
     registry = OperationRegistry()
-    registry.register(operation("test.tier.read", OperationKind.QUERY, "Read", lambda: {"ok": True},
+    registry.register(worker_operation("test.tier.read", OperationKind.QUERY, "Read", lambda: {"ok": True},
                                 capability="plugin-domain.read"))
-    registry.register(operation("test.tier.write", OperationKind.COMMAND, "Write", lambda: {"ok": True},
+    registry.register(worker_operation("test.tier.write", OperationKind.COMMAND, "Write", lambda: {"ok": True},
                                 capability="plugin-domain.write"))
-    registry.register(operation("test.tier.admin", OperationKind.COMMAND, "Escalate", lambda: {"ok": True},
+    registry.register(worker_operation("test.tier.admin", OperationKind.COMMAND, "Escalate", lambda: {"ok": True},
                                 capability="plugin-domain.admin"))
     bridge = AutomationBridge(tmp_path, registry=registry)
     try:
@@ -66,7 +69,7 @@ def test_a_source_provider_is_unavailable_until_activation(engine):
     registry = OperationRegistry()
     owner = ReloadOwner(())
     with owner.enter():
-        registry.register(operation("test.initializing.read", OperationKind.QUERY, "Read current provider",
+        registry.register(worker_operation("test.initializing.read", OperationKind.QUERY, "Read current provider",
                                     lambda: {"ready": True}, capability="test.read"))
     with pytest.raises(OperationError, match="unavailable"):
         registry.execute("test.initializing.read", capabilities=("*",))
@@ -85,8 +88,8 @@ def test_public_bridge_queries_jobs_and_conversation_cycles(engine, tmp_path):
         state["reads"] += 1
         return {"value": state["value"]}
 
-    registry.register(operation("test.value.read", OperationKind.QUERY, "Read a value", read, capability="test.read"))
-    registry.register(operation("test.value.set", OperationKind.COMMAND, "Set a value",
+    registry.register(worker_operation("test.value.read", OperationKind.QUERY, "Read a value", read, capability="test.read"))
+    registry.register(worker_operation("test.value.set", OperationKind.COMMAND, "Set a value",
                                 lambda value: state.update(value=value) or {"value": value}, capability="test.write",
                                 input_properties={"value": {"type": "integer"}}, required=("value",)))
     bridge = AutomationBridge(tmp_path, registry=registry)
@@ -133,7 +136,7 @@ def test_queued_job_cancellation_reports_the_actual_job_state(engine, tmp_path):
         release.wait(5)
         return {"finished": True}
 
-    registry.register(operation("test.long.work", OperationKind.WORKFLOW, "Do work", work, capability="test.write"))
+    registry.register(worker_operation("test.long.work", OperationKind.WORKFLOW, "Do work", work, capability="test.write"))
     bridge = AutomationBridge(tmp_path, registry=registry)
     try:
         client = AutomationClient(tmp_path)
@@ -163,17 +166,17 @@ def test_queued_job_never_runs_a_replacement_provider(engine, wrapped_execution)
         assert release.wait(5)
         return {"finished": True}
 
-    registry.register(operation("test.blocker.work", OperationKind.WORKFLOW, "Hold the worker", block,
+    registry.register(worker_operation("test.blocker.work", OperationKind.WORKFLOW, "Hold the worker", block,
                                 capability="test.write"))
-    provider = replace(operation("test.plugin.work", OperationKind.COMMAND, "Invoke the plugin",
+    provider = replace(worker_operation("test.plugin.work", OperationKind.COMMAND, "Invoke the plugin",
                                  lambda: invoked.append("old") or {}, capability="test.write"), owner="test/plugin")
     registry.register(provider)
     jobs = OperationJobRegistry(registry, max_workers=1)
     wrappers = []
 
-    def execute(*args, **kwargs):
-        wrappers.append(kwargs["expected_provider"])
-        return registry.execute(*args, **kwargs)
+    def execute(operation_id, arguments, *, capabilities, expected_provider):
+        wrappers.append(expected_provider)
+        return registry.execute(operation_id, arguments, capabilities=capabilities, expected_provider=expected_provider)
 
     try:
         jobs.submit("test.blocker.work", capabilities=("*",))
@@ -195,6 +198,27 @@ def test_queued_job_never_runs_a_replacement_provider(engine, wrapped_execution)
         jobs.shutdown()
 
 
+def test_job_executor_must_accept_provider_identity(engine):
+    registry = OperationRegistry()
+    registry.register(worker_operation("test.job.work", OperationKind.COMMAND, "Run a job", lambda: {},
+                                capability="test.write"))
+    jobs = OperationJobRegistry(registry, max_workers=1)
+    invoked = []
+
+    def obsolete_executor(operation_id, arguments, *, capabilities):
+        invoked.append(operation_id)
+        return registry.execute(operation_id, arguments, capabilities=capabilities)
+
+    try:
+        identity = jobs.submit("test.job.work", capabilities=("*",), execute=obsolete_executor)
+        with pytest.raises(TypeError, match="expected_provider"):
+            jobs._jobs[identity].future.result(timeout=2)
+        assert jobs.status(identity)["error"]["code"] == "job.failed"
+        assert invoked == []
+    finally:
+        jobs.shutdown()
+
+
 def test_sdk_queued_job_fails_when_plugin_is_unloaded_and_reenabled(engine, tmp_path):
     from dataclasses import replace
     registry = OperationRegistry()
@@ -210,9 +234,9 @@ def test_sdk_queued_job_fails_when_plugin_is_unloaded_and_reenabled(engine, tmp_
         assert release.wait(5)
         return {"finished": True}
 
-    registry.register(operation("test.blocker.work", OperationKind.WORKFLOW, "Hold a job worker", block,
+    registry.register(worker_operation("test.blocker.work", OperationKind.WORKFLOW, "Hold a job worker", block,
                                 capability="test.write"))
-    provider = replace(operation("test.plugin.work", OperationKind.COMMAND, "Invoke a plugin",
+    provider = replace(worker_operation("test.plugin.work", OperationKind.COMMAND, "Invoke a plugin",
                                  lambda: invoked.append("old") or {}, capability="test.write"), owner="test/plugin")
     registry.register(provider)
     bridge = AutomationBridge(tmp_path, registry=registry)
@@ -257,11 +281,11 @@ def test_independent_service_source_stop_releases_real_host_queries_and_keeps_ru
         assert release.wait(15)
         return {"finished": True}
 
-    registry.register(operation("test.service.work", OperationKind.WORKFLOW, "A real engine job", work,
+    registry.register(worker_operation("test.service.work", OperationKind.WORKFLOW, "A real engine job", work,
                                 capability="test.write"))
-    registry.register(operation("test.service.read", OperationKind.QUERY, "Read engine state",
+    registry.register(worker_operation("test.service.read", OperationKind.QUERY, "Read engine state",
                                 lambda: {"writes": list(writes)}, capability="test.read"))
-    registry.register(operation("test.service.write", OperationKind.COMMAND, "A later service call",
+    registry.register(worker_operation("test.service.write", OperationKind.COMMAND, "A later service call",
                                 lambda: writes.append("stale-call") or {}, capability="test.write"))
     modules = tmp_path / "independent-modules"
     source = Path(__file__).resolve().parents[2] / "external/plugins/infernux_mcp/package/editor/infernux_mcp"

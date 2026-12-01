@@ -7,6 +7,7 @@
  */
 
 #include "Rigidbody.h"
+#include "ArticulationBody.h"
 #include "ComponentDocumentValidation.h"
 
 #include "Collider.h"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace infernux
@@ -32,6 +34,16 @@ namespace infernux
 
 namespace
 {
+void ValidateArticulationCartesianCommand(const Rigidbody &body, bool poseOnly = false)
+{
+    const auto *articulation = dynamic_cast<const ArticulationBody *>(&body);
+    if (!articulation)
+        return;
+    if (articulation->FindParentArticulationBody())
+        throw std::invalid_argument("Rigidbody motion commands do not support ArticulationBody links; use generalized-coordinate APIs");
+    if (!poseOnly && articulation->IsImmovable() && !articulation->IsKinematic())
+        throw std::invalid_argument("Rigidbody motion commands require a movable ArticulationBody root");
+}
 
 static bool RotationChanged(const glm::quat &current, const glm::quat &previous)
 {
@@ -147,7 +159,7 @@ SemanticTypeDescriptor DescribeRigidbody()
         {"rigidbody.collision.discrete", "rigidbody.collision.continuous", "rigidbody.collision.continuous_dynamic"});
     enumeration("interpolation", "RigidbodyInterpolation", {"None", "Interpolate"},
                 {"rigidbody.interpolation.none", "rigidbody.interpolation.interpolate"});
-    add("max_angular_velocity", "FLOAT", 7.0)["range"] = {0.0, 1000.0};
+    add("max_angular_velocity", "FLOAT", 50.0)["range"] = {0.0, 1000.0};
     add("max_linear_velocity", "FLOAT", 500.0)["range"] = {0.0, 10000.0};
     return type;
 }
@@ -180,26 +192,25 @@ void Rigidbody::TeleportBodies(PhysicsWorld &pw, GameObject *go, const glm::vec3
                                bool publishTransform)
 {
     auto &d = DataMut();
+    auto *transform = go->GetTransform();
+    auto &tfStore = transform->Store();
     if (publishTransform) {
         {
-            TransformECSStore::PhysicsPoseReadScope authoring(TransformECSStore::Instance());
-            auto *transform = go->GetTransform();
+            TransformECSStore::PhysicsPoseReadScope authoring(tfStore);
             transform->ApplyWorldPoseFromPhysics(pos, rot, true);
-            d.lastAuthoredPoseRevision =
-                TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle());
+            d.lastAuthoredPoseRevision = tfStore.GetAuthoredPoseRevision(transform->GetECSHandle());
             CacheActorPose(pos, rot);
             d.lastSyncedPosition = pos;
             d.lastSyncedRotation = rot;
             d.hasSyncedOnce = true;
         }
-        if (!TransformECSStore::Instance().IsFrameCacheActive())
+        if (!tfStore.IsFrameCacheActive())
             SceneManager::Instance().PublishPhysicsTransformsToRenderer();
     } else if (!d.hasSyncedOnce) {
-        TransformECSStore::PhysicsPoseReadScope authoring(TransformECSStore::Instance());
-        auto *transform = go->GetTransform();
+        TransformECSStore::PhysicsPoseReadScope authoring(tfStore);
         d.lastSyncedPosition = transform->GetPosition();
         d.lastSyncedRotation = transform->GetWorldRotation();
-        d.lastAuthoredPoseRevision = TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle());
+        d.lastAuthoredPoseRevision = tfStore.GetAuthoredPoseRevision(transform->GetECSHandle());
         d.hasSyncedOnce = true;
     }
     const uint32_t bodyId = GetBodyId();
@@ -218,19 +229,33 @@ void Rigidbody::TeleportBodies(PhysicsWorld &pw, GameObject *go, const glm::vec3
 // Constructor / Destructor
 // ============================================================================
 
-Rigidbody::Rigidbody()
+Rigidbody::Rigidbody() : m_store(&PhysicsECSStore::Instance())
 {
-    m_ecsHandle = PhysicsECSStore::Instance().AllocateRigidbody(this);
+    m_ecsHandle = m_store->AllocateRigidbody(this);
 }
 
 Rigidbody::~Rigidbody()
 {
-    PhysicsECSStore::Instance().ReleaseRigidbody(m_ecsHandle);
+    m_store->ReleaseRigidbody(m_ecsHandle);
+}
+
+void Rigidbody::MigrateToStore(PhysicsECSStore &targetStore)
+{
+    if (m_store == &targetStore)
+        return;
+    RigidbodyECSData copied = Data();
+    copied.actorHandle = {};
+    copied.physicsTargetSources = {};
+    m_store->ReleaseRigidbody(m_ecsHandle);
+    m_store = &targetStore;
+    m_ecsHandle = m_store->AllocateRigidbody(this);
+    copied.owner = this;
+    DataMut() = copied;
 }
 
 uint32_t Rigidbody::GetBodyId() const
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     const auto handle = Data().actorHandle;
     if (!store.IsValid(handle))
         return UINT32_MAX;
@@ -241,14 +266,14 @@ uint32_t Rigidbody::GetBodyId() const
 
 uint32_t Rigidbody::GetParticipatingBodyId() const
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     const auto handle = Data().actorHandle;
     return store.IsValid(handle) && store.GetActor(handle).bodyInBroadphase ? GetBodyId() : UINT32_MAX;
 }
 
 std::optional<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t>> Rigidbody::GetResultTargetEpoch() const
 {
-    const auto &store = PhysicsECSStore::Instance();
+    const auto &store = *m_store;
     const auto handle = Data().actorHandle;
     if (!IsEnabled() || !GetGameObject() || !GetGameObject()->IsActiveInHierarchy() || !store.IsValid(handle))
         return std::nullopt;
@@ -259,17 +284,17 @@ std::optional<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t>> Rigidbody::Get
 
 void Rigidbody::Awake()
 {
-    PhysicsECSStore::Instance().AttachRigidbody(this);
+    m_store->AttachRigidbody(this);
 }
 
 void Rigidbody::OnHierarchyPublished()
 {
-    PhysicsECSStore::Instance().AttachRigidbody(this);
+    m_store->AttachRigidbody(this);
 }
 
 void Rigidbody::OnEnable()
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (!store.IsValid(Data().actorHandle))
         store.AttachRigidbody(this);
     NotifyCollidersBodyTypeChanged();
@@ -278,7 +303,7 @@ void Rigidbody::OnEnable()
 void Rigidbody::OnDisable()
 {
     PhysicsBody::OnDisable();
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     const auto handle = Data().actorHandle;
     if (!store.IsValid(handle))
         return;
@@ -291,7 +316,7 @@ void Rigidbody::OnDisable()
 
 void Rigidbody::OnDestroy()
 {
-    PhysicsECSStore::Instance().DetachRigidbody(this);
+    m_store->DetachRigidbody(this);
 }
 
 // ============================================================================
@@ -338,7 +363,7 @@ void Rigidbody::SetMassProperties(float mass, const glm::vec3 &center, const glm
     auto &data = DataMut();
     data.mass = mass;
     m_massProperties = properties;
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsValid(Data().actorHandle))
         store.RefreshActor(Data().actorHandle);
 }
@@ -347,7 +372,7 @@ void Rigidbody::ResetMassProperties()
 {
     PhysicsWorld::Instance().ValidateBodyMassProperties(*this, Data().mass, nullptr);
     m_massProperties.reset();
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsValid(Data().actorHandle))
         store.RefreshActor(Data().actorHandle);
 }
@@ -387,7 +412,7 @@ void Rigidbody::SetIsKinematic(bool kinematic)
         PhysicsWorld::Instance().ValidateBodyMassProperties(*this, d.mass, &*m_massProperties);
     d.isKinematic = kinematic;
     NotifyCollidersBodyTypeChanged();
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 
     // The ordered device boundary preserves the actual pose and carries any
     // protected author channels. Invalidate old CPU presentation history;
@@ -478,6 +503,7 @@ glm::vec3 Rigidbody::GetVelocity() const
 
 void Rigidbody::SetVelocity(const glm::vec3 &vel)
 {
+    ValidateArticulationCartesianCommand(*this);
     if (!IsFinite(vel))
         throw std::invalid_argument("velocity must contain finite values");
     if (GetBodyId() != UINT32_MAX || !m_pendingBodyCommands.empty()) {
@@ -487,7 +513,7 @@ void Rigidbody::SetVelocity(const glm::vec3 &vel)
         data.linearVelocity = vel;
         data.hasLinearVelocity = true;
     }
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 }
 
 glm::vec3 Rigidbody::GetAngularVelocity() const
@@ -499,6 +525,7 @@ glm::vec3 Rigidbody::GetAngularVelocity() const
 
 void Rigidbody::SetAngularVelocity(const glm::vec3 &vel)
 {
+    ValidateArticulationCartesianCommand(*this);
     if (!IsFinite(vel))
         throw std::invalid_argument("angular velocity must contain finite values");
     if (GetBodyId() != UINT32_MAX || !m_pendingBodyCommands.empty()) {
@@ -508,7 +535,7 @@ void Rigidbody::SetAngularVelocity(const glm::vec3 &vel)
         data.angularVelocity = vel;
         data.hasAngularVelocity = true;
     }
-    PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+    m_store->NotifyCollisionSceneChanged();
 }
 
 // ============================================================================
@@ -545,11 +572,19 @@ void Rigidbody::AddForceAtPosition(const glm::vec3 &force, const glm::vec3 &posi
 
 void Rigidbody::SubmitBodyCommand(BodyCommand command)
 {
+    ValidateArticulationCartesianCommand(*this);
     if (command.RequiresResidency() && command.value == glm::vec3(0.0f))
         return;
     const uint32_t bodyId = command.RequiresResidency() ? GetParticipatingBodyId() : GetBodyId();
+    bool canApplyNow = bodyId != UINT32_MAX;
+    if (canApplyNow && command.RequiresResidency()) {
+        const auto &store = *m_store;
+        const auto handle = Data().actorHandle;
+        const auto *actorWorld = store.IsValid(handle) ? store.GetActor(handle).runtimeWorld : nullptr;
+        canApplyNow = !actorWorld || !store.HasPendingBroadphaseAdd(*actorWorld, bodyId);
+    }
     auto &world = PhysicsWorld::Instance();
-    if (bodyId != UINT32_MAX && world.CanQueueRigidbodyCommand(bodyId, *this)) {
+    if (canApplyNow && world.CanQueueRigidbodyCommand(bodyId, *this)) {
         FlushPendingBodyCommands();
         if (m_pendingBodyCommands.empty()) {
             ApplyBodyCommand(world, bodyId, command);
@@ -581,7 +616,11 @@ void Rigidbody::FlushPendingBodyCommands()
     if (!world.CanQueueRigidbodyCommand(bodyId, *this))
         return;
 
-    const bool resident = GetParticipatingBodyId() == bodyId;
+    const auto &store = *m_store;
+    const auto handle = Data().actorHandle;
+    const auto *actorWorld = store.IsValid(handle) ? store.GetActor(handle).runtimeWorld : nullptr;
+    const bool resident = GetParticipatingBodyId() == bodyId &&
+                          (!actorWorld || !store.HasPendingBroadphaseAdd(*actorWorld, bodyId));
     auto next = m_pendingBodyCommands.begin();
     try {
         for (; next != m_pendingBodyCommands.end() && (resident || !next->RequiresResidency()); ++next)
@@ -725,11 +764,11 @@ void Rigidbody::ResetMotionStates(const std::vector<Rigidbody *> &bodies, std::v
     }
     std::sort(publicationOrder.begin(), publicationOrder.end());
     for (const auto &[depth, i] : publicationOrder) {
-        TransformECSStore::PhysicsPoseReadScope applying(TransformECSStore::Instance());
         auto *body = bodies[i];
         const auto &state = states[i];
         auto *go = body->GetGameObject();
         auto *transform = go->GetTransform();
+        TransformECSStore::PhysicsPoseReadScope applying(transform->Store());
         transform->ApplyWorldPoseFromPhysics(state.position, state.rotation, true);
         auto &data = body->DataMut();
         data.lastSyncedPosition = state.position;
@@ -759,6 +798,7 @@ glm::vec3 Rigidbody::GetPosition() const
 
 void Rigidbody::SetPosition(const glm::vec3 &position)
 {
+    ValidateArticulationCartesianCommand(*this, true);
     if (!IsFinite(position))
         throw std::invalid_argument("position must contain finite values");
     auto *go = GetGameObject();
@@ -782,8 +822,8 @@ void Rigidbody::SetPosition(const glm::vec3 &position)
         auto &d = DataMut();
         d.lastSyncedPosition = position;
         d.lastAuthoredPoseRevision[0] =
-            TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle())[0];
-        auto &store = PhysicsECSStore::Instance();
+            transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[0];
+        auto &store = *m_store;
         if (store.IsValid(d.actorHandle))
             store.GetActor(d.actorHandle).lastSyncedPos = position;
     }
@@ -809,6 +849,7 @@ glm::quat Rigidbody::GetRotation() const
 
 void Rigidbody::SetRotation(const glm::quat &rotation)
 {
+    ValidateArticulationCartesianCommand(*this, true);
     if (!IsFiniteRotation(rotation))
         throw std::invalid_argument("rotation must be a finite non-zero quaternion");
     auto *go = GetGameObject();
@@ -833,8 +874,8 @@ void Rigidbody::SetRotation(const glm::quat &rotation)
         auto &d = DataMut();
         d.lastSyncedRotation = normalized;
         d.lastAuthoredPoseRevision[1] =
-            TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle())[1];
-        auto &store = PhysicsECSStore::Instance();
+            transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle())[1];
+        auto &store = *m_store;
         if (store.IsValid(d.actorHandle))
             store.GetActor(d.actorHandle).lastSyncedRot = normalized;
     }
@@ -854,6 +895,7 @@ bool Rigidbody::IsSleeping() const
 
 void Rigidbody::WakeUp()
 {
+    ValidateArticulationCartesianCommand(*this);
     auto *go = GetGameObject();
     if (!go)
         return;
@@ -869,6 +911,7 @@ void Rigidbody::WakeUp()
 
 void Rigidbody::Sleep()
 {
+    ValidateArticulationCartesianCommand(*this);
     auto *go = GetGameObject();
     if (!go)
         return;
@@ -905,7 +948,7 @@ bool Rigidbody::SyncPhysicsToTransform(const PhysicsBodyMotionState &state, bool
     if (!tf)
         return false;
 
-    TransformECSStore::PhysicsPoseReadScope applying(TransformECSStore::Instance());
+    TransformECSStore::PhysicsPoseReadScope applying(tf->Store());
 
     const bool firstPose = !d.hasPhysicsPose;
     if (firstPose || sleeping || snap) {
@@ -999,7 +1042,7 @@ void Rigidbody::CacheCpuPhysicsPose(const glm::vec3 &position, const glm::quat &
     if (!transform)
         return;
     auto &data = DataMut();
-    const auto revision = TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle());
+    const auto revision = transform->Store().GetAuthoredPoseRevision(transform->GetECSHandle());
     if (positionApplied) {
         data.lastSyncedPosition = position;
         data.previousPhysicsPosition = data.currentPhysicsPosition = position;
@@ -1014,7 +1057,7 @@ void Rigidbody::CacheCpuPhysicsPose(const glm::vec3 &position, const glm::quat &
         data.hasSyncedOnce = true;
         data.hasPhysicsPose = true;
     }
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsValid(data.actorHandle)) {
         auto &actor = store.GetActor(data.actorHandle);
         if (positionApplied)
@@ -1062,8 +1105,8 @@ uint8_t Rigidbody::WritablePhysicsPoseChannels(bool gpuRead) const
     const auto *tf = GetGameObject() ? GetGameObject()->GetTransform() : nullptr;
     if (!tf)
         return 0;
-    const auto &physics = PhysicsECSStore::Instance();
-    const auto authored = TransformECSStore::Instance().GetAuthoredPoseRevision(tf->GetECSHandle());
+    const auto &physics = *m_store;
+    const auto authored = tf->Store().GetAuthoredPoseRevision(tf->GetECSHandle());
     if (physics.IsValid(d.actorHandle)) {
         const auto &actor = physics.GetActor(d.actorHandle);
         if ((!gpuRead && actor.centerTransformDirty) ||
@@ -1087,8 +1130,9 @@ bool Rigidbody::PublishPhysicsPose(const glm::vec3 &presentedPos, const glm::qua
     const bool applyRotation = channels & static_cast<uint8_t>(PhysicsTargetChannels::Rotation);
     auto &d = DataMut();
     auto *tf = GetGameObject()->GetTransform();
+    auto &tfStore = tf->Store();
     const bool hasParent = GetGameObject()->GetParent() != nullptr;
-    TransformECSStore::PhysicsPoseReadScope applying(TransformECSStore::Instance());
+    TransformECSStore::PhysicsPoseReadScope applying(tfStore);
     // Unparented rigidbodies whose pose channels were not authored since the
     // last sync already carry their exact world pose in lastSyncedPosition /
     // lastSyncedRotation, avoiding a 3x3 matrix polar/quaternion extraction.
@@ -1100,7 +1144,7 @@ bool Rigidbody::PublishPhysicsPose(const glm::vec3 &presentedPos, const glm::qua
     if (moved)
         tf->ApplyWorldPoseFromPhysics(applyPosition ? presentedPos : worldPosition,
                                       applyRotation ? presentedRot : worldRotation, applyRotation);
-    const auto revision = TransformECSStore::Instance().GetAuthoredPoseRevision(tf->GetECSHandle());
+    const auto revision = tfStore.GetAuthoredPoseRevision(tf->GetECSHandle());
     if (applyPosition) {
         d.lastSyncedPosition = (!moved || hasParent) ? (useCachedPose && !moved ? worldPosition : tf->GetWorldPosition())
                                                      : presentedPos;
@@ -1130,7 +1174,7 @@ void Rigidbody::SyncExternalMovesToPhysics(float fixedDeltaTime, uint8_t ancesto
 
     glm::vec3 currentPos = tf->GetPosition();
     glm::quat currentRot = tf->GetWorldRotation();
-    const auto authoredRevision = TransformECSStore::Instance().GetAuthoredPoseRevision(tf->GetECSHandle());
+    const auto authoredRevision = tf->Store().GetAuthoredPoseRevision(tf->GetECSHandle());
 
     const float posEps = 1e-4f;
 
@@ -1138,7 +1182,7 @@ void Rigidbody::SyncExternalMovesToPhysics(float fixedDeltaTime, uint8_t ancesto
     // native body. A missing component cache uses that same author baseline;
     // discovering external writes never requires reading solver state.
     if (!d.hasSyncedOnce) {
-        auto &store = PhysicsECSStore::Instance();
+        auto &store = *m_store;
         const bool hasActor = store.IsValid(d.actorHandle);
         d.lastSyncedPosition = hasActor ? store.GetActor(d.actorHandle).lastSyncedPos : currentPos;
         d.lastSyncedRotation = hasActor ? store.GetActor(d.actorHandle).lastSyncedRot : currentRot;
@@ -1230,7 +1274,7 @@ PhysicsWorld *Rigidbody::GetActivePhysicsWorld(GameObject *&outGo) const
 
 void Rigidbody::NotifyCollidersBodyTypeChanged()
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     const auto handle = Data().actorHandle;
     if (!store.IsValid(handle))
         return;
@@ -1246,7 +1290,7 @@ void Rigidbody::NotifyCollidersBodyTypeChanged()
 
 void Rigidbody::CacheActorPose(const glm::vec3 &position, const glm::quat &rotation)
 {
-    auto &store = PhysicsECSStore::Instance();
+    auto &store = *m_store;
     if (store.IsValid(Data().actorHandle)) {
         auto &actor = store.GetActor(Data().actorHandle);
         actor.lastSyncedPos = position;
@@ -1256,14 +1300,14 @@ void Rigidbody::CacheActorPose(const glm::vec3 &position, const glm::quat &rotat
 
 void Rigidbody::CaptureAuthorPoseCache()
 {
-    TransformECSStore::PhysicsPoseReadScope authoring(TransformECSStore::Instance());
+    auto *transform = GetGameObject()->GetTransform();
+    auto &tfStore = transform->Store();
+    TransformECSStore::PhysicsPoseReadScope authoring(tfStore);
     auto &data = DataMut();
     if (!data.hasSyncedOnce) {
-        auto *transform = GetGameObject()->GetTransform();
         data.lastSyncedPosition = transform->GetPosition();
         data.lastSyncedRotation = transform->GetWorldRotation();
-        data.lastAuthoredPoseRevision =
-            TransformECSStore::Instance().GetAuthoredPoseRevision(transform->GetECSHandle());
+        data.lastAuthoredPoseRevision = tfStore.GetAuthoredPoseRevision(transform->GetECSHandle());
         data.hasSyncedOnce = true;
     }
 }
@@ -1319,10 +1363,10 @@ nlohmann::json Rigidbody::SerializeDocument() const
     return j;
 }
 
-void Rigidbody::ValidateSerializedDocument(const nlohmann::json &j)
+static void ValidateRigidbodyDocument(const nlohmann::json &j, std::string_view type)
 {
     using namespace component_document_validation;
-    ValidateComponentDocument(j, "Rigidbody",
+    ValidateComponentDocument(j, type,
                               {"mass", "drag", "angular_drag", "use_gravity", "is_kinematic", "constraints",
                                "collision_detection_mode", "interpolation", "max_angular_velocity",
                                "max_linear_velocity"},
@@ -1356,10 +1400,15 @@ void Rigidbody::ValidateSerializedDocument(const nlohmann::json &j)
         throw std::invalid_argument("Rigidbody velocity limits must be non-negative");
 }
 
+void Rigidbody::ValidateSerializedDocument(const nlohmann::json &j)
+{
+    ValidateRigidbodyDocument(j, "Rigidbody");
+}
+
 bool Rigidbody::DeserializeDocument(const nlohmann::json &j)
 {
     try {
-        ValidateSerializedDocument(j);
+        ValidateRigidbodyDocument(j, GetTypeName());
 
         RigidbodyECSData staged = Data();
         staged.mass = j.at("mass").get<float>();
@@ -1393,11 +1442,17 @@ bool Rigidbody::DeserializeDocument(const nlohmann::json &j)
 std::unique_ptr<Component> Rigidbody::Clone() const
 {
     auto clone = std::make_unique<Rigidbody>();
-    CopyPhysicsBodyAuthoringTo(*clone);
+    CopyRigidbodyAuthoringTo(*clone);
+    return clone;
+}
+
+void Rigidbody::CopyRigidbodyAuthoringTo(Rigidbody &clone) const
+{
+    CopyPhysicsBodyAuthoringTo(clone);
     const auto &src = Data();
-    auto &dst = clone->DataMut();
+    auto &dst = clone.DataMut();
     dst.mass = src.mass;
-    clone->m_massProperties = m_massProperties;
+    clone.m_massProperties = m_massProperties;
     dst.drag = src.drag;
     dst.angularDrag = src.angularDrag;
     dst.useGravity = src.useGravity;
@@ -1407,7 +1462,6 @@ std::unique_ptr<Component> Rigidbody::Clone() const
     dst.interpolation = src.interpolation;
     dst.maxAngularVelocity = src.maxAngularVelocity;
     dst.maxLinearVelocity = src.maxLinearVelocity;
-    return clone;
 }
 
 } // namespace infernux

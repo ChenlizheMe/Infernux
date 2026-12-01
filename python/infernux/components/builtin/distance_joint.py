@@ -7,7 +7,8 @@ from ._joint_fields import joint_fields
 class DistanceJoint(BuiltinComponent):
     _cpp_type_name = "DistanceJoint"
     _component_category_ = "Physics"
-    anchor, connected_body, enable_collision = joint_fields("DistanceJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("DistanceJoint")
     connected_anchor = CppProperty.from_native("DistanceJoint", "connected_anchor")
     auto_distance = CppProperty.from_native("DistanceJoint", "auto_distance")
     minimum_distance = CppProperty.from_native("DistanceJoint", "minimum_distance")

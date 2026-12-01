@@ -25,12 +25,115 @@ static const uint SuperStateWords = 11; // 11 uint4 records per super-island
 //   [6] searchRowGrid    (ceil(maxRows / 256),         K_super, 1)  -- zeroed when line search converges
 [[vk::binding(49, 0)]] RWStructuredBuffer<Atomic<uint>> superDispatches;
 [[vk::binding(42, 0)]] RWStructuredBuffer<uint4> superDotDispatch;
+[[vk::binding(43, 0)]] StructuredBuffer<uint> superMergeLevel;
 [[vk::binding(44, 0)]] RWStructuredBuffer<uint4> superResetDispatch;
 [[vk::binding(45, 0)]] RWStructuredBuffer<uint4> superSearchDispatch;
+
+static const uint SuperSortCap = 16u;
 
 groupshared float superSharedGrad[SuperDofGroup];
 groupshared float superSharedPrecond[SuperDofGroup];
 groupshared uint superScanBuf[2][SuperDofGroup];
+groupshared float4 superReductionTriple[3][SuperRowGroup];
+groupshared TransposedConstraint superTransSort[SuperDofGroup * SuperSortCap];
+
+void reduceSuperPair4(float4 a, float4 b, uint lane, out float4 outA, out float4 outB)
+{
+#ifndef INX_SHADER_TARGET_WGSL
+    if (WaveGetLaneCount() == 32u)
+    {
+        const float4 wa = WaveActiveSum(a);
+        const float4 wb = WaveActiveSum(b);
+        const uint wid = lane >> 5u;
+        const uint numWaves = SuperRowGroup >> 5u;
+        if (WaveIsFirstLane())
+        {
+            superReductionTriple[0][wid] = wa;
+            superReductionTriple[1][wid] = wb;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float4 ta = superReductionTriple[0][0];
+        float4 tb = superReductionTriple[1][0];
+        for (uint w = 1u; w < numWaves; ++w)
+        {
+            ta += superReductionTriple[0][w];
+            tb += superReductionTriple[1][w];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        outA = ta;
+        outB = tb;
+        return;
+    }
+#endif
+    superReductionTriple[0][lane] = a;
+    superReductionTriple[1][lane] = b;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = SuperRowGroup / 2u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+        {
+            superReductionTriple[0][lane] += superReductionTriple[0][lane + stride];
+            superReductionTriple[1][lane] += superReductionTriple[1][lane + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    outA = superReductionTriple[0][0];
+    outB = superReductionTriple[1][0];
+    GroupMemoryBarrierWithGroupSync();
+}
+
+void reduceSuperTriple4(float4 a, float4 b, float4 c, uint lane, out float4 outA, out float4 outB, out float4 outC)
+{
+#ifndef INX_SHADER_TARGET_WGSL
+    if (WaveGetLaneCount() == 32u)
+    {
+        const float4 wa = WaveActiveSum(a);
+        const float4 wb = WaveActiveSum(b);
+        const float4 wc = WaveActiveSum(c);
+        const uint wid = lane >> 5u;
+        const uint numWaves = SuperRowGroup >> 5u;
+        if (WaveIsFirstLane())
+        {
+            superReductionTriple[0][wid] = wa;
+            superReductionTriple[1][wid] = wb;
+            superReductionTriple[2][wid] = wc;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float4 ta = superReductionTriple[0][0];
+        float4 tb = superReductionTriple[1][0];
+        float4 tc = superReductionTriple[2][0];
+        for (uint w = 1u; w < numWaves; ++w)
+        {
+            ta += superReductionTriple[0][w];
+            tb += superReductionTriple[1][w];
+            tc += superReductionTriple[2][w];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        outA = ta;
+        outB = tb;
+        outC = tc;
+        return;
+    }
+#endif
+    superReductionTriple[0][lane] = a;
+    superReductionTriple[1][lane] = b;
+    superReductionTriple[2][lane] = c;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = SuperRowGroup / 2u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+        {
+            superReductionTriple[0][lane] += superReductionTriple[0][lane + stride];
+            superReductionTriple[1][lane] += superReductionTriple[1][lane + stride];
+            superReductionTriple[2][lane] += superReductionTriple[2][lane + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    outA = superReductionTriple[0][0];
+    outB = superReductionTriple[1][0];
+    outC = superReductionTriple[2][0];
+    GroupMemoryBarrierWithGroupSync();
+}
 struct SuperIslandDesc
 {
     uint world;
@@ -54,6 +157,30 @@ SuperIslandDesc loadSuperDesc(uint s)
     const uint4 r1 = superState[b + 1u];
     const uint4 r2 = superState[b + 2u];
     return {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w, r2.x, r2.y, r2.z, r2.w};
+}
+
+// WebGPU requires group-uniform control before the shared-memory solver stages.
+bool superGroupCondition(bool value, uint lane)
+{
+    __target_switch
+    {
+    case wgsl: return broadcastCg(value ? 1u : 0u, lane) != 0u;
+    default: return value;
+    }
+}
+
+groupshared SuperIslandDesc sharedSuperDesc;
+
+SuperIslandDesc loadUniformSuperDesc(uint s, uint lane)
+{
+    __target_switch
+    {
+    case wgsl:
+        if (lane == 0u)
+            sharedSuperDesc = loadSuperDesc(s);
+        return workgroupUniformLoad(sharedSuperDesc);
+    default: return loadSuperDesc(s);
+    }
 }
 
 CgRegion superCgRegion(SuperIslandDesc d)
@@ -135,15 +262,127 @@ void reset_super_island_work(uint lane : SV_GroupIndex)
     }
 }
 
-// Pass 0a: Zero per-DOF transpose cursors and compute M*a + Gauss warmstart cost terms.
+uint superMergePasses(uint count)
+{
+    return count <= SuperRowGroup ? 0u : (uint(firstbithigh(count - 1u)) - 7u);
+}
+
+void superSortTile256(uint srcBase, uint dstBase, uint count, uint start, uint lane)
+{
+    islandSortTile[lane] = (start + lane < count) ? islandWork[srcBase + start + lane] : NoIndex;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint run = 2u; run <= SuperRowGroup; run <<= 1u)
+    {
+        for (uint stride = run >> 1u; stride != 0u; stride >>= 1u)
+        {
+            if (lane < SuperRowGroup / 2u)
+            {
+                const uint left = 2u * lane - (lane & (stride - 1u));
+                const uint right = left + stride;
+                const uint a = islandSortTile[left];
+                const uint b = islandSortTile[right];
+                const bool ascending = (left & run) == 0u;
+                islandSortTile[left] = ascending ? min(a, b) : max(a, b);
+                islandSortTile[right] = ascending ? max(a, b) : min(a, b);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (start + lane < count)
+        islandWork[dstBase + start + lane] = islandSortTile[lane];
+    GroupMemoryBarrierWithGroupSync();
+}
+
+void superMergeStep(uint first, uint scratchBase, uint count, uint level, uint idx)
+{
+    const uint passes = superMergePasses(count);
+    if (level >= passes || idx >= count)
+        return;
+    const uint remaining = passes - level;
+    const uint input = (remaining & 1u) != 0u ? scratchBase : first;
+    const uint output = (remaining & 1u) != 0u ? first : scratchBase;
+    const uint run = SuperRowGroup << level;
+    const uint value = islandWork[input + idx];
+    const uint pair = (idx / (2u * run)) * (2u * run);
+    const uint mid = min(pair + run, count);
+    const bool left = idx < mid;
+    const uint other = left ? mid : pair;
+    uint lo = other;
+    uint hi = left ? min(mid + run, count) : mid;
+    while (lo < hi)
+    {
+        const uint probe = lo + (hi - lo) / 2u;
+        if (islandWork[input + probe] < value)
+            lo = probe + 1u;
+        else
+            hi = probe;
+    }
+    const uint rank = idx - (left ? pair : mid) + lo - other;
+    islandWork[output + pair + rank] = value;
+}
+
+// Pass 00a. Sort 256-element tiles of island blocks and constraint rows.
 [shader("compute")]
-[numthreads(SuperDofGroup, 1, 1)]
-void super_zero_cursors(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+[numthreads(SuperRowGroup, 1, 1)]
+void super_sort_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint s = group.y;
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
+        return;
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
+    const uint blocks = cgOptions[3].x;
+    const uint worldCount = settings[1].z;
+    const uint nv = settings[1].y;
+    const uint blockList = d.blockMap + blocks;
+    const uint rowList = blockList + blocks;
+    const uint scratch = islandDofScratch(worldCount * nv) + d.world * (blocks + settings[0].z);
+    const uint start = group.x * SuperRowGroup;
+
+    if (start < d.memberCount)
+    {
+        const uint blkScratch = scratch + d.firstBlock - blockList;
+        const uint blkDst = (superMergePasses(d.memberCount) & 1u) != 0u ? blkScratch : d.firstBlock;
+        superSortTile256(d.firstBlock, blkDst, d.memberCount, start, lane);
+    }
+    if (start < d.rowCount)
+    {
+        const uint rowScratch = scratch + blocks + d.firstRow - rowList;
+        const uint rowDst = (superMergePasses(d.rowCount) & 1u) != 0u ? rowScratch : d.firstRow;
+        superSortTile256(d.firstRow, rowDst, d.rowCount, start, lane);
+    }
+}
+
+// Pass 00b. Merge the sorted block and row tiles.
+[shader("compute")]
+[numthreads(SuperRowGroup, 1, 1)]
+void super_merge_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
     if (s >= superHeader[0].load())
         return;
     const SuperIslandDesc d = loadSuperDesc(s);
+    const uint level = superMergeLevel[0];
+    const uint idx = group.x * SuperRowGroup + lane;
+    const uint blocks = cgOptions[3].x;
+    const uint worldCount = settings[1].z;
+    const uint nv = settings[1].y;
+    const uint blockList = d.blockMap + blocks;
+    const uint rowList = blockList + blocks;
+    const uint scratch = islandDofScratch(worldCount * nv) + d.world * (blocks + settings[0].z);
+
+    superMergeStep(d.firstBlock, scratch + d.firstBlock - blockList, d.memberCount, level, idx);
+    superMergeStep(d.firstRow, scratch + blocks + d.firstRow - rowList, d.rowCount, level, idx);
+}
+
+// Pass 0a: Zero per-DOF transpose cursors, publish inverse block map, and compute M*a + Gauss warmstart cost terms.
+[shader("compute")]
+[numthreads(SuperDofGroup, 1, 1)]
+void super_zero_cursors(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const uint s = group.y;
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
+        return;
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.dofTileCount)
         return;
     const uint localDof = group.x * SuperDofGroup + lane;
@@ -154,8 +393,11 @@ void super_zero_cursors(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (localDof < dofs)
     {
         remainingIslands[cursorBase + localDof].store(0u);
-        const uint origBlock = islandWork[d.firstBlock + localDof / SceneBlockDofs];
+        const uint memberIdx = localDof / SceneBlockDofs;
         const uint axis = localDof % SceneBlockDofs;
+        const uint origBlock = islandWork[d.firstBlock + memberIdx];
+        if (axis == 0u)
+            islandWork[d.blockMap + origBlock] = d.firstBlock + memberIdx;
         const uint globalDof = SceneBlockDofs * origBlock + axis;
         const uint idx = d.world * settings[1].y + globalDof;
         const float aWarm = acceleration[idx];
@@ -178,9 +420,9 @@ void super_zero_cursors(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 void super_count_and_init_rows(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.rowTileCount)
         return;
     const uint r = group.x * SuperRowGroup + lane;
@@ -249,9 +491,9 @@ void super_count_and_init_rows(uint3 group : SV_GroupID, uint lane : SV_GroupInd
 void super_scan_transpose_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.dofTileCount)
         return;
     const uint localDof = group.x * SuperDofGroup + lane;
@@ -287,30 +529,38 @@ void super_scan_transpose_tiles(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     }
 }
 
-// Pass 0d: Prefix-sum DOF tile totals per super-island, check warmstart cost guard, and arm indirect grids.
+// Pass 0d. Prefix-sum the DOF tile totals, check warm-start cost, and set indirect dispatch sizes.
 [shader("compute")]
 [numthreads(SuperReduceGroup, 1, 1)]
 void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint K = superHeader[0].load();
     const uint s = group.y;
-    if (s >= K)
+    if (superGroupCondition(s >= K, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     float2 dofPart = float2(0.0);
-    for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
-        dofPart += superPartials[d.dofTileOffset + t].xz;
+    for (uint base = 0u; base < d.dofTileCount; base += SuperReduceGroup)
+    {
+        const uint tile = base + lane;
+        if (tile < d.dofTileCount)
+            dofPart += superPartials[d.dofTileOffset + tile].xz;
+    }
     const float2 dofTotals = reduceCg(float4(dofPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
     const float trace = dofTotals.x;
     const float gaussWarm = dofTotals.y;
 
     const uint rowBase = superRowPartialBase();
     float rowDeltaPart = 0.0;
-    for (uint t = lane; t < d.rowTileCount; t += SuperReduceGroup)
-        rowDeltaPart += superPartials[rowBase + 4u * (d.rowTileOffset + t) + 0u].x;
+    for (uint base = 0u; base < d.rowTileCount; base += SuperReduceGroup)
+    {
+        const uint tile = base + lane;
+        if (tile < d.rowTileCount)
+            rowDeltaPart += superPartials[rowBase + 4u * (d.rowTileOffset + tile)].x;
+    }
     const float rowDeltaCost = reduceCg(float4(rowDeltaPart, 0.0, 0.0, 0.0), lane, SuperReduceGroup).x;
 
-    // Sequential prefix across tile totals in chunks of 256 tiles (256 * 192 = 49,152 DOFs per chunk!).
+    // Scan 256 tile totals per chunk, covering up to 49,152 DOFs.
     uint runningOffset = 0u;
     for (uint base = 0u; base < d.dofTileCount; base += SuperReduceGroup)
     {
@@ -343,13 +593,13 @@ void super_finalize_transpose_prefix(uint3 group : SV_GroupID, uint lane : SV_Gr
 
     if (lane == 0u)
     {
-        const bool resetWarm = (settings[1].w & DisableWarmstart) == 0u &&
-                               (rowDeltaCost - max(0.0, gaussWarm) < 0.0);
+        const bool warmEnabled = (settings[1].w & DisableWarmstart) == 0u;
+        const uint warmAction = !warmEnabled ? 0u : (gaussWarm <= 0.0 ? 1u : (rowDeltaCost - gaussWarm < 0.0 ? 2u : 0u));
         const uint b = SuperStateWords * s;
         superState[b + 3u] = uint4(0u, Running, d.rowCount, 0u);
         superState[b + 4u] = asuint(float4(0.0, 0.0, 0.0, 1.0 / max(CgMinValue, trace)));
-        superState[b + 10u] = uint4(0u, 0u, 0u, resetWarm ? 1u : 0u);
-        if (resetWarm && superHeader[5].add(1u) == 0u)
+        superState[b + 10u] = uint4(0u, 0u, 0u, warmAction);
+        if (warmAction != 0u && superHeader[5].add(1u) == 0u)
             superResetDispatch[0] = uint4(superHeader[6].load(), K, 1u, 0u);
         if (s == 0u)
         {
@@ -377,7 +627,7 @@ float multiplySmoothSceneMass(uint world, uint dof)
     return sum;
 }
 
-// Pass 0f (Conditional): Reset rejected warmstart super-islands to smoothAcceleration in one hazard-free pass.
+// Pass 0f (Conditional): Handle cold-smooth friction decoupling or rejected warmstart reset in one pass.
 [shader("compute")]
 [numthreads(SuperRowGroup, 1, 1)]
 void super_reset_warmstart(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
@@ -386,23 +636,32 @@ void super_reset_warmstart(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (s >= superHeader[0].load())
         return;
     const uint b = SuperStateWords * s;
-    if (superState[b + 10u].w == 0u)
+    const uint warmAction = superState[b + 10u].w;
+    if (warmAction == 0u)
         return;
     const SuperIslandDesc d = loadSuperDesc(s);
     const uint idx = group.x * SuperRowGroup + lane;
-    const uint dofs = d.memberCount * SceneBlockDofs;
-    if (idx < dofs)
+    if (warmAction == 2u)
     {
-        const uint origBlock = islandWork[d.firstBlock + idx / SceneBlockDofs];
-        const uint globalDof = SceneBlockDofs * origBlock + idx % SceneBlockDofs;
-        const uint dofIdx = d.world * settings[1].y + globalDof;
-        acceleration[dofIdx] = islandSmoothAcceleration[dofIdx];
-        massProducts[dofIdx] = float2(multiplySmoothSceneMass(d.world, globalDof), 0.0);
+        const uint dofs = d.memberCount * SceneBlockDofs;
+        if (idx < dofs)
+        {
+            const uint origBlock = islandWork[d.firstBlock + idx / SceneBlockDofs];
+            const uint globalDof = SceneBlockDofs * origBlock + idx % SceneBlockDofs;
+            const uint dofIdx = d.world * settings[1].y + globalDof;
+            acceleration[dofIdx] = islandSmoothAcceleration[dofIdx];
+            massProducts[dofIdx] = float2(multiplySmoothSceneMass(d.world, globalDof), 0.0);
+        }
+        if (idx < d.rowCount)
+        {
+            const uint row = islandWork[d.firstRow + idx];
+            evaluateConstraintBlock<ResidualFromSmooth>(d.world, d.world * settings[0].z + row, 0.0);
+        }
     }
-    if (idx < d.rowCount)
+    else if (idx < d.rowCount)
     {
         const uint row = islandWork[d.firstRow + idx];
-        evaluateConstraintBlock<ResidualFromSmooth>(d.world, d.world * settings[0].z + row, 0.0);
+        evaluateConstraintBlock<ResidualFromColdSmooth>(d.world, d.world * settings[0].z + row, 0.0);
     }
 }
 
@@ -439,16 +698,16 @@ void super_scatter_transpose(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     }
 }
 
-// CG Step 1 (Fused): Project gradient + 6x6 Cholesky precondition + Polak-Ribiere dot products!
-void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group, uint lane)
+// CG step 1. Project the gradient, apply the 6x6 Cholesky preconditioner, and accumulate Polak-Ribiere dot products.
+void superFusedGradPrecondDot<let First : bool, let Refactor : bool, let PersistFactor : bool>(uint3 group, uint lane)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
-    if (superState[b + 3u].y != Running)
+    if (superGroupCondition(superState[b + 3u].y != Running, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.dofTileCount)
         return;
 
@@ -481,25 +740,36 @@ void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group
         const uint end = start + count;
         const uint rowBase = d.world * limits.z;
         precise float force = 0.0;
-        if (First && count <= 32u)
+        if (First && count <= SuperSortCap)
         {
-            // Sort typical rigid-body DOF columns (<= 32 entries) in registers instead of global VRAM.
-            TransposedConstraint localEntries[32];
-            for (uint i = 0u; i < count; ++i)
+            const uint sBase = lane * SuperSortCap;
+            for (uint k = 0u; k < count; ++k)
+                superTransSort[sBase + k] = transposeEntries[start + k];
+            uint gap = 1u;
+            while (gap < count / 3u)
+                gap = 3u * gap + 1u;
+            for (; gap != 0u; gap /= 3u)
             {
-                const TransposedConstraint val = transposeEntries[start + i];
-                uint pos = i;
-                while (pos > 0u && precedesTransposeEntry(val, localEntries[pos - 1u]))
+                for (uint i = gap; i < count; ++i)
                 {
-                    localEntries[pos] = localEntries[pos - 1u];
-                    --pos;
+                    const TransposedConstraint value = superTransSort[sBase + i];
+                    uint at = i;
+                    while (at >= gap)
+                    {
+                        const TransposedConstraint earlier = superTransSort[sBase + at - gap];
+                        if (!precedesTransposeEntry(value, earlier))
+                            break;
+                        superTransSort[sBase + at] = earlier;
+                        at -= gap;
+                    }
+                    superTransSort[sBase + at] = value;
                 }
-                localEntries[pos] = val;
             }
-            for (uint i = 0u; i < count; ++i)
+            for (uint k = 0u; k < count; ++k)
             {
-                transposeEntries[start + i] = localEntries[i];
-                force += localEntries[i].value * constraintState[rowBase + localEntries[i].row].force;
+                const TransposedConstraint entry = superTransSort[sBase + k];
+                transposeEntries[start + k] = entry;
+                force += entry.value * constraintState[rowBase + entry.row].force;
             }
         }
         else
@@ -523,13 +793,17 @@ void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group
     else
         GroupMemoryBarrierWithGroupSync();
 
-    // First 32 lanes (1 full warp!) solve the 32 independent 6x6 Cholesky blocks in registers.
+    // The first 32 lanes each solve one 6x6 Cholesky block in registers.
     if (lane < SuperBlockGroup)
     {
         const uint blkMember = group.x * SuperBlockGroup + lane;
         if (blkMember < d.memberCount)
         {
             const uint blkOrig = islandWork[d.firstBlock + blkMember];
+            float vals[SmallMassWidth];
+            [ForceUnroll]
+            for (uint k = 0u; k < SceneBlockDofs; ++k)
+                vals[k] = superSharedGrad[lane * SceneBlockDofs + k];
             if (Refactor)
             {
                 float hessian[BlockHessianWords];
@@ -538,20 +812,22 @@ void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group
                 uint starts[SceneBlockDofs];
                 uint ends[SceneBlockDofs];
                 [ForceUnroll]
-                for (uint axis = 0u; axis < SceneBlockDofs; ++axis)
+                for (uint axisIdx = 0u; axisIdx < SceneBlockDofs; ++axisIdx)
                 {
-                    const uint scratch = islandDofScratch(d.packedDofBase + SceneBlockDofs * blkMember + axis);
-                    starts[axis] = d.world * limits.w + d.transposeBase + islandWork[scratch + 0u];
-                    ends[axis] = starts[axis] + islandWork[scratch + 1u];
+                    const uint scratch = islandDofScratch(d.packedDofBase + SceneBlockDofs * blkMember + axisIdx);
+                    starts[axisIdx] = d.world * limits.w + d.transposeBase + islandWork[scratch + 0u];
+                    ends[axisIdx] = starts[axisIdx] + islandWork[scratch + 1u];
                 }
                 assembleBlockHessianFromTranspose(d.world, starts, ends, hessian);
-                storeBlockHessianFactor(d.world, blkOrig, hessian);
+                factorBlockHessianInRegisters(d.world, blkOrig, hessian);
+                if (PersistFactor)
+                    writeBlockHessianUpper(d.world, blkOrig, hessian);
+                solveRegisterBlockHessian(hessian, vals);
             }
-            float vals[SmallMassWidth];
-            [ForceUnroll]
-            for (uint k = 0u; k < SceneBlockDofs; ++k)
-                vals[k] = superSharedGrad[lane * SceneBlockDofs + k];
-            solveSmallDenseMass(SceneBlockDofs, blockHessianFactorOffset(d.world, blkOrig), hessianFactors, vals);
+            else
+            {
+                solveSmallDenseMass(SceneBlockDofs, blockHessianFactorOffset(d.world, blkOrig), hessianFactors, vals);
+            }
             [ForceUnroll]
             for (uint k = 0u; k < SceneBlockDofs; ++k)
                 superSharedPrecond[lane * SceneBlockDofs + k] = vals[k];
@@ -578,21 +854,28 @@ void superFusedGradPrecondDot<let First : bool, let Refactor : bool>(uint3 group
 [numthreads(SuperDofGroup, 1, 1)]
 void super_fused_first_grad_precond_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    superFusedGradPrecondDot<true, true>(group, lane);
+    superFusedGradPrecondDot<true, true, false>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(SuperDofGroup, 1, 1)]
 void super_refactor_grad_precond_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    superFusedGradPrecondDot<false, true>(group, lane);
+    superFusedGradPrecondDot<false, true, false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(SuperDofGroup, 1, 1)]
+void super_persist_refactor_grad_precond_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    superFusedGradPrecondDot<false, true, true>(group, lane);
 }
 
 [shader("compute")]
 [numthreads(SuperDofGroup, 1, 1)]
 void super_fused_grad_precond_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    superFusedGradPrecondDot<false, false>(group, lane);
+    superFusedGradPrecondDot<false, false, false>(group, lane);
 }
 
 // CG Step 2: Reduce tile dot products, check stopping criterion, and compute Polak-Ribiere beta.
@@ -602,14 +885,14 @@ void super_finalize_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint K = superHeader[0].load();
     const uint s = group.y;
-    if (s >= K)
+    if (superGroupCondition(s >= K, lane))
         return;
     const uint b = SuperStateWords * s;
     const uint4 progress = superState[b + 3u];
-    if (progress.y != Running)
+    if (superGroupCondition(progress.y != Running, lane))
         return;
 
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     float4 part = float4(0.0);
     for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
         part += superPartials[d.dofTileOffset + t];
@@ -645,19 +928,19 @@ void super_finalize_dot(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     }
 }
 
-// CG Step 3 (Fused): Update search direction + compute 6x6 M*d in shared memory + reduce ||d||^2 and Gauss terms!
+// CG step 3. Update the search direction and reduce the direction norm and Gauss terms using shared-memory M*d.
 [shader("compute")]
 [numthreads(SuperDofGroup, 1, 1)]
 void super_update_dir_and_mass_ray(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
     const uint4 progress = superState[b + 3u];
-    if (progress.y != Running)
+    if (superGroupCondition(progress.y != Running, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.dofTileCount)
         return;
 
@@ -710,18 +993,18 @@ void super_update_dir_and_mass_ray(uint3 group : SV_GroupID, uint lane : SV_Grou
         superPartials[d.dofTileOffset + group.x] = tileTerms;
 }
 
-// CG Step 4a (Fused): Compute J * d, accumulate equality ray terms, and evaluate alpha = 0 ray origin in one pass!
+// CG step 4a. Compute J*d and the equality terms, then evaluate the ray at alpha = 0.
 [shader("compute")]
 [numthreads(SuperRowGroup, 1, 1)]
 void super_write_ray_and_eval_origin(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
-    if (superState[b + 3u].y != Running)
+    if (superGroupCondition(superState[b + 3u].y != Running, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.rowTileCount)
         return;
 
@@ -738,8 +1021,7 @@ void super_write_ray_and_eval_origin(uint3 group : SV_GroupID, uint lane : SV_Gr
         const ConstraintRow rowVal = rows[rowIdx];
         if (ownsContactBlock(rowVal))
         {
-            // One owner thread writes the rays of every row of its contact before evaluating
-            // alpha = 0, avoiding cross-workgroup ray dependencies and halving contact/row traffic.
+            // One thread writes the rays for a contact before evaluating alpha = 0.
             if (rowVal.layout.w == 0u)
             {
                 const Contact contact = contacts[d.world * limit.y + rowVal.layout.z];
@@ -763,8 +1045,8 @@ void super_write_ray_and_eval_origin(uint3 group : SV_GroupID, uint lane : SV_Gr
             }
         }
     }
-    const float4 sum0 = reduceCg(val0, lane, SuperRowGroup);
-    const float4 eqSum = reduceCg(float4(eq, 0.0, 0.0), lane, SuperRowGroup);
+    float4 sum0, eqSum;
+    reduceSuperPair4(val0, float4(eq, 0.0, 0.0), lane, sum0, eqSum);
     if (lane == 0u)
     {
         const uint rowSlot = superRowPartialBase() + 4u * (d.rowTileOffset + group.x);
@@ -773,24 +1055,23 @@ void super_write_ray_and_eval_origin(uint3 group : SV_GroupID, uint lane : SV_Gr
     }
 }
 
-// CG Step 4c: Finalize alpha=0 ray point, compute exact first Newton step alpha1, and arm 4-point bracket!
+// CG step 4c. Finalize the ray at alpha = 0 and use the first Newton step to bracket four candidates.
 [shader("compute")]
 [numthreads(SuperReduceGroup, 1, 1)]
 void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
     const uint4 progress = superState[b + 3u];
-    if (progress.y != Running)
+    if (superGroupCondition(progress.y != Running, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
 
     float3 dofPart = float3(0.0);
     for (uint t = lane; t < d.dofTileCount; t += SuperReduceGroup)
         dofPart += superPartials[d.dofTileOffset + t].xyz;
-    const float3 dofSums = reduceCg(float4(dofPart, 0.0), lane, SuperReduceGroup).xyz;
 
     const uint rowBase = superRowPartialBase();
     float4 origPart = float4(0.0);
@@ -801,8 +1082,10 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         origPart += superPartials[slot + 0u];
         eqPart += superPartials[slot + 3u].xy;
     }
-    const float4 rowOrig = reduceCg(origPart, lane, SuperReduceGroup);
-    const float2 eqSums = reduceCg(float4(eqPart, 0.0, 0.0), lane, SuperReduceGroup).xy;
+    float4 dofSums4, rowOrig, eqSums4;
+    reduceSuperTriple4(float4(dofPart, 0.0), origPart, float4(eqPart, 0.0, 0.0), lane, dofSums4, rowOrig, eqSums4);
+    const float3 dofSums = dofSums4.xyz;
+    const float2 eqSums = eqSums4.xy;
 
     if (lane == 0u)
     {
@@ -814,7 +1097,8 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         const float noise = AlphaNoise * (sqrt(2.0 * max(0.0, initial.w) * max(0.0, initial.z - totalGauss.y)) +
                                          abs(totalGauss.x));
         const float2 tolerances = asfloat(settings[2u + d.world].zw);
-        const float tolerance = max(noise, tolerances.x * tolerances.y * sqrt(search.z) / search.w);
+        const float tolerance = max(noise, max(tolerances.y * abs(initial.y),
+                                               tolerances.x * tolerances.y * sqrt(search.z) / search.w));
 
         superState[b + 4u] = asuint(search);
         superState[b + 5u] = asuint(float4(totalGauss.x, totalGauss.y, asfloat(superState[b + 5u].z), tolerance));
@@ -822,7 +1106,7 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         superState[b + 7u] = asuint(float4(0.0, initial.xyz)); // origin stored in lo initially
         superState[b + 8u] = asuint(float4(0.0, initial.xyz));
 
-        if (abs(initial.y) <= noise)
+        if (initial.y >= -noise)
         {
             superState[b + 10u] = uint4(1u, 0u, 0u, 0u); // searchDone = 1, round = 0
             if (superHeader[4].add(0xffffffffu) == 1u)
@@ -832,6 +1116,8 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
         {
             const RayPoint origin = {0.0, initial.xyz};
             const float alpha1 = newtonAlpha(origin);
+            const float trialTol = max(tolerance, AlphaNoise * abs(alpha1 * initial.z));
+            superState[b + 5u] = asuint(float4(totalGauss.x, totalGauss.y, asfloat(superState[b + 5u].z), trialTol));
             // Span five octaves around the exact Newton step alpha1 in a single 4-point pass.
             superState[b + 6u] = asuint(float4(0.0625 * alpha1, 0.25 * alpha1, alpha1, 2.0 * alpha1));
             superState[b + 10u] = uint4(0u, 0u, 0u, 0u); // searchDone = 0, round = 0
@@ -839,18 +1125,84 @@ void super_begin_line_search(uint3 group : SV_GroupID, uint lane : SV_GroupIndex
     }
 }
 
-// CG Step 4d: Evaluate 4 candidate alphas simultaneously in one VRAM pass over island rows!
+void evalSuperCoulombRay4(uint rowIdx, uint contactBase, float4 alphas,
+                          out float3 eval0, out float3 eval1, out float3 eval2, out float3 eval3)
+{
+    eval0 = float3(0.0);
+    eval1 = float3(0.0);
+    eval2 = float3(0.0);
+    eval3 = float3(0.0);
+    const ConstraintRow row = rows[rowIdx];
+    const uint kind = row.kind;
+    const bool contactBlock = kind == ContactRow;
+    if (kind == EqualityRow || kind == ContactFrictionRow || (contactBlock && row.layout.w != 0u))
+        return;
+
+    const ConstraintSolveState st0 = constraintState[rowIdx];
+    if (isFrictionConstraint(kind))
+    {
+        eval0 = boundedFrictionRay(st0.residual, st0.ray, row.diagonal, row.frictionLoss, alphas.x).xyz;
+        eval1 = boundedFrictionRay(st0.residual, st0.ray, row.diagonal, row.frictionLoss, alphas.y).xyz;
+        eval2 = boundedFrictionRay(st0.residual, st0.ray, row.diagonal, row.frictionLoss, alphas.z).xyz;
+        eval3 = boundedFrictionRay(st0.residual, st0.ray, row.diagonal, row.frictionLoss, alphas.w).xyz;
+        return;
+    }
+
+    eval0 = unilateralRay(st0.residual, st0.ray, row.diagonal, alphas.x).xyz;
+    eval1 = unilateralRay(st0.residual, st0.ray, row.diagonal, alphas.y).xyz;
+    eval2 = unilateralRay(st0.residual, st0.ray, row.diagonal, alphas.z).xyz;
+    eval3 = unilateralRay(st0.residual, st0.ray, row.diagonal, alphas.w).xyz;
+    if (!contactBlock)
+        return;
+
+    const uint count = contacts[contactBase + row.layout.z].geometry.z;
+    if (count <= 1u)
+        return;
+
+    const ConstraintSolveState st1 = constraintState[rowIdx + 1u];
+    const float bnd1 = st1.bound;
+    if (bnd1 > 0.0)
+    {
+        const float diag1 = rows[rowIdx + 1u].diagonal;
+        const ConstraintSolveState st2 = count > 2u ? constraintState[rowIdx + 2u] : ConstraintSolveState(0.0, 0.0, 0.0, 0u, 0.0, 0.0);
+        const float2 start = float2(st1.residual, st2.residual);
+        const float2 dir = float2(st1.ray, st2.ray);
+        const float oldCost = coulombPairCost(start, diag1, bnd1);
+        const float3 p0 = coulombPairRay(start + alphas.x * dir, dir, diag1, bnd1);
+        const float3 p1 = coulombPairRay(start + alphas.y * dir, dir, diag1, bnd1);
+        const float3 p2 = coulombPairRay(start + alphas.z * dir, dir, diag1, bnd1);
+        const float3 p3 = coulombPairRay(start + alphas.w * dir, dir, diag1, bnd1);
+        eval0 += float3(p0.x - oldCost, p0.yz);
+        eval1 += float3(p1.x - oldCost, p1.yz);
+        eval2 += float3(p2.x - oldCost, p2.yz);
+        eval3 += float3(p3.x - oldCost, p3.yz);
+    }
+    for (uint j = 3u; j < count; ++j)
+    {
+        const ConstraintSolveState stj = constraintState[rowIdx + j];
+        if (stj.bound > 0.0)
+        {
+            const float diagj = rows[rowIdx + j].diagonal;
+            eval0 += boundedFrictionRay(stj.residual, stj.ray, diagj, stj.bound, alphas.x).xyz;
+            eval1 += boundedFrictionRay(stj.residual, stj.ray, diagj, stj.bound, alphas.y).xyz;
+            eval2 += boundedFrictionRay(stj.residual, stj.ray, diagj, stj.bound, alphas.z).xyz;
+            eval3 += boundedFrictionRay(stj.residual, stj.ray, diagj, stj.bound, alphas.w).xyz;
+        }
+    }
+}
+
+// CG step 4d. Evaluate four candidate step sizes in one pass over the constraint rows.
 [shader("compute")]
 [numthreads(SuperRowGroup, 1, 1)]
 void super_eval_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
-    if (superState[b + 3u].y != Running || superState[b + 10u].x != 0u)
+    if (superGroupCondition(superState[b + 3u].y != Running || superState[b + 10u].x != 0u, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
     if (group.x >= d.rowTileCount)
         return;
 
@@ -864,20 +1216,36 @@ void super_eval_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     {
         const uint4 limit = settings[0];
         const bool elliptic = (settings[1].w & EllipticCone) != 0u;
-        const float ratio = asfloat(settings[2u + d.world].y);
+        const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
         const uint rowIdx = d.world * limit.z + islandWork[d.firstRow + r];
-        const PreloadedRowRay p = preloadRowRay(rowIdx, d.world * limit.y, elliptic, ratio);
-        if (p.mode != PreloadRowSkipped)
+        if (elliptic && coulomb)
         {
-            eval0 = evalPreloadedRowRay(p, alphas.x).xyz;
-            eval1 = evalPreloadedRowRay(p, alphas.y).xyz;
-            eval2 = evalPreloadedRowRay(p, alphas.z).xyz;
-            eval3 = evalPreloadedRowRay(p, alphas.w).xyz;
+            evalSuperCoulombRay4(rowIdx, d.world * limit.y, alphas, eval0, eval1, eval2, eval3);
+        }
+        else
+        {
+            const float ratio = asfloat(settings[2u + d.world].y);
+            const PreloadedRowRay p = preloadRowRay(rowIdx, d.world * limit.y, elliptic, ratio);
+            if (p.mode != PreloadRowSkipped)
+            {
+                for (uint q = 0u; q < 4u; ++q)
+                {
+                    const float a = q == 0u ? alphas.x : (q == 1u ? alphas.y : (q == 2u ? alphas.z : alphas.w));
+                    const float3 v = evalPreloadedRowRay(p, a).xyz;
+                    if (q == 0u)
+                        eval0 = v;
+                    else if (q == 1u)
+                        eval1 = v;
+                    else if (q == 2u)
+                        eval2 = v;
+                    else
+                        eval3 = v;
+                }
+            }
         }
     }
-    const float4 s0 = reduceCg(float4(eval0, eval1.x), lane, SuperRowGroup);
-    const float4 s1 = reduceCg(float4(eval1.yz, eval2.xy), lane, SuperRowGroup);
-    const float4 s2 = reduceCg(float4(eval2.z, eval3), lane, SuperRowGroup);
+    float4 s0, s1, s2;
+    reduceSuperTriple4(float4(eval0, eval1.x), float4(eval1.yz, eval2.xy), float4(eval2.z, eval3), lane, s0, s1, s2);
     if (lane == 0u)
     {
         const uint slot = superRowPartialBase() + 4u * (d.rowTileOffset + group.x);
@@ -893,19 +1261,19 @@ RayPoint finalizeSuperRayPoint(float alpha, float3 rowSum, float2 gauss)
                                    gauss.x + alpha * gauss.y, gauss.y)};
 }
 
-// CG Step 4e: Reduce the 4 candidate evaluations, update [lo, hi] & best, and short-circuit on acceptance!
+// CG step 4e. Reduce the candidates, update the bracket, and stop when a step is accepted.
 [shader("compute")]
 [numthreads(SuperReduceGroup, 1, 1)]
 void super_step_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     const uint s = group.y;
-    if (s >= superHeader[0].load())
+    if (superGroupCondition(s >= superHeader[0].load(), lane))
         return;
     const uint b = SuperStateWords * s;
     const uint4 searchCtrl = superState[b + 10u];
-    if (superState[b + 3u].y != Running || searchCtrl.x != 0u)
+    if (superGroupCondition(superState[b + 3u].y != Running || searchCtrl.x != 0u, lane))
         return;
-    const SuperIslandDesc d = loadSuperDesc(s);
+    const SuperIslandDesc d = loadUniformSuperDesc(s, lane);
 
     const uint rowBase = superRowPartialBase();
     float4 p0 = float4(0.0), p1 = float4(0.0), p2 = float4(0.0);
@@ -916,9 +1284,8 @@ void super_step_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         p1 += superPartials[slot + 1u];
         p2 += superPartials[slot + 2u];
     }
-    const float4 r0 = reduceCg(p0, lane, SuperReduceGroup);
-    const float4 r1 = reduceCg(p1, lane, SuperReduceGroup);
-    const float4 r2 = reduceCg(p2, lane, SuperReduceGroup);
+    float4 r0, r1, r2;
+    reduceSuperTriple4(p0, p1, p2, lane, r0, r1, r2);
     const float3 sum0 = r0.xyz;
     const float3 sum1 = float3(r0.w, r1.xy);
     const float3 sum2 = float3(r1.zw, r2.x);
@@ -1020,7 +1387,7 @@ void super_step_ray_quad(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         superState[b + 9u] = asuint(float4(best.alpha, best.value));
 
         const uint nextRound = searchCtrl.y + 1u;
-        const uint maxRounds = min(4u, cgOptions[0].y);
+        const uint maxRounds = min(2u, cgOptions[0].y);
         if (finished || nextRound >= maxRounds)
         {
             superState[b + 10u] = uint4(1u, nextRound, 0u, 0u);
@@ -1078,7 +1445,9 @@ void super_apply_step(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if (idx < d.rowCount)
     {
         const uint row = islandWork[d.firstRow + idx];
-        updateConstraintRows<false>(d.world, d.world * settings[0].z + row, alpha);
+        const uint freezeStart = cgOptions[0].x > 4u ? cgOptions[0].x - 4u : cgOptions[0].x;
+        const bool freezeBound = (progress.x + 1u) >= freezeStart;
+        updateConstraintRows<false>(d.world, d.world * settings[0].z + row, alpha, freezeBound);
     }
     if (group.x == 0u && lane == 0u)
     {

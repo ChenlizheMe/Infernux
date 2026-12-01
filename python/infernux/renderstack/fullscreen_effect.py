@@ -302,8 +302,9 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
 
     def get_params_dict(self) -> Dict[str, Any]:
         """Export the current parameters as a JSON-serializable dict."""
-        from infernux.components.fields import get_serialized_fields
         from enum import Enum
+        from infernux.components.fields import get_serialized_fields
+        from infernux.components.value_codec import VALUE_CODECS
 
         params: Dict[str, Any] = {}
         for field_name in get_serialized_fields(self.__class__):
@@ -311,7 +312,7 @@ class FullScreenEffect(SerializedFieldCollectorMixin, RenderPass):
             if isinstance(value, Enum):
                 params[field_name] = {"__enum_name__": value.name}
             else:
-                params[field_name] = value
+                params[field_name] = VALUE_CODECS.encode(value, f"{type(self).__name__}.{field_name}")
         return params
 
     def set_params_dict(self, params: Dict[str, Any]) -> None:

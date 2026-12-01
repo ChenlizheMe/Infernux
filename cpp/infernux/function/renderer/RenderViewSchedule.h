@@ -43,8 +43,8 @@ struct RenderViewAccess
 
     void AddTextureRead(const void *texture, bool requiresProducer)
     {
-        const auto found = std::find_if(reads.begin(), reads.end(),
-                                        [texture](const auto &read) { return read.texture == texture; });
+        const auto found =
+            std::find_if(reads.begin(), reads.end(), [texture](const auto &read) { return read.texture == texture; });
         if (found == reads.end())
             reads.emplace_back(texture, requiresProducer);
         else

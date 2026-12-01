@@ -535,7 +535,7 @@ class Debug:
             # Skip frames from Debug class itself
             stack_trace = _sanitize_text(''.join(traceback.format_stack()[:-2]))
         
-        # If caller did NOT supply an explicit source, find the first frame
+        # If the caller omitted an explicit source, find the first frame
         # outside this module. This remains correct for aliases and helpers.
         if not source_file:
             source_file, source_line = Debug._caller_location()

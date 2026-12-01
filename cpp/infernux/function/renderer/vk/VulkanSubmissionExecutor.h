@@ -34,6 +34,10 @@ class VulkanSubmissionExecutor
     {
         // Recording can add actual resource producers before queue reservation.
         std::vector<SubmissionWait> producers;
+        // Empty preserves a completion signal for every batch. Frame submissions
+        // can opt in by marking the batches that publish their individual tickets.
+        std::vector<uint8_t> publishedBatches;
+        uint32_t presentationWork = 0;
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
         VkPipelineStageFlags imageAvailableStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSemaphore renderFinished = VK_NULL_HANDLE;
@@ -59,6 +63,7 @@ class VulkanSubmissionExecutor
         // Prefix of the plan accepted by the queues, even if a later submit fails.
         size_t submittedBatchCount = 0;
         std::vector<rhi::SubmissionTicket> batchTickets;
+        ResidentProducerTelemetry residentProducers;
 
         [[nodiscard]] bool Succeeded() const noexcept
         {
@@ -93,12 +98,21 @@ class VulkanSubmissionExecutor
     friend class VulkanComputeQueue;
     [[nodiscard]] VulkanCommandUploads &CommandUploads(uint32_t frameSlot, rhi::QueueRole role) noexcept;
 
-    struct RolePool
+    static constexpr size_t kCommandPoolRingSize = 16;
+
+    struct CommandPoolSlice
     {
         VkCommandPool pool = VK_NULL_HANDLE;
         std::vector<VkCommandBuffer> buffers;
-        std::unique_ptr<VulkanCommandUploads> uploads;
         uint32_t cursor = 0;
+    };
+
+    struct RolePool
+    {
+        std::array<CommandPoolSlice, kCommandPoolRingSize> slices{};
+        std::unique_ptr<VulkanCommandUploads> uploads;
+        uint32_t activeSlice = 0;
+        bool active = false;
     };
 
     struct FrameState

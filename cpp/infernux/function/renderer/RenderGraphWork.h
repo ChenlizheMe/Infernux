@@ -1,18 +1,25 @@
 #pragma once
 
 #include "RenderGraphDescription.h"
+#include "rhi/ComputePassContext.h"
+#include "rhi/RenderSubmissionPlan.h"
 #include "rhi/RhiComputeBuffer.h"
+#include "rhi/RhiComputeKernel.h"
+
+#include <functional>
 
 namespace infernux
 {
 struct RenderViewAccess;
 struct GraphTemporalHistory;
+class RhiRenderGraphProgram;
 namespace rhi
 {
 class ComputeBufferAllocation;
 class BufferResource;
 class ComputeHost;
 class ComputeWorkInstance;
+class Device;
 struct ComputeGraphReads;
 } // namespace rhi
 namespace raytracing
@@ -20,51 +27,70 @@ namespace raytracing
 struct RayWorldMaterialPublication;
 }
 
-enum class GraphWorkBufferAccess : uint8_t
-{
-    UniformRead = 1,
-    StorageRead = 2,
-    IndirectRead = 4,
-    StorageWrite = 8,
-};
-
-struct GraphWorkBufferUse
+/// Reflected resource access shared by dependency analysis and recording.
+struct GraphWorkAccess
 {
     std::string resource;
-    uint8_t access = 0;
+    rhi::TextureLayout layout = rhi::TextureLayout::Undefined;
+    rhi::Access readAccess = rhi::Access::None;
+    rhi::PipelineStage readStages = rhi::PipelineStage::None;
+    bool writes = false;
 
-    [[nodiscard]] bool Has(GraphWorkBufferAccess role) const noexcept
-    {
-        return (access & static_cast<uint8_t>(role)) != 0;
-    }
-
-    [[nodiscard]] bool Reads() const noexcept
-    {
-        return Has(GraphWorkBufferAccess::UniformRead) || Has(GraphWorkBufferAccess::StorageRead) ||
-               Has(GraphWorkBufferAccess::IndirectRead);
-    }
+    [[nodiscard]] bool IsTexture() const noexcept { return layout != rhi::TextureLayout::Undefined; }
+    [[nodiscard]] bool Reads() const noexcept { return readAccess != rhi::Access::None; }
 };
 
-struct GraphWorkDispatchUse
+using GraphWorkDispatchUse = std::vector<GraphWorkAccess>;
+
+struct GraphWorkNodeAccess
 {
-    std::vector<GraphWorkBufferUse> buffers;
-    struct Texture
-    {
-        std::string resource;
-        bool sampled = false;
-        bool sampler = false;
-        bool storageRead = false;
-        bool storageWrite = false;
-        [[nodiscard]] bool Reads() const noexcept { return sampled || storageRead || (sampler && !storageWrite); }
-    };
-    std::vector<Texture> textures;
+    const GraphWorkAccess &use;
+    bool retainsPreviousContents;
 };
+
+struct GraphWorkNode
+{
+    std::vector<GraphWorkNodeAccess> accesses;
+};
+
+/// Compiled authored Work nodes. Accesses borrow the immutable reflected
+/// dispatch descriptions retained by RenderGraphWorkStorage.
+struct GraphWorkPassPlan
+{
+    rhi::QueueRole queue;
+    bool sideEffect;
+    std::vector<GraphWorkNode> nodes;
+};
+
+[[nodiscard]] GraphWorkPassPlan PrepareGraphWorkPass(const RenderGraphDescription &graph, const GraphPassDesc &pass,
+                                                     const rhi::RenderViewContext &view,
+                                                     const std::vector<GraphWorkDispatchUse> &dispatches);
+
+using ResolveGraphWorkResource = std::function<GraphResourceHandle(const GraphWorkAccess &)>;
+
+/// Declare one reflected dispatch against the current resource versions.
+/// Aliases contribute one read/write per allocation and advance it once.
+void DeclareGraphWorkNode(RhiRenderGraphProgram &program, uint32_t passId, const GraphWorkPassPlan &work,
+                          uint32_t dispatch, const ResolveGraphWorkResource &resolve);
 
 /// The compiled graph stores the live operation indices for each authored pass.
 using GraphWorkSchedule = std::vector<std::vector<uint32_t>>;
+[[nodiscard]] bool PrepareGraphWorkPipelines(const RenderGraphDescription &graph, const GraphWorkSchedule &live);
 
+struct GraphWorkTextureOverwrite
+{
+    uint32_t dispatch;
+    std::string_view texture;
+};
+
+[[nodiscard]] std::vector<GraphWorkTextureOverwrite>
+ResolveGraphWorkTextureOverwrites(const RenderGraphDescription &graph, const GraphPassDesc &pass,
+                                  const rhi::RenderViewContext &view);
 void CaptureGraphWorkTextureAccesses(RenderGraphDescription &graph);
 [[nodiscard]] std::unordered_set<std::string_view> CollectGraphWorkStorageTextures(const RenderGraphDescription &graph);
+void PublishGraphWorkTexture(rhi::ComputeGraphReads &publications, const std::string &name, const rhi::Device &device,
+                             const rhi::TextureViewDesc &description, rhi::TextureViewHandle view,
+                             rhi::SamplerHandle sampler, std::shared_ptr<const void> owner);
 void PublishGraphWorkHistoryTexture(rhi::ComputeGraphReads &publications, const GraphTextureDesc &texture,
                                     const GraphTemporalHistory &history);
 
@@ -79,13 +105,31 @@ struct RenderGraphWorkStorage
         // Keep the other side of a temporal ping-pong pair prepared.
         std::shared_ptr<rhi::ComputeWorkInstance> previous;
     };
-    std::unordered_map<std::string, PassBindings> passInstances;
+    using BoundPasses = std::unordered_map<std::string, PassBindings>;
+    std::shared_ptr<const BoundPasses> passInstances;
     std::unordered_map<std::string, std::shared_ptr<const std::vector<GraphWorkDispatchUse>>> passUses;
     std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> buffers;
     bool usesTemporalTextures = false;
 
+    /// Both backends record the dispatch from the same frozen pass publication.
+    void RecordDispatch(const std::string &pass, uint32_t index, rhi::ComputePassContext &context) const;
+
     void Publish() const;
 };
+
+struct GraphWorkPassBindings
+{
+    std::function<uint32_t(const std::string &name, uint32_t dispatch)> append;
+    ResolveGraphWorkResource resolve;
+    std::function<const RenderGraphWorkStorage &()> storage;
+    std::function<void(uint32_t)> declareFrameSlotReads{};
+};
+
+/// Expand an authored Work pass into scheduled dispatches and their replay commands.
+/// The view supplies resource bindings and tracks each appended dispatch for publication.
+void DeclareAuthoredGraphWork(RhiRenderGraphProgram &program, const RenderGraphDescription &graph,
+                              const GraphPassDesc &pass, const rhi::RenderViewContext &view, uint32_t scope,
+                              const GraphWorkPassBindings &bindings);
 
 [[nodiscard]] std::optional<RenderGraphWorkStorage> PrepareRenderGraphWork(rhi::ComputeHost &host,
                                                                            const RenderGraphDescription &graph,
@@ -97,12 +141,25 @@ struct RenderGraphWorkStorage
 [[nodiscard]] bool BindRenderGraphWorkReads(const RenderGraphDescription &graph, RenderGraphWorkStorage &storage,
                                             const rhi::ComputeGraphReads &publications, const GraphWorkSchedule &live);
 [[nodiscard]] std::unordered_set<std::string_view>
-CollectGraphWorkTextures(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
-                         const GraphWorkSchedule &live);
+CollectGraphWorkResources(const RenderGraphDescription &graph, const RenderGraphWorkStorage &storage,
+                          const GraphWorkSchedule &live);
+
+struct GraphWorkViewBuffers
+{
+    std::shared_ptr<const rhi::BufferResource> lights;
+    std::shared_ptr<const rhi::BufferResource> surfaces;
+    uint64_t lightBytes = 0;
+
+    bool operator==(const GraphWorkViewBuffers &other) const noexcept
+    {
+        return lights == other.lights && surfaces == other.surfaces && lightBytes == other.lightBytes;
+    }
+};
+
 [[nodiscard]] rhi::ComputeGraphReads
-WorldRayGraphReadPublications(const RenderGraphDescription &graph,
-                              const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,
-                              const std::shared_ptr<const raytracing::RayWorldMaterialPublication> &materials);
+GraphWorkReadPublications(const RenderGraphDescription &graph, const GraphWorkViewBuffers &view,
+                          const std::array<std::shared_ptr<const rhi::BufferResource>, 2> &geometry,
+                          const std::shared_ptr<const raytracing::RayWorldMaterialPublication> &materials);
 
 /// Captured input requirements decide admission. Report a cycle to the
 /// authored input so the producing program can retire the request.

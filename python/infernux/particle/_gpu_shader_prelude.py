@@ -129,6 +129,7 @@ def _shader_prelude(
             _mesh_shape_slang(data_interface_layout),
             _volume_interface_slang(data_interface_layout),
             _texture_parameter_slang(data_interface_layout),
+            _external_tensor_interface_slang(data_interface_layout),
         )
         if part
     )
@@ -218,6 +219,7 @@ struct ParticleRenderInstance {{
     float4 scale_custom;
     uint4 ribbon_data;
     float4 custom_data;
+    float4 custom_data1;
     float4 previous_position_history;
 }};
 
@@ -480,6 +482,35 @@ float3 inx_target_position_velocity(
     float3 desired_velocity = direction * max(speed, 0.0) * arrival;
     float blend = 1.0 - exp(-max(responsiveness, 0.0) * max(delta_time, 0.0));
     return lerp(velocity, desired_velocity, clamp(blend, 0.0, 1.0));
+}}
+
+float3 inx_force_stack_velocity(
+    float3 position,
+    float3 velocity,
+    float3 gravity,
+    float drag,
+    float3 vortex_axis,
+    float vortex_strength,
+    float3 attractor_target,
+    float attractor_strength,
+    float delta_time
+) {{
+    float dt = max(delta_time, 0.0);
+    float3 acc = gravity;
+    if (abs(vortex_strength) > 1.0e-6) {{
+        float3 axis = inx_safe_normalize(vortex_axis);
+        acc += cross(axis, position) * vortex_strength;
+    }}
+    if (abs(attractor_strength) > 1.0e-6) {{
+        float3 diff = attractor_target - position;
+        float dist = max(length(diff), 0.05);
+        acc += (diff / dist) * attractor_strength;
+    }}
+    float3 next_vel = velocity + acc * dt;
+    if (drag > 0.0) {{
+        next_vel *= max(0.0, 1.0 - drag * dt);
+    }}
+    return next_vel;
 }}
 
 float3 inx_collide_plane_position(float3 position, float3 velocity, float3 point, float3 normal,
@@ -1945,6 +1976,36 @@ def _volume_interface_slang(layout: dict[str, Any]) -> str:
             )
         )
     return "\n".join(lines)
+
+
+def _external_tensor_interface_slang(layout: dict[str, Any]) -> str:
+    from .data_interface import ExternalTensorInterface
+
+    raw_items = tuple(layout.get("external_tensor_interfaces", ()))
+    if not raw_items:
+        return ""
+    interfaces = [
+        ExternalTensorInterface.from_dict(dict(item)) for item in raw_items
+    ]
+    parts: list[str] = []
+    seen_slots: set[int] = set()
+    for iface in interfaces:
+        slot = int(iface.binding_slot)
+        if slot in seen_slots:
+            continue
+        seen_slots.add(slot)
+        buf = f"inx_external_tensor_{slot}"
+        parts.append(
+            f"[[vk::binding({slot}, 4)]] StructuredBuffer<float4> {buf};\n"
+            f"float4 inx_load_external_buffer_{slot}(int idx) {{\n"
+            f"    uint count = 0u, stride = 0u;\n"
+            f"    {buf}.GetDimensions(count, stride);\n"
+            f"    if (count == 0u) return float4(0.0);\n"
+            f"    uint clamped = uint(clamp(idx, 0, int(count) - 1));\n"
+            f"    return {buf}[clamped];\n"
+            f"}}"
+        )
+    return "\n".join(parts)
 
 
 def _texture_parameter_slang(layout: dict[str, Any]) -> str:

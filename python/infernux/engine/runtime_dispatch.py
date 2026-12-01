@@ -46,54 +46,37 @@ def _missing_runtime_phase(*_args: Any) -> None:
     return None
 
 
-def _method_call_signature(raw: Any, kind: str) -> str:
-    """Return the signature callers see after descriptor binding."""
+def _method_call_contract(raw: Any, kind: str) -> tuple[str, tuple[int, ...]]:
+    """Describe the bound signature and positional runtime event call forms."""
     try:
         signature = inspect.signature(raw)
-        if kind == "instance":
-            parameters = tuple(signature.parameters.values())
-            if parameters:
-                signature = signature.replace(parameters=parameters[1:])
-        return str(signature)
     except (TypeError, ValueError):
-        return "<unknown>"
-
-
-def _accepted_arg_counts(raw: Any, kind: str) -> tuple[int, ...]:
-    """Precompute positional call forms used by runtime event dispatch.
-
-    The result is bounded to the largest event payload (three values). This
-    runs while a runtime epoch is built; event dispatch never reflects a
-    signature or retries a call after a user exception.
-    """
+        return "<unknown>", ()
+    parameters = tuple(signature.parameters.values())
+    bindable = kind != "instance" or bool(parameters)
     try:
-        signature = inspect.signature(raw)
-        parameters = tuple(signature.parameters.values())
-        if kind == "instance":
-            if not parameters:
-                return ()
+        if kind == "instance" and parameters:
             parameters = parameters[1:]
-
-        positional = tuple(
-            parameter
-            for parameter in parameters
-            if parameter.kind
-            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        )
-        if any(
-            parameter.kind == inspect.Parameter.KEYWORD_ONLY
-            and parameter.default is inspect.Parameter.empty
-            for parameter in parameters
-        ):
-            return ()
-        minimum = sum(
-            parameter.default is inspect.Parameter.empty for parameter in positional
-        )
-        variadic = any(parameter.kind == inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
-        maximum = 3 if variadic else min(3, len(positional))
-        return tuple(range(minimum, maximum + 1)) if minimum <= maximum else ()
+            signature = signature.replace(parameters=parameters)
+        display = str(signature)
     except (TypeError, ValueError):
-        return ()
+        display = "<unknown>"
+
+    if not bindable:
+        return display, ()
+    minimum = maximum = 0
+    variadic = False
+    for parameter in parameters:
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            maximum += 1
+            minimum += parameter.default is inspect.Parameter.empty
+        elif parameter.kind == inspect.Parameter.VAR_POSITIONAL:
+            variadic = True
+        elif parameter.kind == inspect.Parameter.KEYWORD_ONLY and parameter.default is inspect.Parameter.empty:
+            return display, ()
+    # Runtime events carry at most three positional values.
+    maximum = 3 if variadic else min(3, maximum)
+    return display, tuple(range(minimum, maximum + 1))
 
 
 @dataclass(frozen=True)
@@ -107,8 +90,9 @@ class RuntimeMethodDescriptor:
     accepted_arg_counts: tuple[int, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "signature", _method_call_signature(self.raw, self.kind))
-        object.__setattr__(self, "accepted_arg_counts", _accepted_arg_counts(self.raw, self.kind))
+        signature, counts = _method_call_contract(self.raw, self.kind)
+        object.__setattr__(self, "signature", signature)
+        object.__setattr__(self, "accepted_arg_counts", counts)
 
     @property
     def bind_instance(self) -> bool:
@@ -147,6 +131,7 @@ class RuntimeTypeDispatchDescriptor:
     methods: Mapping[str, RuntimeMethodDescriptor]
     _phase_dispatch: tuple[tuple[Any, bool], ...] = field(init=False, repr=False, compare=False)
     _phase_invokers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
+    _phase_fast_invokers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
     _phase_presence: tuple[bool, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -158,10 +143,12 @@ class RuntimeTypeDispatchDescriptor:
         )
         dispatch = []
         invokers = []
+        fast_invokers = []
         for phase, method in zip(RUNTIME_PHASE_NAMES, self.phase_methods):
             if method is None:
                 dispatch.append((_missing_runtime_phase, True))
                 invokers.append(_missing_runtime_phase)
+                fast_invokers.append(_missing_runtime_phase)
                 continue
 
             dispatch.append((method.raw, method.bind_instance))
@@ -172,9 +159,21 @@ class RuntimeTypeDispatchDescriptor:
                     instance._resolve_lifecycle_exception(_phase)
                 return result
 
+            def fast_invoke(instance: Any, value: Any, _raw=method.raw, _bind=method.bind_instance, _phase=phase) -> Any:
+                result = _raw(instance, value) if _bind else _raw(value)
+                if instance.__dict__.get("_failed_lifecycle_callbacks"):
+                    instance._resolve_lifecycle_exception(_phase)
+                return result
+
             invokers.append(invoke)
+            fast_invokers.append(fast_invoke)
         object.__setattr__(self, "_phase_dispatch", tuple(dispatch))
         object.__setattr__(self, "_phase_invokers", tuple(invokers))
+        object.__setattr__(self, "_phase_fast_invokers", tuple(fast_invokers))
+
+    @property
+    def phase_fast_invokers(self) -> tuple[Any, ...]:
+        return self._phase_fast_invokers
 
     @property
     def phase_dispatch(self) -> tuple[tuple[Any, bool], ...]:
@@ -898,12 +897,17 @@ def build_type_dispatch_descriptor(
     epoch_id: int = 0,
 ) -> RuntimeTypeDispatchDescriptor:
     """Build a descriptor from the current stable class body, without publish."""
+    from infernux.engine.project_context import get_project_script_roots, is_project_component_script
+
     script_sources = {}
+    # Multiple inherited method sources share a canonical root snapshot.
+    classify_source = partial(is_project_component_script, _source_roots=get_project_script_roots())
+    pin = partial(_pin_script_method, script_sources=script_sources, classify_source=classify_source)
     phase_methods: list[Optional[RuntimeMethodDescriptor]] = []
     for phase in RUNTIME_PHASE_NAMES:
         raw = _find_raw_method(component_type, phase)
         phase_methods.append(
-            None if raw is _MISSING else _make_method_descriptor(component_type, phase, raw, script_sources)
+            None if raw is _MISSING else _make_method_descriptor(component_type, phase, raw, pin)
         )
 
     methods: dict[str, RuntimeMethodDescriptor] = {}
@@ -922,7 +926,7 @@ def build_type_dispatch_descriptor(
                 raw, (staticmethod, classmethod)
             ) and not callable(raw):
                 continue
-            methods[name] = _make_method_descriptor(component_type, name, raw, script_sources)
+            methods[name] = _make_method_descriptor(component_type, name, raw, pin)
 
     return RuntimeTypeDispatchDescriptor(
         component_type=component_type,
@@ -957,29 +961,27 @@ def _copy_function_body(function: FunctionType, code=None, namespace=None) -> Fu
     return body
 
 
-def _pin_script_method(function, script_sources):
+def _pin_script_method(function, *, script_sources, classify_source):
     if type(function) is not FunctionType:
         return function
     path = function.__globals__.get("__file__")
     if not path:
         return function
     if path not in script_sources:
-        from infernux.engine.project_context import is_project_component_script
-
-        script_sources[path] = is_project_component_script(path)
+        script_sources[path] = classify_source(path)
     # A raw method retained by user code may be forwarded on reload. The frame
     # dispatch table keeps the body selected when this epoch was published.
     return _copy_function_body(function) if script_sources[path] else function
 
 
-def _make_method_descriptor(component_type: type, name: str, raw: Any, script_sources) -> RuntimeMethodDescriptor:
+def _make_method_descriptor(component_type: type, name: str, raw: Any, pin) -> RuntimeMethodDescriptor:
     if isinstance(raw, staticmethod):
-        return RuntimeMethodDescriptor(name, _pin_script_method(raw.__func__, script_sources), "static")
+        return RuntimeMethodDescriptor(name, pin(raw.__func__), "static")
     if isinstance(raw, classmethod):
-        body = _pin_script_method(raw.__func__, script_sources)
+        body = pin(raw.__func__)
         bound = getattr(component_type, name) if body is raw.__func__ else MethodType(body, component_type)
         return RuntimeMethodDescriptor(name, bound, "class")
-    return RuntimeMethodDescriptor(name, _pin_script_method(raw, script_sources), "instance")
+    return RuntimeMethodDescriptor(name, pin(raw), "instance")
 
 
 def _set_current_epoch(epoch: RuntimeRevisionEpoch) -> None:
@@ -1169,7 +1171,7 @@ def runtime_phase_presence(component_type: type) -> tuple[bool, ...]:
 
 
 def runtime_descriptor_diagnostic(component_type: type) -> dict[str, Any]:
-    """Return a cheap current-epoch descriptor status for editor diagnostics."""
+    """Return descriptor status for the current runtime epoch."""
     epoch = current_runtime_epoch()
     descriptor = epoch.descriptor_for(component_type)
     if descriptor is None:

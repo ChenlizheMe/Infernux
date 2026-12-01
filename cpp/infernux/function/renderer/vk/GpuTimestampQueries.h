@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,7 @@ namespace infernux::vk
 {
 
 class VkDeviceContext;
+class BudgetGpuTiming;
 
 class GpuTimestampQueries
 {
@@ -39,6 +41,8 @@ class GpuTimestampQueries
                                                 bool publishRecording = true);
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TimestampRegionHandle
     BeginRegion(VkCommandBuffer commandBuffer, std::string_view name, VkPipelineStageFlagBits stage);
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API rhi::TimestampRegionHandle
+    BeginSupplementalRegion(VkCommandBuffer commandBuffer, std::string_view name, VkPipelineStageFlagBits stage);
     INFERNUX_VULKAN_BACKEND_API void EndRegion(VkCommandBuffer commandBuffer, rhi::TimestampRegionHandle region,
                                                VkPipelineStageFlagBits stage);
     INFERNUX_VULKAN_BACKEND_API void FinishFrame(VkCommandBuffer commandBuffer, uint32_t frameIndex) noexcept;
@@ -51,6 +55,9 @@ class GpuTimestampQueries
         return m_frames[frameIndex].serial;
     }
     [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static GpuTimestampQueries *CurrentRecording() noexcept;
+    /// Optional per-submission lease; unsupported devices retain conservative budget estimates.
+    [[nodiscard]] INFERNUX_VULKAN_BACKEND_API static std::shared_ptr<BudgetGpuTiming>
+    CreateBudgetTiming(const VkDeviceContext &context) noexcept;
 
     [[nodiscard]] const rhi::TimestampQueryCapabilities &Capabilities() const noexcept
     {
@@ -77,6 +84,8 @@ class GpuTimestampQueries
         std::vector<RegionRecord> regions;
         uint32_t queryCount = 0;
         uint32_t regionCount = 0;
+        uint32_t openRegions = 0;
+        uint32_t supplementalRegions = 0;
         uint64_t serial = 0;
         bool recorded = false;
         bool pending = false;

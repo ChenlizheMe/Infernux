@@ -13,6 +13,7 @@ from infernux.components.fields import FieldType
 from .inx_ui_component import InxUIComponent
 from .enums import ScreenAlignH, ScreenAlignV, UILayoutPosition, UILayoutSizing
 from .ui_render_revision import is_unchanged_ui_value, mark_runtime_ui_dirty
+from .ui_canvas_utils import _find_nearest_canvas, canvas_membership_revision, scene_canvas_cache_key
 from infernux.lib import Vector2
 from ._rect_transform import RectProperty, bind_rect, rect_field
 
@@ -22,6 +23,7 @@ from ._rect_transform import RectProperty, bind_rect, rect_field
 _rect_cache: dict = {}
 _rect_cache_frame = None
 _rect_cache_revision = 0
+_shared_layout_revision = 0
 
 # Canvas-free UI is authored in logical pixels and converted by one engine
 # convention. This is not an authored surface or a per-object setting.
@@ -50,17 +52,34 @@ def clear_rect_cache(frame_id=0) -> None:
         _rect_cache_frame = frame_id
 
 
-def _invalidate_rect_cache(*, layout: bool = True) -> None:
-    """Clear rects; only size/flow changes invalidate unrelated layout packets."""
-    global _rect_cache_revision
+def _invalidate_rect_cache(*, layout: bool = True, canvas=None) -> None:
+    """Publish a layout edit at its Canvas boundary when the owner is known."""
+    global _rect_cache_revision, _shared_layout_revision
     _rect_cache.clear()
     if layout:
         _rect_cache_revision += 1
+        if canvas is None:
+            _shared_layout_revision += 1
+        else:
+            state = canvas.__dict__
+            state['_canvas_layout_revision'] = state.get('_canvas_layout_revision', 0) + 1
 
 
 def _get_layout_revision() -> int:
     """Include measured text sizes in consumers of the resolved UI geometry."""
     return _rect_cache_revision
+
+
+def _get_canvas_layout_revision(canvas):
+    return _shared_layout_revision, canvas.__dict__.get('_canvas_layout_revision', 0)
+
+
+def _layout_canvas(element):
+    get_canvas = element.get_canvas
+    if (getattr(get_canvas, '__func__', None) is InxUIScreenComponent.get_canvas
+            and getattr(element._canvas_for_owner, '__func__', None) is InxUIScreenComponent._canvas_for_owner):
+        return get_canvas()
+    return None
 
 
 class InxUIScreenComponent(InxUIComponent):
@@ -123,11 +142,17 @@ class InxUIScreenComponent(InxUIComponent):
         mark_runtime_ui_dirty(
             self,
             binding=name in ("material", "text_material", "texture", "background_texture"),
+            subtree=name == "clip_content",
+            alpha_only=name == "opacity",
         )
         if name in self._GEOMETRY_FIELDS:
-            isolated_size = name in ("width", "height") and self._is_independent_screen_leaf()
-            _invalidate_rect_cache(layout=not isolated_size)
-            if isolated_size and self.raycast_target:
+            isolated_geometry = (
+                name in ("width", "height", "anchored_position", "anchored_position3d")
+                and self._is_independent_screen_leaf()
+            )
+            _invalidate_rect_cache(layout=not isolated_geometry,
+                                   canvas=None if isolated_geometry else _layout_canvas(self))
+            if isolated_geometry and name in ("width", "height") and self.raycast_target:
                 from .ui_render_revision import _mark_hit_policy_dirty
 
                 _mark_hit_policy_dirty()
@@ -347,26 +372,42 @@ class InxUIScreenComponent(InxUIComponent):
 
     def _canvas_for_owner(self, current):
         """Resolve hierarchy using the owner already validated by this query."""
-        from .ui_canvas import UICanvas
-        from .ui_canvas_utils import canvas_membership_revision, scene_canvas_cache_key
-
         scene = current.scene if current is not None else None
         key = (current, scene_canvas_cache_key(scene), scene.structure_version,
                canvas_membership_revision()) if scene is not None else None
         cached = self.__dict__.get("_canvas_ancestor")
         if key is not None and cached is not None and cached[0] == key:
             return cached[1]
-        canvas = None
-        while current is not None:
-            for component in current.get_py_components():
-                if isinstance(component, UICanvas):
-                    canvas = component
-                    break
-            if canvas is not None:
-                break
-            current = current.get_parent()
+
+        canvas = _find_nearest_canvas(current)
         object.__setattr__(self, "_canvas_ancestor", (key, canvas))
         return canvas
+
+    def _screen_parent_path(self):
+        """Find the first UI parent and the intervening non-visual objects."""
+        resolve_canvas = self.get_canvas
+        canvas = resolve_canvas()
+        topology = (self.__dict__.get("_canvas_ancestor")
+                    if getattr(resolve_canvas, "__func__", None) is InxUIScreenComponent.get_canvas else None)
+        cacheable = topology is not None and topology[0] is not None
+        cached = self.__dict__.get("_screen_parent_path_cache")
+        if cacheable and cached is not None and cached[0] is topology:
+            return cached[1]
+
+        boundary = canvas.game_object.id if canvas is not None else None
+        current = self.game_object.get_parent()
+        bridges = []
+        parent = None
+        while current is not None and current.id != boundary:
+            parent = next((c for c in current.get_py_components() if isinstance(c, InxUIScreenComponent)), None)
+            if parent is not None:
+                break
+            bridges.append(current)
+            current = current.get_parent()
+        result = parent, tuple(reversed(bridges))
+        if cacheable:
+            self.__dict__["_screen_parent_path_cache"] = topology, result
+        return result
 
     def is_world_space(self) -> bool:
         """World UI is inferred from hierarchy; no special Canvas is required."""
@@ -375,9 +416,28 @@ class InxUIScreenComponent(InxUIComponent):
     def _is_independent_screen_leaf(self):
         # A fixed-size leaf outside flow affects only its own draw packet.
         owner = self._try_get_game_object()
-        if owner is None or owner.get_children() or self._canvas_for_owner(owner) is None:
+        if owner is None or self._canvas_for_owner(owner) is None:
             return False
-        parent = self._get_parent_ui_component()
+        # Cache membership only. Pose/size edits keep the validated topology;
+        # custom hierarchy resolvers and the parent's flow capability stay live.
+        topology = self.__dict__.get('_canvas_ancestor')
+        cacheable = (
+            topology is not None and topology[0] is not None
+            and getattr(self._canvas_for_owner, '__func__', None) is InxUIScreenComponent._canvas_for_owner
+            and getattr(self.get_canvas, '__func__', None) is InxUIScreenComponent.get_canvas
+            and getattr(self._layout_ancestors, '__func__', None) is InxUIScreenComponent._layout_ancestors
+            and getattr(self._get_parent_ui_component, '__func__', None) is InxUIScreenComponent._get_parent_ui_component
+        )
+        cached = self.__dict__.get('_screen_leaf_topology') if cacheable else None
+        if cached is not None and cached[0] is topology:
+            _, has_children, parent = cached
+        else:
+            has_children = bool(owner.get_children())
+            parent = None if has_children else self._get_parent_ui_component()
+            if cacheable:
+                self.__dict__['_screen_leaf_topology'] = topology, has_children, parent
+        if has_children:
+            return False
         return not callable(getattr(parent, "_layout_rect_for_child", None))
 
     def _layout_ancestors(self):
@@ -473,20 +533,32 @@ class InxUIScreenComponent(InxUIComponent):
             return None
         from .ui_frame import UIFrame
 
+        topology = self.__dict__.get('_canvas_ancestor')
+        stock_hierarchy = (
+            getattr(self.is_world_space, '__func__', None) is InxUIScreenComponent.is_world_space
+            and getattr(self.get_canvas, '__func__', None) is InxUIScreenComponent.get_canvas
+            and getattr(self._canvas_for_owner, '__func__', None) is InxUIScreenComponent._canvas_for_owner
+            and getattr(self._layout_ancestors, '__func__', None) is InxUIScreenComponent._layout_ancestors
+        )
+        cached = self.__dict__.get('_clip_frames') if stock_hierarchy else None
+        if cached is not None and cached[0] is topology:
+            frames = cached[1]
+        else:
+            frames = tuple(component for owner in self._layout_ancestors()
+                           for component in owner.get_py_components() if isinstance(component, UIFrame))
+            if stock_hierarchy and topology is not None and topology[0] is not None:
+                self.__dict__['_clip_frames'] = topology, frames
+
         clip = None
-        for current in self._layout_ancestors():
-            for component in current.get_py_components():
-                if not isinstance(component, UIFrame) or not component.clip_content:
-                    continue
-                x, y, width, height = component.get_rect(canvas_width, canvas_height)
-                candidate = (x, y, x + width, y + height)
-                if clip is None:
-                    clip = candidate
-                else:
-                    clip = (
-                        max(clip[0], candidate[0]), max(clip[1], candidate[1]),
-                        min(clip[2], candidate[2]), min(clip[3], candidate[3]),
-                    )
+        for component in frames:
+            if not component.clip_content:
+                continue
+            x, y, width, height = component.get_rect(canvas_width, canvas_height)
+            candidate = (x, y, x + width, y + height)
+            clip = candidate if clip is None else (
+                max(clip[0], candidate[0]), max(clip[1], candidate[1]),
+                min(clip[2], candidate[2]), min(clip[3], candidate[3]),
+            )
         return clip
 
     def _anchor_origin(self, ref_width: float, ref_height: float):
@@ -535,9 +607,8 @@ class InxUIScreenComponent(InxUIComponent):
             # only its local geometry; hierarchy affects its ordinary world
             # Transform and stable order, never a hidden Canvas range.
             return (0.0, 0.0, *self.get_resolved_size())
-        transform = game_object.transform if game_object is not None else None
-        position = transform.local_position if transform is not None else None
         if canvas_width is None or canvas_height is None:
+            position = game_object.transform.local_position if game_object is not None else None
             if position is None:
                 return (0.0, 0.0, self.width, self.height)
             return (
@@ -546,36 +617,36 @@ class InxUIScreenComponent(InxUIComponent):
                 self.width,
                 self.height,
             )
-        # Reuse this query's owner and position instead of entering lifecycle
-        # resolution again for a signature and then once more for the parent.
+        if '_native_rect_layout' in self.__dict__:
+            # The native rectangle follows changes in its parent chain. A key
+            # built from only this element's local pose cannot identify it.
+            return self._rect_in_canvas(float(canvas_width), float(canvas_height))
+
+        transform = game_object.transform if game_object is not None else None
+        position = transform.local_position if transform is not None else None
         signature = (
             (float(position.x), float(position.y), float(transform.local_euler_angles.z))
             if transform is not None else None
         )
-        cache_key = (
-            id(self), canvas_width, canvas_height, signature,
-            self.__dict__['_native_rect_layout'].revision if '_native_rect_layout' in self.__dict__ else None,
-        )
-        native_layout = '_native_rect_layout' in self.__dict__
-        cached = None if native_layout else _rect_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        cw = float(canvas_width)
-        ch = float(canvas_height)
+        cache_key = id(self), canvas_width, canvas_height, signature
+        result = _rect_cache.get(cache_key)
+        if result is None:
+            result = self._rect_in_canvas(float(canvas_width), float(canvas_height))
+            # Parent resolution can bind this element to a native rectangle.
+            if '_native_rect_layout' not in self.__dict__:
+                _rect_cache[cache_key] = result
+        return result
+
+    def _rect_in_canvas(self, width, height):
         parent = next(self._layout_ancestors(), None)
-        layout_parent = None
         if parent is not None:
             layout_parent = next((
                 component for component in parent.get_py_components()
                 if callable(getattr(component, "_layout_rect_for_child", None))
             ), None)
-        if layout_parent is not None:
-            result = layout_parent._layout_rect_for_child(self, cw, ch)
-            _rect_cache[cache_key] = result
-            return result
-        result = self._absolute_rect(cw, ch)
-        _rect_cache[cache_key] = result
-        return result
+            if layout_parent is not None:
+                return layout_parent._layout_rect_for_child(self, width, height)
+        return self._absolute_rect(width, height)
 
     @staticmethod
     def _clamp_layout_extent(value: float, minimum: float, maximum: float) -> float:

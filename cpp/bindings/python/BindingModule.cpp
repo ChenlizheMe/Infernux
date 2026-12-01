@@ -39,7 +39,9 @@ PYBIND11_MODULE(_Infernux, module)
         .def_readwrite("physics_linear_cast_max_penetration", &EngineConfig::physicsLinearCastMaxPenetration)
         .def_readwrite("physics_baumgarte", &EngineConfig::physicsBaumgarte)
         .def_readwrite("physics_max_penetration_distance", &EngineConfig::physicsMaxPenetrationDistance)
+        .def_readwrite("physics_max_depenetration_velocity", &EngineConfig::physicsMaxDepenetrationVelocity)
         .def_readwrite("physics_linear_cast_threshold", &EngineConfig::physicsLinearCastThreshold)
+        .def_readwrite("physics_deterministic", &EngineConfig::physicsDeterministic)
         .def_readwrite("physics_min_velocity_for_restitution", &EngineConfig::physicsMinVelocityForRestitution)
         .def_readwrite("physics_time_before_sleep", &EngineConfig::physicsTimeBeforeSleep)
         .def_readwrite("physics_point_velocity_sleep_threshold", &EngineConfig::physicsPointVelocitySleepThreshold)
@@ -135,8 +137,16 @@ PYBIND11_MODULE(_Infernux, module)
     infernux::RegisterAudioBindings(module);
     infernux::RegisterBatchBindings(module);
     module.def(
-        "set_gpu_pass_timing", [](bool enabled) { infernux::vk::gpu_pass_timing::SetEnabled(enabled); },
-        pybind11::arg("enabled"), "Record a GPU timestamp pair around every Graphics RenderGraph pass.");
+        "set_gpu_pass_timing",
+        [](bool enabled, bool coarse) {
+            namespace timing = infernux::vk::gpu_pass_timing;
+            if (enabled && coarse)
+                timing::SetDetail(timing::Detail::Coarse);
+            else
+                timing::SetEnabled(enabled);
+        },
+        pybind11::arg("enabled"), pybind11::kw_only(), pybind11::arg("coarse") = false,
+        "Record GPU timings. Coarse mode records only the frame, presentation and view batches.");
     module.def(
         "gpu_pass_timings",
         [](bool reset) {
@@ -150,7 +160,25 @@ PYBIND11_MODULE(_Infernux, module)
             }
             return result;
         },
-        pybind11::arg("reset") = false, "Per-pass GPU totals since the last reset, keyed by 'V<view>/<pass>'.");
+        pybind11::arg("reset") = false, "GPU totals per timed region since the last reset.");
+    module.def(
+        "set_gpu_compute_kernel_timing",
+        [](bool enabled) { infernux::vk::gpu_pass_timing::SetComputeKernelsEnabled(enabled); },
+        pybind11::arg("enabled"), "Record a GPU timestamp after every background compute dispatch.");
+    module.def(
+        "gpu_compute_kernel_timings",
+        [](bool reset) {
+            pybind11::list result;
+            for (const auto &entry : infernux::vk::gpu_pass_timing::ComputeKernelSnapshot(reset)) {
+                pybind11::dict item;
+                item["name"] = entry.name;
+                item["total_ms"] = entry.totalMs;
+                item["samples"] = entry.samples;
+                result.append(std::move(item));
+            }
+            return result;
+        },
+        pybind11::arg("reset") = false, "Per-entry GPU totals of background compute dispatches since the last reset.");
 #endif
     infernux::RegisterRenderPipelineBindings(module);
     infernux::RegisterCommandBufferBindings(module);

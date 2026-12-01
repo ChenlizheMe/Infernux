@@ -5,10 +5,12 @@
 
 #include "../PhysicsShapeLeaves.h"
 
+#include <Jolt/Physics/Collision/ActiveEdges.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <algorithm>
@@ -144,8 +146,10 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
     constexpr size_t descriptorWords = 10;
     auto &model = scene.model;
     scene.jointBindings.resize(joints.size());
-    auto &parameters = model.initialSceneJointParameters;
+    auto &parameters = model.initial.sceneJointParameters;
     std::vector<ModelWords> descriptors(1), support;
+    std::vector<ModelWords> watch(joints.size());
+    bool watched = false;
     std::vector<size_t> ordered(joints.size());
     std::iota(ordered.begin(), ordered.end(), size_t{0});
     std::stable_partition(ordered.begin(), ordered.end(), [&](size_t index) {
@@ -175,6 +179,10 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
                 support.push_back({dofs[0] + local, side, local >= 3 ? bodyRow : NoModelIndex, 0});
         }
         const auto id = static_cast<uint32_t>((descriptors.size() - 1) / descriptorWords);
+        watch[id] = Bits({joint.breakForce, joint.breakTorque, 0.0f, 0.0f});
+        watch[id][2] = uint32_t(joint.observeReaction);
+        watch[id][3] = uint32_t(joint.retainBreakState) | (uint32_t(joint.startsBroken) << 1u);
+        watched |= joint.breakForce > 0.0f || joint.breakTorque > 0.0f || joint.observeReaction || joint.retainBreakState || joint.startsBroken;
         const auto kind = static_cast<InxPhyGpuSceneJointKind>(joint.settings.index());
         const auto parameterOffset = static_cast<uint32_t>(parameters.size());
         scene.jointBindings[index] = {
@@ -187,8 +195,8 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
         descriptors.push_back({id, a.body, b.body, static_cast<uint32_t>(support.size()) - first});
         const uint32_t equalityRows = (distance || six) ? 0u : (swing ? 3u : (hinge || slider ? 5u : 6u));
         descriptors.push_back({a.body, b.body, first, equalityRows});
-        descriptors.push_back(Bits({0.95f, 0.99f, 0.001f, 0.5f}));
-        descriptors.push_back(Bits({0.02f, 1.0f, 2.0f, 0.0f}));
+        descriptors.push_back(Bits({0.984f, 0.995f, 0.001f, 0.5f}));
+        descriptors.push_back(Bits({0.004f, 1.0f, 2.0f, 0.0f}));
         descriptors.push_back(Bits({a.anchor.x, a.anchor.y, a.anchor.z, 1.0f}));
         descriptors.push_back(Bits(Point(b.anchor)));
         descriptors.push_back(Bits(Pose({}, a.orientation).rotation));
@@ -246,6 +254,15 @@ void BindSceneJoints(InxPhyGpuSceneModel &scene, const std::vector<InxPhyGpuScen
         descriptors[row][2] += static_cast<uint32_t>(descriptors.size());
     descriptors.insert(descriptors.end(), support.begin(), support.end());
     model.sceneJoints = std::move(descriptors);
+    model.sceneJointReactions = watched;
+    if (watched) {
+        watch.resize(model.sceneJoints[0][0]);
+        model.initial.sceneJointWatch = std::move(watch);
+        model.initial.sceneJointState.resize(count);
+        for (uint32_t row = 0; row < count; ++row)
+            model.initial.sceneJointState[row] = {(model.initial.sceneJointWatch[row][3] >> 1u) & 1u,
+                                                  UINT32_MAX, UINT32_MAX, 0u};
+    }
 }
 
 std::shared_ptr<const InxPhyGpuConvexHull> CookHull(const JPH::ConvexHullShape &shape)
@@ -286,6 +303,71 @@ std::shared_ptr<const InxPhyGpuTriangleMesh> CookTriangleMesh(const JPH::MeshSha
         mesh->features.push_back(
             {triangle.mSubShapeID.GetValue(), triangle.mActiveEdges, shape.GetTriangleUserData(triangle.mSubShapeID)});
     }
+    return mesh;
+}
+
+std::shared_ptr<const InxPhyGpuTriangleMesh> CookHeightfieldSurface(const JPH::HeightFieldShape &shape)
+{
+    // Scene heightfields are open triangle surfaces, rather than the solid
+    // prisms of the independently authored inxphygpu Heightfield geometry.
+    // Reuse the surface BVH for contacts, CCD and every scene query. Native
+    // positions already contain offset, scale and Jolt's sample compression.
+    const uint32_t count = shape.GetSampleCount();
+    if (count < 2 || uint64_t{count} * count > UINT32_MAX ||
+        uint64_t{count - 1} * (count - 1) * 2 > UINT32_MAX)
+        throw std::invalid_argument("Heightfield surface exceeds GPU geometry indexing");
+    auto mesh = std::make_shared<InxPhyGpuTriangleMesh>();
+    mesh->vertices.reserve(size_t{count} * count);
+    for (uint32_t z = 0; z < count; ++z)
+        for (uint32_t x = 0; x < count; ++x) {
+            if (shape.IsNoCollision(x, z))
+                throw std::invalid_argument("Scene GPU heightfields require a complete sample grid without holes");
+            mesh->vertices.push_back(Vector(JPH::RVec3(shape.GetPosition(x, z))));
+        }
+    mesh->faces.reserve(size_t{count - 1} * (count - 1) * 2);
+    mesh->features.reserve(mesh->faces.capacity());
+    const auto bits = shape.GetSubShapeIDBitsRecursive();
+    for (uint32_t z = 0; z + 1 < count; ++z)
+        for (uint32_t x = 0; x + 1 < count; ++x) {
+            const uint32_t a = z * count + x, b = a + count, c = b + 1, d = a + 1;
+            // Match HeightFieldShape's diagonal, winding and triangle numbering.
+            mesh->faces.push_back({a, b, c});
+            mesh->faces.push_back({a, c, d});
+            for (uint32_t triangle = 0; triangle < 2; ++triangle) {
+                const auto native = JPH::SubShapeIDCreator().PushID((x + z * count) * 2 + triangle, bits).GetID();
+                mesh->features.push_back({native.GetValue(), 7u, NoModelIndex});
+            }
+        }
+    // Preserve smooth internal edges. In particular, a flat cell diagonal is
+    // not a physical ridge. Boundary edges remain active, as on the CPU path.
+    const auto position = [&](uint32_t index) {
+        const auto &v = mesh->vertices[index];
+        return JPH::Vec3(v.x, v.y, v.z);
+    };
+    std::vector<JPH::Vec3> normals;
+    normals.reserve(mesh->faces.size());
+    for (const auto &face : mesh->faces) {
+        const auto first = position(face[1]) - position(face[0]);
+        const auto second = position(face[2]) - position(face[0]);
+        normals.push_back(first.Cross(second).Normalized());
+    }
+    const auto smoothEdge = [&](uint32_t face, uint32_t edge, uint32_t otherFace, uint32_t otherEdge) {
+        const auto first = mesh->faces[face][edge], second = mesh->faces[face][(edge + 1) % 3];
+        if (!JPH::ActiveEdges::IsEdgeActive(normals[face], normals[otherFace],
+                                           position(second) - position(first), 0.996195f)) {
+            mesh->features[face][1] &= ~(1u << edge);
+            mesh->features[otherFace][1] &= ~(1u << otherEdge);
+        }
+    };
+    for (uint32_t z = 0; z + 1 < count; ++z)
+        for (uint32_t x = 0; x + 1 < count; ++x) {
+            const auto face = 2 * (z * (count - 1) + x);
+            smoothEdge(face, 2, face + 1, 0); // Cell diagonal.
+            if (x > 0)
+                smoothEdge(face, 0, face - 1, 1); // Left neighbour.
+            if (z + 2 < count)
+                smoothEdge(face, 1, face + 2 * (count - 1) + 1, 2); // Next row.
+        }
     return mesh;
 }
 
@@ -351,11 +433,29 @@ InxPhyGpuGeometryType CookGeometry(const JPH::TransformedShape &leaf, InxPhyGpuC
         geometry.meshPathBits = pathBits;
         return TriangleMesh;
     }
+    case JPH::EShapeSubType::HeightField: {
+        const auto &field = static_cast<const JPH::HeightFieldShape &>(shape);
+        const auto pathBits = leaf.mSubShapeIDCreator.GetNumBitsWritten();
+        if (field.GetSubShapeIDBitsRecursive() + pathBits > JPH::SubShapeID::MaxBits)
+            throw std::invalid_argument("Heightfield subshape path exceeds the native ID size");
+        auto &cooked = cache.meshes[&shape];
+        if (!cooked)
+            cooked = CookHeightfieldSurface(field);
+        geometry.mesh = cooked;
+        geometry.meshPath = leaf.mSubShapeIDCreator.GetID().GetValue();
+        geometry.meshPathBits = pathBits;
+        return TriangleMesh;
+    }
     default:
         throw std::invalid_argument("Collider shape is not supported by the native inxphygpu scene model");
     }
 }
 } // namespace
+
+ModelWords InxPhyGpuArticulationDrive::Pack() const
+{
+    return Bits({stiffness, damping, target, 0.0f});
+}
 
 std::vector<ModelWords> CookInxPhyGpuPair(const InxPhyGpuQueryShape &first, const InxPhyGpuQueryShape &second)
 {
@@ -478,6 +578,13 @@ InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(PhysicsActorAuthoring author)
             source.mass = body->mass;
         source.linearVelocity = result.publication.linearVelocity.value_or(glm::vec3(0.0f));
         source.angularVelocity = result.publication.angularVelocity.value_or(glm::vec3(0.0f));
+        if (body->articulation) {
+            const auto &art = *body->articulation;
+            source.articulation = InxPhyGpuArticulationLink{
+                art.parentObjectId, art.immovableRoot, art.jointKind, art.anchor,
+                art.axis,           art.stiffness,     art.damping,   art.targetPosition,
+                art.armature,       art.useLimits,     art.lowerLimit, art.upperLimit, art.bind};
+        }
     }
     source.colliders.reserve(author.surfaces.size());
     result.surfaces.reserve(author.surfaces.size());
@@ -503,6 +610,14 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     std::vector<uint32_t> firstGeometry;
     firstGeometry.reserve(actors.size() + 1);
     bodies.reserve(actors.size());
+    std::unordered_map<uint64_t, uint32_t> actorIndexByObjectId;
+    actorIndexByObjectId.reserve(actors.size());
+    for (uint32_t index = 0; index < actors.size(); ++index) {
+        if (actors[index].objectId != 0)
+            actorIndexByObjectId.emplace(actors[index].objectId, index);
+    }
+    std::vector<uint32_t> parentActorIndices(actors.size(), NoModelIndex);
+
     for (uint32_t index = 0; index < actors.size(); ++index) {
         firstGeometry.push_back(static_cast<uint32_t>(geometries.size()));
         const auto &actor = actors[index];
@@ -510,16 +625,68 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         ModelBodyDefinition body{};
         body.pose = Pose(actor.position, actor.rotation);
         body.inertiaPose.position = Point(center);
-        body.kinematic = actor.kinematic;
-        body.editableStatic = !actor.mass && !actor.kinematic;
-        if (actor.mass) {
-            const auto &mass = *actor.mass;
-            body.inertiaPose = Pose(center, Rotation(mass.axes));
-            body.principalInertia = {1.0f / mass.inverse.GetX(), 1.0f / mass.inverse.GetY(),
-                                     1.0f / mass.inverse.GetZ()};
-            body.mass = mass.mass;
-            body.gravityCompensation = 1.0f - actor.gravityFactor;
-            body.joints.push_back({ModelJointType::Free});
+        if (actor.articulation) {
+            const auto &art = *actor.articulation;
+            uint32_t parentIdx = NoModelIndex;
+            if (art.parentObjectId != 0) {
+                const auto found = actorIndexByObjectId.find(art.parentObjectId);
+                if (found != actorIndexByObjectId.end() && found->second != index)
+                    parentIdx = found->second;
+            }
+            parentActorIndices[index] = parentIdx;
+            if (parentIdx == NoModelIndex) {
+                if (art.immovableRoot || actor.kinematic || !actor.mass) {
+                    body.kinematic = actor.kinematic;
+                    body.editableStatic = !actor.kinematic;
+                    body.mass = 0.0f;
+                } else {
+                    const auto &mass = *actor.mass;
+                    body.inertiaPose = Pose(center, Rotation(mass.axes));
+                    body.principalInertia = {1.0f / mass.inverse.GetX(), 1.0f / mass.inverse.GetY(),
+                                             1.0f / mass.inverse.GetZ()};
+                    body.mass = mass.mass;
+                    body.gravityCompensation = 1.0f - actor.gravityFactor;
+                    body.joints.push_back({ModelJointType::Free});
+                }
+            } else {
+                body.parent = parentIdx;
+                body.pose = Pose(art.bind.position, art.bind.rotation);
+                body.kinematic = false;
+                body.editableStatic = false;
+                if (actor.mass) {
+                    const auto &mass = *actor.mass;
+                    body.inertiaPose = Pose(center, Rotation(mass.axes));
+                    body.principalInertia = {1.0f / mass.inverse.GetX(), 1.0f / mass.inverse.GetY(),
+                                             1.0f / mass.inverse.GetZ()};
+                    body.mass = mass.mass;
+                    body.gravityCompensation = 1.0f - actor.gravityFactor;
+                }
+                if (art.jointKind == 1u || art.jointKind == 2u) {
+                    ModelJointDefinition j{art.jointKind == 1u ? ModelJointType::Hinge : ModelJointType::Slide};
+                    j.anchor = {art.anchor.x, art.anchor.y, art.anchor.z};
+                    j.axis = {art.axis.x, art.axis.y, art.axis.z};
+                    j.reference = 0.0f;
+                    j.armature[0] = art.armature;
+                    body.joints.push_back(j);
+                } else if (art.jointKind == 3u) {
+                    ModelJointDefinition j{ModelJointType::Ball};
+                    j.anchor = {art.anchor.x, art.anchor.y, art.anchor.z};
+                    j.armature = {art.armature, art.armature, art.armature, 0.0f, 0.0f, 0.0f};
+                    body.joints.push_back(j);
+                }
+            }
+        } else {
+            body.kinematic = actor.kinematic;
+            body.editableStatic = !actor.mass && !actor.kinematic;
+            if (actor.mass) {
+                const auto &mass = *actor.mass;
+                body.inertiaPose = Pose(center, Rotation(mass.axes));
+                body.principalInertia = {1.0f / mass.inverse.GetX(), 1.0f / mass.inverse.GetY(),
+                                         1.0f / mass.inverse.GetZ()};
+                body.mass = mass.mass;
+                body.gravityCompensation = 1.0f - actor.gravityFactor;
+                body.joints.push_back({ModelJointType::Free});
+            }
         }
         bodies.push_back(std::move(body));
 
@@ -529,6 +696,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
             auto &shape = collision.emplace_back();
             const auto kind = CookGeometry(leaf, shape, cache);
             shape.material.parameters[1] = surface.trigger ? 0.0f : 0.5f * contactDistance;
+            shape.material.reference[0] = 0.004f;
             shape.material.friction[0] = surface.friction;
             shape.material.extra[2] = surface.bounciness;
             shape.material.dimensions[2] = 1 + static_cast<int32_t>(surface.frictionCombine);
@@ -552,13 +720,32 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     result.model = BuildInxPhyGpuModel(bodies, geometries);
     BindSceneJoints(result, actors, joints);
     std::set<std::pair<uint32_t, uint32_t>> ignored;
-    for (const auto &joint : joints) {
+    for (size_t index = 0; index < actors.size(); ++index) {
+        const uint32_t parentIdx = parentActorIndices[index];
+        if (parentIdx == NoModelIndex)
+            continue;
+        for (uint32_t first = firstGeometry[index]; first < firstGeometry[index + 1]; ++first)
+            for (uint32_t second = firstGeometry[parentIdx]; second < firstGeometry[parentIdx + 1]; ++second)
+                ignored.emplace(std::minmax(first, second));
+    }
+    std::vector<InxPhyGpuCollisionPair> pairs;
+    for (size_t index = 0; index < joints.size(); ++index) {
+        const auto &joint = joints[index];
         if (joint.enableCollision || joint.connectedActor == NoModelIndex)
             continue;
         for (uint32_t first = firstGeometry[joint.ownerActor]; first < firstGeometry[joint.ownerActor + 1]; ++first)
             for (uint32_t second = firstGeometry[joint.connectedActor];
                  second < firstGeometry[joint.connectedActor + 1]; ++second)
-                ignored.emplace(std::minmax(first, second));
+                if (result.model.sceneJointReactions && result.jointBindings[index].row != NoModelIndex &&
+                    (joint.breakForce > 0.0f || joint.breakTorque > 0.0f ||
+                     joint.retainBreakState || joint.startsBroken)) {
+                    const auto [a, b] = std::minmax(first, second);
+                    InxPhyGpuCollisionPair pair{a, b};
+                    pair.suppressionJoints.push_back(result.jointBindings[index].row);
+                    pairs.push_back(std::move(pair));
+                } else {
+                    ignored.emplace(std::minmax(first, second));
+                }
     }
     if (!ignoredColliders.empty()) {
         using ColliderKey = std::pair<uint64_t, uint64_t>;
@@ -577,19 +764,41 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                     ignored.emplace(std::minmax(a, b));
         }
     }
-    std::vector<InxPhyGpuCollisionPair> pairs;
-    pairs.reserve(ignored.size());
+    pairs.reserve(pairs.size() + ignored.size());
     for (const auto &[a, b] : ignored)
         pairs.push_back({a, b, {}, -1, true});
-    result.collision = BuildInxPhyGpuCollisionModel(result.model, collision, std::move(pairs));
+    result.collision = BuildInxPhyGpuCollisionModel(result.model, collision, std::move(pairs), true,
+        result.model.sceneJointReactions ? result.model.sceneJoints[0][0] : 0u);
     result.bodies.reserve(actors.size());
+
+    auto &compiled = result.model;
+    if (std::any_of(compiled.bodies.begin(), compiled.bodies.end(), [](const auto &body) {
+            return body.hierarchy[0] != 0 && body.hierarchy[1] != NoModelIndex;
+        })) {
+        auto &parameters = compiled.initial.sceneJointParameters;
+        compiled.articulationDriveOffset = static_cast<uint32_t>(parameters.size());
+        parameters.resize(compiled.SceneJointParameterStride());
+        if (!compiled.sceneJoints.empty())
+            compiled.sceneJoints.front()[1] = compiled.SceneJointParameterStride();
+    }
+
     initial = std::move(result.model.initial);
+    initial.sceneSurfaceParameters.reserve(result.collision.materials.size());
+    for (const auto &material : result.collision.materials)
+        initial.sceneSurfaceParameters.push_back({material.friction[0], material.extra[2]});
     initial.velocities.resize(result.model.dofs.size());
     auto &motion = result.model.sceneBodyMotion;
     auto &continuous = result.model.sceneContinuousCollision;
+    std::vector<uint32_t> lastDof;
     if (std::any_of(actors.begin(), actors.end(),
-                    [](const auto &actor) { return actor.mass && actor.collisionDetectionMode != 0; }))
+                    [](const auto &actor) { return actor.collisionDetectionMode != 0; })) {
         continuous.resize(result.model.bodies.size(), {NoModelIndex, NoModelIndex, 0, 0});
+        lastDof.resize(result.model.bodies.size(), NoModelIndex);
+        for (uint32_t row = 1; row < lastDof.size(); ++row) {
+            const auto &body = result.model.bodies[row];
+            lastDof[row] = body.dofs[1] != 0 ? body.dofs[0] + body.dofs[1] - 1 : lastDof[body.hierarchy[0]];
+        }
+    }
     if (std::any_of(actors.begin(), actors.end(), [](const auto &actor) {
             return (actor.mass || actor.kinematic) && (actor.motion.HasSettings() || actor.frozenAxes);
         }))
@@ -602,21 +811,52 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         const auto &actor = actors[index];
         const auto row = result.model.bodyRows[index];
         auto &body = result.model.bodies[row];
-        // Independent scene bodies take their world poses from qpos or a driven pose row.
-        body.pose = {};
+        const uint32_t firstJoint = body.hierarchy[1];
+        const bool independentFree =
+            body.hierarchy[0] == 0 && body.hierarchy[2] == 1 &&
+            result.model.joints[firstJoint].indices[0] == static_cast<uint32_t>(ModelJointType::Free);
+        // Independent scene roots take their world poses from qpos or a driven pose row;
+        // articulated child links preserve their parent-relative bind pose in body.pose.
+        if (body.hierarchy[0] == 0)
+            body.pose = {};
         body.subtree[3] = actor.frozenAxes;
         if (actor.mass) {
             const auto bounds = actor.shape->GetLocalBounds();
             body.subtreeMass[2] = (bounds.GetCenter().Abs() + bounds.GetExtent()).Length();
         }
-        const uint32_t firstJoint = body.hierarchy[1];
         const uint32_t qpos = firstJoint == NoModelIndex ? NoModelIndex : result.model.joints[firstJoint].indices[1];
         const uint32_t qvel = body.dofs[0];
-        if (!continuous.empty()) {
+        if (actor.articulation && parentActorIndices[index] != NoModelIndex && firstJoint != NoModelIndex) {
+            const auto &art = *actor.articulation;
+            const float target = art.jointKind == 1u ? glm::radians(art.targetPosition) : art.targetPosition;
+            initial.sceneJointParameters[compiled.articulationDriveOffset + firstJoint] =
+                InxPhyGpuArticulationDrive{art.stiffness, art.damping, target}.Pack();
+            if (art.useLimits && (art.jointKind == 1u || art.jointKind == 2u || art.jointKind == 3u)) {
+                const float lo = art.jointKind == 2u ? art.lowerLimit : glm::radians(art.lowerLimit);
+                const float hi = art.jointKind == 2u ? art.upperLimit : glm::radians(art.upperLimit);
+                const float effInertia = actor.mass
+                                             ? std::max(1e-4f, (art.jointKind == 2u
+                                                                    ? actor.mass->mass
+                                                                    : 3.0f / (actor.mass->inverse.GetX() +
+                                                                              actor.mass->inverse.GetY() +
+                                                                              actor.mass->inverse.GetZ())) +
+                                                                   art.armature)
+                                             : 1.0f;
+                const uint32_t srcId = static_cast<uint32_t>(result.model.jointConstraints.size());
+                result.model.jointConstraints.push_back({ModelWords{2u, firstJoint, NoModelIndex, srcId},
+                                                         Bits({0.984f, 0.995f, 0.001f, 0.5f}),
+                                                         Bits({0.004f, 1.0f, 2.0f, 0.0f}),
+                                                         Bits({lo, hi, 0.0f, 0.0f}),
+                                                         Bits({0.0f, 1.0f / effInertia, 0.0f, 0.0f})});
+            }
+        }
+        if (!continuous.empty() && lastDof[row] != NoModelIndex) {
             const float radius = actor.shape->GetInnerRadius();
             uint32_t radiusBits;
             std::memcpy(&radiusBits, &radius, sizeof(radiusBits));
-            continuous[row] = {qpos, qvel, actor.mass ? actor.collisionDetectionMode : 0u, radiusBits};
+            continuous[row] = independentFree && body.subtree[1] == 1
+                                  ? ModelWords{qpos, qvel, actor.collisionDetectionMode, radiusBits}
+                                  : ModelWords{NoModelIndex, lastDof[row], actor.collisionDetectionMode, radiusBits};
         }
         result.bodies.push_back({actor.objectId, row, qpos, qvel, static_cast<uint32_t>(actor.colliders.size())});
         if (!motion.empty())
@@ -643,11 +883,13 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                                              Point(actor.position + center)};
             continue;
         }
-        const auto linear = speed - glm::cross(spin, center);
-        const auto angular = glm::inverse(actor.rotation) * spin;
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            initial.velocities[qvel + axis] = linear[axis];
-            initial.velocities[qvel + axis + 3] = angular[axis];
+        if (independentFree) {
+            const auto linear = speed - glm::cross(spin, center);
+            const auto angular = glm::inverse(actor.rotation) * spin;
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                initial.velocities[qvel + axis] = linear[axis];
+                initial.velocities[qvel + axis + 3] = angular[axis];
+            }
         }
     }
     return result;
@@ -655,8 +897,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
 
 namespace
 {
-template <size_t Words, class Row>
-bool SameModelRows(const std::vector<Row> &first, const std::vector<Row> &second)
+template <size_t Words, class Row> bool SameModelRows(const std::vector<Row> &first, const std::vector<Row> &second)
 {
     static_assert(std::is_trivially_copyable_v<Row> && sizeof(Row) == Words * sizeof(ModelWords));
     return first.size() == second.size() &&
@@ -671,27 +912,77 @@ auto JointFrameFields(const InxPhyGpuSceneJointFrame &frame)
 
 bool InxPhyGpuSceneModel::Matches(const InxPhyGpuSceneModel &other) const
 {
+    return MatchesImpl(other, false);
+}
+
+bool InxPhyGpuSceneModel::MatchesForBatching(const InxPhyGpuSceneModel &other) const
+{
+    return MatchesImpl(other, true);
+}
+
+bool InxPhyGpuSceneModel::MatchesImpl(const InxPhyGpuSceneModel &other, bool perWorldParameters) const
+{
     const auto &a = model;
     const auto &b = other.model;
     const auto &ma = a.massFactors;
     const auto &mb = b.massFactors;
+    const bool sameBodies = std::equal(a.bodies.begin(), a.bodies.end(), b.bodies.begin(), b.bodies.end(),
+        [perWorldParameters](auto x, auto y) {
+            if (perWorldParameters) {
+                if ((x.inertiaMass[3] > 0.0f) != (y.inertiaMass[3] > 0.0f))
+                    return false;
+                x.inertiaMass = y.inertiaMass = {};
+                x.inertiaPose.rotation = y.inertiaPose.rotation = {};
+                x.subtreeMass[0] = y.subtreeMass[0] = 0.0f;
+            }
+            return std::memcmp(&x, &y, sizeof(x)) == 0;
+        });
+    const bool sameJointConstraints = std::equal(a.jointConstraints.begin(), a.jointConstraints.end(),
+        b.jointConstraints.begin(), b.jointConstraints.end(), [perWorldParameters](auto x, auto y) {
+            if (perWorldParameters)
+                x[4][1] = y[4][1] = 0u;
+            return x == y;
+        });
+    if (a.sceneJoints.size() != b.sceneJoints.size())
+        return false;
+    for (size_t row = 0; row < a.sceneJoints.size(); ++row) {
+        auto x = a.sceneJoints[row], y = b.sceneJoints[row];
+        // Each descriptor stores its two endpoint weights in word 8.
+        if (perWorldParameters && row != 0 && (row - 1) % 10u == 8u && (row - 1) / 10u < a.sceneJoints[0][0]) {
+            x[2] = y[2] = 0u;
+            x[3] = y[3] = 0u;
+        }
+        if (x != y)
+            return false;
+    }
     if (a.dimensions.state != b.dimensions.state || a.dimensions.layout != b.dimensions.layout ||
-        !SameModelRows<9>(a.bodies, b.bodies) || !SameModelRows<3>(a.joints, b.joints) ||
+        a.articulationDriveOffset != b.articulationDriveOffset ||
+        !sameBodies || !SameModelRows<3>(a.joints, b.joints) ||
         !SameModelRows<3>(a.geometries, b.geometries) || !SameModelRows<2>(a.dofs, b.dofs) ||
-        std::tie(a.bodyRows, a.branches, a.massAdjacency, a.sceneContinuousCollision, a.sceneJoints,
-                 a.initialSceneJointParameters) !=
-            std::tie(b.bodyRows, b.branches, b.massAdjacency, b.sceneContinuousCollision, b.sceneJoints,
-                     b.initialSceneJointParameters) ||
+        !SameModelRows<1>(a.jointSpring, b.jointSpring) || !SameModelRows<1>(a.dofDamping, b.dofDamping) ||
+        !sameJointConstraints || a.springReference != b.springReference ||
+        std::tie(a.bodyRows, a.branches, a.massAdjacency, a.sceneContinuousCollision, a.sceneJointReactions) !=
+            std::tie(b.bodyRows, b.branches, b.massAdjacency, b.sceneContinuousCollision, b.sceneJointReactions) ||
         std::tie(ma.layout, ma.smallBlocks, ma.tiledBlocks, ma.tileElements, ma.sparseBlockCount, ma.sparseTopology) !=
-            std::tie(mb.layout, mb.smallBlocks, mb.tiledBlocks, mb.tileElements, mb.sparseBlockCount, mb.sparseTopology) ||
+            std::tie(mb.layout, mb.smallBlocks, mb.tiledBlocks, mb.tileElements, mb.sparseBlockCount,
+                     mb.sparseTopology) ||
         !SameModelRows<1>(a.sceneBodyMotion, b.sceneBodyMotion))
         return false;
     const auto &ca = collision;
     const auto &cb = other.collision;
+    const bool sameMaterials = perWorldParameters
+        ? std::equal(ca.materials.begin(), ca.materials.end(), cb.materials.begin(), cb.materials.end(),
+                     [](auto a, auto b) {
+                         // Everything affecting topology, filtering and solver schema stays exact.
+                         a.friction[0] = b.friction[0] = 0.0f;
+                         a.extra[2] = b.extra[2] = 0.0f;
+                         return std::memcmp(&a, &b, sizeof(a)) == 0;
+                     })
+        : SameModelRows<6>(ca.materials, cb.materials);
     if (!SameModelRows<4>(ca.bounds, cb.bounds) || !SameModelRows<2>(ca.shapes, cb.shapes) ||
-        !SameModelRows<6>(ca.materials, cb.materials) ||
-        std::tie(ca.pairRules, ca.rayGeometry, ca.convexData, ca.filterConnectedBodies, ca.convexPairs,
-                 ca.heightfields, ca.triangleMeshes, ca.hasCandidatePairs) !=
+        !sameMaterials ||
+        std::tie(ca.pairRules, ca.rayGeometry, ca.convexData, ca.filterConnectedBodies, ca.convexPairs, ca.heightfields,
+                 ca.triangleMeshes, ca.hasCandidatePairs) !=
             std::tie(cb.pairRules, cb.rayGeometry, cb.convexData, cb.filterConnectedBodies, cb.convexPairs,
                      cb.heightfields, cb.triangleMeshes, cb.hasCandidatePairs))
         return false;
@@ -706,8 +997,8 @@ bool InxPhyGpuSceneModel::Matches(const InxPhyGpuSceneModel &other) const
                                      std::tie(y.subShape, y.surface, y.centerOfMassOffset, y.localRotation) &&
                                  x.shape->GetSubType() == y.shape->GetSubType();
                       }) &&
-           std::equal(jointBindings.begin(), jointBindings.end(), other.jointBindings.begin(), other.jointBindings.end(),
-                      [](const auto &x, const auto &y) {
+           std::equal(jointBindings.begin(), jointBindings.end(), other.jointBindings.begin(),
+                      other.jointBindings.end(), [](const auto &x, const auto &y) {
                           return std::tie(x.row, x.kind, x.autoDistance, x.parameterOffset, x.dynamicEndpoints,
                                           x.poseTargetOffset, x.reference.distance) ==
                                      std::tie(y.row, y.kind, y.autoDistance, y.parameterOffset, y.dynamicEndpoints,

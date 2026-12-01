@@ -6,17 +6,21 @@
 #include "MeshRenderer.h"
 #include "PyComponentProxy.h"
 #include "Ragdoll.h"
+#include "Rigidbody.h"
 #include "RuntimeWorld.h"
 #include "SceneAssetSavePreparation.h"
 #include "SceneManager.h"
 #include "SceneRenderExtractor.h"
 #include "SkeletonInstance.h"
 #include "TransformECSStore.h"
+#include "core/config/EngineConfig.h"
 #include "core/threading/JobSystem.h"
 #include "core/types/Guid.h"
 #include "function/resources/AssetDependencyGraph.h"
 #include "function/resources/AssetRegistry/AssetRegistry.h"
 #include "function/resources/InxMaterial/InxMaterial.h"
+#include "physics/PhysicsDomain.h"
+#include "physics/PhysicsShapeAuthoring.h"
 #include "physics/PhysicsWorld.h"
 #include "platform/filesystem/DocumentStore.h"
 #include <algorithm>
@@ -64,20 +68,107 @@ void Scene::RequireNoWorldRetirement()
 class Scene::InstantiationScope
 {
   public:
-    explicit InstantiationScope(Scene &scene) : m_scene(scene), m_pendingStart(scene.m_pendingPyComponents.size())
+    explicit InstantiationScope(Scene &scene, size_t roots = 1)
+        : m_scene(scene), m_pendingStart(scene.m_pendingPyComponents.size()), m_structureVersion(scene.m_structureVersion),
+          m_nextObjectId(scene.m_nextDocumentObjectId), m_nextComponentId(scene.m_nextDocumentComponentId)
     {
+        if (roots > 1)
+            m_otherRoots.reserve(roots - 1);
     }
     ~InstantiationScope()
     {
         if (m_committed)
             return;
-        if (auto *root = m_scene.ResolveGameObject(m_root))
-            m_scene.RemoveGameObject(root);
+        if (m_gpuDomain)
+            PhysicsWorld::Instance().DiscardInxPhyGpuTopologyCandidate(*m_gpuDomain);
+        for (auto it = m_otherRoots.rbegin(); it != m_otherRoots.rend(); ++it)
+            RemoveRoot(*it);
+        RemoveRoot(m_firstRoot);
         m_scene.m_pendingPyComponents.resize(m_pendingStart);
+        if (m_gpuDomain) {
+            for (auto &saved : m_parentAuthors) {
+                auto &registration = m_gpuDomain->bodyActors.at(saved.body);
+                registration.nativeAuthor = std::move(saved.author);
+                registration.stagedShapeRevision = saved.shapeRevision;
+            }
+            m_scene.m_structureVersion = m_structureVersion;
+            m_scene.m_cameraCandidatesVersion = UINT64_MAX;
+            m_scene.m_nextDocumentObjectId = m_nextObjectId;
+            m_scene.m_nextDocumentComponentId = m_nextComponentId;
+            m_gpuDomain->retainingSceneTopology = false;
+            if (m_previousTopology) {
+                m_gpuDomain->nativeTopology = std::move(m_previousTopology);
+                m_gpuDomain->proposedSetup = std::move(m_previousSetup);
+                m_gpuDomain->publishTopologyAfterFixed = true;
+            }
+        }
+    }
+    bool TryBeginGpuAdmission(const PreparedObjectGraphPhysics &prepared, const std::vector<GameObject *> &parents)
+    {
+        if (!prepared.preparesGpuActors)
+            return false;
+        auto &world = *m_scene.m_runtimeWorld;
+        auto &domain = *world.physics;
+        const auto &simulation = world.simulation;
+        const bool publishingFixed = simulation.fixedPhase == RuntimeWorld::FixedPhase::Publication;
+        const bool canPrepare = simulation.fixedPhase == RuntimeWorld::FixedPhase::Idle ||
+                                simulation.fixedPhase == RuntimeWorld::FixedPhase::PostStep ||
+                                publishingFixed ||
+                                (simulation.fixedExecuting &&
+                                 simulation.fixedPhase == RuntimeWorld::FixedPhase::SceneScripts);
+        // A sealed step and an enclosing scene replacement own their layouts.
+        if (!canPrepare || domain.stepPending || domain.retainingSceneTopology)
+            return false;
+
+        auto &physics = PhysicsWorld::Instance();
+        physics.FlushAuthoring(domain);
+        std::unordered_set<uint32_t> capturedParents;
+        for (auto *parent : parents) {
+            const auto *body = PhysicsECSStore::FindAttachedRigidbody(parent);
+            const auto bodyId = body ? body->GetBodyId() : UINT32_MAX;
+            if (bodyId == UINT32_MAX || !capturedParents.insert(bodyId).second)
+                continue;
+            const auto &registration = domain.bodyActors.at(bodyId);
+            m_parentAuthors.push_back({bodyId, registration.stagedShapeRevision, registration.nativeAuthor});
+        }
+        if (domain.publishTopologyAfterFixed) {
+            m_previousTopology = std::exchange(domain.nativeTopology, std::nullopt);
+            m_previousSetup = std::move(domain.proposedSetup);
+        }
+        physics.DiscardInxPhyGpuTopologyCandidate(domain);
+        domain.retainingSceneTopology = true;
+        m_gpuDomain = &domain;
+        m_publishAfterFixed = publishingFixed;
+        return true;
+    }
+    void PrepareGpuTopology()
+    {
+        if (!PhysicsWorld::Instance().PrepareRetainedSceneTopology(*m_gpuDomain, true))
+            throw std::runtime_error("ObjectGraph GPU topology did not complete initialization");
+    }
+    void AcceptGpuTopology()
+    {
+        auto &domain = *m_gpuDomain;
+        if (m_previousTopology)
+            m_previousTopology->Withdraw(domain);
+        if (m_publishAfterFixed)
+            domain.publishTopologyAfterFixed = true;
+        else
+            PhysicsWorld::Instance().AcceptInxPhyGpuTopologyCandidate(domain);
+        domain.retainingSceneTopology = false;
+        m_gpuDomain = nullptr;
+    }
+    void AdmitGpuTopology()
+    {
+        PrepareGpuTopology();
+        AcceptGpuTopology();
     }
     void Track(GameObject &root)
     {
-        m_root = root.GetHandle();
+        if (m_firstRoot.IsValid())
+            m_otherRoots.push_back(root.GetHandle());
+        else
+            m_firstRoot = root.GetHandle();
     }
     void Commit()
     {
@@ -85,9 +176,42 @@ class Scene::InstantiationScope
     }
 
   private:
+    void RemoveRoot(ObjectHandle handle)
+    {
+        auto *root = m_scene.ResolveGameObject(handle);
+        if (!root)
+            return;
+        if (m_gpuDomain) {
+            const auto removeIdentity = [&](auto &&self, const GameObject &object) -> void {
+                m_scene.m_authoringIdentity.objects.erase(object.GetID());
+                m_scene.m_authoringIdentity.components.erase(object.GetTransform()->GetComponentID());
+                for (const auto &component : object.GetAllComponents())
+                    m_scene.m_authoringIdentity.components.erase(component->GetComponentID());
+                for (const auto &child : object.GetChildren())
+                    self(self, *child);
+            };
+            removeIdentity(removeIdentity, *root);
+        }
+        m_scene.RemoveGameObject(root);
+    }
+
+    struct ParentAuthor
+    {
+        uint32_t body;
+        uint64_t shapeRevision;
+        std::shared_ptr<const PhysicsActorAuthoring> author;
+    };
+
     Scene &m_scene;
     size_t m_pendingStart;
-    ObjectHandle m_root;
+    uint64_t m_structureVersion, m_nextObjectId, m_nextComponentId;
+    ObjectHandle m_firstRoot;
+    std::vector<ObjectHandle> m_otherRoots;
+    PhysicsDomain *m_gpuDomain = nullptr;
+    std::vector<ParentAuthor> m_parentAuthors;
+    std::optional<PhysicsDomain::InxPhyGpuTopology> m_previousTopology;
+    std::unique_ptr<physics::inxphygpu::InxPhyGpuSceneSetup> m_previousSetup;
+    bool m_publishAfterFixed = false;
     bool m_committed = false;
 };
 
@@ -158,7 +282,7 @@ std::string DumpSceneDocument(const nlohmann::json &document, size_t objectCount
     return output;
 }
 
-/// Cheap header validation used before SceneCommitToken moves the live world.
+/// Validate the header before SceneCommitToken moves the live world.
 /// Full graph validation still happens inside DeserializeDocument.
 bool ValidateSceneDocumentHeader(const nlohmann::json &document)
 {
@@ -238,6 +362,7 @@ struct SceneCommitToken::Impl
     Scene *scene = nullptr;
     bool active = true;
     bool restoring = false;
+    bool retainingGpuTopology = false;
     std::string name;
     PhysicsBackend physicsBackend = PhysicsBackend::CPU;
     PhysicsBackend admittedPhysicsBackend = PhysicsBackend::CPU;
@@ -288,9 +413,15 @@ void RestoreSceneComponentRegistries(Scene &scene)
 
 SceneCommitToken::SceneCommitToken(Scene &scene, PhysicsBackend incomingBackend) : m_impl(std::make_unique<Impl>())
 {
-    const WorldExecutionScope worldScope(scene.GetRuntimeWorld());
+    auto *world = scene.GetRuntimeWorld();
+    const WorldExecutionScope worldScope(world);
     if (scene.m_retainedCommit)
         throw std::logic_error("The Scene already has an unsettled retained-world commit");
+    const bool retainGpu = world && world->simulation.isPlaying && world->physics->UsesGpu() &&
+                           incomingBackend == PhysicsBackend::GPU;
+    if (retainGpu && (world->physics->retainingSceneTopology || world->physics->stepPending ||
+                      world->simulation.fixedExecuting || world->frame.phase != RuntimeWorld::FramePhase::Idle))
+        throw std::logic_error("A retained GPU scene replacement requires an idle world boundary");
     // Commit pending body creation and broadphase membership before retaining
     // the old graph. SuspendSceneResidency must remove actual resident bodies,
     // not queued additions; no deferred creation may resurrect the old graph.
@@ -298,6 +429,7 @@ SceneCommitToken::SceneCommitToken(Scene &scene, PhysicsBackend incomingBackend)
 
     Impl &state = *m_impl;
     state.scene = &scene;
+    state.retainingGpuTopology = retainGpu;
     state.name = scene.m_name;
     state.physicsBackend = scene.m_physicsBackend;
     state.admittedPhysicsBackend =
@@ -335,15 +467,22 @@ SceneCommitToken::SceneCommitToken(Scene &scene, PhysicsBackend incomingBackend)
 
     auto &physicsStore = PhysicsECSStore::Instance();
     physicsStore.ForEachAliveActor([&](PhysicsActorData &actor) {
-        if (actor.owner->GetScene() == &scene)
+        if (actor.owner->GetScene() == &scene && (!retainGpu || !actor.sceneSuspended))
             state.residentActors.push_back(physicsStore.FindActor(actor.owner));
         else if (scene.m_runtimeWorld && incomingBackend != state.admittedPhysicsBackend &&
                  scene.m_runtimeWorld->scenes.active == &scene && actor.runtimeWorld == scene.m_runtimeWorld &&
                  scene.m_runtimeWorld->scenes.loadedSet.count(actor.owner->GetScene()) != 0 && !actor.sceneSuspended)
             state.replacedAdditiveActors.push_back(physicsStore.FindActor(actor.owner));
     });
-    for (const auto actor : state.residentActors)
-        physicsStore.SuspendActor(actor);
+    for (const auto actor : state.residentActors) {
+        if (retainGpu) {
+            // Omit these actors from the proposal while keeping their accepted
+            // bodies, joint routes and unconsumed commands for rollback.
+            physicsStore.GetActor(actor).sceneSuspended = true;
+        } else {
+            physicsStore.SuspendActor(actor);
+        }
+    }
     for (const auto actor : state.replacedAdditiveActors)
         physicsStore.SuspendActor(actor);
 
@@ -360,6 +499,10 @@ SceneCommitToken::SceneCommitToken(Scene &scene, PhysicsBackend incomingBackend)
     scene.m_cameraCandidatesVersion = UINT64_MAX;
     scene.m_hasStarted = false;
     scene.m_retainedCommit = this;
+    if (retainGpu) {
+        PhysicsWorld::Instance().DiscardInxPhyGpuTopologyCandidate(*world->physics);
+        world->physics->retainingSceneTopology = true;
+    }
 }
 
 SceneCommitToken::~SceneCommitToken()
@@ -396,6 +539,8 @@ bool SceneCommitToken::Rollback()
     const WorldRetirementScope retirement;
     state.restoring = true;
     try {
+        if (state.retainingGpuTopology)
+            PhysicsWorld::Instance().DiscardInxPhyGpuTopologyCandidate(*scene.GetRuntimeWorld()->physics);
         SceneManager::Instance().ClearComponentRegistries(&scene);
         scene.RetireRootObjects();
 
@@ -436,6 +581,10 @@ bool SceneCommitToken::Rollback()
         const auto restoreActor = [&](const auto actor) {
             if (!physicsStore.IsValid(actor))
                 return;
+            if (state.retainingGpuTopology) {
+                physicsStore.GetActor(actor).sceneSuspended = false;
+                return;
+            }
             physicsStore.RestoreActor(actor);
             if (physicsStore.GetActor(actor).bodyId == UINT32_MAX)
                 physicsStore.RefreshActor(actor);
@@ -445,6 +594,8 @@ bool SceneCommitToken::Rollback()
         for (const auto actor : state.replacedAdditiveActors)
             restoreActor(actor);
         SceneManager::Instance().FlushPendingBroadphase();
+        if (state.retainingGpuTopology)
+            scene.GetRuntimeWorld()->physics->retainingSceneTopology = false;
         scene.m_retainedCommit = nullptr;
         state.scene = nullptr;
         state.active = false;
@@ -457,6 +608,17 @@ bool SceneCommitToken::Rollback()
     }
 }
 
+bool SceneCommitToken::TryPreparePhysics()
+{
+    if (!IsActive())
+        throw std::logic_error("Scene replacement lost its retained world");
+    if (!m_impl->retainingGpuTopology)
+        return true;
+    auto *world = m_impl->scene->GetRuntimeWorld();
+    const WorldExecutionScope scope(world);
+    return PhysicsWorld::Instance().PrepareRetainedSceneTopology(*world->physics, false);
+}
+
 void SceneCommitToken::Finalize()
 {
     if (!IsActive())
@@ -464,6 +626,14 @@ void SceneCommitToken::Finalize()
     // Scripts have restored component bindings; a material failure can still
     // cancel publication and leave the previous scene visible.
     SceneRenderExtractor::PrepareSceneMaterials(*m_impl->scene);
+    if (m_impl->retainingGpuTopology) {
+        auto *world = m_impl->scene->GetRuntimeWorld();
+        const WorldExecutionScope scope(world);
+        auto &physics = PhysicsWorld::Instance();
+        if (!physics.PrepareRetainedSceneTopology(*world->physics, true))
+            throw std::runtime_error("Scene replacement GPU topology did not complete initialization");
+        physics.AcceptInxPhyGpuTopologyCandidate(*world->physics);
+    }
     ReleaseRetainedWorld();
 }
 
@@ -474,6 +644,8 @@ void SceneCommitToken::ReleaseRetainedWorld()
     Impl &state = *m_impl;
     // End ownership before callbacks. A surviving token is inert, including
     // when its original Scene is being unloaded or a callback reenters it.
+    if (state.retainingGpuTopology)
+        state.scene->GetRuntimeWorld()->physics->retainingSceneTopology = false;
     state.scene->m_retainedCommit = nullptr;
     state.scene = nullptr;
     state.active = false;
@@ -556,6 +728,8 @@ void Scene::RetireRootObjects()
 
 GameObject *Scene::CreateGameObject(const std::string &name)
 {
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     RequireWritableWorld();
     auto gameObject = std::make_unique<GameObject>(name);
     gameObject->m_scene = this;
@@ -578,6 +752,8 @@ void Scene::ReserveCapacity(size_t count)
 
 void Scene::AddGameObject(std::unique_ptr<GameObject> gameObject)
 {
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     RequireWritableWorld();
     if (!gameObject)
         return;
@@ -595,7 +771,8 @@ void Scene::AddGameObject(std::unique_ptr<GameObject> gameObject)
 
 void Scene::RemoveGameObject(GameObject *gameObject)
 {
-    const WorldExecutionScope worldScope(m_runtimeWorld);
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     RequireWritableWorld();
     if (!gameObject || gameObject->IsDestroying())
         return;
@@ -615,7 +792,8 @@ void Scene::RemoveGameObject(GameObject *gameObject)
 
 void Scene::DestroyGameObject(GameObject *gameObject)
 {
-    const WorldExecutionScope worldScope(m_runtimeWorld);
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     if (!gameObject || gameObject->IsDestroying())
         return;
 
@@ -650,6 +828,8 @@ std::unique_ptr<GameObject> Scene::DetachRootObject(GameObject *gameObject)
 
 void Scene::AttachRootObject(std::unique_ptr<GameObject> gameObject)
 {
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     RequireWritableWorld();
     if (!gameObject)
         return;
@@ -760,11 +940,19 @@ bool Scene::TransferObjectTo(GameObject *gameObject, Scene &destination, GameObj
     Ragdoll::MarkPhysicsMembership(destinationParent);
     std::unique_ptr<GameObject> owned = std::move(*sourceIt);
     sourceSiblings.erase(sourceIt);
+    if (Transform *tf = owned->GetTransform())
+        tf->Store().SetParentLink(tf->GetECSHandle(), {});
     for (GameObject *object : objects)
         UnregisterGameObject(object->GetID());
 
     owned->m_parent = destinationParent;
     owned->SetScene(&destination);
+    if (destinationParent) {
+        Transform *childTf = owned->GetTransform();
+        Transform *parentTf = destinationParent->GetTransform();
+        if (childTf && parentTf && &childTf->Store() == &parentTf->Store())
+            childTf->Store().SetParentLink(childTf->GetECSHandle(), parentTf->GetECSHandle());
+    }
     destination.RegisterObjectSubtree(owned.get());
     destinationSiblings.push_back(std::move(owned));
     if (!destination.m_mainCamera && migratedMainCamera)
@@ -1044,7 +1232,7 @@ Component *Scene::ResolveComponent(const ObjectHandle &handle) const
     if (!handle.IsValid() || handle.worldId != m_worldId)
         return nullptr;
 
-    Component *component = Component::FindByComponentId(handle.id);
+    Component *component = FindComponentByID(handle.id);
     if (!component || component->GetLifetimeGeneration() != handle.generation)
         return nullptr;
     GameObject *owner = component->GetGameObject();
@@ -1129,11 +1317,31 @@ void Scene::Start()
 
 void Scene::AwakeObject(GameObject *obj)
 {
+    AwakePreparedObject(obj, nullptr);
+}
+
+void Scene::AwakePreparedObject(GameObject *obj, PreparedObjectGraphPhysics *prepared)
+{
+    if (auto *root = BindPreparedHierarchy(obj, prepared))
+        DispatchInitialLifecycle(root, false);
+}
+
+GameObject *Scene::BindPreparedHierarchy(GameObject *obj, PreparedObjectGraphPhysics *prepared)
+{
     const WorldExecutionScope worldScope(m_runtimeWorld);
     // World creation publishes lifecycle only after every Scene and reference exists.
     if (m_runtimeWorld && SceneManager::Instance().IsPreparingRuntimeWorld(*m_runtimeWorld))
-        return;
+        return nullptr;
     const auto admittedState = SceneManager::Instance().GetSimulationState();
+    const auto claimAllocation = [&](GameObject *object) {
+        if (auto allocation = prepared->allocations.extract(object)) {
+            auto &store = *m_runtimeWorld->stores.physics;
+            auto &actor = store.GetActor(store.FindActor(object));
+            if (actor.bodyId == UINT32_MAX && !actor.reservedCpuCreation)
+                actor.reservedCpuCreation = std::move(allocation.mapped());
+        }
+    };
+    const auto root = obj ? obj->GetHandle() : ObjectHandle{};
     const auto publish = [&](const auto &self, GameObject *object) -> void {
         if (SceneManager::Instance().GetSimulationState() != admittedState)
             return;
@@ -1152,6 +1360,8 @@ void Scene::AwakeObject(GameObject *obj)
         object = ResolveGameObject(owner);
         if (!object)
             return;
+        if (prepared && !prepared->allocations.empty())
+            claimAllocation(object);
         std::vector<ObjectHandle> children;
         for (const auto &child : object->GetChildren())
             children.push_back(child->GetHandle());
@@ -1163,8 +1373,15 @@ void Scene::AwakeObject(GameObject *obj)
     };
     publish(publish, obj);
     if (SceneManager::Instance().GetSimulationState() != admittedState)
-        return;
-    DispatchInitialLifecycle(obj, false);
+        return nullptr;
+    obj = ResolveGameObject(root);
+    if (!obj || IsPendingDestroy(obj))
+        return nullptr;
+    if (prepared && !prepared->allocations.empty()) {
+        if (auto *body = PhysicsECSStore::FindAttachedRigidbody(obj->GetParent()))
+            claimAllocation(body->GetGameObject());
+    }
+    return obj;
 }
 
 void Scene::StartObject(GameObject *obj)
@@ -1297,16 +1514,31 @@ void Scene::CollectRuntimeLifecycleObjects(GameObject *obj)
     if (!obj)
         return;
 
-    if (obj->m_hasUpdateReceivers)
+    const auto &components = obj->GetAllComponents();
+    bool wantsUpdate = obj->m_hasUpdateReceivers;
+    bool wantsFixed = obj->m_hasFixedUpdateReceivers;
+    bool wantsLate = obj->m_hasLateUpdateReceivers;
+    if (m_runtimeLifecycleSchedulerEnabled && obj->m_hasPyProxy) {
+        wantsUpdate = false;
+        wantsFixed = false;
+        wantsLate = false;
+        for (const auto &component : components) {
+            if (!component || component->UsesRuntimeLifecycleScheduler())
+                continue;
+            wantsUpdate = wantsUpdate || component->WantsRuntimeUpdate();
+            wantsFixed = wantsFixed || component->WantsRuntimeFixedUpdate();
+            wantsLate = wantsLate || component->WantsRuntimeLateUpdate();
+        }
+    }
+    if (wantsUpdate)
         m_updateObjects.push_back(obj->GetHandle());
     obj->m_hasEditorUpdateSubtreeReceivers = obj->m_hasEditorUpdateReceivers;
     if (obj->m_hasEditorUpdateReceivers)
         m_editorUpdateObjects.push_back(obj->GetHandle());
-    if (obj->m_hasFixedUpdateReceivers)
+    if (wantsFixed)
         m_fixedUpdateObjects.push_back(obj->GetHandle());
-    if (obj->m_hasLateUpdateReceivers)
+    if (wantsLate)
         m_lateUpdateObjects.push_back(obj->GetHandle());
-    const auto &components = obj->GetAllComponents();
     if (std::any_of(components.begin(), components.end(), [](const auto &component) {
             return component && PhysicsContactPublication::ReceiverMask(*component);
         }))
@@ -1339,6 +1571,12 @@ const std::vector<ObjectHandle> &Scene::GetContactCallbackObjects()
 {
     RebuildRuntimeLifecycleObjectCaches();
     return m_contactCallbackObjects;
+}
+
+const std::vector<ObjectHandle> &Scene::GetFixedUpdateObjects()
+{
+    RebuildRuntimeLifecycleObjectCaches();
+    return m_fixedUpdateObjects;
 }
 
 void Scene::FixedUpdateObject(GameObject *obj, float fixedDeltaTime)
@@ -1417,6 +1655,8 @@ void Scene::EditorUpdateObject(GameObject *obj, float deltaTime)
 std::unique_ptr<GameObject> Scene::BuildGameObjectFromJsonImpl(const json &objJson, bool preserveIds,
                                                                ComponentPrototypeCache *prototypeCache)
 {
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld : (m_isPreview ? &SceneManager::Instance().AuthoringWorld() : nullptr));
     const size_t pendingPyStart = m_pendingPyComponents.size();
     const auto fail = [&]() -> std::unique_ptr<GameObject> {
         m_pendingPyComponents.resize(pendingPyStart);
@@ -1656,6 +1896,10 @@ std::unique_ptr<GameObject> Scene::BuildGameObjectFromJson(const std::string &js
 
 void Scene::RegisterObjectSubtree(GameObject *root)
 {
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld
+                       : (WorldExecutionScope::Current() ? WorldExecutionScope::Current()
+                                                         : &SceneManager::Instance().AuthoringWorld()));
     const auto registerSubtree = [&](const auto &self, GameObject *object) -> void {
         if (!object)
             return;
@@ -1812,6 +2056,12 @@ Component *Scene::FindComponentByID(uint64_t componentId) const
     if (componentId == 0)
         return nullptr;
 
+    if (m_runtimeWorld) {
+        const auto &entries = m_runtimeWorld->stores.components->entries;
+        const auto found = entries.find(componentId);
+        if (found != entries.end())
+            return found->second;
+    }
     return Component::FindByComponentId(componentId);
 }
 
@@ -1819,23 +2069,10 @@ Component *Scene::FindComponentByID(uint64_t componentId) const
 // Instantiate (deep clone) — Unity: Object.Instantiate()
 // ============================================================================
 
-GameObject *Scene::InstantiateGameObject(GameObject *source, InstantiationIds &ids, GameObject *parent,
-                                         bool instantiateInWorldSpace)
+std::unique_ptr<GameObject> Scene::CloneObjectGraph(GameObject &source, InstantiationIds &ids)
 {
-    const WorldExecutionScope worldScope(m_runtimeWorld);
-    RequireWritableWorld();
-    if (parent && parent->GetScene() != this)
-        throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
-    if (!source)
-        return nullptr;
-
-    InstantiationScope publication(*this);
-    const glm::vec3 sourceWorldPosition = source->GetTransform()->GetWorldPosition();
-    const glm::quat sourceWorldRotation = source->GetTransform()->GetWorldRotation();
-    const glm::vec3 sourceWorldScale = source->GetTransform()->GetWorldScale();
-
     // Native deep clone — no JSON serialization round-trip.
-    auto clone = source->Clone(this, ids);
+    auto clone = source.Clone(this, ids);
     if (!clone)
         return nullptr;
 
@@ -1843,7 +2080,7 @@ GameObject *Scene::InstantiateGameObject(GameObject *source, InstantiationIds &i
 
     // Copying a source bone makes an author-owned object; a whole character
     // retains the source identities inside its SkeletonInstance boundary.
-    if (!source->GetModelSourcePath().empty()) {
+    if (!source.GetModelSourcePath().empty()) {
         const auto detach = [&](const auto &self, GameObject &object) -> void {
             if (object.GetComponent<SkeletonInstance>())
                 return;
@@ -1858,71 +2095,118 @@ GameObject *Scene::InstantiateGameObject(GameObject *source, InstantiationIds &i
     clone->ValidateHierarchy();
 
     // Unity: cloned root object gets " (Clone)" suffix
-    clone->SetName(source->GetName() + " (Clone)");
+    clone->SetName(source.GetName() + " (Clone)");
+    return clone;
+}
 
-    // Register all cloned objects in scene lookup
-    GameObject *ptr = clone.get();
-    RegisterObjectSubtree(ptr);
-    publication.Track(*ptr);
-
-    // Attach to scene hierarchy
-    if (parent) {
-        parent->AttachChild(std::move(clone));
-    } else {
-        m_rootObjects.push_back(std::move(clone));
+namespace
+{
+void PreserveCloneWorldPose(const GameObject &source, std::vector<Scene::ClonePlacement> &placements)
+{
+    const auto &transform = *source.GetTransform();
+    const auto position = transform.GetWorldPosition();
+    const auto rotation = transform.GetWorldRotation();
+    const auto scale = transform.GetWorldScale();
+    for (auto &placement : placements) {
+        if (!placement.worldPosition)
+            placement.worldPosition = position;
+        if (!placement.worldRotation)
+            placement.worldRotation = rotation;
+        if (!placement.localScale)
+            placement.worldScale = scale;
     }
-    ++m_structureVersion;
+}
+} // namespace
 
-    if (instantiateInWorldSpace) {
-        ptr->GetTransform()->SetWorldPosition(sourceWorldPosition);
-        ptr->GetTransform()->SetWorldRotation(sourceWorldRotation);
-        ptr->GetTransform()->SetWorldScale(sourceWorldScale);
+GameObject *Scene::InstantiateGameObject(GameObject *source, InstantiationIds &ids, GameObject *parent,
+                                         bool instantiateInWorldSpace, ClonePlacement placement)
+{
+    const WorldExecutionScope worldScope(m_runtimeWorld);
+    RequireWritableWorld();
+    if (parent && parent->GetScene() != this)
+        throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
+    if (!source)
+        return nullptr;
+
+    InstantiationScope publication(*this);
+    auto clone = CloneObjectGraph(*source, ids);
+    if (!clone)
+        return nullptr;
+    std::vector<std::unique_ptr<GameObject>> roots;
+    roots.push_back(std::move(clone));
+    std::vector<ClonePlacement> placements{std::move(placement)};
+    if (instantiateInWorldSpace)
+        PreserveCloneWorldPose(*source, placements);
+    return PublishObjectGraphs(roots, {parent}, publication, placements).front();
+}
+
+std::vector<GameObject *> Scene::InstantiateGameObjects(GameObject &source, GameObject *parent,
+                                                        bool instantiateInWorldSpace,
+                                                        std::vector<ClonePlacement> placements,
+                                                        std::vector<InstantiationIds> *publishedIds)
+{
+    const WorldExecutionScope worldScope(m_runtimeWorld);
+    RequireWritableWorld();
+    if (parent && parent->GetScene() != this)
+        throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
+    if (placements.empty())
+        return {};
+
+    InstantiationScope publication(*this, placements.size());
+    std::vector<std::unique_ptr<GameObject>> roots;
+    roots.reserve(placements.size());
+    if (publishedIds)
+        publishedIds->resize(placements.size());
+    for (size_t i = 0; i < placements.size(); ++i) {
+        InstantiationIds ids;
+        auto clone = CloneObjectGraph(source, publishedIds ? (*publishedIds)[i] : ids);
+        if (!clone)
+            throw std::runtime_error("Native ObjectGraph batch preparation failed");
+        roots.push_back(std::move(clone));
     }
 
-    // Awake C++ components so they register with subsystems
-    AwakeObject(ptr);
-    if (m_isPlaying && m_hasStarted) {
-        QueueStartObject(ptr);
-    }
-
-    publication.Commit();
-    return ptr;
+    if (instantiateInWorldSpace)
+        PreserveCloneWorldPose(source, placements);
+    return PublishObjectGraphs(roots, std::vector<GameObject *>(roots.size(), parent), publication, placements);
 }
 
 // ============================================================================
 // Instantiate from JSON (prefab) — clone from raw JSON string (prefab file)
 // ============================================================================
 
-GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, InstantiationIds &ids, GameObject *parent)
+std::unique_ptr<GameObject>
+Scene::BuildInstantiatedDocument(const nlohmann::json &document, InstantiationIds &ids,
+                                 std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
 {
-    const WorldExecutionScope worldScope(m_runtimeWorld);
-    RequireWritableWorld();
-    if (parent && parent->GetScene() != this)
-        throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
-    InstantiationScope publication(*this);
     const size_t firstPending = m_pendingPyComponents.size();
     auto clone = BuildGameObjectFromJsonImpl(document, /*preserveIds=*/false);
     if (!clone)
         return nullptr;
 
     clone->ValidateHierarchy();
-    std::unordered_map<uint64_t, uint64_t> componentIdRemap;
+    const auto addComponentId = [&](uint64_t source, uint64_t target) {
+        if (!componentIdRemap.emplace(source, target).second)
+            throw std::invalid_argument("ObjectGraph instantiate contains duplicate source component IDs");
+    };
     for (size_t index = firstPending; index < m_pendingPyComponents.size(); ++index) {
         auto &fields = m_pendingPyComponents[index].fieldsDocument;
         const auto oldId = fields.at("__component_id__").get<uint64_t>();
         const auto newId = Component::ReserveDocumentID();
         fields["__component_id__"] = newId;
-        componentIdRemap.emplace(oldId, newId);
+        addComponentId(oldId, newId);
     }
 
     const auto collectRemap = [&](const auto &self, GameObject *object, const json &objectDocument) -> void {
-        auto &publishedIds = ids[objectDocument.at("id").get<uint64_t>()];
+        const auto [entry, inserted] = ids.try_emplace(objectDocument.at("id").get<uint64_t>());
+        if (!inserted)
+            throw std::invalid_argument("ObjectGraph instantiate contains duplicate source object IDs");
+        auto &publishedIds = entry->second;
         publishedIds.object = object->GetID();
         publishedIds.transform = object->GetTransform()->GetComponentID();
         const auto &transformDocument = objectDocument.at("transform");
         if (transformDocument.contains("component_id")) {
-            componentIdRemap.emplace(transformDocument.at("component_id").get<uint64_t>(),
-                                     object->GetTransform()->GetComponentID());
+            addComponentId(transformDocument.at("component_id").get<uint64_t>(),
+                           object->GetTransform()->GetComponentID());
         }
         size_t nativeIndex = 0;
         for (const auto &componentDocument : objectDocument.at("components")) {
@@ -1934,7 +2218,7 @@ GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, Insta
             if (nativeIndex >= object->m_components.size())
                 throw std::logic_error("instantiated native component count changed during reference remap");
             const auto id = object->m_components[nativeIndex++]->GetComponentID();
-            componentIdRemap.emplace(record.componentId, id);
+            addComponentId(record.componentId, id);
             publishedIds.components.push_back(id);
         }
         const auto &childDocuments = objectDocument.at("children");
@@ -1944,6 +2228,12 @@ GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, Insta
             self(self, object->m_children[index].get(), childDocuments[index]);
     };
     collectRemap(collectRemap, clone.get(), document);
+    return clone;
+}
+
+void Scene::RemapInstantiatedReferences(GameObject &root,
+                                         const std::unordered_map<uint64_t, uint64_t> &componentIdRemap)
+{
     const auto applyRemap = [&](const auto &self, GameObject *object) -> void {
         object->m_transform.RemapComponentReferences(componentIdRemap);
         for (auto &component : object->m_components)
@@ -1951,26 +2241,309 @@ GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, Insta
         for (auto &child : object->m_children)
             self(self, child.get());
     };
-    applyRemap(applyRemap, clone.get());
+    applyRemap(applyRemap, &root);
+}
 
-    GameObject *ptr = clone.get();
-    RegisterObjectSubtree(ptr);
-    publication.Track(*ptr);
+PreparedObjectGraphPhysics Scene::PrepareObjectGraphPhysics(const std::vector<GameObject *> &roots,
+                                                            const std::vector<GameObject *> &parents,
+                                                            const std::vector<GameObject *> &replaced,
+                                                            const std::vector<ClonePlacement> &placements)
+{
+    const bool playing = m_runtimeWorld && m_runtimeWorld->simulation.isPlaying;
+    if (!playing && placements.empty())
+        return {};
+    if (playing && ((!replaced.empty() && IsPendingDestroy(replaced.front())) ||
+        std::any_of(parents.begin(), parents.end(), [&](const GameObject *parent) { return IsPendingDestroy(parent); })))
+        throw std::invalid_argument("ObjectGraph contains a retiring physics parent or root");
 
-    if (parent) {
-        parent->AttachChild(std::move(clone));
-    } else {
-        m_rootObjects.push_back(std::move(clone));
+    // Evaluate detached roots in their prospective hierarchy without inserting
+    // anything into the live hierarchy or publishing a new owner to physics.
+    struct ProspectiveParents
+    {
+        const std::vector<GameObject *> &children;
+
+        ProspectiveParents(const std::vector<GameObject *> &roots, const std::vector<GameObject *> &parents)
+            : children(roots)
+        {
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (parents[i]) {
+                    children[i]->m_parent = parents[i];
+                    children[i]->m_transform.InvalidateWorldMatrix();
+                }
+            }
+        }
+
+        ~ProspectiveParents()
+        {
+            for (auto *child : children) {
+                if (child->m_parent) {
+                    child->m_parent = nullptr;
+                    child->m_transform.InvalidateWorldMatrix();
+                }
+            }
+        }
+    } prospectiveParents(roots, parents);
+    for (size_t i = 0; i < placements.size(); ++i) {
+        const auto &placement = placements[i];
+        auto &transform = *roots[i]->GetTransform();
+        if (placement.worldPosition)
+            transform.SetWorldPosition(*placement.worldPosition);
+        if (placement.worldRotation)
+            transform.SetWorldRotation(*placement.worldRotation);
+        if (placement.worldScale)
+            transform.SetWorldScale(*placement.worldScale);
+        if (placement.localScale)
+            transform.SetLocalScale(*placement.localScale);
     }
-    ++m_structureVersion;
+    if (!playing)
+        return {};
+    return PrepareDetachedPhysicsActors(*m_runtimeWorld, roots, replaced);
+}
 
-    AwakeObject(ptr);
-    if (m_isPlaying && m_hasStarted) {
-        QueueStartObject(ptr);
+bool Scene::TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<GameObject> &proposed,
+                                          const std::vector<GameObject *> &oldObjects,
+                                          const std::unordered_set<Component *> &oldComponents,
+                                          uint64_t rootTransformId, PreparedObjectGraphPhysics &prepared,
+                                          const std::function<void()> &assignComponentIds,
+                                          const std::function<void(bool)> &commit)
+{
+    InstantiationScope admission(*this);
+    if (!admission.TryBeginGpuAdmission(prepared, {original.m_parent})) {
+        if (prepared.preparesGpuActors)
+            throw std::logic_error("GPU object replacement requires a completed or pre-solver fixed boundary");
+        return false;
     }
 
+    auto &store = *m_runtimeWorld->stores.physics;
+    auto &registry = Component::GetInstanceRegistry();
+    using RegistryNode = std::decay_t<decltype(registry)>::node_type;
+    std::vector<RegistryNode> oldRegistry;
+    oldRegistry.reserve(oldComponents.size());
+    std::vector<PhysicsActorHandle> oldActors;
+    oldActors.reserve(oldObjects.size());
+    std::vector<GameObject *> newObjects{proposed.get()};
+    proposed->CollectAllDescendants(newObjects);
+    for (const auto *component : oldComponents)
+        oldRegistry.push_back(registry.extract(component->GetComponentID()));
+
+    for (const auto *object : oldObjects) {
+        m_objectsById.erase(object->GetID());
+        const auto handle = store.FindActor(object);
+        if (store.IsValid(handle) && !store.GetActor(handle).sceneSuspended) {
+            oldActors.push_back(handle);
+            store.GetActor(handle).sceneSuspended = true;
+        }
+    }
+    const bool oldActive = std::exchange(original.m_active, false);
+    const PhysicsTargetReference::RetainedOwnerScope retainedOwner(
+        proposed->m_transform, original.m_transform, rootTransformId);
+    struct ParentGeometry
+    {
+        PhysicsActorHandle actor;
+        uint32_t body;
+        uint64_t revision;
+        std::shared_ptr<const PhysicsActorAuthoring> author;
+    };
+    std::optional<ParentGeometry> parentGeometry;
+    std::vector<uint64_t> newObjectIdentities, newComponentIdentities;
+    bool registered = false;
+    const auto restoreOriginal = [&] {
+        if (registered) {
+            for (const auto *object : newObjects)
+                m_objectsById.erase(object->GetID());
+        }
+        for (const auto *object : newObjects) {
+            registry.erase(object->GetTransform()->GetComponentID());
+            for (const auto &component : object->GetAllComponents())
+                registry.erase(component->GetComponentID());
+        }
+        for (auto &node : oldRegistry)
+            registry.insert(std::move(node));
+        for (auto *object : oldObjects)
+            m_objectsById.emplace(object->GetID(), object);
+        original.m_active = oldActive;
+        for (const auto handle : oldActors)
+            store.GetActor(handle).sceneSuspended = false;
+    };
+
+    try {
+        assignComponentIds();
+        proposed->m_transform.SetComponentID(rootTransformId);
+        proposed->SetScene(this);
+        proposed->m_parent = original.m_parent;
+        if (auto *parent = proposed->m_parent)
+            proposed->m_transform.Store().SetParentLink(proposed->m_transform.GetECSHandle(),
+                                                        parent->m_transform.GetECSHandle());
+        for (const auto *object : newObjects) {
+            if (!m_authoringIdentity.objects.count(object->GetID()))
+                newObjectIdentities.push_back(object->GetID());
+            const auto rememberMissing = [&](const Component &component) {
+                if (!m_authoringIdentity.components.count(component.GetComponentID()))
+                    newComponentIdentities.push_back(component.GetComponentID());
+            };
+            rememberMissing(*object->GetTransform());
+            for (const auto &component : object->GetAllComponents())
+                rememberMissing(*component);
+        }
+        registered = true;
+        RegisterObjectSubtree(proposed.get());
+        BindPreparedHierarchy(proposed.get(), &prepared);
+        const auto *parentBody = PhysicsECSStore::FindAttachedRigidbody(original.m_parent);
+        const auto parentActor = parentBody ? store.FindActor(parentBody->GetGameObject()) : PhysicsActorHandle{};
+        store.RefreshActor(parentActor);
+        admission.PrepareGpuTopology();
+        if (store.IsValid(parentActor)) {
+            const auto bodyId = store.GetActor(parentActor).bodyId;
+            if (const auto *registration = PhysicsWorld::Instance().FindBodyRegistration(bodyId);
+                registration && registration->nativeAuthor) {
+                parentGeometry.emplace(ParentGeometry{
+                    parentActor, bodyId, registration->stagedShapeRevision, registration->nativeAuthor});
+            }
+        }
+    } catch (...) {
+        restoreOriginal();
+        proposed->SetScene(nullptr);
+        proposed.reset();
+        for (const auto id : newObjectIdentities)
+            m_authoringIdentity.objects.erase(id);
+        for (const auto id : newComponentIdentities)
+            m_authoringIdentity.components.erase(id);
+        throw;
+    }
+
+    // Retire the original components with the original owner view in place.
+    restoreOriginal();
+    {
+        const WorldRetirementScope retirement;
+        TransformECSStore::PhysicsPoseReadScope authored(*m_runtimeWorld->stores.transforms);
+        commit(true);
+    }
+    proposed->m_scene = nullptr; // The staging root no longer owns the published lookup ID.
+    admission.AcceptGpuTopology();
+    if (parentGeometry) {
+        // Retiring the old collider may have queued a newer author revision.
+        // Publish the prepared geometry while leaving any newer edits queued.
+        const auto &geometry = *parentGeometry;
+        geometry.author->publication.AcceptGeometry(geometry.actor, geometry.body, geometry.revision);
+    }
+    admission.Commit();
+    DispatchInitialLifecycle(&original, false);
+    if (IsPlaying() && HasStarted())
+        QueueStartObject(&original);
+    return true;
+}
+
+GameObject *Scene::InstantiateFromDocument(const nlohmann::json &document, InstantiationIds &ids, GameObject *parent)
+{
+    const WorldExecutionScope worldScope(m_runtimeWorld);
+    RequireWritableWorld();
+    if (parent && parent->GetScene() != this)
+        throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
+    InstantiationScope publication(*this);
+    std::unordered_map<uint64_t, uint64_t> componentIdRemap;
+    auto clone = BuildInstantiatedDocument(document, ids, componentIdRemap);
+    if (!clone)
+        return nullptr;
+    RemapInstantiatedReferences(*clone, componentIdRemap);
+    std::vector<std::unique_ptr<GameObject>> roots;
+    roots.push_back(std::move(clone));
+    return PublishObjectGraphs(roots, {parent}, publication).front();
+}
+
+std::vector<GameObject *> Scene::InstantiateFromDocuments(const std::vector<nlohmann::json> &documents,
+                                                          const std::vector<GameObject *> &parents,
+                                                          std::vector<InstantiationIds> &ids)
+{
+    const WorldExecutionScope worldScope(m_runtimeWorld);
+    RequireWritableWorld();
+    if (parents.size() != documents.size())
+        throw std::invalid_argument("ObjectGraph instantiate requires one parent per document");
+    for (auto *parent : parents)
+        if (parent && parent->GetScene() != this)
+            throw std::invalid_argument("Instantiate parent must belong to the destination Scene");
+
+    InstantiationScope publication(*this, documents.size());
+    std::vector<std::unique_ptr<GameObject>> roots;
+    std::unordered_set<uint64_t> sourceObjects;
+    std::unordered_map<uint64_t, uint64_t> componentIdRemap;
+    roots.reserve(documents.size());
+    ids.clear();
+    ids.resize(documents.size());
+    for (size_t index = 0; index < documents.size(); ++index) {
+        auto root = BuildInstantiatedDocument(documents[index], ids[index], componentIdRemap);
+        if (!root)
+            throw std::invalid_argument("Native ObjectGraph batch preparation failed");
+        for (const auto &[source, target] : ids[index]) {
+            (void)target;
+            if (!sourceObjects.insert(source).second)
+                throw std::invalid_argument("ObjectGraph batch contains duplicate source object IDs");
+        }
+        roots.push_back(std::move(root));
+    }
+    // All cross-document native references see the complete mapping, including
+    // targets in a later entry. No lifecycle callback has observed a partial batch.
+    for (auto &root : roots) {
+        RemapInstantiatedReferences(*root, componentIdRemap);
+        root->ValidateHierarchy();
+    }
+    return PublishObjectGraphs(roots, parents, publication);
+}
+
+std::vector<GameObject *> Scene::PublishObjectGraphs(std::vector<std::unique_ptr<GameObject>> &roots,
+                                                     const std::vector<GameObject *> &parents,
+                                                     InstantiationScope &publication,
+                                                     const std::vector<ClonePlacement> &placements)
+{
+    std::vector<GameObject *> result;
+    std::vector<ObjectHandle> handles;
+    result.reserve(roots.size());
+    handles.reserve(roots.size());
+    for (auto &root : roots) {
+        result.push_back(root.get());
+        handles.push_back(root->GetHandle());
+    }
+
+    auto preparedPhysics = PrepareObjectGraphPhysics(result, parents, {}, placements);
+    const bool admitGpu = publication.TryBeginGpuAdmission(preparedPhysics, parents);
+    m_rootObjects.reserve(m_rootObjects.size() + roots.size());
+    for (auto &root : roots) {
+        publication.Track(*root);
+        RegisterObjectSubtree(root.get());
+    }
+    for (size_t index = 0; index < roots.size(); ++index) {
+        if (parents[index])
+            parents[index]->AttachChild(std::move(roots[index]));
+        else
+            m_rootObjects.push_back(std::move(roots[index]));
+    }
+    if (!roots.empty())
+        ++m_structureVersion;
+    if (admitGpu) {
+        for (auto *root : result)
+            BindPreparedHierarchy(root, &preparedPhysics);
+        publication.AdmitGpuTopology();
+    }
+    for (const auto handle : handles) {
+        auto *root = ResolveGameObject(handle);
+        if (!root)
+            throw std::runtime_error("ObjectGraph batch root retired during publication");
+        if (admitGpu)
+            DispatchInitialLifecycle(root, false);
+        else
+            AwakePreparedObject(root, &preparedPhysics);
+        root = ResolveGameObject(handle);
+        if (!root)
+            throw std::runtime_error("ObjectGraph batch root retired during Awake");
+        if (m_isPlaying && m_hasStarted)
+            QueueStartObject(root);
+    }
+    for (size_t index = 0; index < handles.size(); ++index) {
+        result[index] = ResolveGameObject(handles[index]);
+        if (!result[index])
+            throw std::runtime_error("ObjectGraph batch root retired during Awake");
+    }
     publication.Commit();
-    return ptr;
+    return result;
 }
 
 nlohmann::json Scene::SerializeDocument(bool includeAuthoringIdentity) const
@@ -2081,7 +2654,10 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
                                 const SceneAuthoringIdentity *predecodedIdentity, bool prevalidatedSchema)
 {
     (void)prevalidatedSchema;
-    const WorldExecutionScope worldScope(m_runtimeWorld);
+    const WorldExecutionScope worldScope(
+        m_runtimeWorld ? m_runtimeWorld
+                       : (WorldExecutionScope::Current() ? WorldExecutionScope::Current()
+                                                         : &SceneManager::Instance().AuthoringWorld()));
     RequireWritableWorld();
     try {
         using ProfileClock = std::chrono::steady_clock;
@@ -2174,9 +2750,10 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
                 collectComponentId(&obj->m_transform, objJson.at("transform"));
                 size_t nativeComponentIndex = 0;
                 for (const auto &componentDocument : objJson.at("components")) {
-                    const DecodedComponentRecord record = DecodeComponentRecord(componentDocument);
-                    if (record.kind == ComponentRecordKind::Python) {
-                        collection.pythonComponents.push_back(record.componentId);
+                    // Staging validated these records. Index their headers without copying component data.
+                    const auto &typeId = componentDocument.at("type_id").get_ref<const std::string &>();
+                    if (typeId.compare(0, 7, "python:") == 0) {
+                        collection.pythonComponents.push_back(componentDocument.at("component_id").get<uint64_t>());
                         continue;
                     }
                     if (nativeComponentIndex >= obj->m_components.size())
@@ -2534,12 +3111,9 @@ bool Scene::DeserializeDocument(const nlohmann::json &j, std::unordered_map<uint
             *componentIdRemap = std::move(committedComponentIdRemap);
         const auto profileCommitted = ProfileClock::now();
 
-        // ── Step 5: native Awake pass. ──
-        // PyComponentProxy instances are NOT in m_rootObjects yet — they live
-        // in m_pendingPyComponents and the Python side restores them after we
-        // return.  This loop touches C++ components only and re-populates the
-        // MeshRenderer/Rigidbody/Collider registries that the renderer and
-        // physics step rely on.
+        // Run native Awake callbacks before Python component restoration.
+        // Python restores the proxies in m_pendingPyComponents after this call.
+        // The native pass rebuilds the MeshRenderer, Rigidbody, and Collider registries.
         std::vector<ObjectHandle> publishedRoots;
         for (const auto &root : m_rootObjects)
             publishedRoots.push_back(root->GetHandle());

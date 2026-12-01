@@ -44,7 +44,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         vk::VulkanRhiDevice &device;
         vk::VulkanQueueManager queues;
         vk::VulkanSubmissionExecutor executor;
-        vk::RenderGraph graph;
+        infernux::RhiRenderGraph graphExecution;
+        infernux::test::PreparedVulkanGraph graph{graphExecution};
         particle::ParticleGpuRuntime runtime;
         particle::ParticleGpuGraphSpawnDomain spawn;
         rhi::BufferHandle readback;
@@ -123,8 +124,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         if (!Require(owner.spawn.SetEmitterAcceptingBurstRequests(slot, true), "Spawn acceptance setup failed"))
             return false;
     owner.graph.Initialize(&resources.context, nullptr);
-    particle::ParticleGpuGraphSpawnDomain::GraphResources spawnResources;
-    if (!Require(owner.spawn.Attach(owner.graph, "SpawnSnapshots", spawnResources), "Spawn advance attach failed"))
+    particle::ParticleSpawnGraphResources spawnResources;
+    if (!Require(particle::AttachParticleSpawnDomain<vk::VulkanGraphBindings>(
+                     owner.spawn, owner.graph, "SpawnSnapshots", spawnResources), "Spawn advance attach failed"))
         return false;
     if (!Require(owner.graph.Compile(), "Spawn advance compilation failed"))
         return false;
@@ -214,7 +216,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0,
                                              nullptr);
                     }
-                    owner.graph.Execute(command, rhi::QueueRole::Compute);
+                    infernux::test::RecordPreparedGraph(owner.graphExecution, owner.graph, command, rhi::QueueRole::Compute);
                     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
                     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

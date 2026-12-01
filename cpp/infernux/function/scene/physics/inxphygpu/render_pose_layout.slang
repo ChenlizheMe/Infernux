@@ -76,7 +76,7 @@ struct INX_POSE_ALIGN PoseParams
 {
     // Total node count, renderer binding count, current level first/count.
     INX_POSE_UINT4 counts;
-    // First body row of the world.
+    // x: first body row of the world; y: first renderer output slot in pose_models/pose_bounds.
     INX_POSE_UINT4 stateRows;
 };
 

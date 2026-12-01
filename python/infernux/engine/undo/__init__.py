@@ -11,6 +11,8 @@ from infernux.engine.undo._base import (
     CompoundCommand,
     LambdaCommand,
     _snapshot_value,
+    capture_write_barrier_value,
+    safe_values_equal,
 )
 
 # -- Helpers (private, but some are imported externally) --
@@ -27,6 +29,9 @@ from infernux.engine.undo._helpers import (
 from infernux.engine.undo._property_commands import (
     SetPropertyCommand,
     BuiltinPropertyCommand,
+    ComponentFieldDeltaCommand,
+    MaterialParamDeltaCommand,
+    try_apply_material_document_delta,
     GenericComponentCommand,
     PythonComponentDocumentCommand,
     MaterialDocumentCommand,
@@ -126,7 +131,9 @@ from infernux.engine.undo._recreate import (
 
 __all__ = [
     "UndoCommand", "CompoundCommand", "LambdaCommand",
+    "capture_write_barrier_value", "safe_values_equal",
     "SetPropertyCommand", "BuiltinPropertyCommand",
+    "ComponentFieldDeltaCommand", "MaterialParamDeltaCommand", "try_apply_material_document_delta",
     "GenericComponentCommand", "PythonComponentDocumentCommand", "MaterialDocumentCommand", "ResourceDocumentCommand", "SetMaterialSlotCommand", "SceneEnvironmentCommand",
     "CreateGameObjectCommand", "DeleteGameObjectCommand", "DeleteGameObjectsCommand",
     "ReparentCommand", "MoveGameObjectCommand", "SceneHierarchyLayoutCommand", "CrossSceneHierarchyMoveCommand", "AdditiveSceneResidencyCommand",

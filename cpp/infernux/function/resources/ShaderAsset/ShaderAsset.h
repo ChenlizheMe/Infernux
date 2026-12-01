@@ -56,6 +56,7 @@ struct ShaderAsset
     std::optional<ShaderProgramDomain> programDomain;
     std::shared_ptr<const ShaderProgramArtifact> materialProgram;
     std::vector<std::string> sourceDependencies;
+    bool usesRaySurfaceCatalog = false;
     // Author selection belongs to a material. Each fragment snapshot caches
     // its requested vertex combinations, including one rejected source pair.
     std::shared_ptr<ShaderMaterialPrograms> materialPrograms = std::make_shared<ShaderMaterialPrograms>();

@@ -6,20 +6,18 @@ The [support matrix](docs/platform-support.json) is the shared source for the
 English/Chinese README tables and wheel OS classifiers. A classifier identifies
 a host build target, not a claim that every device configuration has been tested.
 
-**0.4.2** includes Windows and Linux Editors and Players, plus Android and Web
+**0.4.8** includes Windows and Linux Editors and Players, plus Android and Web
 Players. macOS, native iOS and a Headless
 Player package are not supported. Headless is a Windows/Linux host mode;
 iPhone/iPad browser testing concerns the Web Player, not a native iOS export.
 
-For the exact commit `9011d80c026c56acadd02961b4b90e040d16e9e2`, the
-[desktop acceptance jobs](https://github.com/ChenlizheMe/Infernux/actions/runs/38339783763)
+For the exact commit `c30a9fec2553e07f1202dc5d7d2789a542cb9452`, the
+[desktop acceptance jobs](https://github.com/ChenlizheMe/Infernux/actions/runs/39495893754)
 passed both host suites and built their wheel/Hub distributions, and the
-[Player acceptance jobs](https://github.com/ChenlizheMe/Infernux/actions/runs/38339783763)
+[Player acceptance jobs](https://github.com/ChenlizheMe/Infernux/actions/runs/39495893754)
 passed Windows, Linux, Android, Web build and Web browser jobs.
-The source run's R2 publication failed on a cached 404;
-[publication recovery](https://github.com/ChenlizheMe/Infernux/actions/runs/38351978771) completed using
-the same original tested distributions. Public PyPI build-2 installations also
-passed headless and UI checks on Windows and Linux. These results cover the
+[Publication recovery](https://github.com/ChenlizheMe/Infernux/actions/runs/39509624865) completed using
+the same tested distributions after a CDN readback connection reset. Corrupt-asset workflows were also exercised in a local Windows Editor through MCP. These results cover the
 linked revision and automated environments, not every physical device,
 browser, or display configuration.
 
@@ -33,7 +31,7 @@ Start with these resources:
 
 - `README.md` for project scope, setup, and build instructions
 - `README-zh.md` for the Chinese overview
-- `docs/wiki.html` for the documentation hub
+- `docs/start.html` for the quick-start guide
 - `docs/wiki/site/` for generated API reference output
 
 ## Where to ask what

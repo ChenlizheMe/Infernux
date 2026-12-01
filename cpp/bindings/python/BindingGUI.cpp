@@ -31,6 +31,8 @@
 #include <pybind11/stl.h>
 
 #include "BindingRegistration.h"
+#include "PythonCallback.h"
+#include <core/log/InxLog.h>
 #include <function/scene/PythonNativeLifetime.h>
 
 namespace py = pybind11;
@@ -54,6 +56,46 @@ class PyGUIRenderable : public InxGUIRenderable
 
 namespace
 {
+
+py::dict EncodeToolbarCameraSettings(const ToolbarPanel::CameraSettings &settings)
+{
+    py::dict result;
+    result["orthographic"] = settings.orthographic;
+    result["fov"] = settings.fov;
+    result["orthographic_size"] = settings.orthographicSize;
+    result["rotation_speed"] = settings.rotationSpeed;
+    result["pan_speed"] = settings.panSpeed;
+    result["zoom_speed"] = settings.zoomSpeed;
+    result["move_speed"] = settings.moveSpeed;
+    result["move_speed_boost"] = settings.moveSpeedBoost;
+    return result;
+}
+
+ToolbarPanel::CameraSettings DecodeToolbarCameraSettings(const py::dict &value)
+{
+    ToolbarPanel::CameraSettings settings;
+    settings.orthographic = value.contains("orthographic") ? value["orthographic"].cast<bool>() : false;
+    settings.fov = value.contains("fov") ? value["fov"].cast<float>() : 60.0f;
+    settings.orthographicSize = value.contains("orthographic_size") ? value["orthographic_size"].cast<float>() : 5.0f;
+    settings.rotationSpeed = value.contains("rotation_speed") ? value["rotation_speed"].cast<float>() : 0.15f;
+    settings.panSpeed = value.contains("pan_speed") ? value["pan_speed"].cast<float>() : 1.0f;
+    settings.zoomSpeed = value.contains("zoom_speed") ? value["zoom_speed"].cast<float>() : 1.0f;
+    settings.moveSpeed = value.contains("move_speed") ? value["move_speed"].cast<float>() : 5.0f;
+    settings.moveSpeedBoost = value.contains("move_speed_boost") ? value["move_speed_boost"].cast<float>() : 3.0f;
+    return settings;
+}
+
+template <typename... Args>
+void InvokeToolbarCameraCallback(const PythonCallback &callback, const char *name,
+                                 const ToolbarPanel::CameraSettings &settings, const Args &...args)
+{
+    py::gil_scoped_acquire gil;
+    try {
+        callback.function(args..., EncodeToolbarCameraSettings(settings));
+    } catch (const py::error_already_set &error) {
+        INXLOG_ERROR("[ToolbarCameraCallback] {} failed: {}", name, error.what());
+    }
+}
 
 PropertyDesc DecodePropertyDesc(const py::dict &d)
 {
@@ -408,7 +450,7 @@ void RegisterGUIBindings(py::module_ &m)
         },
         "Return targets actually rendered by the latest captured editor UI frame.");
 
-    // ── Editor theme single source of truth ─────────────────────────────
+    // Editor theme tokens
     // Python's Theme class calls these once at import and overrides its
     // class attributes by name, so styling is defined in C++
     // (EditorThemeTable.inl) and can't be drifted from Python.
@@ -714,6 +756,11 @@ void RegisterGUIBindings(py::module_ &m)
             },
             py::arg("label"), py::arg("current_item"), py::arg("items"), py::arg("height_in_items") = -1)
         .def("progress_bar", &InxGUIContext::ProgressBar)
+        .def("editor_activity_progress_bar", &InxGUIContext::EditorActivityProgressBar, py::arg("fraction"),
+             py::arg("height") = 22.0f, py::arg("overlay") = "",
+             "Render the Editor candy-stripe progress bar matching InfernuxEditorProgress.")
+        .def("editor_activity_status_row", &InxGUIContext::EditorActivityStatusRow, py::arg("status"),
+             "Render the Editor pulsing accent-dot activity status row.")
         .def("begin_group", &InxGUIContext::BeginGroup, py::arg("name") = "")
         .def("end_group", &InxGUIContext::EndGroup)
         .def("begin_framed_group", &InxGUIContext::BeginFramedGroup,
@@ -1428,105 +1475,60 @@ void RegisterGUIBindings(py::module_ &m)
         .def_readwrite("translate", &ToolbarPanel::translate)
         .def(
             "get_camera_settings",
-            [](const ToolbarPanel &self) -> py::dict {
-                auto s = self.GetCameraSettings();
-                py::dict d;
-                d["orthographic"] = s.orthographic;
-                d["fov"] = s.fov;
-                d["orthographic_size"] = s.orthographicSize;
-                d["rotation_speed"] = s.rotationSpeed;
-                d["pan_speed"] = s.panSpeed;
-                d["zoom_speed"] = s.zoomSpeed;
-                d["move_speed"] = s.moveSpeed;
-                d["move_speed_boost"] = s.moveSpeedBoost;
-                return d;
-            },
+            [](const ToolbarPanel &self) { return EncodeToolbarCameraSettings(self.GetCameraSettings()); },
             "Get camera settings as dict")
         .def(
             "set_camera_settings",
-            [](ToolbarPanel &self, py::dict d) {
-                ToolbarPanel::CameraSettings s;
-                s.orthographic = d.contains("orthographic") ? d["orthographic"].cast<bool>() : false;
-                s.fov = d.contains("fov") ? d["fov"].cast<float>() : 60.0f;
-                s.orthographicSize = d.contains("orthographic_size") ? d["orthographic_size"].cast<float>() : 5.0f;
-                s.rotationSpeed = d.contains("rotation_speed") ? d["rotation_speed"].cast<float>() : 0.15f;
-                s.panSpeed = d.contains("pan_speed") ? d["pan_speed"].cast<float>() : 1.0f;
-                s.zoomSpeed = d.contains("zoom_speed") ? d["zoom_speed"].cast<float>() : 1.0f;
-                s.moveSpeed = d.contains("move_speed") ? d["move_speed"].cast<float>() : 5.0f;
-                s.moveSpeedBoost = d.contains("move_speed_boost") ? d["move_speed_boost"].cast<float>() : 3.0f;
-                self.SetCameraSettings(s);
-            },
+            [](ToolbarPanel &self, const py::dict &value) { self.SetCameraSettings(DecodeToolbarCameraSettings(value)); },
             py::arg("settings"), "Set camera settings from dict")
         .def_property(
-            "sync_camera_from_engine", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "sync_camera_from_engine", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.syncCameraFromEngine = [fn]() -> ToolbarPanel::CameraSettings {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d = fn();
-                    ToolbarPanel::CameraSettings s;
-                    s.orthographic = d.contains("orthographic") ? d["orthographic"].cast<bool>() : false;
-                    s.fov = d.contains("fov") ? d["fov"].cast<float>() : 60.0f;
-                    s.orthographicSize = d.contains("orthographic_size") ? d["orthographic_size"].cast<float>() : 5.0f;
-                    s.rotationSpeed = d.contains("rotation_speed") ? d["rotation_speed"].cast<float>() : 0.15f;
-                    s.panSpeed = d.contains("pan_speed") ? d["pan_speed"].cast<float>() : 1.0f;
-                    s.zoomSpeed = d.contains("zoom_speed") ? d["zoom_speed"].cast<float>() : 1.0f;
-                    s.moveSpeed = d.contains("move_speed") ? d["move_speed"].cast<float>() : 5.0f;
-                    s.moveSpeedBoost = d.contains("move_speed_boost") ? d["move_speed_boost"].cast<float>() : 3.0f;
-                    return s;
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.syncCameraFromEngine = [&self, callback]() -> ToolbarPanel::CameraSettings {
+                    py::gil_scoped_acquire gil;
+                    const auto current = self.GetCameraSettings();
+                    const auto owner = callback;
+                    try {
+                        const py::dict value = owner->function();
+                        return DecodeToolbarCameraSettings(value);
+                    } catch (const py::error_already_set &error) {
+                        INXLOG_ERROR("[ToolbarCameraCallback] sync failed: {}", error.what());
+                        return current;
+                    } catch (const py::cast_error &error) {
+                        INXLOG_ERROR("[ToolbarCameraCallback] sync failed: {}", error.what());
+                        return current;
+                    }
                 };
             },
             "Set a Python callback that returns camera settings dict")
         .def_property(
-            "apply_camera_to_engine", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "apply_camera_to_engine", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.applyCameraToEngine = [fn](const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.applyCameraToEngine = [callback](const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "apply", settings);
                 };
             },
             "Set a Python callback that receives camera settings dict")
         .def_property(
-            "begin_camera_edit", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "begin_camera_edit", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.beginCameraEdit = [fn](const std::string &key, const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(key, d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.beginCameraEdit = [callback](const std::string &key, const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "begin edit", settings, key);
                 };
             },
             "Set the camera continuous-edit begin callback")
         .def_property(
-            "end_camera_edit", [](const ToolbarPanel &self) -> py::object { return py::none(); },
+            "end_camera_edit", [](const ToolbarPanel &) { return py::none(); },
             [](ToolbarPanel &self, py::function fn) {
-                self.endCameraEdit = [fn](const std::string &key, const ToolbarPanel::CameraSettings &s) {
-                    py::gil_scoped_acquire acquire;
-                    py::dict d;
-                    d["orthographic"] = s.orthographic;
-                    d["fov"] = s.fov;
-                    d["orthographic_size"] = s.orthographicSize;
-                    d["rotation_speed"] = s.rotationSpeed;
-                    d["pan_speed"] = s.panSpeed;
-                    d["zoom_speed"] = s.zoomSpeed;
-                    d["move_speed"] = s.moveSpeed;
-                    d["move_speed_boost"] = s.moveSpeedBoost;
-                    fn(key, d);
+                auto callback = std::make_shared<PythonCallback>(std::move(fn));
+                self.endCameraEdit = [callback](const std::string &key, const ToolbarPanel::CameraSettings &settings) {
+                    const auto owner = callback;
+                    InvokeToolbarCameraCallback(*owner, "end edit", settings, key);
                 };
             },
             "Set the camera continuous-edit end callback");
@@ -1727,6 +1729,7 @@ void RegisterGUIBindings(py::module_ &m)
         .def_readwrite("get_object_info", &InspectorPanel::getObjectInfo)
         // Transform callbacks
         .def_readwrite("get_transform_data", &InspectorPanel::getTransformData)
+        .def_readwrite("set_transforms_direct", &InspectorPanel::setTransformsDirect)
         // Component enumeration
         .def_readwrite("get_component_list", &InspectorPanel::getComponentList)
         .def_readwrite("get_component_icon_id", &InspectorPanel::getComponentIconId)

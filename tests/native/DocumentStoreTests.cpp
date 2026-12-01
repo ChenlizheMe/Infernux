@@ -423,6 +423,40 @@ void TestAcceptedWriteCompletesWhileForegroundIsBusy()
     std::filesystem::remove(path);
 }
 
+void TestSelfWriteHistoryTracksPublishedRevisions()
+{
+    DocumentStore store;
+    const auto path = std::filesystem::temp_directory_path() / "infernux-self-write-revision.txt";
+    std::vector<infernux::DocumentFileState> states;
+    for (int i = 0; i < 12; ++i) {
+        store.WriteAndWait(path.u8string(), "version " + std::to_string(i));
+        states.push_back(store.CaptureFileState(path.u8string()));
+    }
+    for (const auto &state : states)
+        Require(store.MatchesRecentSelfWrite(path.u8string(), state), "self-write revision evicted too early");
+    for (int i = 0; i < 3; ++i)
+        Require(store.IsCurrentDiskSelfWrite(path.u8string()), "duplicate self-write notification was lost");
+
+    // A replacement with old bytes and a restored timestamp is a new revision.
+    const auto modified = std::filesystem::last_write_time(path);
+    auto replacement = path;
+    replacement += ".external";
+    { std::ofstream file(replacement); file << "version 0"; }
+    std::filesystem::last_write_time(replacement, modified);
+    std::filesystem::remove(path);
+    std::filesystem::rename(replacement, path);
+    Require(!store.IsCurrentDiskSelfWrite(path.u8string()), "external revert matched historical self-written bytes");
+
+    // Rewriting the current bytes in place also changes the file revision.
+    store.WriteAndWait(path.u8string(), "same bytes");
+    const auto savedModified = std::filesystem::last_write_time(path);
+    { std::ofstream file(path); file << "same bytes"; }
+    std::filesystem::last_write_time(path, savedModified);
+    Require(!store.IsCurrentDiskSelfWrite(path.u8string()), "same-byte external rewrite matched a self-write");
+    store.Shutdown();
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main()
@@ -441,6 +475,7 @@ int main()
         TestExplicitCommitChainAdvancesItsCasBaseline();
         TestDifferentCommitChainsDoNotShareCasBaseline();
         TestCommitChainRejectsAnInterveningExternalEdit();
+        TestSelfWriteHistoryTracksPublishedRevisions();
         TestAcceptedWriteCompletesWhileForegroundIsBusy();
         infernux::JobSystem::Shutdown();
         std::cout << "DocumentStore tests passed\n";

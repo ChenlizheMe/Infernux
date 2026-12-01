@@ -130,6 +130,7 @@ class BootstrapPanelsMixin:
     """BootstrapPanelsMixin method group for EditorBootstrap."""
 
     def _create_scene_view(self, engine):
+        engine.set_scene_view_visible(False)
         self.scene_view = SceneViewPanel(engine=engine, world_view=self._world_view)
         self.scene_view.set_play_mode_manager(engine.get_play_mode_manager())
         return self.scene_view
@@ -146,7 +147,6 @@ class BootstrapPanelsMixin:
         _load_builtin_panels()
         wm = self.window_manager
         engine = self.engine
-        project_path = self.project_path
 
         from infernux.engine.ui.core_panel_interactions import (
             console_panel_interaction,
@@ -237,7 +237,7 @@ class BootstrapPanelsMixin:
             factory_overrides=_factories,
         )
         for entry, page in (
-            ("build_settings", "player"),
+            ("build_settings", "build"),
             ("physics_settings", "physics"),
             ("tag_layer_settings", "tags_layers"),
         ):
@@ -629,7 +629,7 @@ class BootstrapPanelsMixin:
             manager = bootstrap.engine.get_play_mode_manager()
             view = bootstrap._world_view
             if prepare or view.mode is not manager.state:
-                view.prepare(manager, bootstrap.engine)
+                view.prepare(manager)
             world_id = int(view.world_id)
             if viewed_world[0] != world_id:
                 # This callback runs in the previous view's native scope, so

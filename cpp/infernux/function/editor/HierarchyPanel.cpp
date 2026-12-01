@@ -1034,10 +1034,7 @@ void HierarchyPanel::RenderSceneHeader(InxGUIContext *ctx, Scene *scene)
     const uint64_t worldId = scene->GetWorldId();
     const bool active = SceneManager::Instance().GetActiveScene() == scene;
     ctx->PushID("HierarchyScene_" + std::to_string(worldId));
-    // Scene groups are first-class rows.  Keep their appearance separate from
-    // GameObject rows: this is the same compact, framed treatment used by
-    // Inspector component headers, while the hierarchy tree below remains
-    // unchanged.
+    // Use framed headers for scenes and keep the tree below for GameObjects.
     const float dpi = ctx->GetDpiScale();
     const bool dragged = m_draggedSceneWorldId == worldId;
     const bool selectedOrDragged = m_selectedSceneWorldId == worldId || dragged;

@@ -2,16 +2,16 @@
 #include "InxMesh.h"
 #include "MeshArtifact.h"
 
+#include <fstream>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetImporter/AssetImporter.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/scene/PrimitiveMeshes.h>
-#include <platform/filesystem/FileFingerprint.h>
-#include <platform/filesystem/InxPath.h>
-#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <platform/filesystem/FileFingerprint.h>
+#include <platform/filesystem/InxPath.h>
 #include <sstream>
 #include <unordered_set>
 
@@ -48,15 +48,15 @@ std::string MeshKey(const nlohmann::json &data)
 {
     if (const auto artifact = data.find("inlineMeshArtifact"); artifact != data.end())
         return artifact->get<std::string>();
-    const auto payload = data.value("inlineMeshBuiltin", false)
-                             ? nlohmann::json{{"builtin", data.at("inlineMeshName")}}
-                             : nlohmann::json{{"vertices", data.at("inlineVertices")},
-                                              {"indices", data.at("inlineIndices")}};
+    const auto payload =
+        data.value("inlineMeshBuiltin", false)
+            ? nlohmann::json{{"builtin", data.at("inlineMeshName")}}
+            : nlohmann::json{{"vertices", data.at("inlineVertices")}, {"indices", data.at("inlineIndices")}};
     const auto bytes = payload.dump();
     // Content addressing is cache identity, not a per-frame integrity check.
     std::ostringstream key;
-    key << std::hex << std::setfill('0') << std::setw(16) << detail::FileFingerprint::Of(bytes)
-        << std::setw(16) << XXH64(bytes.data(), bytes.size(), 1);
+    key << std::hex << std::setfill('0') << std::setw(16) << detail::FileFingerprint::Of(bytes) << std::setw(16)
+        << XXH64(bytes.data(), bytes.size(), 1);
     return key.str();
 }
 
@@ -87,8 +87,8 @@ std::shared_ptr<InxMesh> BuildMesh(const nlohmann::json &data)
             vertex.normal = vec3("normal");
             vertex.color = vec3("color");
             const auto &t = value.at("tangent");
-            vertex.tangent = glm::vec4(t.at(0).get<float>(), t.at(1).get<float>(), t.at(2).get<float>(),
-                                        t.at(3).get<float>());
+            vertex.tangent =
+                glm::vec4(t.at(0).get<float>(), t.at(1).get<float>(), t.at(2).get<float>(), t.at(3).get<float>());
             const auto &uv = value.at("texCoord");
             vertex.texCoord = glm::vec2(uv.at(0).get<float>(), uv.at(1).get<float>());
             vertices.push_back(vertex);
@@ -171,10 +171,9 @@ std::shared_ptr<InxMesh> SceneMeshArtifacts::Load(const std::string &key)
     auto &entry = cache[identity];
     if (auto loaded = entry.lock())
         return loaded;
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
+    std::string bytes;
+    if (!ReadFileText(path, bytes))
         throw std::runtime_error("Imported scene mesh is missing: " + identity);
-    const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     auto mesh = MeshArtifact::Deserialize(bytes, key);
     entry = mesh;
     return mesh;

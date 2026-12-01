@@ -6,6 +6,9 @@
 #include "TagLayerManager.h"
 #include "Collider.h"
 #include "GameObject.h"
+#include "RuntimeWorld.h"
+#include "SceneManager.h"
+#include "WorldStoreBundle.h"
 #include "physics/PhysicsECSStore.h"
 #include "physics/PhysicsWorld.h"
 #include "platform/filesystem/DocumentStore.h"
@@ -23,6 +26,24 @@ namespace infernux
 {
 namespace
 {
+void RefreshStorePhysicsLayers(PhysicsECSStore &store, PhysicsWorld &world, uint32_t affectedLayers)
+{
+    const auto layerChanged = [affectedLayers](const GameObject &object) {
+        return (affectedLayers & TagLayerManager::LayerToMask(object.GetLayer())) != 0;
+    };
+    store.ForEachAliveActor([&](const PhysicsActorData &actor) {
+        if (actor.bodyId == UINT32_MAX)
+            return;
+        const bool colliderLayerChanged =
+            std::any_of(actor.colliders.begin(), actor.colliders.end(),
+                        [&](const Collider *collider) { return layerChanged(*collider->GetGameObject()); });
+        if (colliderLayerChanged || (!actor.primaryCollider && layerChanged(*actor.owner))) {
+            const WorldExecutionScope worldScope(actor.runtimeWorld);
+            world.RefreshBodyLayers(actor.bodyId);
+        }
+    });
+}
+
 void RefreshPhysicsLayers(uint32_t affectedLayers)
 {
     if (!affectedLayers)
@@ -30,19 +51,12 @@ void RefreshPhysicsLayers(uint32_t affectedLayers)
     auto &world = PhysicsWorld::Instance();
     if (!world.IsInitialized())
         return;
-    const auto layerChanged = [affectedLayers](const GameObject &object) {
-        return (affectedLayers & TagLayerManager::LayerToMask(object.GetLayer())) != 0;
-    };
-    PhysicsECSStore::Instance().ForEachAliveActor([&](const PhysicsActorData &actor) {
-        if (actor.bodyId == UINT32_MAX)
-            return;
-        // Every member can contribute a collision layer. Empty actors use the owner's layer.
-        const bool colliderLayerChanged =
-            std::any_of(actor.colliders.begin(), actor.colliders.end(),
-                        [&](const Collider *collider) { return layerChanged(*collider->GetGameObject()); });
-        if (colliderLayerChanged || (!actor.primaryCollider && layerChanged(*actor.owner)))
-            world.RefreshBodyLayers(actor.bodyId);
-    });
+    if (SceneManager *manager = WorldStoreBundle::PublishedSceneManager()) {
+        manager->ForEachLiveWorldStores(
+            [&](WorldStoreBundle &stores) { RefreshStorePhysicsLayers(*stores.physics, world, affectedLayers); });
+    } else {
+        RefreshStorePhysicsLayers(PhysicsECSStore::Instance(), world, affectedLayers);
+    }
 }
 } // namespace
 
@@ -90,9 +104,8 @@ void TagLayerManager::InitDefaults()
     }
 
     // Default Unity-like behaviour: all layers collide with all layers.
-    m_layerCollisionMasks.resize(kMaxLayers);
     for (int i = 0; i < kMaxLayers; ++i) {
-        m_layerCollisionMasks[i] = 0xFFFFFFFFu;
+        m_layerCollisionMasks[i].store(0xFFFFFFFFu, std::memory_order_relaxed);
     }
 }
 
@@ -211,7 +224,7 @@ uint32_t TagLayerManager::GetLayerCollisionMask(int layer) const
     if (layer < 0 || layer >= kMaxLayers) {
         return 0;
     }
-    return m_layerCollisionMasks[layer];
+    return m_layerCollisionMasks[layer].load(std::memory_order_relaxed);
 }
 
 bool TagLayerManager::SetLayerCollisionMask(int layer, uint32_t mask)
@@ -221,15 +234,16 @@ bool TagLayerManager::SetLayerCollisionMask(int layer, uint32_t mask)
         return false;
     }
 
-    uint32_t affectedLayers = m_layerCollisionMasks[layer] != mask ? LayerToMask(layer) : 0;
-    m_layerCollisionMasks[layer] = mask;
+    uint32_t affectedLayers =
+        m_layerCollisionMasks[layer].load(std::memory_order_relaxed) != mask ? LayerToMask(layer) : 0;
+    m_layerCollisionMasks[layer].store(mask, std::memory_order_relaxed);
 
     // Keep the matrix symmetric.
     for (int other = 0; other < kMaxLayers; ++other) {
         const bool enabled = (mask & LayerToMask(other)) != 0;
-        const auto previous = m_layerCollisionMasks[other];
+        const auto previous = m_layerCollisionMasks[other].load(std::memory_order_relaxed);
         const auto updated = enabled ? previous | LayerToMask(layer) : previous & ~LayerToMask(layer);
-        m_layerCollisionMasks[other] = updated;
+        m_layerCollisionMasks[other].store(updated, std::memory_order_relaxed);
         if (previous != updated)
             affectedLayers |= LayerToMask(other);
     }
@@ -242,7 +256,7 @@ bool TagLayerManager::GetLayersCollide(int layerA, int layerB) const
     if (layerA < 0 || layerA >= kMaxLayers || layerB < 0 || layerB >= kMaxLayers) {
         return false;
     }
-    return (m_layerCollisionMasks[layerA] & LayerToMask(layerB)) != 0;
+    return (m_layerCollisionMasks[layerA].load(std::memory_order_relaxed) & LayerToMask(layerB)) != 0;
 }
 
 bool TagLayerManager::SetLayersCollide(int layerA, int layerB, bool shouldCollide)
@@ -254,17 +268,13 @@ bool TagLayerManager::SetLayersCollide(int layerA, int layerB, bool shouldCollid
 
     const uint32_t maskA = LayerToMask(layerA);
     const uint32_t maskB = LayerToMask(layerB);
-    const auto previousA = m_layerCollisionMasks[layerA];
-    const auto previousB = m_layerCollisionMasks[layerB];
-    if (shouldCollide) {
-        m_layerCollisionMasks[layerA] |= maskB;
-        m_layerCollisionMasks[layerB] |= maskA;
-    } else {
-        m_layerCollisionMasks[layerA] &= ~maskB;
-        m_layerCollisionMasks[layerB] &= ~maskA;
-    }
-    const uint32_t affectedLayers = (previousA != m_layerCollisionMasks[layerA] ? maskA : 0) |
-                                    (previousB != m_layerCollisionMasks[layerB] ? maskB : 0);
+    const auto previousA = m_layerCollisionMasks[layerA].load(std::memory_order_relaxed);
+    const auto previousB = m_layerCollisionMasks[layerB].load(std::memory_order_relaxed);
+    const auto nextA = shouldCollide ? (previousA | maskB) : (previousA & ~maskB);
+    const auto nextB = (layerA == layerB) ? nextA : (shouldCollide ? (previousB | maskA) : (previousB & ~maskA));
+    m_layerCollisionMasks[layerA].store(nextA, std::memory_order_relaxed);
+    m_layerCollisionMasks[layerB].store(nextB, std::memory_order_relaxed);
+    const uint32_t affectedLayers = (previousA != nextA ? maskA : 0) | (previousB != nextB ? maskB : 0);
     RefreshPhysicsLayers(affectedLayers);
     return true;
 }
@@ -315,7 +325,7 @@ std::string TagLayerManager::Serialize() const
 
     json collisionMasks = json::array();
     for (int i = 0; i < kMaxLayers; ++i) {
-        collisionMasks.push_back(m_layerCollisionMasks[i]);
+        collisionMasks.push_back(m_layerCollisionMasks[i].load(std::memory_order_relaxed));
     }
     j["layer_collision_masks"] = collisionMasks;
 
@@ -382,7 +392,7 @@ bool TagLayerManager::Deserialize(const std::string &jsonStr)
 
         uint32_t affectedLayers = 0;
         for (int layer = 0; layer < kMaxLayers; ++layer)
-            if (m_layerCollisionMasks[layer] != collisionMasks[layer])
+            if (m_layerCollisionMasks[layer].load(std::memory_order_relaxed) != collisionMasks[layer])
                 affectedLayers |= LayerToMask(layer);
         InitDefaults();
         m_tags.insert(m_tags.end(), customTags.begin(), customTags.end());
@@ -390,7 +400,8 @@ bool TagLayerManager::Deserialize(const std::string &jsonStr)
             if (!IsBuiltinLayer(i))
                 m_layers[i] = std::move(layers[i]);
         }
-        m_layerCollisionMasks = std::move(collisionMasks);
+        for (int i = 0; i < kMaxLayers; ++i)
+            m_layerCollisionMasks[i].store(collisionMasks[i], std::memory_order_relaxed);
         RefreshPhysicsLayers(affectedLayers);
 
         return true;
@@ -416,12 +427,10 @@ bool TagLayerManager::SaveToFile(const std::string &path) const
 bool TagLayerManager::LoadFromFile(const std::string &path)
 {
     try {
-        std::ifstream file = OpenInputFile(path);
-        if (!file.is_open()) {
+        std::string jsonStr;
+        if (!ReadFileText(path, jsonStr)) {
             return false;
         }
-        std::string jsonStr((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        file.close();
         return Deserialize(jsonStr);
     } catch (const std::exception &e) {
         INXLOG_ERROR("TagLayerManager::LoadFromFile failed: ", e.what());

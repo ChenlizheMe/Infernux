@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import copy
+from functools import wraps
 from dataclasses import dataclass
 from collections.abc import Callable
 from typing import Any, Optional
@@ -20,6 +21,20 @@ from infernux.engine.path_utils import (
     same_path,
 )
 from infernux.engine.undo._base import CompoundCommand, UndoCommand
+
+
+def _defer_asset_content_publication(method):
+    @wraps(method)
+    def apply(self, *args, **kwargs):
+        from infernux.engine.interaction.asset_mutations import AssetMutationService
+
+        service = AssetMutationService.instance()
+        if service is None:
+            return method(self, *args, **kwargs)
+        with service.defer_content_publication():
+            return method(self, *args, **kwargs)
+
+    return apply
 
 
 class ImportSettingsDraftCommand(UndoCommand):
@@ -112,21 +127,57 @@ class EditableDocumentDraftCommand(UndoCommand):
             )
         return document.controller
 
+    def _apply_material_or_document(
+        self,
+        source_document: dict,
+        target_document: dict,
+        target_revision: int,
+    ) -> None:
+        controller = self._current_controller()
+        if getattr(controller, "category", "") == "material" and self._edit_key:
+            from infernux.engine.interaction.documents import DocumentRegistry
+            from infernux.engine.undo._property_commands import try_apply_material_document_delta
+
+            resource = getattr(controller, "resource", None)
+            if try_apply_material_document_delta(
+                resource,
+                source_document,
+                target_document,
+                self._edit_key,
+            ):
+                on_restored = getattr(controller, "on_restored", None)
+                if callable(on_restored):
+                    on_restored(resource)
+                DocumentRegistry.instance().restore_content_revision(
+                    self._document_id,
+                    int(target_revision),
+                )
+                state = getattr(controller, "state", None)
+                if state is not None and getattr(state, "resource_controller", None) is controller:
+                    state.settings = resource
+                schedule = getattr(controller, "schedule_autosave", None)
+                if callable(schedule):
+                    schedule()
+                return
+        controller.restore_document(target_document, target_revision)
+
     def execute(self) -> None:
-        self._current_controller().restore_document(self._new_document, self._new_revision)
+        self._apply_material_or_document(self._old_document, self._new_document, self._new_revision)
 
     def undo(self) -> None:
-        self._current_controller().restore_document(self._old_document, self._old_revision)
-
+        self._apply_material_or_document(self._new_document, self._old_document, self._old_revision)
 
     def can_merge(self, other: UndoCommand) -> bool:
-        return (
+        if not (
             isinstance(other, EditableDocumentDraftCommand)
             and self._document_id == other._document_id
             and self._imported_disk_revision == other._imported_disk_revision
             and self._edit_key == other._edit_key
-            and (other.timestamp - self.timestamp) <= self.MERGE_WINDOW
-        )
+        ):
+            return False
+        if "@gesture:" in self._edit_key or "@gesture:" in other._edit_key:
+            return self._edit_key == other._edit_key
+        return (other.timestamp - self.timestamp) <= self.MERGE_WINDOW
 
     def merge(self, other: "EditableDocumentDraftCommand") -> None:
         self._new_document = copy.deepcopy(other._new_document)
@@ -238,6 +289,7 @@ class ProjectAssetCreateCommand(UndoCommand):
     def created_path(self) -> str:
         return self._created_path
 
+    @_defer_asset_content_publication
     def execute(self) -> None:
         if self._delete_command is not None:
             raise RuntimeError("asset creation is already active; use redo to restore it")
@@ -272,19 +324,37 @@ class ProjectAssetCreateCommand(UndoCommand):
             import_fn=self._import_fn,
             description=self.description,
         )
+        self._delete_command.capture_owned_identity()
         if self._on_changed is not None:
-            self._on_changed()
+            try:
+                self._on_changed()
+            except Exception as refresh_error:
+                try:
+                    # This is compensation, so do not invoke the same failing
+                    # presentation callback while removing the owned asset.
+                    self._delete_command._execute(notify=False)
+                except Exception as rollback_error:
+                    raise ExceptionGroup(
+                        "Asset creation refresh failed and rollback also failed",
+                        [refresh_error, rollback_error],
+                    ) from refresh_error
+                self._delete_command.dispose()
+                self._delete_command = None
+                self._created_path = ""
+                raise
 
     def preflight_undo(self) -> None:
         if self._delete_command is None:
             raise RuntimeError("asset creation has not been executed")
         self._delete_command.preflight_execute()
 
+    @_defer_asset_content_publication
     def undo(self) -> None:
         if self._delete_command is None:
             raise RuntimeError("asset creation has not been executed")
         self._delete_command.execute()
 
+    @_defer_asset_content_publication
     def redo(self) -> None:
         if self._delete_command is None:
             raise RuntimeError("asset creation has not been executed")
@@ -353,8 +423,11 @@ class ProjectAssetTextCommand(UndoCommand):
     def _reimport(self) -> None:
         from infernux.core.assets import AssetManager
 
+        path = self._current_path()
+        if AssetManager._queue_project_shader_edit(path, self._asset_database):
+            return
         result = AssetManager.reimport_asset(
-            self._current_path(),
+            path,
             database=self._asset_database,
         )
         if not result or not bool(getattr(result, "succeeded", True)):
@@ -498,6 +571,56 @@ class ProjectAssetDeleteCommand(UndoCommand):
         self._backup_directory = ""
         self._entries: tuple[_AssetBackupEntry, ...] = ()
         self._disposed = False
+        self._owned_identities = None
+
+    def capture_owned_identity(self, *, write_scope=None) -> None:
+        """Bind Create/Copy Undo to the asset generation that action produced."""
+        from infernux.engine.ui.project_file_ops import asset_mutation_scope
+        from infernux.core.asset_types import read_meta_guid
+
+        identities = []
+        with asset_mutation_scope(self._paths, directories=self._paths, write_scope=write_scope):
+            for root in self._paths:
+                paths = [root]
+                if os.path.isdir(root):
+                    paths.extend(os.path.join(directory, name)
+                                 for directory, _directories, names in os.walk(root)
+                                 for name in names if not name.lower().endswith(".meta"))
+                for path in paths:
+                    os.stat(path)
+                    guid = read_meta_guid(path) if os.path.isfile(path) else ""
+                    identities.append((path, guid, os.path.isdir(path),
+                                       None if guid else self._fallback_owned_identity(path)))
+        self._owned_identities = tuple(identities)
+
+    @staticmethod
+    def _fallback_owned_identity(path):
+        # Unregistered files and directories have no GUID. Their source data
+        # survives a separate Delete Undo even though restored inodes differ.
+        if os.path.isdir(path):
+            return tuple(sorted(
+                (os.path.relpath(os.path.join(directory, name), path), name in directories)
+                for directory, directories, names in os.walk(path)
+                for name in (*directories, *names) if not name.lower().endswith(".meta")
+            ))
+        observed = os.stat(path)
+        return observed.st_size, observed.st_mtime_ns
+
+    def _validate_owned_identity(self) -> None:
+        if self._owned_identities is None:
+            return
+        from infernux.core.asset_types import read_meta_guid
+
+        for path, expected_guid, directory, identity in self._owned_identities:
+            try:
+                os.stat(path)
+            except FileNotFoundError as error:
+                raise RuntimeError(f"Created/copied asset ownership changed: {path}") from error
+            current = read_meta_guid(path) if expected_guid else ""
+            if os.path.isdir(path) != directory or (expected_guid and current.casefold() != expected_guid.casefold()) or (
+                not expected_guid and self._fallback_owned_identity(path) != identity
+            ):
+                raise RuntimeError(f"Created/copied asset ownership changed: {path}")
 
     @staticmethod
     def _normalize_roots(paths) -> tuple[str, ...]:
@@ -528,7 +651,7 @@ class ProjectAssetDeleteCommand(UndoCommand):
     def _import_asset(path: str, asset_database: Any, *, write_scope=None) -> bool:
         from infernux.core.assets import AssetManager
 
-        return bool(AssetManager.import_asset(path, database=asset_database, write_scope=write_scope))
+        return bool(AssetManager._import_project_asset(path, asset_database, write_scope=write_scope))
 
     def _create_backup(self) -> None:
         if self._entries:
@@ -689,17 +812,33 @@ class ProjectAssetDeleteCommand(UndoCommand):
         # boundary also protects Copy/Create Undo and replacement Redo.
         validate_asset_deletion(self._paths, self._asset_database)
 
+    @_defer_asset_content_publication
     def execute(self) -> None:
+        self._execute()
+
+    def _execute(self, *, notify: bool = True) -> None:
         self.preflight_execute()
         from infernux.engine.ui.project_file_ops import asset_mutation_scope
 
         with asset_mutation_scope(self._paths, directories=self._paths,
                                   asset_database=self._asset_database, delete=True) as write_scope:
+            self._validate_owned_identity()
             self._create_backup()
             self._delete_entries(write_scope=write_scope)
-        if self._on_deleted is not None:
-            self._on_deleted()
+            if notify and self._on_deleted is not None:
+                try:
+                    self._on_deleted()
+                except Exception as refresh_error:
+                    try:
+                        self._restore_entries(self._entries, replace_existing=False, write_scope=write_scope)
+                    except Exception as rollback_error:
+                        raise ExceptionGroup(
+                            "Asset deletion refresh failed and rollback also failed",
+                            [refresh_error, rollback_error],
+                        ) from refresh_error
+                    raise
 
+    @_defer_asset_content_publication
     def undo(self) -> None:
         if self._disposed or not self._entries:
             raise RuntimeError("asset delete backup is unavailable")
@@ -708,8 +847,20 @@ class ProjectAssetDeleteCommand(UndoCommand):
         with asset_mutation_scope(self._paths, directories=self._paths,
                                   asset_database=self._asset_database, delete=True) as write_scope:
             self._restore_entries(self._entries, replace_existing=False, write_scope=write_scope)
-        if self._on_restored is not None:
-            self._on_restored()
+            if self._owned_identities is not None:
+                self.capture_owned_identity(write_scope=write_scope)
+            if self._on_restored is not None:
+                try:
+                    self._on_restored()
+                except Exception as refresh_error:
+                    try:
+                        self._delete_entries(write_scope=write_scope)
+                    except Exception as rollback_error:
+                        raise ExceptionGroup(
+                            "Asset restoration refresh failed and rollback also failed",
+                            [refresh_error, rollback_error],
+                        ) from refresh_error
+                    raise
 
 
     def dispose(self) -> None:
@@ -720,6 +871,7 @@ class ProjectAssetDeleteCommand(UndoCommand):
             shutil.rmtree(self._backup_directory, ignore_errors=True)
         self._backup_directory = ""
         self._entries = ()
+        self._owned_identities = None
 
 
 class ProjectAssetMoveCommand(UndoCommand):
@@ -911,6 +1063,7 @@ class ProjectAssetCopyCommand(UndoCommand):
             )
         self._asset_database = asset_database
         self._copy_fn = copy_fn or self._copy
+        self._uses_default_copy = copy_fn is None
         self._delete_fn = delete_fn
         self._import_fn = import_fn
         self._delete_command: Optional[ProjectAssetDeleteCommand] = None
@@ -926,6 +1079,7 @@ class ProjectAssetCopyCommand(UndoCommand):
             asset_database,
         )
 
+    @_defer_asset_content_publication
     def execute(self) -> None:
         if self._disposed:
             raise RuntimeError("asset copy command has already been disposed")
@@ -955,14 +1109,25 @@ class ProjectAssetCopyCommand(UndoCommand):
                 self._asset_database,
             )
         except Exception as copy_error:
-            self._rollback_initial_copy(delete_command, copy_error)
+            from infernux.engine.ui.project_file_ops import _AssetCopyFailure
+
+            if not self._uses_default_copy or (
+                isinstance(copy_error, _AssetCopyFailure) and copy_error.owns_destination
+            ):
+                self._rollback_initial_copy(delete_command, copy_error)
+            else:
+                delete_command.dispose()
             raise
         if not result or not same_path(result, self._destination_path):
             copy_error = RuntimeError(
                 f"asset copy failed: {self._source_path} -> {self._destination_path}"
             )
-            self._rollback_initial_copy(delete_command, copy_error)
+            if not self._uses_default_copy:
+                self._rollback_initial_copy(delete_command, copy_error)
+            else:
+                delete_command.dispose()
             raise copy_error
+        delete_command.capture_owned_identity()
         self._delete_command = delete_command
 
     def _rollback_initial_copy(
@@ -986,6 +1151,7 @@ class ProjectAssetCopyCommand(UndoCommand):
             raise RuntimeError("asset copy has not been executed")
         self._delete_command.preflight_execute()
 
+    @_defer_asset_content_publication
     def undo(self) -> None:
         if self._delete_command is None:
             raise RuntimeError("asset copy has not been executed")
@@ -1041,6 +1207,7 @@ class ProjectAssetPasteCommand(UndoCommand):
             self._compound.undo()
             raise
 
+    @_defer_asset_content_publication
     def execute(self) -> None:
         self._compound.execute()
         self._notify_applied_or_rollback()
@@ -1049,12 +1216,14 @@ class ProjectAssetPasteCommand(UndoCommand):
         for command in self._undo_removals:
             command.preflight_undo()
 
+    @_defer_asset_content_publication
     def undo(self) -> None:
         self.preflight_undo()
         self._compound.undo()
         if self._on_reverted is not None:
             self._on_reverted()
 
+    @_defer_asset_content_publication
     def redo(self) -> None:
         self._compound.redo()
         self._notify_applied_or_rollback()

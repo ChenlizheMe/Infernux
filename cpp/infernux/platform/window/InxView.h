@@ -186,6 +186,10 @@ class InxView
     {
         m_isPlayMode = play;
     }
+    void SetRuntimePlayActive(bool active) noexcept
+    {
+        m_runtimePlayActive = active;
+    }
     bool IsPlayMode() const
     {
         return m_isPlayMode;
@@ -208,6 +212,19 @@ class InxView
     void CreateSurface(VkInstance *vkInstance, VkSurfaceKHR *vkSurface);
     [[nodiscard]] bool TryCreateSurface(VkInstance vkInstance, VkSurfaceKHR *vkSurface) noexcept;
     void SetAppMetadata(InxAppMetadata appMetaData);
+
+    [[nodiscard]] SDL_Window *GetNativeWindow() const noexcept
+    {
+        return m_window;
+    }
+    [[nodiscard]] int GetFramebufferWidth() const noexcept
+    {
+        return m_framebufferWidth;
+    }
+    [[nodiscard]] int GetFramebufferHeight() const noexcept
+    {
+        return m_framebufferHeight;
+    }
 
   private:
     enum class SyntheticInputType
@@ -253,6 +270,7 @@ class InxView
     bool m_eventWatchInstalled = false;
     bool m_ownsMotionSensors = false;
     bool m_isPlayMode = false;
+    bool m_runtimePlayActive = false;
     bool m_activateWhenShown = true;
     bool m_revealAfterFirstPresentation = false;
     bool m_activateAfterFirstPresentation = false;

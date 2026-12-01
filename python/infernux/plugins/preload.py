@@ -185,6 +185,7 @@ class PreloadManager:
         return tuple(state for state in self.states.values() if path_key(state.source_path) in keys)
 
     def reload_all(self) -> tuple[PreloadState, ...]:
+        views = self._capture_editor_views(tuple(self.states.values()))
         self.unload_all()
         self._refresh_package_readiness()
         self._coordinator()
@@ -196,6 +197,7 @@ class PreloadManager:
         result = []
         for path in self._ordered_candidate_paths(candidates):
             result.extend(self._load_path(path, {item.name for item in candidates if path_key(item.path) == path_key(path)}))
+        self._restore_editor_views(views)
         return tuple(result)
 
     def catch_up(self) -> tuple[PreloadState, ...]:
@@ -261,7 +263,7 @@ class PreloadManager:
             elif path.endswith(".py"):
                 source_paths.append(path)
         if self._reload is not None and source_paths:
-            self._reload.request((), removed=source_paths)
+            self._reload.request((), retiring=source_paths)
             self._reload.compile_pending()
             self._reload.drain()
 
@@ -310,6 +312,13 @@ class PreloadManager:
         return tuple(state for state in states if state.restart_required and state.error)
 
     def reload_package(self, reference: str) -> tuple[PreloadState, ...]:
+        views = self._capture_editor_views(
+            tuple(
+                state
+                for state in self.states.values()
+                if state.package_reference.casefold() == reference.casefold()
+            )
+        )
         self._refresh_package_readiness()
         self._coordinator()
         self._retire_unready_sources()
@@ -342,6 +351,7 @@ class PreloadManager:
         loaded = []
         for path in self._ordered_candidate_paths(candidates):
             loaded.extend(self._publish_paths((path,)))
+        self._restore_editor_views(views)
         return tuple(loaded)
 
     def reload_package_translations(self, reference: str) -> bool:
@@ -555,7 +565,7 @@ class PreloadManager:
         declarations: Iterable[_ClassDeclaration],
     ) -> list[_ClassDeclaration]:
         values = list(declarations)
-        by_key = {item.key: item for item in values}
+        {item.key: item for item in values}
         simple: dict[str, set[str]] = {}
         for item in values:
             simple.setdefault(item.name, set()).add(item.key)
@@ -1004,7 +1014,9 @@ class PreloadManager:
                     self.engine,
                     self.runtime,
                     lambda reason, target=state: _mark_restart_required(
-                        target, reason
+                        target,
+                        reason,
+                        project_root="" if self.runtime else self.project_root,
                     ),
                     state.cleanup_callbacks.append,
                     lambda message, target=state: self._schedule_failure(target, message),
@@ -1159,7 +1171,7 @@ class PreloadManager:
         if self.states.get(state.identity) is not state:
             return
         if self._reload is not None:
-            self._reload.request((), removed=(state.source_path,))
+            self._reload.request((), retiring=(state.source_path,))
         else:
             self._retire_state(state)
         self.failures[path_key(state.source_path)] = message
@@ -1209,6 +1221,7 @@ class PreloadManager:
 class _ReloadPreloads:
     def __init__(self, manager):
         self.manager = manager
+        self._views: dict[str, tuple[tuple[str, str], ...]] = {}
 
     def guid_for_path(self, path):
         return ""
@@ -1243,6 +1256,13 @@ class _ReloadPreloads:
 
     def retire(self, paths):
         keys = {path_key(path) for path in paths}
+        if not self.manager.runtime:
+            from infernux.engine.ui.panel_registry import PanelRegistry
+
+            for key in keys:
+                captured = PanelRegistry.capture_open_views_for_owners(("source:" + key,))
+                if captured:
+                    self._views[key] = tuple(dict.fromkeys((*self._views.get(key, ()), *captured)))
         for state in tuple(self.manager.states.values()):
             if path_key(state.source_path) in keys:
                 self.manager._retire_state(state)
@@ -1279,7 +1299,9 @@ class _ReloadPreloads:
                     self.manager.failures.pop(path_key(path), None)
 
     def activate(self, prepared):
-        pass
+        for module in prepared:
+            key = path_key(module.__file__)
+            self.manager._restore_editor_views(self._views.pop(key, ()))
 
     def fail(self, paths, error):
         for path in paths:
@@ -1541,9 +1563,19 @@ def _lexically_below(path: str, root_key: str) -> bool:
     return True
 
 
-def _mark_restart_required(state: PreloadState, reason: str) -> None:
+def _mark_restart_required(state: PreloadState, reason: str, *, project_root: str = "") -> None:
     state.restart_required = True
     state.restart_reason = str(reason)
+    if project_root:
+        from infernux.engine.ui.editor_restart_dialog import notify_editor_restart_required
+
+        item = state.package_reference or state.source_path
+        notify_editor_restart_required(
+            project_root,
+            (item,) if item else (),
+            reason=str(reason or ""),
+            owner_id="plugins",
+        )
 
 
 @contextmanager
@@ -1574,6 +1606,15 @@ def _remove_editor_contribution_owner(owner: str, *, runtime: bool) -> bool:
         ShortcutRouter._instance.unregister_owner(owner)
     if EditorCommandRegistry._instance is not None:
         EditorCommandRegistry._instance.unregister_owner(owner)
+    from infernux.engine.interaction.serialized_properties import property_drawer_registry
+    from infernux.engine.ui.asset_details_renderer import unregister_asset_category_owner
+    from infernux.engine.ui.inspector_components import unregister_inspector_owner
+    from infernux.engine.ui.inspector_declarative import unregister_declarative_inspector_owner
+
+    property_drawer_registry.unregister_owner(owner)
+    unregister_inspector_owner(owner)
+    unregister_declarative_inspector_owner(owner)
+    unregister_asset_category_owner(owner)
     return True
 
 

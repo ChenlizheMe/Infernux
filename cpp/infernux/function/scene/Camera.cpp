@@ -684,7 +684,7 @@ glm::mat4 Camera::GetViewMatrix() const
 
     // Build orientation independently of translation. At distant coordinates,
     // position + forward can round back to position and make lookAt normalize
-    // a zero vector even though the authored direction is perfectly valid.
+    // a zero vector.
     const glm::mat4 orientation = glm::lookAt(glm::vec3(0.0f), forward, up);
     return glm::translate(orientation, -position);
 }

@@ -227,24 +227,22 @@ def test_enter_publishes_playing_only_after_native_start(authoring_project):
 
 
 @pytest.mark.parametrize("role", ["editor", "player", "headless"])
-def test_play_progress_window_is_editor_only(authoring_project, monkeypatch, role):
+def test_play_progress_uses_the_editor_status_bar(authoring_project, monkeypatch, role):
     from infernux import application
     from infernux.engine.ui import busy_progress
+    from infernux.engine.ui.engine_status import EngineStatus
 
     events = []
+    set_status = EngineStatus.set
 
-    class Progress:
-        def __init__(self):
-            events.append("open")
-
-        def update(self, value, message):
+    def track_status(message, value=-1.0, *args, **kwargs):
+        if kwargs.get("source") == "play_transition":
             events.append((value, message))
-
-        def close(self):
-            events.append("close")
+        return set_status(message, value, *args, **kwargs)
 
     monkeypatch.setattr(application, "_runtime_kind", role)
-    monkeypatch.setattr(busy_progress, "BusyProgress", Progress)
+    monkeypatch.setattr(EngineStatus, "set", staticmethod(track_status))
+    monkeypatch.setattr(busy_progress, "BusyProgress", lambda: pytest.fail("Play spawned a progress process"))
     state = authoring_project
 
     def capture_preparation():
@@ -256,8 +254,7 @@ def test_play_progress_window_is_editor_only(authoring_project, monkeypatch, rol
     complete_transition(state)
     assert state.manager.is_edit_mode and not state.native.is_playing()
     if role == "editor":
-        assert events[0] == "open" and events[-1] == "close"
-        assert any(isinstance(event, tuple) for event in events)
+        assert isinstance(events[0], tuple) and events[-1] == "prepare"
     else:
         assert events == ["prepare"]
 

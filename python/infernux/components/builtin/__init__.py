@@ -3,9 +3,8 @@ Built-in component wrappers — Python InxComponent facades for C++ components.
 
 Provides ``Light``, ``MeshRenderer``, ``Camera``, ``BoxCollider``,
 ``SphereCollider``, ``CapsuleCollider``, ``CylinderCollider``, and
-``MeshCollider`` as first-class
-InxComponent subclasses.  All state lives in the C++ component; CppProperty
-descriptors delegate reads / writes transparently.
+``MeshCollider`` as ``InxComponent`` subclasses. ``CppProperty`` descriptors
+read and write the corresponding C++ component.
 
 Usage::
 
@@ -38,6 +37,7 @@ from .sphere_collider import SphereCollider
 from .capsule_collider import CapsuleCollider
 from .cylinder_collider import CylinderCollider
 from .mesh_collider import MeshCollider
+from .heightfield_collider import HeightfieldCollider
 from .physics_body import PhysicsBody
 from .rigidbody import (
     Rigidbody,
@@ -45,6 +45,7 @@ from .rigidbody import (
     CollisionDetectionMode,
     RigidbodyInterpolation,
 )
+from .articulation_body import ArticulationBody, ArticulationJointType
 from .hinge_joint import HingeJoint
 from .six_dof_joint import SixDOFJoint
 from infernux.lib import JointMotion
@@ -73,11 +74,14 @@ __all__ = [
     "CapsuleCollider",
     "CylinderCollider",
     "MeshCollider",
+    "HeightfieldCollider",
     "PhysicsBody",
     "Rigidbody",
     "RigidbodyConstraints",
     "CollisionDetectionMode",
     "RigidbodyInterpolation",
+    "ArticulationBody",
+    "ArticulationJointType",
     "HingeJoint",
     "SixDOFJoint",
     "JointMotion",

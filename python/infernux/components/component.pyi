@@ -10,6 +10,7 @@ from infernux.lib._Infernux import (
     CollisionInfo,
 )
 from infernux.components.builtin.collider import Collider
+from infernux.components.builtin import DistanceJoint, FixedJoint, HingeJoint, SixDOFJoint, SliderJoint, SwingTwistJoint
 from infernux.coroutine import Coroutine
 from infernux.physics.participant import PhysicsBuildPlan
 
@@ -189,6 +190,9 @@ class InxComponent:
     def on_trigger_exit(self, other: Collider) -> None:
         """Called when another collider exits this trigger volume."""
         ...
+    def on_joint_break(
+        self, joint: DistanceJoint | FixedJoint | HingeJoint | SixDOFJoint | SliderJoint | SwingTwistJoint,
+    ) -> None: ...
 
     # =========================================================================
     # Gizmo callbacks (editor only)
@@ -198,7 +202,7 @@ class InxComponent:
         """Called every frame in the editor to draw gizmos for this component."""
         ...
     def on_draw_gizmos_selected(self) -> None:
-        """Called every frame in the editor ONLY when this object is selected."""
+        """Draw selected-object gizmos each editor frame while the object is selected."""
         ...
 
     # =========================================================================

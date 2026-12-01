@@ -147,6 +147,10 @@ def _script_project_root(path: str) -> Optional[str]:
     return next((root for root in context.content_roots if is_path_within(path, root)), context.root)
 
 
+def _runtime_content_roots() -> tuple[str, ...]:
+    return _context().content_roots
+
+
 def query_runtime_asset_guids(pattern: str, *, exact: bool = False) -> tuple[str, ...]:
     """Query Player asset identities without scanning its filesystem."""
     if _context().asset_query is None:
@@ -354,7 +358,7 @@ def _resolved_package_script_layout(
         try:
             with os.scandir(current) as entries:
                 has_manifest = any(
-                    entry.name.casefold() in {"inx_package.json", "inxpackage.json"}
+                    entry.name.casefold() == "inx_package.json"
                     and entry.is_file()
                     for entry in entries
                 )
@@ -376,9 +380,10 @@ def _resolved_package_script_layout(
         "ProjectSettings",
         "InxPlugins.json",
     )
+    from infernux.engine.platform_player_bootstrap import read_project_json
+
     try:
-        with open(registry_path, "r", encoding="utf-8") as stream:
-            installed = json.load(stream).get("installed", [])
+        installed = read_project_json(registry_path).get("installed", [])
     except (OSError, json.JSONDecodeError, AttributeError):
         installed = []
     registered_roots: list[tuple[int, str]] = []
@@ -468,9 +473,13 @@ def is_preload_python_library(path: str) -> bool:
 def is_project_component_script(
     path: str,
     project_root: Optional[str] = None,
+    *,
+    _source_roots: Optional[tuple[str, ...]] = None,
 ) -> bool:
     """Return whether *path* belongs to the project's gameplay script domain."""
-    return not is_preload_python_library(path) and is_project_script(path, project_root)
+    return not is_preload_python_library(path) and _is_script_in_domain(
+        path, project_root, include_editor=False, source_roots=_source_roots,
+    )
 
 
 def is_reloadable_script(path: str, project_root: Optional[str] = None) -> bool:
@@ -483,11 +492,17 @@ def is_project_script(path: str, project_root: Optional[str] = None) -> bool:
     return _is_script_in_domain(path, project_root, include_editor=False)
 
 
-def _is_script_in_domain(path: str, project_root: Optional[str], *, include_editor: bool) -> bool:
+def _is_script_in_domain(
+    path: str,
+    project_root: Optional[str],
+    *,
+    include_editor: bool,
+    source_roots: Optional[tuple[str, ...]] = None,
+) -> bool:
     host_source = not is_gpu_source(path)
     if not host_source and not include_editor:
         return False
-    roots = get_project_script_roots(project_root)
+    roots = get_project_script_roots(project_root) if source_roots is None else source_roots
     if not roots:
         return False
     candidate = resolved_path(path)
@@ -506,21 +521,29 @@ def _disabled_package_references(project_root: str) -> frozenset[str]:
     registry = resolved_path(
         os.path.join(project_root, "ProjectSettings", "InxPlugins.json")
     )
+    from infernux.engine.platform_player_bootstrap import (
+        mounted_project_vfs, project_file_exists, read_project_json,
+    )
+
+    mounted = mounted_project_vfs(registry) is not None
+    if mounted:
+        if not project_file_exists(registry):
+            return frozenset()
+    else:
+        try:
+            stat = os.stat(registry)
+        except FileNotFoundError:
+            return frozenset()
+        cache = _context().package_registry_cache
+        if (
+            cache is not None
+            and cache[0] == registry
+            and cache[1] == stat.st_mtime_ns
+            and cache[2] == stat.st_size
+        ):
+            return cache[3]
     try:
-        stat = os.stat(registry)
-    except FileNotFoundError:
-        return frozenset()
-    cache = _context().package_registry_cache
-    if (
-        cache is not None
-        and cache[0] == registry
-        and cache[1] == stat.st_mtime_ns
-        and cache[2] == stat.st_size
-    ):
-        return cache[3]
-    try:
-        with open(registry, "r", encoding="utf-8") as stream:
-            document = json.load(stream)
+        document = read_project_json(registry)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Plugin registry is unreadable: {registry}") from exc
     installed = document.get("installed") if isinstance(document, dict) else None
@@ -533,7 +556,8 @@ def _disabled_package_references(project_root: str) -> frozenset[str]:
         and not bool(item.get("enabled", True))
         and str(item.get("reference", "")).strip()
     )
-    _context().package_registry_cache = (registry, stat.st_mtime_ns, stat.st_size, disabled)
+    if not mounted:
+        _context().package_registry_cache = (registry, stat.st_mtime_ns, stat.st_size, disabled)
     return disabled
 
 
@@ -727,11 +751,12 @@ def resolve_script_guid_to_path(guid: str) -> Optional[str]:
     if not _context().guid_manifest_loaded:
         _context().guid_manifest_loaded = True
         if _context().root:
+            from infernux.engine.platform_player_bootstrap import project_file_exists, read_project_json
+
             manifest = os.path.join(_context().root, "_script_guid_map.json")
-            if os.path.isfile(manifest):
+            if project_file_exists(manifest):
                 try:
-                    with open(manifest, "r", encoding="utf-8") as f:
-                        _context().guid_manifest = json.load(f)
+                    _context().guid_manifest = read_project_json(manifest)
                 except (json.JSONDecodeError, OSError) as exc:
                     Debug.log_suppressed("project_context.load_guid_manifest", exc)
     if _context().guid_manifest and guid and guid in _context().guid_manifest:

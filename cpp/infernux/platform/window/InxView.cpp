@@ -25,8 +25,8 @@ namespace infernux
 {
 namespace
 {
-constexpr std::array<uint8_t, 5> kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE,
-                                                  SDL_BUTTON_X1, SDL_BUTTON_X2};
+constexpr std::array<uint8_t, 5> kSDLMouseButtons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1,
+                                                  SDL_BUTTON_X2};
 
 SDL_Event MouseButtonRelease(uint8_t button, uint32_t windowId, uint64_t timestamp, const InputManager &input)
 {
@@ -310,9 +310,10 @@ void InxView::UpdateDisplayRefreshPeriod()
     double hz = mode ? mode->refresh_rate : 0.0;
     if (mode && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
         hz = double(mode->refresh_rate_numerator) / mode->refresh_rate_denominator;
-    const auto period = hz > 0.0 ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                       std::chrono::duration<double>(1.0 / hz))
-                                 : std::chrono::steady_clock::duration{};
+    const auto period =
+        hz > 0.0
+            ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / hz))
+            : std::chrono::steady_clock::duration{};
     if (period != m_displayRefreshPeriod) {
         m_displayRefreshPeriod = period;
         INXLOG_INFO("Window display refresh rate: ", hz, " Hz");
@@ -365,7 +366,7 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
     const bool isIdle = pace && !m_isPlayMode && m_idling.enableIdling && m_idling.fpsIdle > 0.0f &&
                         pacingStart >= m_activeUntil && !HasPendingSyntheticInput();
     float targetFps = 0.0f;
-    if (pace && !m_isPlayMode)
+    if (pace && (!m_isPlayMode || !m_runtimePlayActive))
         targetFps = isIdle ? m_idling.fpsIdle : m_idling.editorFpsCap;
     pacing.playModeBypass = m_isPlayMode && targetFps <= 0.0f;
 
@@ -409,8 +410,8 @@ void InxView::ProcessEvent(bool pace, bool profileInput)
         }
     }
 
-    // Always keep m_lastFrameStart current (even in play mode) so the
-    // first editor frame after exiting play mode doesn't see a huge elapsed.
+    // Keep the editor clock current during Play so Stop does not carry
+    // the elapsed Play time into the next editor frame.
     m_lastFrameStart = std::chrono::steady_clock::now();
 
     // ---- Poll & process all pending events ----
@@ -566,7 +567,8 @@ bool InxView::ProcessOneEvent(SDL_Event &event, bool syntheticScreenCoordinates)
             const auto held = input.GetPhysicalMouseButtons();
             for (uint8_t button : kSDLMouseButtons) {
                 if (held & SDL_BUTTON_MASK(button)) {
-                    const auto release = MouseButtonRelease(button, event.window.windowID, event.window.timestamp, input);
+                    const auto release =
+                        MouseButtonRelease(button, event.window.windowID, event.window.timestamp, input);
                     ImGui_ImplSDL3_ProcessEvent(&release);
                 }
             }
@@ -1135,9 +1137,9 @@ void InxView::SDLInit()
     // process contract explicit before SDL initializes video; silently using
     // system DPI awareness would make monitor transitions geometrically wrong.
     ConfigureRequiredWindowsDpiPolicy();
-    // Touch is a first-class input stream. Compatibility mouse synthesis would
-    // otherwise deliver one physical contact through both APIs and cause
-    // duplicate gameplay/UI actions on Android and mobile Web.
+    // Touch events have their own input path.
+    // Suppress synthesized mouse events to avoid handling the same
+    // contact twice on Android or mobile Web.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_SENSOR)) {

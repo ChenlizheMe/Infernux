@@ -29,6 +29,11 @@ import weakref
 import numpy as np
 
 from infernux.engine.runtime_dispatch import assert_runtime_owner_thread
+from infernux._compute_recording import (
+    _coalesce_commands, _coalesce_depth, _command_recording, _command_streams,
+    _explicit_recording_depth, _nonblocking_recording_scope,
+    _record_activity, _record_commands, _recording_depth, _recording_scope,
+)
 from infernux.compute_source import BufferSource
 from infernux.compute_geometry import PoseBuffer
 from infernux._compiler.value_types import SCALAR_STORAGE_TYPES
@@ -40,11 +45,11 @@ _deferred_prepare_state = threading.local()
 _readbacks = weakref.WeakSet()
 _kernel_declarations = weakref.WeakSet()
 _transform_bindings_by_world = weakref.WeakValueDictionary()
-_command_recording = threading.local()
 _buffer_generations = count(1)
 _command_source_ids = count(1)
 _retiring_native_kernels = {}
 _retired_launch_generations = SimpleQueue()
+_host_last_submitted_serial: dict[int, int] = {}
 
 
 class ComputeCapabilityError(RuntimeError):
@@ -127,19 +132,6 @@ class TransformPose:
     position: tuple[float, float, float]
     rotation: tuple[float, float, float, float]
     scale: tuple[float, float, float]
-
-
-def _recording_depth() -> int:
-    return int(getattr(_command_recording, "depth", 0))
-
-
-def _explicit_recording_depth() -> int:
-    return int(getattr(_command_recording, "explicit_depth", 0))
-
-
-def _record_activity() -> None:
-    if _recording_depth():
-        _command_recording.activity = getattr(_command_recording, "activity", 0) + 1
 
 
 def _automatic_cost(function):
@@ -266,12 +258,25 @@ class _PreparedCommands:
         self.sources = None
 
 
-def _command_streams() -> dict[int, dict]:
-    streams = getattr(_command_recording, "streams", None)
-    if streams is None:
-        streams = {}
-        _command_recording.streams = streams
-    return streams
+def _last_submitted_serial_for_host(host) -> int:
+    if host is None:
+        return 0
+    identity = int(host.identity)
+    serial = _host_last_submitted_serial.get(identity, 0)
+    stream = _command_streams().get(identity)
+    if stream is not None:
+        serial = max(serial, int(stream.get("_last_submitted_serial", 0)))
+    return serial
+
+
+def _is_referenced_in_open_stream(host, native) -> bool:
+    if host is None or native is None:
+        return False
+    stream = _command_streams().get(int(host.identity))
+    if stream is None:
+        return False
+    nid = id(native)
+    return nid in stream.get("referenced", ()) or nid in stream.get("updated", ())
 
 
 def _command_stream(host) -> dict:
@@ -285,9 +290,12 @@ def _command_stream(host) -> dict:
             "updates": [],
             "dispatches": [],
             "updated": set(),
+            "referenced": set(),
             "mesh_attributes": {},
             "pending": deque(),
             "failure": None,
+            "upload_bytes": 0,
+            "_last_submitted_serial": _host_last_submitted_serial.get(identity, 0),
         }
         streams[identity] = stream
     if stream["failure"] is not None:
@@ -295,7 +303,17 @@ def _command_stream(host) -> dict:
     return stream
 
 
-def _append_kernel_commands(commands: dict, executable, params, *, gradients=None, bounds=None, cache=True):
+def _append_kernel_commands(
+    commands: dict,
+    executable,
+    params,
+    *,
+    gradients=None,
+    bounds=None,
+    cache=True,
+    push_constants: bytes = b"",
+    grid_override=None,
+):
     """Merge only the kernel's immutable private argument initializations."""
     if executable.artifact.count_parameter is not None:
         raise TypeError("Device-counted kernels require compute.prepare_work")
@@ -305,18 +323,27 @@ def _append_kernel_commands(commands: dict, executable, params, *, gradients=Non
     recorded = False
     try:
         if bounds is None and cache:
-            updates, dispatches = executable.prepare(params, gradients=gradients)
+            updates, dispatches = executable.prepare(
+                params, gradients=gradients, push_constants=push_constants, grid_override=grid_override,
+            )
         else:
             begin, end = (None, None) if bounds is None else bounds
             updates, dispatches = executable.prepare(
                 params, gradients=gradients, begin=begin, end=end, cache=False,
+                push_constants=push_constants, grid_override=grid_override,
             )
         for update in updates:
             identity = id(update[0])
             if identity not in commands["updated"]:
                 commands["updates"].append(update)
                 commands["updated"].add(identity)
+                commands["upload_bytes"] = int(commands.get("upload_bytes", 0)) + len(update[1])
                 recorded = True
+        if "referenced" in commands:
+            ref_set = commands["referenced"]
+            for dispatch in dispatches:
+                if len(dispatch) >= 3 and isinstance(dispatch[1], (list, tuple)):
+                    ref_set.update(id(buf) for buf in dispatch[1])
         commands["dispatches"].extend(dispatches)
         return recorded or bool(dispatches)
     finally:
@@ -360,14 +387,18 @@ def _prepare_commands(host, source: dict, reads=(), *, copies=()) -> _PreparedCo
             packet = _PreparedCommands(host.prepare_batch(
                 commands["dispatches"], commands["updates"], reads, copies,
             ), int(host.identity))
-        for key in ("updates", "dispatches", "updated", "mesh_attributes"):
-            source[key].clear()
+        for key in ("updates", "dispatches", "updated", "referenced", "mesh_attributes"):
+            if key in source:
+                source[key].clear()
+        if "upload_bytes" in source:
+            source["upload_bytes"] = 0
         return packet
     except Exception as exception:
         raise ComputeExecutionError("GPU compute batch preparation failed") from exception
     finally:
         for values in commands.values():
-            values.clear()
+            if hasattr(values, "clear"):
+                values.clear()
         commands.clear()
         reads = copies = None
 
@@ -511,8 +542,13 @@ class _WorkPreparation:
             executable, params, bounds, gradients = self.launches[self.index]
             if executable.host is not self.host:
                 raise ValueError("one managed GPU segment requires one compute host")
+            pc_bytes = b""
+            if params and isinstance(params[-1], (bytes, bytearray, memoryview)):
+                pc_bytes = bytes(params[-1])
+                params = params[:-1]
             _append_kernel_commands(self.commands, executable, params,
-                                    gradients=gradients, bounds=bounds, cache=False)
+                                    gradients=gradients, bounds=bounds, cache=False,
+                                    push_constants=pc_bytes)
             self.index += 1
         self.binding_ns = perf_counter_ns() - started
         remaining = allowance_ns - self.binding_ns
@@ -526,12 +562,16 @@ class _WorkPreparation:
             if self.packet is None:
                 raise ComputeExecutionError("managed GPU operation produced no work")
             for values in self.commands.values():
-                values.clear()
+                if hasattr(values, "clear"):
+                    values.clear()
+            if "upload_bytes" in self.commands:
+                self.commands["upload_bytes"] = 0
         return self.index - before
 
     def close(self):
         for values in self.commands.values():
-            values.clear()
+            if hasattr(values, "clear"):
+                values.clear()
         self.commands.clear()
         self.launches = ()
         self.host = self.packet = None
@@ -548,20 +588,39 @@ def _cancel_work_commands(host, packet):
     packet._cancel_unaccepted()
 
 
-def _submit_commands(packet, *, block: bool, on_accepted) -> bool:
+def _submit_commands(packet, *, block: bool, on_accepted, host=None, stream: dict | None = None) -> bool:
     """The one acceptance path for an imperative head or detached managed work."""
     try:
         serial = packet.native.submit() if block else packet.native.try_submit()
     except Exception as exception:
         # Native acceptance is final even if host reporting subsequently fails.
-        if int(packet.native.submission_serial) != 0:
+        accepted_serial = int(packet.native.submission_serial)
+        if accepted_serial != 0:
+            _host_last_submitted_serial[int(packet.host_identity)] = max(
+                _host_last_submitted_serial.get(int(packet.host_identity), 0), accepted_serial
+            )
+            if stream is not None:
+                stream["_last_submitted_serial"] = accepted_serial
             packet._release_accepted(on_accepted)
         else:
             packet._reject_sources(str(exception) or "compute producer submission failed")
         raise ComputeExecutionError("GPU compute submission failed") from exception
     if serial is None:
         return False
+    serial_int = int(serial)
+    _host_last_submitted_serial[int(packet.host_identity)] = max(
+        _host_last_submitted_serial.get(int(packet.host_identity), 0), serial_int
+    )
+    if stream is not None:
+        stream["_last_submitted_serial"] = serial_int
     packet._release_accepted(on_accepted)
+    try:
+        from infernux.nn.arena import _DEFAULT_SLAB_ALLOCATOR
+
+        actually_complete = bool(host is not None and host.is_serial_complete(serial_int))
+        _DEFAULT_SLAB_ALLOCATOR.advance_timeline(mark_completed=actually_complete)
+    except ImportError:
+        pass
     return True
 
 
@@ -602,7 +661,7 @@ def _drain_commands(stream: dict, *, block: bool, until=None, max_submissions=No
             if owner is not None and not block and not owner._can_admit_fifo(work):
                 return False
             accepted = (lambda value: owner._record_fifo_packet(value)) if owner is not None else (lambda value: None)
-            if not _submit_commands(work, block=block, on_accepted=accepted):
+            if not _submit_commands(work, block=block, on_accepted=accepted, host=stream["host"], stream=stream):
                 return False
         finally:
             if packet.native is None:
@@ -647,6 +706,76 @@ def _flush_commands(host=None, *, block: bool = True, max_submissions=None) -> b
     return accepted
 
 
+def flush(host=None) -> bool:
+    """Submit pending recorded compute commands in host FIFO order."""
+    return _flush_commands(host=host, block=True)
+
+
+def _flush_coalesced(host=None) -> None:
+    """Flush any pending coalesced commands when outside an explicit/automatic recording scope."""
+    if _recording_depth() > 0:
+        return
+    streams = _command_streams()
+    if not streams:
+        return
+    identities = tuple(streams) if host is None else (int(host.identity),)
+    for identity in identities:
+        stream = streams.get(identity)
+        if stream is not None and stream["failure"] is None and (
+            stream["updates"] or stream["dispatches"] or stream["mesh_attributes"] or stream["pending"]
+        ):
+            _flush_commands(host=stream["host"], block=True)
+
+
+def _maybe_flush_coalesced_streams(*, max_dispatches: int = 64, max_upload_bytes: int = 16 * 1024 * 1024) -> None:
+    """Seal and asynchronously submit coalesced streams that reached dispatch or upload thresholds."""
+    streams = _command_streams()
+    if not streams:
+        return
+    for identity, stream in tuple(streams.items()):
+        if stream["failure"] is not None:
+            continue
+        if len(stream["dispatches"]) >= max_dispatches or int(stream.get("upload_bytes", 0)) >= max_upload_bytes:
+            _seal_commands(stream)
+            if _drain_commands(stream, block=False):
+                streams.pop(identity, None)
+            else:
+                if len(stream["pending"]) >= 4:
+                    _drain_commands(stream, block=True, max_submissions=1)
+                _remove_empty_stream(stream)
+                _request_compute_frame()
+
+
+def synchronize(host=None) -> None:
+    """Flush all pending compute commands and wait for GPU fence completion."""
+    assert_runtime_owner_thread()
+    _flush_commands(host=host, block=True)
+    resolved = host
+    if resolved is None:
+        from infernux.application import Application
+
+        engine = Application._current_engine()
+        resolved = getattr(engine, "_infernux_compute_host", None) if engine is not None else None
+    if resolved is None and _host_last_submitted_serial:
+        try:
+            cand = _native_compute_host()
+            if cand is not None and int(cand.identity) in _host_last_submitted_serial:
+                resolved = cand
+        except Exception:
+            resolved = None
+    if resolved is not None:
+        serial = _last_submitted_serial_for_host(resolved)
+        if serial > 0:
+            resolved.wait_serial(serial)
+        resolved.collect()
+    try:
+        from infernux.nn.arena import default_slab_allocator
+
+        default_slab_allocator().advance_timeline(mark_completed=True)
+    except ImportError:
+        pass
+
+
 def _fail_command_stream(stream: dict, exception: Exception) -> None:
     if stream["failure"] is not None:
         return
@@ -679,10 +808,22 @@ def _collect_commands(host) -> bool:
     assert_runtime_owner_thread()
     stream = _command_streams().get(int(host.identity))
     try:
+        if (
+            stream is not None
+            and stream["failure"] is None
+            and _recording_depth() == 0
+            and (stream["updates"] or stream["dispatches"] or stream["mesh_attributes"])
+        ):
+            _seal_commands(stream)
+            _drain_commands(stream, block=False)
         # Collect the shared queue without claiming other services' tickets as
         # Python work. Its public counters/pressure remain global queue facts.
         host.collect()
         retiring = _collect_retiring_native_kernels()
+        if int(host.get_statistics().get("pending_submission_count", 0)) == 0:
+            from infernux.nn.arena import default_slab_allocator
+
+            default_slab_allocator().advance_timeline(mark_completed=True)
     except Exception as exception:
         if stream is None:
             stream = _command_stream(host)
@@ -724,8 +865,9 @@ def _discard_commands() -> None:
     for stream in streams.values():
         for packet in stream["pending"]:
             packet._cancel_unaccepted()
-        for key in ("pending", "updates", "dispatches", "updated", "mesh_attributes"):
-            stream[key].clear()
+        for key in ("pending", "updates", "dispatches", "updated", "referenced", "mesh_attributes"):
+            if key in stream:
+                stream[key].clear()
         stream["failure"] = None
         stream["host"] = None
     streams.clear()
@@ -799,6 +941,8 @@ def _prepare_readbacks(host, reads, layouts):
     try:
         native_reads.extend((value._native, offset, size) for value, offset, size in reads)
         stream = _command_stream(host)
+        if _recording_depth() == 0 and stream["pending"]:
+            _drain_commands(stream, block=True)
         packet = _seal_commands(stream, native_reads)
         results = [Readback(dtype, shape, task=packet.native.readback(index), host=host, packet=packet)
                    for index, (dtype, shape) in enumerate(layouts)]
@@ -842,69 +986,6 @@ def _submit_and_read(host, reads) -> list[bytes]:
         result = None
 
 
-class _RecordingScope:
-    """Allocation-free reentrant command-recording scope."""
-
-    __slots__ = ("_block", "_automatic")
-
-    def __init__(self, block=True, *, automatic=False):
-        self._block = block
-        self._automatic = automatic
-
-    def __enter__(self):
-        outermost = _recording_depth() == 0
-        if self._automatic:
-            _command_recording.automatic_depth = getattr(_command_recording, "automatic_depth", 0) + 1
-        if outermost:
-            _command_recording.boundary_activity = getattr(_command_recording, "activity", 0)
-        if not self._automatic:
-            explicit_depth = _explicit_recording_depth()
-            if explicit_depth == 0:
-                _command_recording.block = self._block
-            _command_recording.explicit_depth = explicit_depth + 1
-        _command_recording.depth = _recording_depth() + 1
-        return None
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return self._exit(exc_type, exc, tb)
-        finally:
-            if self._automatic:
-                _command_recording.automatic_depth -= 1
-
-    def _exit(self, exc_type, exc, tb):
-        _command_recording.depth -= 1
-        outermost = _recording_depth() == 0
-        if self._automatic:
-            boundary = outermost and getattr(_command_recording, "activity", 0) != (
-                _command_recording.boundary_activity
-            )
-            block = True
-        else:
-            _command_recording.explicit_depth -= 1
-            boundary = _command_recording.explicit_depth == 0
-            block = _command_recording.block
-        if boundary:
-            # Explicit scopes retain their admission boundary even inside an
-            # automatic phase. Empty automatic phases leave earlier work alone.
-            # A real frame consumer still needs the ordered FIFO prefix.
-            try:
-                if _command_streams():
-                    _flush_commands(block=block, max_submissions=None if block else 1)
-                    if not block:
-                        _request_compute_frame()
-            finally:
-                # An enclosing automatic scope must not retry an explicit
-                # failure or turn an explicit nonblocking boundary into a wait.
-                _command_recording.boundary_activity = getattr(_command_recording, "activity", 0)
-        return False
-
-
-_recording_scope = _RecordingScope()
-_nonblocking_recording_scope = _RecordingScope(False)
-_automatic_recording_scope = _RecordingScope(automatic=True)
-
-
 def recording(*, block: bool = True):
     """Record ordered :func:`launch` calls at a shared admission boundary.
 
@@ -921,23 +1002,23 @@ def recording(*, block: bool = True):
     return _recording_scope if block else _nonblocking_recording_scope
 
 
-def _record_commands():
-    """Batch an automatic engine phase, submitting only its actual activity."""
-    return _automatic_recording_scope
-
-
 def _queue_buffer_update(value: "Buffer", payload: bytes, byte_offset: int) -> None:
     stream = _command_stream(value._host)
     native_identity = id(value._native)
     # Native batches place uploads before dispatches and allow one update per
-    # buffer. Seal at either conflict to preserve the authored write order.
-    if stream["dispatches"] or native_identity in stream["updated"]:
+    # buffer. Seal only when this buffer was already referenced by an open
+    # dispatch or already updated in this open batch.
+    if native_identity in stream["referenced"] or native_identity in stream["updated"]:
         _seal_commands(stream)
     stream["updates"].append((value._native, payload, byte_offset))
     stream["updated"].add(native_identity)
+    stream["upload_bytes"] = int(stream.get("upload_bytes", 0)) + len(payload)
     _record_activity()
     if _recording_depth() == 0:
-        _flush_commands(value._host)
+        if _coalesce_depth() == 0:
+            _flush_commands(value._host)
+        else:
+            _maybe_flush_coalesced_streams()
 
 
 @dataclass(frozen=True, slots=True)
@@ -966,7 +1047,9 @@ def _buffer_dtypes():
         vector4: _BufferDType("vector4", np.dtype(np.float32), 4),
     })
     layouts.update({f32: layouts["float32"], i32: layouts["int32"], u32: layouts["uint32"],
-                    vec2: layouts[vector2], vec3: layouts[vector3], vec4: layouts[vector4]})
+                    vec2: layouts[vector2], vec3: layouts[vector3], vec4: layouts[vector4],
+                    "vector2": layouts[vector2], "vector3": layouts[vector3], "vector4": layouts[vector4],
+                    "float2": layouts[vector2], "float3": layouts[vector3], "float4": layouts[vector4]})
     return layouts
 
 
@@ -1020,14 +1103,42 @@ class Buffer:
     Python indexing never triggers a hidden readback.
     """
 
+    _deferred_source = None
+    _stamp = None
+    _view_acquired = False
+    _view_native = None
+
     def __init__(self, *, shape, dtype=float, device: Literal["cpu", "gpu"], data=None) -> None:
         self._initialize(shape, dtype, device, data, initialize=True)
 
+    def _acquire_native_view(self, native) -> None:
+        if native is not None and not getattr(self, "_view_acquired", False):
+            native.acquire_python_view()
+            self._view_native = native
+            self._view_acquired = True
+
+    def _release_native_view(self) -> None:
+        if getattr(self, "_view_acquired", False):
+            native = getattr(self, "_view_native", None)
+            if native is None:
+                native = getattr(self, "_native", None)
+            self._view_acquired = False
+            self._view_native = None
+            if native is not None and getattr(self, "_host", None) is not None:
+                try:
+                    native.release_python_view()
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        if getattr(self, "_view_acquired", False):
+            self._release_native_view()
+
     @classmethod
-    def _empty(cls, *, shape, dtype=float, device, managed=False):
+    def _empty(cls, *, shape, dtype=float, device, managed=False, host=None):
         """Private storage for a proven full writer; no initial upload/readable value."""
         result = object.__new__(cls)
-        if result._initialize(shape, dtype, device, None, initialize=False, managed=managed):
+        if result._initialize(shape, dtype, device, None, initialize=False, managed=managed, host=host):
             return result
 
     @classmethod
@@ -1036,6 +1147,14 @@ class Buffer:
         result = object.__new__(cls)
         result._configure(array.shape, array.dtype, "cpu")
         result._array = array
+        return result
+
+    @classmethod
+    def _from_source(cls, source):
+        result = object.__new__(cls)
+        result._configure(source.shape, source.dtype, source.device)
+        result._deferred_source = source
+        result._readonly = True
         return result
 
     def _configure(self, shape, dtype, device):
@@ -1052,6 +1171,8 @@ class Buffer:
         self._closed = False
         self._host = None
         self._native = None
+        self._view_acquired = False
+        self._view_native = None
         self._array = None
         self._mesh_attribute_state = None
         self._dependent_resources = []
@@ -1080,11 +1201,59 @@ class Buffer:
             (1, "storage"), (2, "indirect"), (4, "transfer_source"), (8, "transfer_destination"),
             (16, "uniform"), (32, "vertex"), (64, "index")) if flags & bit)
         result._byte_offset, result._readonly, result._ownership = byte_offset, True, "borrowed"
+        result._acquire_native_view(native)
+        _gpu_buffers.add(result)
+        return result
+
+    @classmethod
+    def _wrap_native(
+        cls,
+        native,
+        *,
+        shape,
+        dtype=None,
+        device: str = "gpu",
+        byte_offset: int = 0,
+        readonly: bool = False,
+        host=None,
+    ):
+        """Borrow a typed view over an existing native GPU ComputeBuffer at byte_offset."""
+        if device != "gpu" or native is None:
+            raise ValueError("_wrap_native requires a live GPU ComputeBuffer")
+        result = object.__new__(cls)
+        resolved_dtype = native.scalar_type if dtype is None else dtype
+        result._configure(shape, resolved_dtype, "gpu")
+        resolved_host = _native_compute_host() if host is None else host
+        if not native.belongs_to(resolved_host):
+            raise ValueError("GPU value belongs to another or retired engine")
+        offset_b = int(byte_offset)
+        if offset_b < 0 or result.nbytes > int(native.byte_size) - offset_b:
+            raise ValueError("GPU buffer view range exceeds its backing allocation")
+        result._host = resolved_host
+        result._native = native
+        flags = int(native.usage)
+        result._usage = tuple(
+            name
+            for bit, name in (
+                (1, "storage"),
+                (2, "indirect"),
+                (4, "transfer_source"),
+                (8, "transfer_destination"),
+                (16, "uniform"),
+                (32, "vertex"),
+                (64, "index"),
+            )
+            if flags & bit
+        )
+        result._byte_offset = offset_b
+        result._readonly = bool(readonly)
+        result._ownership = "borrowed"
+        result._acquire_native_view(native)
         _gpu_buffers.add(result)
         return result
 
     @_automatic_cost
-    def _initialize(self, shape, dtype, device, data, *, initialize, managed=False):
+    def _initialize(self, shape, dtype, device, data, *, initialize, managed=False, host=None):
         self._configure(shape, dtype, device)
 
         initial = None
@@ -1099,12 +1268,13 @@ class Buffer:
         if device == "cpu":
             self._array = np.empty(self._storage_shape, dtype=self._dtype.scalar) if initial is None else initial
         else:
-            self._host = _native_compute_host()
+            self._host = _native_compute_host() if host is None else host
             _collect_launch_retirements()
             layout = self.element_count, self._dtype.scalar.name, self._dtype.lanes
             self._native = self._host.create_buffer(*layout, managed=True) if managed else self._host.create_buffer(*layout)
             if self._native is None:
                 return False
+            self._acquire_native_view(self._native)
             _gpu_buffers.add(self)
             if initial is not None:
                 _queue_buffer_update(self, initial.tobytes(order="C"), 0)
@@ -1137,6 +1307,43 @@ class Buffer:
     @property
     def readonly(self) -> bool:
         return self._readonly
+
+    def _enable_overwrite_storage_reuse(self) -> None:
+        if self._device == "gpu" and self._native is not None and not self._readonly:
+            fn = getattr(self._native, "enable_overwrite_storage_reuse", None)
+            if fn is not None:
+                fn()
+
+    @property
+    def _is_unleased(self) -> bool:
+        if self._closed or self._readonly or self._deferred_source is not None:
+            return False
+        if self._device == "cpu":
+            return self._array is not None and self._array.flags.writeable
+        return self._native is not None and bool(getattr(self._native, "is_unleased", False))
+
+    @property
+    def ready(self) -> bool:
+        """Whether the buffer has a published value that can be read now."""
+        return not self._closed and (self._deferred_source is None or self._deferred_source.ready)
+
+    @property
+    def done(self) -> bool:
+        return self._deferred_source is None or self._deferred_source.done
+
+    @property
+    def error(self) -> str:
+        return "" if self._deferred_source is None else self._deferred_source.error
+
+    @property
+    def deferred(self) -> bool:
+        """Whether this buffer still obtains its value from a producer."""
+        return self._deferred_source is not None
+
+    @property
+    def stamp(self):
+        """The published observation's clock stamp, if provided by its producer."""
+        return self._stamp if self._deferred_source is None else self._deferred_source.stamp
 
     @property
     def description(self) -> BufferDescription:
@@ -1183,6 +1390,20 @@ class Buffer:
     def _require_open(self) -> None:
         if self._closed:
             raise RuntimeError("inx.buffer is closed")
+        if self._deferred_source is not None:
+            source = self._deferred_source
+            storage = source.buffer()
+            try:
+                self._array, self._native, self._host = storage._array, storage._native, storage._host
+                self._byte_offset, self._usage = storage._byte_offset, storage._usage
+                self._stamp = source.stamp
+                self._deferred_source = None
+                self._description = None
+                if self._native is not None:
+                    self._acquire_native_view(self._native)
+                    _gpu_buffers.add(self)
+            finally:
+                storage._close(flush=False)
         if self._native is not None:
             assert_runtime_owner_thread()
 
@@ -1192,11 +1413,17 @@ class Buffer:
             raise RuntimeError("inx.buffer view is read-only")
 
     def _input_array(self, data) -> np.ndarray:
+        from infernux.nn._tensor import Tensor
+
         if isinstance(data, Buffer):
             data._require_open()
             if data.device != "cpu":
                 raise TypeError("GPU-to-GPU copies require the compute copy operation")
             source = data._array
+        elif isinstance(data, Tensor):
+            if data.device != "cpu":
+                raise TypeError("GPU-to-GPU copies require the compute copy operation")
+            source = data.detach().numpy()
         else:
             source = data
         from infernux.math import vector2, vector3, vector4
@@ -1310,7 +1537,13 @@ class Buffer:
 
     @_automatic_cost
     def fill(self, value) -> None:
-        """Fill every element and explicitly publish it to the selected device."""
+        """Fill every element and publish it to the selected device."""
+        self._require_open()
+        self._require_writable()
+        if self.device == "gpu" and self.nbytes >= 4096 and self._dtype.lanes == 1 and self._dtype.name in {"float32", "int32", "uint32"}:
+            scalar = self._dtype.scalar.type(value).item()
+            launch(_gpu_fill_scalar, (self, scalar))
+            return
         if self._dtype.lanes > 1 and hasattr(value, "x"):
             value = tuple(getattr(value, axis) for axis in "xyzw"[: self._dtype.lanes])
         shape = (self.element_count, self._dtype.lanes) if self._dtype.lanes > 1 else (self.element_count,)
@@ -1320,6 +1553,23 @@ class Buffer:
 
     def zero(self) -> None:
         """Set every byte in the typed element range to zero."""
+        self._require_open()
+        self._require_writable()
+        if self.device == "gpu" and self.nbytes >= 4096 and self._byte_offset % 4 == 0 and self.nbytes % 4 == 0:
+            words = self.nbytes // 4
+            word_view = Buffer._wrap_native(
+                self._native,
+                shape=(words,),
+                dtype=np.uint32,
+                device="gpu",
+                byte_offset=self._byte_offset,
+                host=self._host,
+            )
+            try:
+                launch(_gpu_fill_scalar, (word_view, 0))
+            finally:
+                word_view._close(flush=False)
+            return
         self.fill(0)
 
     @_automatic_cost
@@ -1329,6 +1579,11 @@ class Buffer:
         if self._array is None:
             raise RuntimeError("GPU buffers require get_data() before NumPy access")
         return self._array.copy() if copy else self._array
+
+    def cpu(self) -> "Buffer":
+        """Return this buffer on CPU (or read back a CPU copy when resident on GPU)."""
+        self._require_open()
+        return self if self.device == "cpu" else self.get_data()
 
     def view(self, *, offset: int = 0, count: int | None = None, readonly: bool = False,
              shape: int | tuple[int, ...] | None = None) -> "Buffer":
@@ -1365,6 +1620,8 @@ class Buffer:
         result._closed = False
         result._host = self._host
         result._native = self._native
+        result._view_acquired = False
+        result._view_native = None
         result._mesh_attribute_state = None
         result._dependent_resources = []
         result._launch_owners = weakref.WeakSet()
@@ -1374,6 +1631,13 @@ class Buffer:
         result._ownership = "borrowed"
         result._readonly = self._readonly or readonly
         result._description = None
+        result._stamp = self._stamp
+        if hasattr(self, "_mmap_owner"):
+            result._mmap_owner = self._mmap_owner
+        if hasattr(self, "_slab_backing"):
+            result._slab_backing = self._slab_backing
+        if hasattr(self, "_slab_key"):
+            result._slab_key = self._slab_key
         if self._array is None:
             result._array = None
         else:
@@ -1391,6 +1655,7 @@ class Buffer:
                 # without checks or copies on each access.
                 result._array.flags.writeable = False
         if result._device == "gpu":
+            result._acquire_native_view(result._native)
             _gpu_buffers.add(result)
         return result
 
@@ -1428,6 +1693,11 @@ class Buffer:
     def _close(self, *, flush: bool) -> None:
         """Share cleanup; only a retired private value may skip public FIFO flush."""
         if self._closed:
+            self._release_native_view()
+            return
+        if self._deferred_source is not None:
+            self._deferred_source = None
+            self._closed = True
             return
         self._require_open()
         if not flush and (self._mesh_attribute_state is not None or self._dependent_resources):
@@ -1448,6 +1718,7 @@ class Buffer:
         for dependent in dependents:
             dependent.close()
         _gpu_buffers.discard(self)
+        self._release_native_view()
         self._native = None
         self._host = None
         self._array = None
@@ -1465,6 +1736,27 @@ class Buffer:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
+    @classmethod
+    def from_tensor(cls, tensor, *, shape: int | tuple[int, ...] | None = None, writable: bool = False) -> "Buffer":
+        """Create a zero-copy ``Buffer`` view over a contiguous CPU or GPU ``nn.Tensor``."""
+        from infernux.nn._tensor import Tensor
+
+        if not isinstance(tensor, Tensor):
+            raise TypeError(f"Buffer.from_tensor expects an nn.Tensor, got {type(tensor).__name__}")
+        return tensor.as_buffer(shape=shape, writable=writable)
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        if self._device == "cpu":
+            return (1, 0)
+        if self._host is not None and getattr(self._host, "shader_target", "spirv") == "wgsl":
+            return (15, 0)
+        return (7, 0)
+
+    def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+        from infernux.nn._tensor import as_tensor
+
+        return as_tensor(self).__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
+
 
 class _BufferCapacityPending(Exception):
     """A managed preparation can continue once the device has room."""
@@ -1476,694 +1768,6 @@ def _managed_empty(*, shape, dtype, device):
         raise _BufferCapacityPending
     return value
 
-
-@dataclass(frozen=True)
-class _TransferStep:
-    kind: str
-    begin: int
-    end: int
-    allocate: bool = False
-
-    @property
-    def domain(self):
-        return "gpu" if self.kind in ("upload", "device_copy", "readback", "submit") else "host"
-
-
-def _transfer_chunk_bytes(chunk_bytes, itemsize):
-    result = chunk_bytes // itemsize * itemsize
-    if not result:
-        raise ValueError("transfer_bytes must fit at least one complete element")
-    return result
-
-
-def _transfer_prepare_bytes(nbytes, source_storage, target_storage):
-    if source_storage == target_storage:
-        return 0
-    if target_storage == "gpu":
-        from infernux.lib import _Infernux
-
-        return nbytes + _Infernux._compute_upload_staging_bytes(nbytes)
-    return 2 * nbytes
-
-
-def _fit_aligned_range(extent, itemsize, fits):
-    maximum = max(0, extent // itemsize * itemsize)
-    if not maximum or fits(maximum):
-        return maximum
-    # Staging pages change size in steps. Find the largest whole-element range
-    # within the actual working set, including at a page-class boundary.
-    lo, hi = 0, maximum // itemsize
-    while lo < hi:
-        middle = (lo + hi + 1) // 2
-        if fits(middle * itemsize):
-            lo = middle
-        else:
-            hi = middle - 1
-    return lo * itemsize
-
-
-def _fit_transfer_chunk(chunk_bytes, itemsize, available, source_storage, target_storage):
-    return _fit_aligned_range(chunk_bytes, itemsize,
-        lambda size: _transfer_prepare_bytes(size, source_storage, target_storage) <= available)
-
-
-def _transfer_work(nbytes, chunk_bytes, *, source_storage, target_storage, begin=0,
-                   pending_end=0, allocate=True, prepared=False, accepted=False, readback_ready=False):
-    """Numerical recipe shared by live cursors and future model-entry layouts.
-
-    Storage names describe physical CPU/GPU storage; a web CPU fallback still
-    has CPU storage. This function owns and allocates no Buffer or device work.
-    """
-    blocks = []
-
-    def block(first, last, kind=None):
-        action = (kind if kind is not None else "copy_host" if source_storage == target_storage == "cpu" else
-                  "device_copy" if source_storage == target_storage == "gpu" else
-                  "upload" if target_storage == "gpu" else "readback")
-        steps = (_TransferStep(action, first, last, allocate),)
-        if action in ("readback", "submit") and target_storage == "cpu":
-            steps += (_TransferStep("materialize", first, last),)
-        return steps
-
-    if readback_ready or accepted and target_storage == "cpu":
-        blocks.append(((_TransferStep("materialize", begin, pending_end, allocate),), 1))
-        begin, allocate = pending_end, False
-    elif accepted:
-        begin = pending_end
-    elif prepared:
-        blocks.append((block(begin, pending_end, "submit"), 1))
-        begin, allocate = pending_end, False
-    if begin < nbytes and allocate:
-        end = min(nbytes, begin+chunk_bytes)
-        blocks.append((block(begin, end), 1))
-        begin, allocate = end, False
-    full, tail = divmod(nbytes-begin, chunk_bytes)
-    middle = full if tail else max(0, full-1)
-    if middle:
-        blocks.append((block(begin, begin+chunk_bytes), middle))
-        begin += middle*chunk_bytes
-    if begin < nbytes:
-        blocks.append((block(begin, nbytes), 1))
-    return tuple(blocks)
-
-
-def _transfer_host_key(identity, nbytes, step, *, finalizing=False):
-    return ("transfer-host", *identity, step.kind, step.end-step.begin,
-            nbytes if step.allocate else None, finalizing)
-
-
-def _freeze_cpu_buffer(source, frame_work):
-    """One atomic host snapshot shared by transfer and numerical admission."""
-    reservation = frame_work.try_reserve_cpu_storage(source.nbytes)
-    if reservation is None:
-        raise ValueError("CPU source capture exceeds host storage capacity")
-    snapshot = None
-    try:
-        snapshot = Buffer._empty(shape=source.shape, dtype=source.dtype, device="cpu")
-        # Borrowed Buffer views and NumPy slices retain the owning ndarray.
-        # Request retirement alone does not prove the allocation was freed.
-        weakref.finalize(snapshot._array, lambda claim: None, reservation)
-        np.copyto(snapshot._array, source._array.reshape(snapshot._storage_shape), casting="no")
-        snapshot._array.flags.writeable = False
-        snapshot._readonly = True
-        snapshot._description = None
-        return snapshot
-    except BaseException:
-        if snapshot is not None:
-            snapshot._close(flush=False)
-        raise
-    finally:
-        # An exception traceback can retain this frame after a failed allocation.
-        reservation = None
-
-
-def _freeze_gpu_buffer(source):
-    """Retain one accepted GPU value without copying it at capture time."""
-    _accepted_buffer_version(source)
-    return _freeze_gpu_storage(source)
-
-
-def _freeze_gpu_storage(source):
-    value = source.view(readonly=True)
-    try:
-        value._native = source._native.freeze()
-        value._description = None
-        return value
-    except BaseException:
-        value._close(flush=False)
-        raise
-
-
-def _accepted_buffer_version(source):
-    if int(source._host.identity) != int(_native_compute_host().identity):
-        raise ValueError("source must belong to the active engine")
-    if not int(source._native.last_write_serial) or not source._native.has_initialized_range(source._byte_offset, source.nbytes):
-        raise ValueError("source requires an accepted producer for its full range")
-    version = tuple(source._native.last_write_submission)
-    if not _buffer_version_current(source, version):
-        raise ValueError("source has an unaccepted writer")
-    return version
-
-
-def _buffer_version_current(source, version):
-    if source.closed or tuple(source._native.last_write_submission) != version:
-        return False
-    stream = _command_streams().get(int(source._host.identity))
-    return stream is None or not _has_pending_write(stream, source._native)
-
-
-class _CommandValueLease:
-    """One logical input view at one ordinary compute packet's acceptance."""
-    device = "gpu"
-
-    def __init__(self, identity, source, shape):
-        self.identity, self.shape = identity, shape
-        self.layout = source._dtype
-        self.dtype = self.layout.scalar
-        self.storage = source.view(readonly=True)
-        self.done = False
-        self.error = ""
-
-    @property
-    def ready(self):
-        return self.done and self.storage is not None
-
-    @property
-    def transfer_key(self):
-        return self.identity
-
-    @property
-    def storage_claims(self):
-        return _storage_blocks((self.storage,))
-
-    def publish(self, completion):
-        source = self.storage
-        try:
-            # Native acceptance stamps this packet's ticket on its writes
-            # before this callback. No other submission can write in between.
-            # The frozen allocation retains its full native device/queue ticket.
-            if (source._native.last_write_serial != completion.submission_serial or
-                    not source._native.has_initialized_range(source._byte_offset, source.nbytes)):
-                raise ValueError("compute producer did not initialize the complete input range")
-            self.storage = _freeze_gpu_storage(source)
-            self.done = True
-        except Exception as error:
-            self.reject(str(error) or "compute producer capture failed")
-
-    def reject(self, reason):
-        self.storage = None
-        self.error = reason
-        self.done = True
-
-    def acquire(self):
-        return self.storage.view(readonly=True)
-
-
-class _CommandBufferSource(BufferSource):
-    def __init__(self, lease, requires_grad):
-        super().__init__(lease)
-        self._layout = lease.layout
-        self._requires_grad = requires_grad
-
-    @property
-    def dtype(self):
-        return self._layout if self._layout.lanes > 1 else super().dtype
-
-    @property
-    def requires_grad(self):
-        return self._requires_grad
-
-
-def _pending_managed_source(source, *, shape=None, requires_grad=False):
-    """Capture the writer preceding a managed call without admitting its FIFO."""
-    if (not getattr(_command_recording, "automatic_depth", 0) or _explicit_recording_depth()
-            or source._native is None):
-        return None
-    source._require_open()
-    stream = _command_streams().get(int(source._host.identity))
-    if stream is None or stream["failure"] is not None:
-        return None
-    if _has_open_write(stream, source._native):
-        _seal_commands(stream)
-    packet = next((item for item in reversed(stream["pending"])
-                   if item.native.has_pending_write(source._native)), None)
-    if packet is None:
-        return None
-    shape = source.shape if shape is None else shape
-    key = (id(source._native), source._byte_offset, source.nbytes, shape, source.dtype)
-    if packet.sources is None:
-        packet.sources = weakref.WeakValueDictionary()
-    lease = packet.sources.get(key)
-    if lease is None:
-        lease = _CommandValueLease(("compute-packet", next(_command_source_ids)), source, shape)
-        packet.sources[key] = lease
-    return _CommandBufferSource(lease, requires_grad)
-
-
-class _TransferCursor:
-    """One private copied value, one packet or completed readback at a time."""
-
-    def __init__(self, source, device, chunk_bytes):
-        self.shape, self.dtype, self.nbytes = source.shape, source._dtype, source.nbytes
-        # Larger Vulkan uploads use the same capacity-checked staging pool.
-        self.chunk_bytes = _transfer_chunk_bytes(chunk_bytes, self.dtype.itemsize)
-        self.device = device
-        self.host = source._host
-        if device == "gpu":
-            self.host = _native_compute_host()
-        if source._native is not None:
-            self.source_version = _accepted_buffer_version(source)
-        else:
-            self.source_version = None
-        self.source = _freeze_gpu_buffer(source) if source._native is not None else source.view(readonly=True)
-        self._owned_source = False
-        self.target = self.snapshot = self.readback = None
-        self.completed_bytes = self.pending_end = 0
-        self.readback_ready = False
-
-    @classmethod
-    def _take_owned_cpu(cls, source, device, chunk_bytes):
-        """Consume an unpublished CPU allocation after its writer has finished.
-
-        The engine caller retains no writable NumPy aliases. The original
-        wrapper closes only after construction succeeds; this cursor keeps the
-        readonly source allocation, without another full-size snapshot.
-        """
-        source._require_open()
-        if source.device != "cpu" or source._ownership != "owned" or source._readonly:
-            raise ValueError("private transfer requires an owned writable CPU allocation")
-        result = cls(source, device, chunk_bytes)
-        try:
-            source._close(flush=False)
-        except BaseException:
-            result.close()
-            raise
-        result._owned_source = True
-        return result
-
-    @property
-    def done(self):
-        return self.completed_bytes == self.nbytes
-
-    @property
-    def execution_domain(self):
-        return "gpu" if self.next_step().domain == "gpu" else "cpu"
-
-    def remaining_work(self, *, prepared=False, accepted=False):
-        """Pure, bounded-size recipe from this cursor's actual byte position.
-
-        Each pair contains a small tuple of actions and its repeat count. A
-        readback alternates device copy and host materialization per block;
-        long buffers never require a descriptor per byte range. Packet facts
-        belong to the caller: a prepared range has not necessarily executed.
-        The recipe completes data movement, not its consumer's publication.
-        """
-        return _transfer_work(self.nbytes, self.chunk_bytes,
-            source_storage=self.source_storage, target_storage=self.target_storage,
-            begin=self.completed_bytes, pending_end=self.pending_end, allocate=self.target is None,
-            prepared=prepared, accepted=accepted, readback_ready=self.readback_ready)
-
-    def next_step(self, *, prepared=False):
-        work = self.remaining_work(prepared=prepared)
-        return (work[0][0][0] if work else
-                _TransferStep("complete", self.nbytes, self.nbytes, self.target is None))
-
-    @property
-    def cost_identity(self):
-        return self.source.device, self.device, self.source.dtype, 0 if self.host is None else int(self.host.identity)
-
-    def host_cost_key(self, step, *, finalizing=False):
-        return _transfer_host_key(self.cost_identity, self.nbytes, step, finalizing=finalizing)
-
-    @property
-    def reserved_bytes(self):
-        return self.nbytes * (2 if self.source_version is None and not self._owned_source else 1)
-
-    @property
-    def source_storage(self):
-        return "cpu" if self.source_version is None else "gpu"
-
-    @property
-    def target_storage(self):
-        return self.device if self.host is not None else "cpu"
-
-    @property
-    def prepare_bytes(self):
-        return _transfer_prepare_bytes(min(self.chunk_bytes, self.nbytes - self.completed_bytes),
-                                       self.source_storage, self.target_storage)
-
-    def limit_chunk(self, available):
-        if self.prepare_bytes <= available:
-            return
-        chunk = _fit_transfer_chunk(min(self.chunk_bytes, self.nbytes - self.completed_bytes),
-                                    self.dtype.itemsize, available, self.source_storage, self.target_storage)
-        if not chunk:
-            raise ValueError("transfer preparation cannot fit one element in numerical capacity")
-        self.chunk_bytes = chunk
-
-    @property
-    def native_blocks(self):
-        return (() if self.readback is None else
-                tuple(_native_storage_blocks(int(self.host.identity), self.readback)))
-
-    def capture_source(self, frame_work):
-        """Freeze CPU input once; a read-only alias alone is not a snapshot."""
-        if self.source_version is not None or self._owned_source:
-            return
-        old = self.source
-        snapshot = _freeze_cpu_buffer(old, frame_work)
-        self.source = self.snapshot = snapshot
-        old._close(flush=False)
-
-    def is_current(self):
-        if self.source.closed:
-            return False
-        if self.source_version is None:
-            return True
-        if not _buffer_version_current(self.source, self.source_version):
-            return False
-        return (self.readback is None or not int(self.readback.submission_serial)
-                or tuple(self.readback.source_write_submission) == self.source_version)
-
-    def ensure_target(self):
-        if self.target is None:
-            self.target = _managed_empty(shape=self.shape, dtype=self.dtype, device=self.device)
-
-    def next_range(self):
-        step = self.next_step()
-        return step.begin, step.end
-
-    def copy_host_range(self, begin, end):
-        np.copyto(self.target._array.view(np.uint8).reshape(-1)[begin:end],
-                  self.source._array.view(np.uint8).reshape(-1)[begin:end], casting="no")
-        self.completed_bytes = end
-
-    def prepare(self, begin, end):
-        assert_runtime_owner_thread()
-        if _recording_depth():
-            raise RuntimeError("managed GPU work cannot prepare inside compute.recording")
-        commands = {"updates": [], "dispatches": [], "updated": set(), "mesh_attributes": {}}
-        reads = ()
-        copies = ()
-        packet = None
-        try:
-            kind = self.next_step().kind
-            if kind == "device_copy":
-                copies = ((self.source._native, self.target._native, self.source._byte_offset + begin,
-                           self.target._byte_offset + begin, end - begin),)
-            elif kind == "upload":
-                data = memoryview(self.source._array).cast("B")[begin:end]
-                commands["updates"].append((self.target._native, data, self.target._byte_offset + begin))
-            else:
-                reads = ((self.source._native, self.source._byte_offset + begin, end - begin),)
-            packet = _prepare_commands(self.host, commands, reads, copies=copies)
-            if self.device == "cpu":
-                self.readback = packet.native.readback(0)
-            self.pending_end = end
-            return packet
-        except BaseException:
-            if packet is not None:
-                _cancel_work_commands(self.host, packet)
-            raise
-        finally:
-            for values in commands.values():
-                values.clear()
-            commands.clear()
-            data = reads = copies = None
-
-    def consume_execution(self):
-        if self.device == "gpu":
-            self.completed_bytes = self.pending_end
-            self.pending_end = 0
-        else:
-            self.readback_ready = True
-
-    def discard_prepared(self):
-        if self.readback is not None:
-            self.readback.cancel()
-            self.readback = None
-        self.pending_end = 0
-
-    def materialize(self):
-        """Only called with owner credit after the exact copy completion."""
-        scalar_bytes = int(self.dtype.scalar.itemsize)
-        target = self.target._array.reshape(-1)[
-            self.completed_bytes // scalar_bytes:self.pending_end // scalar_bytes]
-        self.readback.copy_into(target)
-        self.completed_bytes = self.pending_end
-        self.pending_end = 0
-        self.readback = None
-        self.readback_ready = False
-
-    def close(self):
-        if self.readback is not None:
-            self.readback.cancel()
-            self.readback = None
-        for value in (self.source, self.target):
-            if value is not None:
-                value._close(flush=False)
-        self.source = self.target = self.snapshot = self.host = None
-
-
-def transfer(source: Buffer | BufferSource, *, device: Literal["cpu", "gpu"], finish_within_frames=None, finish_within_ms=None, budget=None):
-    """Release a budgeted copy; result stays private until complete.
-
-    CPU input is captured once during release and must not be concurrently
-    modified during that capture. GPU input retains its accepted value or the
-    value of its preceding writer in an automatic engine callback. A pending
-    writer or BufferSource uses the same request, host budget and completion
-    window once its value can bind. Ordinary buffer read/write methods retain
-    their synchronous semantics.
-    """
-    from infernux.application import Application
-
-    engine = Application._current_engine()
-    if engine is None:
-        raise RuntimeError("managed transfers require an active Engine")
-    owner = engine._cpu_work(budget)
-    request = owner.release_transfer(source, device=device, window_opportunities=finish_within_frames,
-                                     finish_within_ms=finish_within_ms)
-    return engine._wake_cpu_request(owner, request)
-
-
-def _copy_gpu_into(source, target):
-    """Record an ordered byte copy into existing storage, including view offsets."""
-    source._require_open()
-    target._require_writable()
-    if (source._native is None or target._native is None or source.nbytes != target.nbytes
-            or int(source._host.identity) != int(target._host.identity)):
-        raise ValueError("GPU copy requires equal byte ranges on one compute host")
-    stream = _command_stream(source._host)
-    _seal_commands(stream)
-    packet = _seal_commands(stream, source=dict(updates=[], dispatches=[], updated=set(), mesh_attributes={}),
-        copies=((source._native, target._native, source._byte_offset, target._byte_offset, source.nbytes),))
-    _record_activity()
-    return packet
-
-
-@_automatic_cost
-def _copy_buffers(sources, device):
-    """Copy an independent value set at one ordinary FIFO boundary.
-
-    New destinations cannot alias the sources. Uploads and device copies may
-    therefore share a packet; GPU reads share one snapshot packet. Managed
-    transfers continue to use their resumable transfer cursor and frame budget.
-    """
-    sources = tuple(sources)
-    for source in sources:
-        source._require_open()
-    if not sources:
-        return ()
-    targets, reads, updates, copies = [], [], [], []
-    packet = host = None
-    try:
-        if device == "cpu":
-            moving = tuple((index, source) for index, source in enumerate(sources) if source._array is None)
-            targets = [None] * len(sources)
-            for index, source in enumerate(sources):
-                if source._array is not None:
-                    targets[index] = Buffer(shape=source.element_count, dtype=source._dtype,
-                                             device="cpu", data=source.numpy(copy=False))
-            if moving:
-                host = moving[0][1]._host
-                stream, packet, reads = _prepare_readbacks(host,
-                    ((source, source._byte_offset, source.nbytes) for _, source in moving),
-                    ((source._dtype, source.shape) for _, source in moving))
-                _drain_commands(stream, block=True, until=packet)
-                _remove_empty_stream(stream)
-                for (index, _), read in zip(moving, reads, strict=True):
-                    targets[index] = read.get_data()
-        elif device == "gpu":
-            if _recording_depth():
-                raise RuntimeError("owned GPU copies cannot start inside compute.recording")
-            host = _native_compute_host()
-            for source in sources:
-                target = Buffer._empty(shape=source.element_count if source._array is not None else source.shape,
-                                       dtype=source._dtype, device="gpu")
-                targets.append(target)
-                if source._array is not None:
-                    updates.append((target._native, source._array.tobytes(order="C"), 0))
-                else:
-                    copies.append((source._native, target._native, source._byte_offset, 0, source.nbytes))
-            stream = _command_stream(host)
-            _seal_commands(stream)
-            packet = _seal_commands(stream,
-                source=dict(updates=updates, dispatches=[], updated=set(), mesh_attributes={}), copies=copies)
-            _record_activity()
-            _drain_commands(stream, block=True, until=packet)
-            _remove_empty_stream(stream)
-        else:
-            raise ValueError("copy device must be 'cpu' or 'gpu'")
-        return tuple(targets)
-    except BaseException:
-        for read in reads:
-            read.cancel()
-        if packet is not None and packet.completion is None:
-            _cancel_work_commands(host, packet)
-        for target in targets:
-            if target is not None:
-                target._close(flush=False)
-        raise
-    finally:
-        updates.clear()
-        copies.clear()
-        sources = targets = reads = ()
-        packet = host = None
-
-
-class Readback:
-    """An explicit CPU snapshot of one buffer range.
-
-    ``done`` only polls the exact GPU submission. ``get_data`` first admits
-    this request in FIFO order, then waits and returns its CPU snapshot.
-    ``cancel`` abandons the result without waiting; submitted GPU work completes
-    normally and its storage retires with the engine queue.
-
-    The first GPU ``get_data(out)`` writes directly into ``out`` and retains it
-    as the result. Later ``get_data()`` returns that same mutable CPU Buffer;
-    editing or closing it affects subsequent access. CPU requests already own
-    their immediate snapshot before ``get_data`` is called.
-    """
-
-    def __init__(self, dtype: _BufferDType, shape: tuple[int, ...], *, task=None,
-                 immediate: Buffer | None = None, host=None, packet=None) -> None:
-        if host is not None or task is not None:
-            assert_runtime_owner_thread()
-        self._dtype = dtype
-        self._shape = shape
-        self._task = task
-        self._result = immediate
-        self._host = host
-        self._packet = packet
-        self._cancelled = False
-        self._source_write_submission = None
-        if host is not None or task is not None:
-            _readbacks.add(self)
-
-    @property
-    def done(self) -> bool:
-        if self._host is not None or self._task is not None:
-            assert_runtime_owner_thread()
-        return self.cancelled or self._result is not None or bool(self._task.done)
-
-    @property
-    def cancelled(self) -> bool:
-        return self._cancelled or (self._task is not None and bool(self._task.cancelled))
-
-    @property
-    def source_write_submission(self) -> tuple[int, int, int] | None:
-        """Actual (device, queue, serial), retained after CPU materialization.
-
-        None means no GPU copy has been accepted, or this is a CPU snapshot.
-        Producer acceptance is distinct from completion of the GPU copy.
-        """
-        self._capture_source_write_submission()
-        return self._source_write_submission
-
-    @property
-    def source_write_serial(self) -> int | None:
-        """Queue-local diagnostic counter; use source_write_submission for identity."""
-        value = self.source_write_submission
-        return None if value is None else value[2]
-
-    def _capture_source_write_submission(self) -> None:
-        if self._task is not None:
-            assert_runtime_owner_thread()
-            if self._source_write_submission is None and int(self._task.submission_serial) != 0:
-                self._source_write_submission = tuple(self._task.source_write_submission)
-
-    def cancel(self) -> bool:
-        """Abandon an unconsumed result, not the submitted GPU commands.
-
-        Returns False if already cancelled or if a CPU result is available.
-        No polling, waiting or device-to-host mapping is performed.
-        """
-        if self._cancelled or self._result is not None:
-            return False
-        if self._host is not None or self._task is not None:
-            assert_runtime_owner_thread()
-        if self._task is not None:
-            self._capture_source_write_submission()
-            self._task.cancel()
-        if self._packet is not None and self._packet.native is not None and not self._packet.native.has_work:
-            # Empty read-only packets have no producer to preserve. Remove
-            # them without recording a GPU no-op or admitting unrelated work.
-            self._packet.native.cancel()
-            stream = _command_streams()[int(self._host.identity)]
-            stream["pending"].remove(self._packet)
-            self._packet.native = None
-            _remove_empty_stream(stream)
-        self._cancelled = True
-        self._task = None
-        self._host = None
-        self._packet = None
-        _readbacks.discard(self)
-        return True
-
-    @_automatic_cost
-    def get_data(self, out: Buffer | None = None) -> Buffer:
-        if self._host is not None or self._task is not None:
-            assert_runtime_owner_thread()
-        if self.cancelled:
-            raise RuntimeError("Readback result was cancelled")
-        if self._result is not None:
-            self._result._require_open()
-            if out is None or out is self._result:
-                return self._result
-            out = _readback_destination(self._dtype, self._shape, out)
-            np.copyto(out._array.reshape(self._result._array.shape), self._result._array, casting="no")
-            return out
-        result = _readback_destination(self._dtype, self._shape, out)
-        try:
-            self._admit()
-            self._task.copy_into(result._array)
-        except BaseException:
-            if out is None:
-                result.close()
-            raise
-        self._result = result
-        self._task = None
-        self._host = None
-        self._packet = None
-        _readbacks.discard(self)
-        return result
-
-    def _admit(self) -> None:
-        """Admit only through this snapshot's FIFO position, then keep identity."""
-        if self._packet is not None and self._packet.native is not None:
-            stream = _command_streams()[int(self._host.identity)]
-            _drain_commands(stream, block=True, until=self._packet)
-            _remove_empty_stream(stream)
-        self._capture_source_write_submission()
-
-    @_automatic_cost
-    def _take_bytes(self) -> bytes:
-        if self._host is not None or self._task is not None:
-            assert_runtime_owner_thread()
-        if self.cancelled:
-            raise RuntimeError("Readback result was cancelled")
-        self._admit()
-        return self._task.get_bytes()
 
 
 def _vector_tuple(value, lanes: int) -> tuple[float, ...]:
@@ -2543,9 +2147,199 @@ def _advance_transform_bindings(bindings, index: int) -> int:
     )
 
 
-def buffer(*, shape, dtype=float, device: Literal["cpu", "gpu"], data=None) -> Buffer:
+_BUFFER_UNSET = object()
+
+
+def buffer(
+    source=_BUFFER_UNSET,
+    *,
+    shape=_BUFFER_UNSET,
+    dtype=_BUFFER_UNSET,
+    device: Literal["cpu", "gpu"] | object = _BUFFER_UNSET,
+    data=None,
+) -> Buffer:
     """Create typed engine storage on an explicit CPU or GPU device."""
-    return Buffer(shape=shape, dtype=dtype, device=device, data=data)
+    if source is _BUFFER_UNSET:
+        if shape is _BUFFER_UNSET or device is _BUFFER_UNSET:
+            raise TypeError("buffer() missing required keyword-only arguments: 'shape' and/or 'device'")
+        use_dt = float if dtype is _BUFFER_UNSET else dtype
+        return Buffer(shape=shape, dtype=use_dt, device=device, data=data)  # type: ignore[arg-type]
+
+    if data is not None:
+        raise TypeError("buffer() accepts positional source or keyword data=, not both")
+
+    from infernux._compiler.kernel_contract import ARRAY_KINDS
+    from infernux.lib import _Infernux
+    from infernux.nn._tensor import Tensor, as_tensor
+
+    if isinstance(source, Buffer):
+        target_dev = source.device if device is _BUFFER_UNSET else device
+        if target_dev == source.device and shape is _BUFFER_UNSET and dtype is _BUFFER_UNSET:
+            return source
+        arr = source.numpy(copy=False) if source.device == "cpu" else source.get_data().numpy(copy=True)
+        source = arr
+
+    if isinstance(source, _Infernux._TensorBuffer):
+        source = as_tensor(source)
+
+    if isinstance(source, Tensor):
+        target_dev = source.device if device is _BUFFER_UNSET else device
+        t_src = source if target_dev == source.device else source.to(device=target_dev)  # type: ignore[arg-type]
+        if dtype is _BUFFER_UNSET and t_src._dtype_desc.name in ARRAY_KINDS:
+            return t_src.as_buffer(
+                shape=None if shape is _BUFFER_UNSET else shape,  # type: ignore[arg-type]
+                writable=not t_src._data._readonly,
+            )
+        source = t_src.detach().cpu().numpy()
+        if device is _BUFFER_UNSET:
+            device = target_dev
+
+    if device is _BUFFER_UNSET:
+        raise TypeError("buffer() requires explicit device='cpu' or device='gpu'")
+
+    arr = np.asarray(source)
+    if dtype is _BUFFER_UNSET:
+        if arr.dtype == np.dtype(np.bool_) or arr.dtype == np.dtype(np.uint8) or arr.dtype == np.dtype(np.uint16):
+            arr = arr.astype(np.uint32)
+            use_dt = np.uint32
+        elif arr.dtype == np.dtype(np.int8) or arr.dtype == np.dtype(np.int16):
+            arr = arr.astype(np.int32)
+            use_dt = np.int32
+        elif arr.dtype == np.dtype(np.float16):
+            arr = arr.astype(np.float32)
+            use_dt = np.float32
+        else:
+            use_dt = arr.dtype if arr.dtype != np.dtype(object) else float
+    else:
+        use_dt = dtype
+
+    if shape is _BUFFER_UNSET:
+        bd = _buffer_dtype(use_dt)
+        if bd.lanes > 1 and arr.ndim >= 1 and arr.shape[-1] == bd.lanes:
+            use_shape = arr.shape[:-1] or (1,)
+        else:
+            use_shape = arr.shape or (1,)
+    else:
+        use_shape = shape
+    return Buffer(shape=use_shape, dtype=use_dt, device=device, data=arr)  # type: ignore[arg-type]
+
+
+def from_tensor(tensor, *, shape: int | tuple[int, ...] | None = None, writable: bool = False) -> Buffer:
+    """Create a zero-copy ``Buffer`` view over a contiguous CPU or GPU ``nn.Tensor``."""
+    return Buffer.from_tensor(tensor, shape=shape, writable=writable)
+
+
+def from_dlpack(ext_tensor, *, writable: bool = False) -> Buffer:
+    """Zero-copy import of a DLPack tensor into a ``compute.Buffer``."""
+    from infernux.nn._tensor import from_dlpack as _nn_from_dlpack
+
+    t = _nn_from_dlpack(ext_tensor)
+    return t.as_buffer(shape=t.shape or (1,), writable=writable)
+
+
+def _coerce_compute_param(value):
+    if isinstance(value, (Buffer, bool, int, float, np.integer, np.floating)):
+        return value
+    from infernux._compiler.kernel_contract import ARRAY_KINDS
+    from infernux.lib import _Infernux
+    from infernux.nn._tensor import Tensor, as_tensor
+
+    if isinstance(value, Tensor):
+        return value._cached_compute_buffer()
+    tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+    if tb_cls is not None and isinstance(value, tb_cls):
+        return as_tensor(value)._cached_compute_buffer()
+    return value
+
+
+def _coerce_compute_params(params: tuple) -> tuple:
+    if all(isinstance(v, (Buffer, bool, int, float, np.integer, np.floating)) for v in params):
+        return params
+    return tuple(_coerce_compute_param(v) for v in params)
+
+
+def _is_grid_int(value) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
+def _normalize_grid_counts(grid) -> tuple[int, int, int]:
+    if not 1 <= len(grid) <= 3:
+        raise ValueError("Slang dispatch requires one to three workgroup counts")
+    if any(not _is_grid_int(value) or not 0 < int(value) <= 0x7FFFFFFF for value in grid):
+        raise ValueError("Slang dispatch sizes must be positive int32 group counts")
+    return tuple(map(int, grid)) + (1,) * (3 - len(grid))  # type: ignore[return-value]
+
+
+def _unpack_launch_params(declaration, params, grid=(), push_constants=b""):
+    """Normalize one shared launch/Work signature without executing it."""
+    author = declaration._declaration if isinstance(declaration, _BoundKernel) else declaration
+    source = author._slang_source
+    sealed = tuple((author._sealed_artifacts or {}).values())
+    native = source is not None or (bool(sealed) and all(value.native_dispatch for value in sealed))
+    explicit = ((source is not None and source[2] is None) or
+                (bool(sealed) and all(value.explicit_dispatch for value in sealed)))
+    if not isinstance(push_constants, (bytes, bytearray, memoryview)):
+        raise TypeError("compute push_constants must be bytes-like")
+    pc = bytes(push_constants)
+    has_kw_pc = bool(pc)
+
+    groups = _normalize_grid_counts(grid) if grid else None
+
+    if params and isinstance(params[-1], tuple) and len(params[-1]) == 3 and all(_is_grid_int(v) for v in params[-1]):
+        if groups is not None:
+            raise ValueError("Specify workgroup counts either in *grid or as a trailing 3-int tuple, not both")
+        groups = _normalize_grid_counts(params[-1])
+        params = params[:-1]
+
+    if params and isinstance(params[-1], (bytes, bytearray, memoryview)):
+        if has_kw_pc:
+            raise ValueError("Specify push constants either in params or by keyword")
+        pc, params = bytes(params[-1]), params[:-1]
+    elif (
+        len(params) >= 4
+        and isinstance(params[-4], (bytes, bytearray, memoryview))
+        and all(_is_grid_int(v) for v in params[-3:])
+    ):
+        if has_kw_pc:
+            raise ValueError("Specify push constants either in params or by keyword")
+        if groups is not None:
+            raise ValueError("Specify workgroup counts either in *grid or in params, not both")
+        pc = bytes(params[-4])
+        groups = _normalize_grid_counts(params[-3:])
+        params = params[:-4]
+
+    if params and isinstance(params[-1], tuple) and len(params[-1]) == 3 and all(_is_grid_int(v) for v in params[-1]):
+        if groups is not None:
+            raise ValueError("Specify workgroup counts either in *grid or as a trailing 3-int tuple, not both")
+        groups = _normalize_grid_counts(params[-1])
+        params = params[:-1]
+
+    if pc and not native:
+        raise TypeError("Push constants require a Slang kernel")
+    if groups is not None:
+        if not native:
+            raise TypeError("Explicit workgroup counts require a Slang kernel")
+        if explicit:
+            params = (*params, *groups)
+    params = _coerce_compute_params(params)
+    # Existing inline/cooked Slang signatures carry groups_x/y/z as ordinary
+    # trailing scalar parameters. Keep them for specialization and validation.
+    return params, groups, pc
+
+
+def _normalize_push_constants(artifact, payload):
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError("compute push_constants must be bytes-like")
+    payload = bytes(payload)
+    size = int(getattr(artifact, "push_constant_bytes", 0))
+    if size == 0:
+        if payload:
+            raise ValueError(f"Kernel push constants require 0 bytes, got {len(payload)}")
+        return b""
+    minimum = int(getattr(artifact, "push_constant_min_bytes", 0)) or size
+    if not minimum <= len(payload) <= size:
+        raise ValueError(f"Kernel push constants require {minimum}..{size} bytes, got {len(payload)}")
+    return payload + bytes(size - len(payload))
 
 
 def statistics(*, reset: bool = False) -> Statistics:
@@ -2596,12 +2390,14 @@ def statistics(*, reset: bool = False) -> Statistics:
         )
         return values
     assert_runtime_owner_thread()
+    _flush_coalesced(host)
     try:
         raw = dict(host.get_statistics())
         if reset:
             host.reset_statistics()
     finally:
         if cached_host is None:
+            _flush_coalesced(host)
             host._release_lease()
     return Statistics(
         submission_count=int(raw["submission_count"]),
@@ -2681,8 +2477,9 @@ class _KernelExecutable:
                 layout = [(binding["binding"], binding["binding_type"]) for binding in bindings]
                 graph = ({"graph_metadata": base64.b64decode(metadata["graph_metadata"])}
                          if "graph_metadata" in metadata else {})
-                native = host._create_kernel_from_compiler(code, layout, entry_point=metadata["entry_point"],
-                                                           target=artifact.target, **graph)
+                native = host._create_kernel_from_compiler(
+                    code, layout, push_constant_bytes=int(metadata.get("push_constant_bytes", artifact.push_constant_bytes)),
+                    entry_point=metadata["entry_point"], target=artifact.target, **graph)
                 self.tasks.append((native, bindings, int(metadata["threads_per_group"])))
         except Exception:
             # A failed constructor is not registered in the declaration cache.
@@ -2701,7 +2498,7 @@ class _KernelExecutable:
         return int(indices[0])
 
     @staticmethod
-    def _launch_key(params, bounds=None, gradients=None):
+    def _launch_key(params, bounds=None, gradients=None, grid_override=None):
         import struct
 
         key = []
@@ -2719,10 +2516,18 @@ class _KernelExecutable:
         if gradients:
             key.append(("gradients", *sorted(gradients)))
             key.extend(("buffer", gradients[index]._generation) for index in sorted(gradients))
+        if grid_override is not None:
+            key.append(("grid", *grid_override))
         return tuple(key)
 
-    def prepare(self, params, *, gradients=None, begin=None, end=None, cache=True, for_graph=False):
+    def prepare(self, params, *, gradients=None, begin=None, end=None, cache=True, for_graph=False,
+                push_constants=b"", grid_override=None):
         _collect_launch_retirements()
+        push_constants = _normalize_push_constants(self.artifact, push_constants)
+        if grid_override is not None:
+            grid_override = tuple(map(int, grid_override))
+            if self.artifact.explicit_dispatch and tuple(params[-3:]) != grid_override:
+                raise ValueError("Explicit Slang workgroup counts must match the compiled parameter signature")
         if self.artifact.graph_domain is not None and not for_graph:
             raise ValueError("A graph texture domain requires prepared Work in a RenderGraph pass")
         bounds = self.artifact.range_bounds(params, begin=begin, end=end, host=self.host,
@@ -2736,7 +2541,7 @@ class _KernelExecutable:
         if bounds is not None and bounds[0] == bounds[1]:
             self.artifact.validate_resources(params, params[self.artifact.domain_parameter].element_count, host=self.host)
             return (), ()
-        launch_key = self._launch_key(params, bounds, gradients) if cache else None
+        launch_key = self._launch_key(params, bounds, gradients, grid_override) if cache else None
         prepared = self._prepared_launches.pop(launch_key, None) if cache else None
         if prepared is None:
             if cache:
@@ -2744,7 +2549,8 @@ class _KernelExecutable:
                 size = None if domain is None else params[domain].element_count
                 self.artifact.validate_resources(params, size, host=self.host)
             arguments = self.artifact.argument_bytes(params, bounds=bounds, gradients=gradients, host=self.host)
-            prepared = self._prepare_launch(params, bounds, arguments, gradients=gradients)
+            prepared = self._prepare_launch(params, bounds, arguments, gradients=gradients,
+                                            grid_override=grid_override)
             # Buffer layout, permissions and host are immutable for its unique
             # generation. close() invalidates these entries; native preparation
             # still resolves and validates the actual allocation on every use.
@@ -2764,9 +2570,15 @@ class _KernelExecutable:
         updates = []
         if prepared.arguments and int(prepared.argument_buffer.last_write_serial) == 0:
             updates.append((prepared.argument_buffer, prepared.arguments, 0))
-        return updates, prepared.dispatches
+        dispatches = (
+            [(d[0], d[1], d[2], push_constants, *d[4:]) for d in prepared.dispatches]
+            if push_constants
+            else prepared.dispatches
+        )
+        return updates, dispatches
 
-    def _prepare_launch(self, params, bounds, arguments, *, gradients=None) -> _PreparedLaunch:
+    def _prepare_launch(self, params, bounds, arguments, *, gradients=None,
+                        grid_override=None) -> _PreparedLaunch:
         prepared = _PreparedLaunch(arguments, None, [])
         native = resources = None
         try:
@@ -2780,24 +2592,28 @@ class _KernelExecutable:
             contract = self.artifact.continuation
             for native, bindings, threads_per_group in self.tasks:
                 resources = []
+                bound_buffers = []
                 accesses = []
                 reads, writes = [], []
                 for position, binding in enumerate(bindings):
                     kind = binding["resource_kind"]
                     if kind == "arguments":
                         resources.append(prepared.argument_buffer)
+                        bound_buffers.append(None)
                         accesses.append("read")
                         if contract.eligible or graph_dispatch:
                             reads.append((position, 0, int(prepared.argument_buffer.byte_size)))
                     elif kind == "external_buffer":
                         index = self._argument_index(binding)
-                        value = gradients[index] if binding.get("is_grad", False) else params[index]
+                        is_grad = bool(binding.get("is_grad", False))
+                        value = gradients[index] if is_grad else params[index]
                         if not isinstance(value, Buffer):
                             raise TypeError("Compiled GPU buffer binding does not match the launch parameters")
                         access = int(binding.get("access", 0))
                         if value.readonly and access in {2, 3}:
                             raise ValueError("GPU kernel writes a read-only inx.buffer view")
                         resources.append(value._native)
+                        bound_buffers.append(value)
                         if access == 1:
                             accesses.append("read")
                         elif access == 2:
@@ -2806,24 +2622,58 @@ class _KernelExecutable:
                             accesses.append("read_write")
                         else:
                             raise RuntimeError("GPU compiler omitted an external buffer access declaration")
-                        if native_dispatch or ((contract.eligible or graph_dispatch) and index in contract.input_parameters):
-                            reads.append((position, value._byte_offset, value.nbytes))
-                        if dense_writes and (contract.eligible or graph_dispatch) and index in contract.fully_written_output_parameters:
-                            first, last = (0, domain.element_count) if graph_dispatch else bounds
-                            writes.append((position, value._byte_offset + first * value._dtype.itemsize,
-                                           (last - first) * value._dtype.itemsize))
+                        if native_dispatch:
+                            if is_grad:
+                                if access in {1, 3}:
+                                    reads.append((position, value._byte_offset, value.nbytes))
+                                if access == 2:
+                                    writes.append((position, value._byte_offset, value.nbytes))
+                            else:
+                                if index in contract.input_parameters:
+                                    reads.append((position, value._byte_offset, value.nbytes))
+                                if dense_writes and index in contract.fully_written_output_parameters:
+                                    writes.append((position, value._byte_offset, value.nbytes))
+                        else:
+                            if (contract.eligible or graph_dispatch) and not is_grad and index in contract.input_parameters:
+                                reads.append((position, value._byte_offset, value.nbytes))
+                            if dense_writes and (contract.eligible or graph_dispatch) and not is_grad and index in contract.fully_written_output_parameters:
+                                first, last = (0, domain.element_count) if graph_dispatch else bounds
+                                writes.append((position, value._byte_offset + first * value._dtype.itemsize,
+                                               (last - first) * value._dtype.itemsize))
                     else:
                         raise RuntimeError(f"Unsupported GPU compiler resource kind: {kind}")
                 if native_dispatch:
                     groups = (1, 1, 1)
-                    if domain is not None:
-                        extent = (*reversed(domain.shape), 1, 1)[:3]
+                    if grid_override is not None:
+                        groups = tuple(map(int, grid_override))
+                    elif self.artifact.explicit_dispatch:
+                        groups = tuple(map(int, params[-3:]))
+                    elif domain is not None:
+                        dom_shape = domain.shape
+                        dom_ly = self.artifact.argument_layout["parameters"][domain_parameter]
+                        dom_dt = dom_ly.get("dtype", "float32")
+                        vec_lanes = {"vector2": 2, "vector3": 3, "vector4": 4, "int3": 3, "uint3": 3}.get(dom_dt, 1)
+                        if vec_lanes > 1 and domain._dtype.lanes == 1 and len(dom_shape) >= 1 and dom_shape[-1] == vec_lanes:
+                            dom_shape = dom_shape[:-1] or (1,)
+                        extent = (*reversed(dom_shape), 1, 1)[:3]
                         workgroup = self.artifact.task_metadata[0]["workgroup_size"]
                         groups = tuple((size + lanes - 1) // lanes
                                        for size, lanes in zip(extent, workgroup, strict=True))
-                    slices = tuple((value._byte_offset, value.nbytes)
-                                   if value._byte_offset or value.nbytes != value._native.byte_size else (0, 0)
-                                   for value in params)
+                    if self.host is not None:
+                        max_x = int(self.host.max_dispatch_groups_x)
+                        limits = (
+                            max_x,
+                            int(getattr(self.host, "max_dispatch_groups_y", 65535)),
+                            int(getattr(self.host, "max_dispatch_groups_z", 65535)),
+                        )
+                        if any(g <= 0 or g > lim for g, lim in zip(groups, limits)):
+                            raise ValueError(f"Dispatch workgroup counts {groups} exceed device limits {limits}")
+                    slices = tuple(
+                        (value._byte_offset, value.nbytes)
+                        if value is not None and (value._byte_offset or value.nbytes != value._native.byte_size)
+                        else (0, 0)
+                        for value in bound_buffers
+                    )
                 else:
                     count = domain.element_count if bounds is None else bounds[1] - bounds[0]
                     groups = ((count + threads_per_group - 1) // threads_per_group, 1, 1)
@@ -2863,6 +2713,9 @@ class _KernelExecutable:
         self.host = None
 
 
+_INLINE_SLANG_UNSET = object()
+
+
 class Kernel:
     """A GPU declaration compiled by :func:`prepare` or on first launch."""
 
@@ -2880,9 +2733,11 @@ class Kernel:
     def _init_runtime(self):
         self.function = None
         self._slang_source = None
+        self._inline_slang_options = None
         self._scalar_slang = None
         self._sealed_artifacts = None
         self._lowered_work_item = None
+        self._work_access = None
         self._inner_variants = {}
         self._executables = OrderedDict()
         self._lock = threading.RLock()
@@ -2907,12 +2762,98 @@ class Kernel:
         return declaration
 
     @classmethod
-    def _from_slang(cls, path, entry_point, domain, libraries, constants, graph_inputs):
+    def _from_slang(cls, path, entry_point, domain, libraries, constants, graph_inputs, *,
+                    bwd_entry_point=None, fwd_entry_point=None):
         declaration = object.__new__(cls)
         declaration._init_runtime()
         declaration._slang_source = (path, entry_point, domain, libraries, constants, graph_inputs)
+        if bwd_entry_point is not None or fwd_entry_point is not None:
+            declaration._inline_slang_options = {
+                "bwd_entry_point": bwd_entry_point,
+                "fwd_entry_point": fwd_entry_point,
+            }
         declaration.__name__ = entry_point
         declaration.__qualname__ = f"{path}::{entry_point}"
+        return declaration
+
+    @classmethod
+    def _from_inline_slang(
+        cls,
+        source: str,
+        entry_point: object = _INLINE_SLANG_UNSET,
+        _legacy_entry_point: object = _INLINE_SLANG_UNSET,
+        _legacy_domain: object = _INLINE_SLANG_UNSET,
+        *,
+        name: str | None = None,
+        domain: str | None = None,
+        constants=(),
+        complete_writes=(),
+        work_read_indices=None,
+        work_write_indices=None,
+        bwd_entry_point: str | None = None,
+        fwd_entry_point: str | None = None,
+        libraries=(),
+    ):
+        import hashlib
+
+        if _legacy_entry_point is not _INLINE_SLANG_UNSET:
+            resolved_name = str(source)
+            resolved_source = str(entry_point)
+            resolved_entry = str(_legacy_entry_point)
+            resolved_domain = domain if _legacy_domain is _INLINE_SLANG_UNSET else _legacy_domain
+        elif entry_point is _INLINE_SLANG_UNSET:
+            resolved_source = str(source)
+            resolved_entry = "main"
+            resolved_name = name
+            resolved_domain = domain
+        else:
+            resolved_source = str(source)
+            resolved_entry = str(entry_point)
+            resolved_name = name
+            resolved_domain = domain
+
+        if not resolved_name:
+            digest = hashlib.blake2b(resolved_source.encode("utf-8"), digest_size=6).hexdigest()
+            resolved_name = f"inline_{resolved_entry}_{digest}"
+
+        declaration = object.__new__(cls)
+        declaration._init_runtime()
+        virtual_path = f"infernux/nn/slang/{resolved_name}.slang"
+        norm_constants = dict(sorted((str(k), int(v)) for k, v in dict(constants).items()))
+        libs = tuple(libraries) if libraries else ()
+        declaration._slang_source = (
+            virtual_path,
+            resolved_entry,
+            resolved_domain,
+            libs,
+            tuple(norm_constants.items()),
+            (),
+        )
+        inline_opts: dict[str, object] = {
+            "inline_source": resolved_source,
+            "complete_writes": tuple(complete_writes),
+        }
+        if bwd_entry_point is not None:
+            inline_opts["bwd_entry_point"] = bwd_entry_point
+        if fwd_entry_point is not None:
+            inline_opts["fwd_entry_point"] = fwd_entry_point
+        declaration._inline_slang_options = inline_opts
+        if work_read_indices is not None or work_write_indices is not None:
+            r_idx = () if work_read_indices is None else tuple(int(i) for i in work_read_indices)
+            w_idx = () if work_write_indices is None else tuple(int(i) for i in work_write_indices)
+            declaration._work_layout = (0, None)
+            declaration._work_access = (r_idx, w_idx)
+        declaration._nn_recipe = {
+            "operation": "inline_slang",
+            "name": resolved_name,
+            "entry_point": resolved_entry,
+            "domain": resolved_domain,
+            "constants": norm_constants,
+            "complete_writes": list(complete_writes),
+            "device": "gpu",
+        }
+        declaration.__name__ = resolved_entry
+        declaration.__qualname__ = f"{virtual_path}::{resolved_entry}"
         return declaration
 
     @classmethod
@@ -2933,8 +2874,6 @@ class Kernel:
         differentiated = autodiff_mode != "none" or bool(gradient_parameters)
         if differentiated and receiver_fields is not None:
             raise KernelCompilationError("Local differentiation requires a module-level or static kernel")
-        if differentiated and self._slang_source is not None:
-            raise KernelCompilationError(f"Native Slang entry '{self.__qualname__}' has no local differentiation contract")
         gradient_parameters = _compilation_request(params, autodiff_mode, gradient_parameters)
 
         buffers = [value for value in params if isinstance(value, Buffer)]
@@ -2947,9 +2886,8 @@ class Kernel:
                 "transfer CPU data explicitly with set_data"
             )
         assert_runtime_owner_thread()
-        if differentiated:
-            for value in buffers:
-                value._require_open()
+        for value in buffers:
+            value._require_open()
         host = buffers[0]._host if buffers else _native_compute_host()
         host_identity = int(host.identity)
         if any(int(value._host.identity) != host_identity for value in buffers):
@@ -2967,7 +2905,9 @@ class Kernel:
             if self._sealed_artifacts is not None:
                 artifact = self._sealed_artifact(params, host.shader_target, key[2], key[3])
             else:
-                artifact = self._compile_artifact(params, receiver_fields, key[2], key[3], host.shader_target)
+                artifact = self._compile_artifact(
+                    params, receiver_fields, key[2], key[3], host.shader_target, host=host
+                )
             return self._install_executable(key, artifact, host, params)
 
     def _sealed_artifact(self, params, target, autodiff_mode, gradient_parameters):
@@ -2984,18 +2924,35 @@ class Kernel:
 
     def _install_executable(self, key, artifact, host, params):
         executable = _KernelExecutable(artifact, host, params)
+        if artifact.autodiff_mode == "none" and not hasattr(self, "_work_layout"):
+            self._work_layout = (artifact.domain_parameter, artifact.continuation.inner_range)
+            self._work_access = (artifact.continuation.input_parameters, artifact.continuation.output_parameters)
         if len(self._executables) >= 64:
             _, retired = self._executables.popitem(last=False)
             retired.close()
         self._executables[key] = executable
         return executable
 
-    def _compile_artifact(self, params, receiver_fields, autodiff_mode, gradient_parameters, target):
+    def _compile_artifact(self, params, receiver_fields, autodiff_mode, gradient_parameters, target, *, host=None):
         from infernux._compiler.slang import compile_kernel, compile_slang_kernel
 
         with self._compilation_errors():
             if self._slang_source is not None:
-                return compile_slang_kernel(*self._slang_source, params, target=target)
+                extra = dict(self._inline_slang_options or {})
+                hw_atomic = bool(
+                    host is not None
+                    and getattr(host, "shader_buffer_float32_atomic_add", False)
+                    and target == "spirv"
+                )
+                return compile_slang_kernel(
+                    *self._slang_source,
+                    params,
+                    target=target,
+                    autodiff_mode=autodiff_mode,
+                    gradient_parameters=gradient_parameters,
+                    hw_f32_atomic=hw_atomic,
+                    **extra,
+                )
             return compile_kernel(
                 self.function, params, target=target, receiver_fields=receiver_fields,
                 autodiff_mode=autodiff_mode, gradient_parameters=gradient_parameters,
@@ -3029,7 +2986,20 @@ class Kernel:
                         autodiff_mode=key[2], gradient_parameters=key[3], **self._kernel_options(),
                     )
                 else:
-                    request = _prepare_slang_artifact(*self._slang_source, params, target=target)
+                    extra = dict(self._inline_slang_options or {})
+                    hw_atomic = bool(
+                        getattr(host, "shader_buffer_float32_atomic_add", False)
+                        and target == "spirv"
+                    )
+                    request = _prepare_slang_artifact(
+                        *self._slang_source,
+                        params,
+                        target=target,
+                        autodiff_mode=key[2],
+                        gradient_parameters=key[3],
+                        hw_f32_atomic=hw_atomic,
+                        **extra,
+                    )
                 artifact = request.load()
                 if artifact is None:
                     return _PendingKernelPrepare(self, key, host, params, request, request.begin())
@@ -3112,16 +3082,16 @@ class _BoundKernel(Kernel):
         from infernux._compiler.work_item import receiver_bindings
 
         fields = self._declaration._get_receiver_field_names()
-        bindings = receiver_bindings(self.function, self._receiver, fields)
+        bindings = [(name, _coerce_compute_param(val)) for name, val in receiver_bindings(self.function, self._receiver, fields)]
         values = tuple(value for _, value in bindings)
         supported = (Buffer, bool, int, float, np.integer, np.floating)
         for name, value in bindings:
             if not isinstance(value, supported):
                 raise TypeError(
                     f"GPU kernel receiver field '{name}' has unsupported type "
-                    f"{type(value).__name__}; bind an inx.buffer or numeric scalar explicitly"
+                    f"{type(value).__name__}; bind an inx.buffer, Tensor, or numeric scalar explicitly"
                 )
-        return bindings, (*values, *tuple(params))
+        return bindings, (*values, *_coerce_compute_params(tuple(params)))
 
     def _executable(self, params, **request):
         return self._resolve(params, **request)[0]
@@ -3200,12 +3170,23 @@ def _release_engine_resources() -> None:
         value.close()
     _retiring_native_kernels.clear()
     if host is not None:
+        _host_last_submitted_serial.pop(int(host.identity), None)
         host._release_lease()
     if engine is not None:
         engine._infernux_compute_host = None
 
 
-def kernel(function, *, entry_point=None, domain=None, libraries=None, constants=None, graph_inputs=()) -> Kernel:
+def kernel(
+    function,
+    *,
+    entry_point=None,
+    domain=None,
+    libraries=None,
+    constants=None,
+    graph_inputs=(),
+    bwd_entry_point=None,
+    fwd_entry_point=None,
+) -> Kernel:
     """Declare a Python work item or a compute entry in a project Slang asset.
 
     For Slang, pass an ``Assets/.../file.slang`` path, an ``entry_point`` and the
@@ -3256,9 +3237,25 @@ def kernel(function, *, entry_point=None, domain=None, libraries=None, constants
             if not -(1 << 31) <= value < (1 << 31):
                 raise ValueError(f"Slang link constant '{name}' must fit a signed 32-bit int")
         modules = tuple((name, slang_asset_path(value)) for name, value in sorted(sources.items()))
-        return Kernel._from_slang(slang_asset_path(function), entry_point, domain, modules,
-                                  tuple(sorted(values.items())), tuple(sorted(set(inputs))))
-    if entry_point is not None or domain is not None or libraries is not None or constants is not None or graph_inputs:
+        return Kernel._from_slang(
+            slang_asset_path(function),
+            entry_point,
+            domain,
+            modules,
+            tuple(sorted(values.items())),
+            tuple(sorted(set(inputs))),
+            bwd_entry_point=bwd_entry_point,
+            fwd_entry_point=fwd_entry_point,
+        )
+    if (
+        entry_point is not None
+        or domain is not None
+        or libraries is not None
+        or constants is not None
+        or graph_inputs
+        or bwd_entry_point is not None
+        or fwd_entry_point is not None
+    ):
         raise TypeError("entry_point, domain, libraries, constants and graph_inputs describe a project Slang kernel")
     if isinstance(function, staticmethod):
         raise TypeError(
@@ -3306,364 +3303,420 @@ def atomic_add(target, value):
     raise RuntimeError("inx.compute.atomic_add is valid only inside @inx.compute.kernel")
 
 
-@contextmanager
-def defer_prepares():
-    """Capture prepare requests so a host can materialize them over later frames."""
-    stack = getattr(_deferred_prepare_state, "stack", None)
-    if stack is None:
-        stack = []
-        _deferred_prepare_state.stack = stack
-    pending = []
-    stack.append(pending)
-    try:
-        yield pending
-    finally:
-        if not stack or stack[-1] is not pending:
-            raise RuntimeError("inx.compute deferred prepare scopes must be nested")
-        stack.pop()
+
+from ._compute_transfer import (
+    Readback,
+    _CommandBufferSource,
+    _CommandValueLease,
+    _TransferCursor,
+    _TransferStep,
+    _accepted_buffer_version,
+    _buffer_version_current,
+    _copy_buffers,
+    _copy_gpu_into,
+    _fit_aligned_range,
+    _fit_transfer_chunk,
+    _freeze_cpu_buffer,
+    _freeze_gpu_buffer,
+    _freeze_gpu_storage,
+    _pending_managed_source,
+    _queue_gpu_copies,
+    _transfer_chunk_bytes,
+    _transfer_host_key,
+    _transfer_prepare_bytes,
+    _transfer_work,
+    transfer,
+)
+from ._compute_work import (
+    Work,
+    _PendingKernelPrepare,
+    _admit_work_arguments,
+    _execute_work_instance,
+    _prepare_now,
+    _prepare_work,
+    defer_prepares,
+    prepare,
+    prepare_continuation,
+    prepare_work,
+)
 
 
-def prepare(declaration: Kernel, params, *, autodiff_mode="none", gradient_parameters=()) -> None:
-    """Compile one specialization and create its native pipelines without dispatching it.
+@kernel
+def _gpu_fill_scalar(dst, value):
+    i = index(dst)
+    dst[i] = value
 
-    Call this from an owning component's preparation/start boundary when the
-    first gameplay interaction must not pay compiler or pipeline creation
-    cost. Argument values are not uploaded and authored kernel code is not
-    executed; the following :func:`launch` remains the first data operation.
-    For local differentiation, use ``autodiff_mode='forward'`` or
-    ``autodiff_mode='reverse'`` and list the positions with derivative buffers
-    in ``gradient_parameters``.
-    """
-    if not isinstance(declaration, Kernel):
-        raise TypeError("inx.compute.prepare requires an @inx.compute.kernel declaration")
-    if not isinstance(params, tuple):
-        raise TypeError("inx.compute.prepare params must be a tuple")
-    gradient_parameters = tuple(gradient_parameters)
-    stack = getattr(_deferred_prepare_state, "stack", None)
-    if stack:
-        if any(isinstance(value, Buffer) and getattr(value, "_native", None) is not None for value in params):
-            assert_runtime_owner_thread()
-        # Keep the exact declaration and buffer identities alive until the
-        # owner-thread startup queue materializes this specialization.
-        stack[-1].append((declaration, params, autodiff_mode, gradient_parameters))
+
+_SCAN_AND_RADIX_KERNEL_CACHE: dict[tuple, Kernel] = {}
+
+_SLANG_BLOCK_SCAN = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<T> src;
+[[vk::binding(1, 0)]] StructuredBuffer<int> meta;
+[[vk::binding(2, 0)]] RWStructuredBuffer<T> dst;
+[[vk::binding(3, 0)]] RWStructuredBuffer<T> block_sums;
+
+groupshared T s_data[256];
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint n = uint(meta[0]);
+    bool exclusive = meta[1] != 0;
+    uint lid = gtid.x;
+    uint idx = gid.x * 256u + lid;
+    T x = (idx < n) ? src[idx] : T(0);
+    s_data[lid] = x;
+    GroupMemoryBarrierWithGroupSync();
+
+    [ForceUnroll]
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        T add_val = (lid >= offset) ? s_data[lid - offset] : T(0);
+        GroupMemoryBarrierWithGroupSync();
+        s_data[lid] += add_val;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    T inclusive_val = s_data[lid];
+    if (lid == 255u) {
+        block_sums[gid.x] = inclusive_val;
+    }
+    if (idx < n) {
+        dst[idx] = exclusive ? (inclusive_val - x) : inclusive_val;
+    }
+}
+"""
+
+_SLANG_BLOCK_ADD = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<T> block_offsets;
+[[vk::binding(1, 0)]] StructuredBuffer<int> meta;
+[[vk::binding(2, 0)]] RWStructuredBuffer<T> dst;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID)
+{
+    uint n = uint(meta[0]);
+    if (tid.x < n && gid.x > 0u) {
+        dst[tid.x] += block_offsets[gid.x];
+    }
+}
+"""
+
+_SLANG_RADIX_KEY_PREP = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<uint> src;
+[[vk::binding(1, 0)]] StructuredBuffer<int> meta;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> dst;
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint n = uint(meta[0]);
+    if (tid.x >= n) return;
+    uint x = src[tid.x];
+    if (meta[1] != 0) x ^= 0x80000000u;
+    if (meta[2] != 0) x = ~x;
+    dst[tid.x] = x;
+}
+"""
+
+_SLANG_RADIX_HIST = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<uint> keys;
+[[vk::binding(1, 0)]] StructuredBuffer<int> meta;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> hist;
+
+groupshared Atomic<uint> s_hist[16];
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint n = uint(meta[0]);
+    uint num_groups = uint(meta[1]);
+    uint shift = uint(meta[2]);
+    uint lid = gtid.x;
+    if (lid < 16u) s_hist[lid].store(0u);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint idx = gid.x * 256u + lid;
+    if (idx < n) {
+        uint digit = (keys[idx] >> shift) & 15u;
+        s_hist[digit].add(1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lid < 16u) {
+        hist[lid * num_groups + gid.x] = s_hist[lid].load();
+    }
+}
+"""
+
+_SLANG_RADIX_SCATTER = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<uint> keys_in;
+[[vk::binding(1, 0)]] StructuredBuffer<uint> vals_in;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> hist_offsets;
+[[vk::binding(3, 0)]] StructuredBuffer<int> meta;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> keys_out;
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> vals_out;
+
+groupshared uint s_digits[256];
+groupshared uint s_base[16];
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint n = uint(meta[0]);
+    uint num_groups = uint(meta[1]);
+    uint shift = uint(meta[2]);
+    uint lid = gtid.x;
+    uint idx = gid.x * 256u + lid;
+
+    uint k = (idx < n) ? keys_in[idx] : 0xFFFFFFFFu;
+    uint v = (idx < n) ? vals_in[idx] : 0u;
+    uint digit = (idx < n) ? ((k >> shift) & 15u) : 16u;
+    s_digits[lid] = digit;
+    if (lid < 16u) {
+        s_base[lid] = hist_offsets[lid * num_groups + gid.x];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (idx < n) {
+        uint rank = 0u;
+        for (uint j = 0u; j < lid; ++j) {
+            if (s_digits[j] == digit) rank += 1u;
+        }
+        uint dst_pos = s_base[digit] + rank;
+        keys_out[dst_pos] = k;
+        vals_out[dst_pos] = v;
+    }
+}
+"""
+
+
+def _get_scan_or_radix_kernel(tag: tuple, name: str, source: str, *, complete_writes: tuple[str, ...] = ()) -> Kernel:
+    cached = _SCAN_AND_RADIX_KERNEL_CACHE.get(tag)
+    if cached is not None:
+        return cached
+    compiled = Kernel._from_inline_slang(
+        name,
+        source,
+        "main",
+        None,
+        complete_writes=complete_writes,
+    )
+    _SCAN_AND_RADIX_KERNEL_CACHE[tag] = compiled
+    return compiled
+
+
+def _gpu_scan_1d_buffer(src_buf: Buffer, dst_buf: Buffer, *, exclusive: bool) -> None:
+    n = int(src_buf.element_count)
+    if n <= 0:
         return
-    _prepare_now(declaration, params, autodiff_mode, gradient_parameters)
+    slang_t = {"float32": "float", "int32": "int", "uint32": "uint"}[src_buf._dtype.name]
+    num_groups = (n + 255) // 256
+    block_sums = Buffer._empty(shape=max(1, num_groups), dtype=src_buf._dtype.scalar, device="gpu", host=src_buf._host)
+    meta = buffer(np.asarray([n, 1 if exclusive else 0], dtype=np.int32), device="gpu")
+    scan_k = _get_scan_or_radix_kernel(
+        ("block_scan", slang_t),
+        f"inx_block_scan_{slang_t}",
+        f"typealias T = {slang_t};\n" + _SLANG_BLOCK_SCAN,
+        complete_writes=("dst", "block_sums"),
+    )
+    try:
+        launch(scan_k, (src_buf, meta, dst_buf, block_sums, num_groups, 1, 1))
+        if num_groups > 1:
+            block_offsets = Buffer._empty(shape=num_groups, dtype=src_buf._dtype.scalar, device="gpu", host=src_buf._host)
+            try:
+                _gpu_scan_1d_buffer(block_sums, block_offsets, exclusive=True)
+                add_k = _get_scan_or_radix_kernel(
+                    ("block_add", slang_t),
+                    f"inx_block_add_{slang_t}",
+                    f"typealias T = {slang_t};\n" + _SLANG_BLOCK_ADD,
+                )
+                launch(add_k, (block_offsets, meta, dst_buf, num_groups, 1, 1))
+            finally:
+                block_offsets._close(flush=False)
+    finally:
+        meta._close(flush=False)
+        block_sums._close(flush=False)
 
 
-def prepare_continuation(declaration: Kernel, params):
-    """Cold prepare a CPU/Vulkan work item for budgeted, cross-frame execution.
+def prefix_sum(values, *, exclusive: bool = True, out: Buffer | None = None):
+    """Compute a 1D inclusive or exclusive prefix sum on GPU or CPU.
 
-    The returned fixed-signature program exposes submit(params,
-    finish_within_frames=..., budget=...). Output parameters are layout
-    prototypes: completed readonly Buffers appear by name in request.result.
-    CPU inputs are snapshotted at submission. GPU inputs retain their accepted
-    value or the value of their preceding writer in an automatic engine callback.
-    Later writers preserve that value through the common FIFO.
+    Accepts a 1D ``compute.Buffer`` or ``nn.Tensor`` of ``int32``, ``uint32``, or ``float32``
+    and returns the same container type without host roundtrips on GPU.
     """
-    from ._work import Continuation
-    if isinstance(declaration, Kernel) and declaration._slang_source is not None:
-        raise TypeError(f"Native Slang entry '{declaration.__qualname__}' requires a whole dispatch; use prepare_work")
-    return Continuation(declaration, params)
+    from infernux.nn._tensor import Tensor
 
-
-def _prepare_now(declaration: Kernel, params, autodiff_mode="none", gradient_parameters=()) -> None:
-    request = {"autodiff_mode": autodiff_mode, "gradient_parameters": gradient_parameters}
-    if isinstance(declaration, _BoundKernel):
-        declaration._resolve(params, **request)
+    is_tensor = isinstance(values, Tensor)
+    if is_tensor:
+        if values.ndim != 1 or values._dtype_desc.name not in {"float32", "int32", "uint32"}:
+            raise ValueError("prefix_sum requires a 1D float32, int32, or uint32 Tensor or Buffer")
+        src_contig = values.contiguous()
+        src_buf = src_contig._data
+    elif isinstance(values, Buffer):
+        if len(values.shape) != 1 or values._dtype.lanes != 1 or values._dtype.name not in {"float32", "int32", "uint32"}:
+            raise ValueError("prefix_sum requires a 1D scalar float32, int32, or uint32 Buffer")
+        src_buf = values
     else:
-        declaration._executable(params, **request)
+        raise TypeError("prefix_sum requires a compute.Buffer or nn.Tensor")
 
+    n = int(src_buf.element_count)
+    if src_buf.device == "cpu":
+        arr = src_buf.numpy(copy=False)
+        inc = np.cumsum(arr, dtype=arr.dtype)
+        res = np.empty_like(inc)
+        if exclusive and n > 0:
+            res[0] = 0
+            res[1:] = inc[:-1]
+        else:
+            res[:] = inc
+        if out is not None:
+            if isinstance(out, Tensor):
+                out._writable_cpu_numpy()[...] = res
+                return out
+            out.set_data(res)
+            return out
+        return Tensor(res, dtype=values._dtype_desc, device="cpu") if is_tensor else buffer(res, device="cpu")
 
-@dataclass(slots=True)
-class _PendingKernelPrepare:
-    declaration: Kernel
-    key: tuple
-    host: object
-    params: tuple
-    request: object
-    ticket: object
-
-    def finish(self) -> bool:
-        if not self.ticket.done:
-            return False
-        assert_runtime_owner_thread()
-        declaration = self.declaration
-        with declaration._lock:
-            if self.key in declaration._executables:
-                return True
-            with declaration._compilation_errors():
-                result = self.ticket.result()
-                if result is None:
-                    raise RuntimeError("GPU preparation was canceled before pipeline creation")
-                artifact = self.request.finish(result)
-            declaration._install_executable(self.key, artifact, self.host, self.params)
-        return True
-
-    def cancel(self):
-        self.ticket.cancel()
-
-
-class Work:
-    """A fixed native resource/program recipe, not an executor or ready result.
-
-    Create with :func:`prepare_work`. Private storage is cloned per native
-    instance without copying prototype contents. External resources are pinned;
-    input ports require complete writers supplied by the eventual caller.
-    """
-
-    def __init__(self, native, host):
-        self._native, self._host = native, host
-        self._ports = tuple(native.ports)
-        _gpu_works.add(self)
-
-    @property
-    def closed(self) -> bool:
-        return self._native is None
-
-    @property
-    def inputs(self) -> tuple[str, ...]:
-        return tuple(port[0] for port in self._ports if port[4])
-
-    @property
-    def outputs(self) -> tuple[str, ...]:
-        return tuple(port[0] for port in self._ports if not port[4])
-
-    def _require_open(self):
-        if self.closed:
-            raise RuntimeError("compute work is closed")
-        assert_runtime_owner_thread()
-        return self._native
-
-    def close(self) -> None:
-        if self.closed:
-            return
-        assert_runtime_owner_thread()
-        self._native = self._host = None
-        _gpu_works.discard(self)
-
-
-def _admit_work_arguments(host, updates) -> None:
-    """Use the original FIFO for one cold upload-only packet, never inference."""
-    if not updates:
-        return
-    stream = _command_stream(host)
-    packet = None
-    try:
-        _seal_commands(stream)
-        packet = _PreparedCommands(host.prepare_batch((), updates), int(host.identity))
-        stream["pending"].append(packet)
-        _drain_commands(stream, block=True, until=packet)
-        _remove_empty_stream(stream)
-    except Exception as error:
-        _fail_command_stream(stream, error)
-        raise
-    finally:
-        packet = host = updates = None
-
-
-def prepare_work(operations, *, private_buffers=(), inputs=None, outputs=None) -> Work:
-    """Freeze finite ``(Kernel, params_tuple)`` operations without running them.
-
-    Use fixed-shape native GPU work with a compiler row proof or a whole Slang
-    dispatch. Slang entries require initialized resources, including writable
-    bindings, through an input port or an earlier proven writer.
-    ``private_buffers`` declares allocations to clone; logical input/output
-    mappings name their exact views.
-    A kernel using ``index(payload, count=count)`` can produce or consume
-    the same device-counted prefix within this work. Output ports still
-    require a complete writer for the entire view.
-    External resources retain their actual owners and must have accepted
-    producers. Their valid contents remain a caller/producer precondition.
-
-    ShaderLib World queries run in a render graph compute pass. Bind the
-    corresponding ports from ``RayTracingContext(graph).world.materials``
-    with the pass's ``set_buffer`` and ``set_texture`` methods. Each pass
-    captures its World publications; the numerical recipe stays reusable.
-
-    A Work recipe driven by a graph texture can omit numeric storage and
-    buffer ports. The render graph supplies the texture and dispatch extent.
-
-    Cold argument initialization is ordered through the existing strict FIFO.
-    This can wait for admission when that queue is full, but does not wait for
-    the prepared work to execute, dispatch inference or read GPU results.
-    """
-    return _prepare_work(operations, private_buffers=private_buffers, inputs=inputs, outputs=outputs)
-
-
-def _prepare_work(operations, *, private_buffers, inputs, outputs, argument_ports=None, logical_slots=None):
-    """Common recipe builder; invocation uniforms may be private input ports."""
-    assert_runtime_owner_thread()
-    argument_ports = {} if argument_ports is None else argument_ports
-    logical_slots = {} if logical_slots is None else logical_slots
-    operations = tuple(operations)
-    private_buffers = tuple(private_buffers)
-    inputs = {} if inputs is None else dict(inputs)
-    outputs = {} if outputs is None else dict(outputs)
-    if not operations:
-        raise ValueError("prepare_work requires at least one operation")
-    if set(inputs) & set(outputs) or any(not isinstance(name, str) or not name for name in (*inputs, *outputs)):
-        raise ValueError("compute work port names must be nonempty and unique")
-    for value in (*private_buffers, *inputs.values(), *outputs.values()):
-        if not isinstance(value, Buffer):
-            raise TypeError("compute work storage and ports must be inx.compute.Buffer values")
-        value._require_open()
-        if value.device != "gpu" or value._native is None:
-            raise ComputeCapabilityError("compute work requires native GPU storage")
-    host = private_buffers[0]._host if private_buffers else _native_compute_host()
-    if any(int(value._host.identity) != int(host.identity)
-           for value in (*private_buffers, *inputs.values(), *outputs.values())):
-        raise ValueError("compute work storage must belong to one host")
-
-    def identity(value):
-        # Slots describe logical endpoints. Frozen values may share storage
-        # now and diverge after a later writer without becoming the same slot.
-        return logical_slots.get(value._generation, id(value._native))
-
-    private_keys = {identity(value) for value in private_buffers}
-    if any(identity(value) not in private_keys for value in (*inputs.values(), *outputs.values())):
-        raise ValueError("compute work ports must name declared per-instance allocations")
-    slots, ports, work_dispatches, argument_updates = [], [], [], []
-    argument_templates = {}
-    private_views = list(private_buffers)
-    slot_indices, updated = {}, set()
-    uses_texture_domain = False
-    executable = native_recipe = declaration = effective = task = dispatch = resource = resources = None
-    updates = dispatches = None
-
-    def slot_for(native, *, key=None, private_argument=False):
-        key = id(native) if key is None else key
-        if key not in slot_indices:
-            slot_indices[key] = len(slots)
-            slots.append((native, key in private_keys or private_argument))
-        return slot_indices[key]
+    close_dst = False
+    if out is not None:
+        if isinstance(out, Tensor):
+            if out.device != "gpu" or out.numel() != n or out._dtype_desc.carrier_np_dtype != src_buf._dtype.scalar:
+                raise ValueError("prefix_sum out Tensor must match 1D GPU length and dtype")
+            dst_buf = out.as_buffer(writable=True)
+            close_dst = True
+        elif isinstance(out, Buffer) and out.device == "gpu" and out.element_count == n and out._dtype == src_buf._dtype:
+            dst_buf = out
+        else:
+            raise ValueError("prefix_sum out must be a matching GPU Buffer or Tensor")
+    else:
+        dst_buf = Buffer._empty(shape=(n,), dtype=src_buf._dtype.scalar, device="gpu", host=src_buf._host)
 
     try:
-        # Admit older authored writes before inspecting immutable argument
-        # initialization serials. Preparation never jumps ahead of that FIFO.
-        _flush_commands(host, block=True)
-        for operation_index, (declaration, params) in enumerate(operations):
-            if not isinstance(declaration, Kernel) or not isinstance(params, tuple):
-                raise TypeError("compute work operations must contain a Kernel and a params tuple")
-            if isinstance(declaration, _BoundKernel):
-                executable, effective = declaration._resolve(params)
-            else:
-                effective = params
-                executable = declaration._executable(effective)
-            for value in effective:
-                if isinstance(value, Buffer) and value._native is not None and identity(value) in private_keys:
-                    private_views.append(value)
-            if not isinstance(executable, _KernelExecutable) or int(executable.host.identity) != int(host.identity):
-                raise ComputeCapabilityError("compute work requires compiled kernels on the same native GPU host")
-            artifact = executable.artifact
-            count_parameter = artifact.count_parameter
-            ranged = artifact.continuation.eligible
-            if ((not ranged and not artifact.native_dispatch and not artifact.graph_dispatch)
-                    or artifact.autodiff_mode != "none" or artifact.gradient_parameters):
-                diagnostics = "; ".join(artifact.continuation.diagnostics)
-                raise TypeError("compute work requires the shared forward row contract" +
-                                (": " + diagnostics if diagnostics else ""))
-            texture_domain = artifact.graph_domain
-            uses_texture_domain |= texture_domain is not None
-            domain_count = None if texture_domain else int(effective[artifact.domain_parameter].element_count)
-            if domain_count is not None and domain_count <= 0:
-                raise ValueError("compute work execution domain must be positive")
-            bounds = {"begin": 0, "end": domain_count} if ranged else {}
-            updates, dispatches = executable.prepare(effective, for_graph=True, **bounds)
-            for update in updates:
-                key = id(update[0])
-                if key not in updated:
-                    argument_updates.append(update)
-                    updated.add(key)
-            for task, dispatch in zip(executable.tasks, dispatches, strict=True):
-                native_kernel, resources, accesses, constants, gx, gy, gz, proof = dispatch[:8]
-                slices = dispatch[9] if len(dispatch) == 10 else ()
-                bindings = []
-                count_binding = payload_binding = None
-                for position, (metadata, resource, access) in enumerate(zip(task[1], resources, accesses, strict=True)):
-                    kind = metadata["resource_kind"]
-                    dynamic_argument = kind == "arguments" and operation_index in argument_ports
-                    if kind == "arguments":
-                        slot = slot_for(resource, private_argument=dynamic_argument)
-                        offset, length = 0, int(resource.byte_size)
-                        if dynamic_argument and operation_index not in argument_templates:
-                            arguments = artifact.argument_bytes(effective, bounds=(0, domain_count), host=host)
-                            argument_templates[operation_index] = slot, arguments
-                            ports.append((argument_ports[operation_index], slot, offset, length, True))
-                    elif kind == "external_buffer":
-                        parameter = executable._argument_index(metadata)
-                        value = effective[parameter]
-                        slot = slot_for(resource, key=identity(value))
-                        offset, length = int(value.description.byte_offset), value.nbytes
-                        if count_parameter is not None:
-                            if parameter == count_parameter:
-                                count_binding = position
-                            elif parameter == artifact.domain_parameter:
-                                payload_binding = position
-                    else:
-                        raise TypeError(f"compute work does not support compiler resource kind {kind!r}")
-                    binding = (slot, offset, length, access)
-                    if slices and slices[position][1]:
-                        binding += (True,)
-                    bindings.append(binding)
-                operation = (native_kernel, bindings, proof[1], constants, gx, gy, gz)
-                if count_parameter is not None:
-                    if count_binding is None or payload_binding is None:
-                        raise RuntimeError("Counted compute entry is missing the count or payload binding")
-                    operation += (None, (count_binding, payload_binding, artifact.task_metadata[0]["workgroup_size"]))
-                elif texture_domain is not None:
-                    operation += (None, None, texture_domain)
-                work_dispatches.append(operation)
-        if not uses_texture_domain and (not private_buffers or not outputs):
-            raise ValueError("Buffer-domain Work requires private storage and an output port")
-        if private_keys - set(slot_indices):
-            raise ValueError("compute work private allocations must participate in its operations")
-        for is_input, values in ((True, inputs), (False, outputs)):
-            for name, value in values.items():
-                ports.append((name, slot_indices[identity(value)], int(value.description.byte_offset),
-                              value.nbytes, is_input))
-        _admit_work_arguments(host, argument_updates)
-        native_recipe = host.prepare_work(slots, ports, work_dispatches)
-        work = Work(native_recipe, host)
-        work._argument_templates = argument_templates
-        return work
+        with _record_commands():
+            _gpu_scan_1d_buffer(src_buf, dst_buf, exclusive=bool(exclusive))
     finally:
-        # The recipe owns only real native kernels/external resources, not a
-        # prototype Run or its private launch-cache pins. Do not close user data.
-        for value in private_views:
-            if not value.closed:
-                _discard_buffer_launches(value)
-        private_views.clear()
-        slots.clear()
-        ports.clear()
-        work_dispatches.clear()
-        argument_updates.clear()
-        slot_indices.clear()
-        updated.clear()
-        inputs.clear()
-        outputs.clear()
-        operations = private_buffers = ()
-        params = value = host = artifact = None
-        executable = native_recipe = declaration = effective = task = dispatch = resource = resources = None
-        updates = dispatches = native_kernel = update = None
+        if close_dst:
+            dst_buf._close(flush=False)
+    if out is not None:
+        return out
+    if is_tensor:
+        try:
+            return Tensor._from_buffer(dst_buf, (n,), dtype_desc=values._dtype_desc)
+        finally:
+            dst_buf._close(flush=False)
+    return dst_buf
 
 
-def _execute_work_instance(instance, host, updates=()):
-    """Submit a bound graph through the ordinary FIFO and wait this result."""
-    stream = _command_stream(host)
-    packet = None
+def radix_sort_pairs(keys, values, *, descending: bool = False):
+    """Stable 1D key-value radix sort on GPU or CPU for ``uint32`` / ``int32`` keys and payload values."""
+    from infernux.nn._tensor import Tensor
+
+    is_tensor = isinstance(keys, Tensor)
+    if is_tensor:
+        if not isinstance(values, Tensor) or keys.ndim != 1 or values.ndim != 1 or keys.shape != values.shape:
+            raise ValueError("radix_sort_pairs requires matching 1D key and value Tensors")
+        if keys._dtype_desc.name not in {"uint32", "int32"} or values._dtype_desc.name not in {"uint32", "int32"}:
+            raise ValueError("radix_sort_pairs requires uint32 or int32 keys and values")
+        if keys.device != values.device:
+            raise ValueError("radix_sort_pairs keys and values must reside on the same device")
+        k_buf = keys.contiguous()._data
+        v_buf = values.contiguous()._data
+    elif isinstance(keys, Buffer) and isinstance(values, Buffer):
+        if (len(keys.shape) != 1 or len(values.shape) != 1 or keys.element_count != values.element_count
+                or keys._dtype.name not in {"uint32", "int32"} or values._dtype.name not in {"uint32", "int32"}
+                or keys.device != values.device):
+            raise ValueError("radix_sort_pairs requires matching 1D uint32 or int32 Buffers on the same device")
+        k_buf = keys
+        v_buf = values
+    else:
+        raise TypeError("radix_sort_pairs requires matching compute.Buffer or nn.Tensor arguments")
+
+    n = int(k_buf.element_count)
+    if k_buf.device == "cpu":
+        k_np = k_buf.numpy(copy=False)
+        v_np = v_buf.numpy(copy=False)
+        order = np.argsort(-k_np if descending else k_np, kind="stable") if k_np.dtype == np.int32 else (
+            (n - 1 - np.argsort(k_np[::-1], kind="stable")) if descending else np.argsort(k_np, kind="stable")
+        )
+        if descending and k_np.dtype == np.uint32:
+            order = np.argsort(~k_np, kind="stable")
+        ko, vo = k_np[order].copy(), v_np[order].copy()
+        if is_tensor:
+            return Tensor(ko, dtype=keys._dtype_desc, device="cpu"), Tensor(vo, dtype=values._dtype_desc, device="cpu")
+        return buffer(ko, device="cpu"), buffer(vo, device="cpu")
+
+    signed_keys = k_buf._dtype.name == "int32"
+    num_groups = (n + 255) // 256
+    total_bins = 16 * num_groups
+
+    def _u32_alias(buf: Buffer) -> Buffer:
+        return Buffer._wrap_native(
+            buf._native, shape=(n,), dtype=np.uint32, device="gpu", byte_offset=buf._byte_offset, host=buf._host
+        )
+
+    cur_k = Buffer._empty(shape=(n,), dtype=np.uint32, device="gpu", host=k_buf._host)
+    cur_v = Buffer._empty(shape=(n,), dtype=np.uint32, device="gpu", host=k_buf._host)
+    nxt_k = Buffer._empty(shape=(n,), dtype=np.uint32, device="gpu", host=k_buf._host)
+    nxt_v = Buffer._empty(shape=(n,), dtype=np.uint32, device="gpu", host=k_buf._host)
+    hist = Buffer._empty(shape=(total_bins,), dtype=np.uint32, device="gpu", host=k_buf._host)
+    hist_off = Buffer._empty(shape=(total_bins,), dtype=np.uint32, device="gpu", host=k_buf._host)
+
+    prep_k = _get_scan_or_radix_kernel(("radix_key_prep",), "inx_radix_key_prep", _SLANG_RADIX_KEY_PREP, complete_writes=("dst",))
+    hist_k = _get_scan_or_radix_kernel(("radix_hist",), "inx_radix_hist", _SLANG_RADIX_HIST, complete_writes=("hist",))
+    scat_k = _get_scan_or_radix_kernel(
+        ("radix_scatter",), "inx_radix_scatter", _SLANG_RADIX_SCATTER, complete_writes=("keys_out", "vals_out")
+    )
+
+    src_k_u32 = _u32_alias(k_buf)
+    src_v_u32 = _u32_alias(v_buf)
+    prep_meta = buffer(np.asarray([n, 1 if signed_keys else 0, 1 if descending else 0], dtype=np.int32), device="gpu")
+    pass_metas: list[Buffer] = []
     try:
-        _seal_commands(stream)
-        packet = _PreparedCommands(instance.prepare_batch(updates), int(host.identity))
-        stream["pending"].append(packet)
-        _drain_commands(stream, block=True, until=packet)
-        packet.completion.wait()
-    except Exception as error:
-        _fail_command_stream(stream, error)
-        raise
+        with _record_commands():
+            launch(prep_k, (src_k_u32, prep_meta, cur_k, num_groups, 1, 1))
+            _copy_gpu_into(src_v_u32, cur_v)
+            for p_idx in range(8):
+                shift = p_idx * 4
+                p_meta = buffer(np.asarray([n, num_groups, shift], dtype=np.int32), device="gpu")
+                pass_metas.append(p_meta)
+                launch(hist_k, (cur_k, p_meta, hist, num_groups, 1, 1))
+                _gpu_scan_1d_buffer(hist, hist_off, exclusive=True)
+                launch(scat_k, (cur_k, cur_v, hist_off, p_meta, nxt_k, nxt_v, num_groups, 1, 1))
+                cur_k, nxt_k = nxt_k, cur_k
+                cur_v, nxt_v = nxt_v, cur_v
+            if signed_keys or descending:
+                launch(prep_k, (cur_k, prep_meta, nxt_k, num_groups, 1, 1))
+                cur_k, nxt_k = nxt_k, cur_k
     finally:
-        _remove_empty_stream(stream)
-        packet = instance = host = stream = None
-        updates = ()
+        src_k_u32._close(flush=False)
+        src_v_u32._close(flush=False)
+        prep_meta._close(flush=False)
+        for pm in pass_metas:
+            pm._close(flush=False)
+        nxt_k._close(flush=False)
+        nxt_v._close(flush=False)
+        hist._close(flush=False)
+        hist_off._close(flush=False)
+
+    out_k = Buffer._wrap_native(cur_k._native, shape=(n,), dtype=k_buf._dtype.scalar, device="gpu", host=k_buf._host)
+    out_v = Buffer._wrap_native(cur_v._native, shape=(n,), dtype=v_buf._dtype.scalar, device="gpu", host=v_buf._host)
+    cur_k._close(flush=False)
+    cur_v._close(flush=False)
+    if is_tensor:
+        try:
+            return (
+                Tensor._from_buffer(out_k, (n,), dtype_desc=keys._dtype_desc),
+                Tensor._from_buffer(out_v, (n,), dtype_desc=values._dtype_desc),
+            )
+        finally:
+            out_k._close(flush=False)
+            out_v._close(flush=False)
+    return out_k, out_v
 
 
 @kernel
@@ -3929,7 +3982,8 @@ def _enable_automatic_mesh_attributes(
 
 
 @_automatic_cost
-def launch(declaration: Kernel, params, *, autodiff_mode="none", gradients=None) -> None:
+def launch(declaration: Kernel, params, *grid: int, push_constants: bytes = b"",
+           autodiff_mode="none", gradients=None) -> None:
     """Compile if needed and record a GPU kernel in the existing host FIFO.
 
     For local differentiation, ``gradients`` maps positional parameter indices
@@ -3939,12 +3993,17 @@ def launch(declaration: Kernel, params, *, autodiff_mode="none", gradients=None)
 
     ``autodiff_mode='reverse'`` reads output seeds and accumulates input
     gradients. Use the primal inputs from the corresponding forward evaluation.
+
+    Slang kernels without a domain accept one to three positional workgroup
+    counts or their existing trailing group parameters. ``push_constants``
+    supplies bytes matching the reflected constant layout.
     """
     if not isinstance(declaration, Kernel):
         raise TypeError("inx.compute.launch requires an @inx.compute.kernel declaration")
     if not isinstance(params, tuple):
         raise TypeError("inx.compute.launch params must be a tuple")
-    gradients = None if gradients is None else dict(gradients)
+    params, grid_override, pc_bytes = _unpack_launch_params(declaration, params, grid, push_constants)
+    gradients = None if gradients is None else {k: _coerce_compute_param(v) for k, v in dict(gradients).items()}
     request = {}
     if autodiff_mode != "none" or gradients:
         request = {"autodiff_mode": autodiff_mode, "gradient_parameters": tuple(gradients or ())}
@@ -3953,21 +4012,27 @@ def launch(declaration: Kernel, params, *, autodiff_mode="none", gradients=None)
     else:
         executable = declaration._executable(params, **request)
         effective_params = params
-    _launch_executable(executable, effective_params, gradients=gradients)
+    _launch_executable(executable, effective_params, gradients=gradients,
+                       push_constants=pc_bytes, grid_override=grid_override)
 
 
 @_automatic_cost
-def _launch_executable(executable, effective_params, *, gradients=None):
+def _launch_executable(executable, effective_params, *, gradients=None, push_constants=b"", grid_override=None):
     """Record a cold-bound signature through the same authoring FIFO."""
     batch = _command_stream(executable.host)
-    if _append_kernel_commands(batch, executable, effective_params, gradients=gradients):
+    if _append_kernel_commands(batch, executable, effective_params, gradients=gradients,
+                               push_constants=push_constants, grid_override=grid_override):
         _record_activity()
     for value in effective_params:
         if isinstance(value, Buffer) and value._mesh_attribute_state is not None:
             batch["mesh_attributes"][id(value)] = value
+            batch["referenced"].add(id(value._native))
             _record_activity()
     if _recording_depth() == 0:
-        _flush_commands(executable.host)
+        if _coalesce_depth() == 0:
+            _flush_commands(executable.host)
+        else:
+            _maybe_flush_coalesced_streams()
 
 
 def _finish_kernels(declarations) -> None:
@@ -3979,6 +4044,7 @@ def _finish_kernels(declarations) -> None:
     assert_runtime_owner_thread()
     if _recording_depth():
         raise RuntimeError("synchronous compute completion cannot run inside recording")
+    _flush_coalesced()
     seen = set()
     for declaration in declarations:
         for executable in declaration._executables.values():
@@ -3988,12 +4054,19 @@ def _finish_kernels(declarations) -> None:
                     native.wait()
 
 
+def device_capabilities(host=None) -> dict:
+    """Return the probed and logically enabled hardware capability dictionary of the active compute device."""
+    resolved = _native_compute_host() if host is None else host
+    return dict(resolved.device_capabilities)
+
+
 __all__ = [
     "f32", "i32", "u32", "vec2", "vec3", "vec4",
     "ComputeCapabilityError", "ComputeCompilerError", "KernelCompilationError",
     "ComputeExecutionError",
-    "buffer", "Buffer", "BufferDescription", "Readback", "Statistics", "statistics", "transfer",
+    "buffer", "Buffer", "from_tensor", "from_dlpack", "BufferDescription", "Readback", "Statistics", "statistics", "device_capabilities", "transfer", "flush", "synchronize",
     "set_profiling_enabled",
     "kernel", "Kernel", "function", "Function", "library", "index", "atomic_add", "prepare", "prepare_continuation", "prepare_work", "Work", "launch",
+    "prefix_sum", "radix_sort_pairs",
     "recording", "discard_pending", "bind_transform", "TransformBinding", "TransformPose",
 ]

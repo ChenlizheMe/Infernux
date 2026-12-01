@@ -17,6 +17,7 @@ from infernux.engine.path_utils import (
     relative_path,
     resolved_path,
 )
+from infernux.engine.platform_player_bootstrap import read_project_json, project_file_exists
 from infernux.graph.types import AssetReference, ValueType
 from .asset import ParticleGraphAsset
 from .hir import ParticleGraphCompiler, ParticleProgramHIR
@@ -296,7 +297,7 @@ class ParticleArtifactRegistry:
             PARTICLE_RUNTIME_INDEX_FILENAME,
         )
         try:
-            index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            index = read_project_json(index_path)
         except (OSError, json.JSONDecodeError):
             return
         if (
@@ -434,7 +435,7 @@ class ParticleArtifactRegistry:
         artifact_path = cls._existing_artifact_path(
             guid=owner, source_path=source_path, stable_id=stable_id
         ) or cls._artifact_path(owner or stable_id)
-        if not artifact_path or not os.path.isfile(artifact_path):
+        if not artifact_path or not project_file_exists(artifact_path):
             return True
         return (
             cls._load_persisted(
@@ -557,10 +558,10 @@ class ParticleArtifactRegistry:
             project_root, "Library", "Artifacts", "Particle"
         )
         index_path = os.path.join(artifact_root, PARTICLE_RUNTIME_INDEX_FILENAME)
-        if not os.path.isfile(index_path):
+        if not project_file_exists(index_path):
             return None
         try:
-            index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            index = read_project_json(index_path)
         except (OSError, json.JSONDecodeError) as exc:
             raise ParticleArtifactError(
                 f"particle runtime index cannot be read: {index_path}"
@@ -599,7 +600,7 @@ class ParticleArtifactRegistry:
         )
         key = cls._source_key("", wanted_guid)
         try:
-            payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+            payload = read_project_json(artifact_path)
             artifact = cls._read_artifact_payload(artifact_path, key, payload)
             # Cook already lowers the graph and verifies its generated sources.
             # Player consumes those outputs directly and shares the decoded
@@ -1026,6 +1027,50 @@ class ParticleArtifactRegistry:
                     cls._register_unlocked(artifact, key, path_identity)
                 return _ParticlePublication(artifact, source_write)
 
+    @classmethod
+    def publish_live_preview_asset(
+        cls,
+        asset: ParticleGraphAsset,
+        source_path: str = "",
+        *,
+        guid: str = "",
+    ) -> ParticleArtifact:
+        """Compile and publish an in-memory live preview artifact without touching disk."""
+        if not isinstance(asset, ParticleGraphAsset):
+            raise ParticleArtifactError("particle live preview requires a ParticleGraphAsset")
+        norm_path = resolved_path(source_path) if source_path else ""
+        owner = cls._resolve_source_guid(norm_path, guid) if (norm_path or guid) else ""
+        path_identity = cls._source_key(norm_path) if norm_path else (owner or asset.stable_id)
+        key = cls._source_key(norm_path, owner) if (norm_path or owner) else asset.stable_id
+        compiled = cls._compile_graph_asset(asset, norm_path or f"<live_preview:{asset.stable_id}>")
+        with cls._publication_lock, cls._lock:
+            current = cls._artifacts.get(key) or cls._artifacts.get(path_identity)
+            if (
+                current is not None
+                and current.source_hash == compiled.source_hash
+                and current.semantic_hash == compiled.semantic_hash
+                and current.behavior_hash == compiled.behavior_hash
+            ):
+                return current
+            revision = cls._revision + 1
+            existing_artifact_path = current.artifact_path if current is not None else ""
+            artifact = ParticleArtifact(
+                key,
+                compiled.source_hash,
+                compiled.source_kind,
+                revision,
+                compiled.semantic_hash,
+                compiled.behavior_hash,
+                existing_artifact_path,
+                compiled.hir,
+                compiled.kernel_ir,
+                compiled.gpu_source,
+                compiled.gpu_target,
+            )
+            cls._revision = revision
+            cls._register_unlocked(artifact, key, path_identity)
+        return artifact
+
     @staticmethod
     def _runtime_index_context(source_path: str, guid: str = ""):
         """Freeze project-specific output facts before accepting a worker save."""
@@ -1058,7 +1103,7 @@ class ParticleArtifactRegistry:
         index_path, path_hint, guid = index_context
         entries: list[dict[str, str]] = []
         try:
-            current = json.loads(Path(index_path).read_text(encoding="utf-8"))
+            current = read_project_json(index_path)
             if (
                 type(current) is dict
                 and current.get("$schema") == PARTICLE_RUNTIME_INDEX_SCHEMA
@@ -1163,7 +1208,7 @@ class ParticleArtifactRegistry:
     @staticmethod
     def stage_web_artifact(artifact_path: str, destination: str) -> None:
         """Package WGSL compute archives and emission layout for Web Player."""
-        payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+        payload = read_project_json(artifact_path)
         source = payload["gpu_source"]
         payload["gpu_target"] = _compile_gpu_particle_target(
             source, payload["gpu_target"]["parameter_words"], target=PARTICLE_WGSL_TARGET
@@ -1214,10 +1259,10 @@ class ParticleArtifactRegistry:
         owner = cls._resolve_source_guid(source_path, guid)
         if owner:
             candidate = cls._artifact_path(owner)
-            return candidate if candidate and os.path.isfile(candidate) else ""
+            return candidate if candidate and project_file_exists(candidate) else ""
         if stable_id:
             candidate = cls._artifact_path(stable_id)
-            return candidate if candidate and os.path.isfile(candidate) else ""
+            return candidate if candidate and project_file_exists(candidate) else ""
         return ""
 
     @staticmethod
@@ -1261,7 +1306,7 @@ class ParticleArtifactRegistry:
         source_kind: str,
     ) -> ParticleArtifact | None:
         try:
-            payload = json.loads(Path(artifact_path).read_text(encoding="utf-8"))
+            payload = read_project_json(artifact_path)
             artifact = cls._read_artifact_payload(artifact_path, key, payload)
             if (
                 artifact.source_hash != source_hash

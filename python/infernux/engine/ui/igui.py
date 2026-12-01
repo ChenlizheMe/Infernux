@@ -481,6 +481,119 @@ class IGUI:
         )
 
     @staticmethod
+    def compact_texture_slot(
+        ctx: InxGUIContext,
+        field_id: str,
+        display_text: str,
+        *,
+        texture_id: int = 0,
+        slot_size: float = 0.0,
+        clickable: bool = True,
+        on_assign: Optional[Callable[[Any], None]] = None,
+        on_clear: Optional[Callable[[], None]] = None,
+        on_ping: Optional[Callable[[], None]] = None,
+        on_open: Optional[Callable[[], None]] = None,
+        ping_path: Optional[str] = None,
+        semantic_id: str = "",
+        has_value: Optional[bool] = None,
+        reference_value: Any = None,
+        transaction=None,
+    ) -> bool:
+        """Render a compact square texture thumbnail + picker dot using shared asset-field chrome."""
+
+        from infernux.engine.interaction import property_drawer_registry
+
+        model = property_drawer_registry.create(
+            "asset_reference",
+            field_id=field_id,
+            display_text=display_text,
+            type_hint="Texture",
+            clickable=clickable,
+            on_assign=on_assign,
+            on_clear=on_clear,
+            on_locate=on_ping,
+            on_open=on_open,
+            ping_path=ping_path,
+            semantic_id=semantic_id,
+            has_value=has_value,
+            asset_type="Texture.Sampled",
+            reference_value=reference_value,
+            transaction=transaction,
+        )
+        dpi = editor_dpi_scale(ctx)
+        size = float(slot_size) if slot_size > 0.0 else round(18.0 * dpi)
+        picker_w = round(14.0 * dpi)
+        gesture = int(ObjectFieldGesture.NONE)
+
+        ctx.invisible_button(f"##{model.field_id}_slot", size, size)
+        hovered = bool(ctx.is_item_hovered())
+        if hovered:
+            if ctx.is_mouse_button_clicked(1):
+                gesture |= int(ObjectFieldGesture.CONTEXT_MENU)
+            elif ctx.is_mouse_button_clicked(0):
+                gesture |= int(ObjectFieldGesture.LOCATE if model.has_value and model.clickable else ObjectFieldGesture.OPEN_PICKER)
+            tip = t("igui.none") if model.display_text == "None" else str(model.display_text or t("igui.none"))
+            if tip:
+                ctx.set_tooltip(tip)
+
+        min_x = float(ctx.get_item_rect_min_x())
+        min_y = float(ctx.get_item_rect_min_y())
+        max_x = float(ctx.get_item_rect_max_x())
+        max_y = float(ctx.get_item_rect_max_y())
+        ctx.draw_filled_rect(min_x, min_y, max_x, max_y, 0.14, 0.14, 0.16, 1.0, 2.0)
+        if int(texture_id or 0) > 0:
+            ctx.draw_image_rect(
+                int(texture_id),
+                min_x + 1.0, min_y + 1.0, max_x - 1.0, max_y - 1.0,
+                0.0, 0.0, 1.0, 1.0,
+                1.0, 1.0, 1.0, 1.0,
+                0.0, False, False, 1.0,
+            )
+        border = (0.55, 0.58, 0.64, 1.0) if hovered else (0.30, 0.31, 0.35, 1.0)
+        ctx.draw_rect(min_x, min_y, max_x, max_y, *border, 1.0, 2.0)
+
+        if model.accept and model.can_accept_drop:
+            if isinstance(model.accept, str):
+                IGUI.drop_target(ctx, model.accept, model.dispatch_drop)
+            else:
+                IGUI.multi_drop_target(
+                    ctx,
+                    list(model.accept),
+                    lambda _drop_type, payload: model.dispatch_drop(payload),
+                )
+
+        if model.has_picker:
+            ctx.same_line(0.0, 2.0 * dpi)
+            picker_tex = int(EditorIcons.get_cached(Theme.ICON_IMG_PICKER) or 0)
+            if ctx.invisible_button(f"##{model.field_id}_pick", picker_w, size):
+                gesture |= int(ObjectFieldGesture.OPEN_PICKER)
+            pmin_x = float(ctx.get_item_rect_min_x())
+            pmin_y = float(ctx.get_item_rect_min_y())
+            pmax_x = float(ctx.get_item_rect_max_x())
+            pmax_y = float(ctx.get_item_rect_max_y())
+            pick_hovered = bool(ctx.is_item_hovered())
+            if picker_tex > 0:
+                tint = (1.0, 1.0, 1.0, 1.0) if pick_hovered else (0.78, 0.78, 0.80, 0.9)
+                icon_pad = round(2.0 * dpi)
+                ctx.draw_image_rect(
+                    picker_tex,
+                    pmin_x + icon_pad, pmin_y + icon_pad,
+                    pmax_x - icon_pad, pmax_y - icon_pad,
+                    0.0, 0.0, 1.0, 1.0, *tint,
+                    0.0, False, False, 0.0,
+                )
+            else:
+                ctx.draw_circle(
+                    (pmin_x + pmax_x) * 0.5,
+                    (pmin_y + pmax_y) * 0.5,
+                    max(3.0, min(picker_w, size) * 0.28),
+                    0.85, 0.85, 0.88, 1.0 if pick_hovered else 0.75, 1.2,
+                )
+
+        IGUI.process_object_field_interaction(ctx, model, gesture)
+        return bool(gesture & int(ObjectFieldGesture.LOCATE))
+
+    @staticmethod
     def _render_asset_reference_context_menu(
         ctx: InxGUIContext,
         model: AssetReferenceFieldModel,

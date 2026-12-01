@@ -48,6 +48,9 @@ class ComponentPhysicsMixin:
         """Internal: Trigger on_trigger_exit lifecycle."""
         self._dispatch_physics_event("on_trigger_exit", _wrap_native_builtin_component(other))
 
+    def _call_on_joint_break(self, joint):
+        self._dispatch_physics_event("on_joint_break", _wrap_native_builtin_component(joint))
+
     def _call_on_draw_gizmos(self):
         """Internal: Trigger on_draw_gizmos lifecycle (editor only)."""
         self._dispatch_runtime_event("on_draw_gizmos")

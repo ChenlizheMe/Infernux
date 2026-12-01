@@ -170,7 +170,7 @@ int main()
               << "ms/1 batch, per-draw=" << std::chrono::duration<double, std::milli>(dynamicElapsed).count() << "ms/"
               << measuredDrawCount << " batches\n";
 
-    // Failed writes do not poison the last complete publication.
+    // A failed write leaves the previous complete publication available.
     bool rejectedNonFinite = false;
     try {
         parameters.SetFloat("_BaseColor", std::numeric_limits<float>::quiet_NaN());

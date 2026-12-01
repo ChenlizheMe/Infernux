@@ -2,50 +2,49 @@
 
 #include "../GpuResidency.h"
 #include "../InxRenderStruct.h"
+#include "../rhi/RhiBackendHost.h"
 #include "../rhi/RhiRenderTexture.h"
+#include "DesktopPresentationState.h"
+#include "EditorGuiFrameScheduler.h"
+#include "InxGUIContext.h"
+#include "InxGUIRenderable.h"
+#include "InxResourcePreviewer.h"
 #include "ScreenUITexturePublication.h"
-
-#include "InxVkCoreModular.h"
-#include "gui/DesktopPresentationState.h"
-#include "gui/EditorGuiFrameScheduler.h"
-#include "gui/InxGUIContext.h"
-#include "gui/InxGUIRenderable.h"
-#include "gui/InxResourcePreviewer.h"
 
 #include <SDL3/SDL.h>
 #include <array>
+#include <atomic>
 #include <backends/imgui_impl_sdl3.h>
-#include <backends/imgui_impl_vulkan.h>
 #include <functional>
 #include <imgui.h>
+#include <memory>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <vulkan/vulkan.h>
 
 namespace infernux
 {
+namespace rhi
+{
+class ComputeBuffer;
+}
 struct TextureCpuData;
 class EditorShortcutInput;
 class FrameCpuStorageClaim;
 class FrameWorkOwner;
-
-namespace vk
-{
-class TextureUploadTicket;
-class ImageReadbackTicket;
-} // namespace vk
+struct InxGUIBackendAccess;
 
 class InxGUI
 {
+    friend struct InxGUIBackendAccess;
+
   public:
-    InxGUI(InxVkCoreModular *vkCore);
+    explicit InxGUI(rhi::RendererBackendHost *backend);
     ~InxGUI();
 
     void Init(SDL_Window *window);
 
-    /// Install the merged ImGui and UIText default and the numeric widget face.
-    /// A Player may use the merged default for both by passing an empty monoFontPath.
     void SetGUIFonts(const std::string &uiFontPath, const std::string &uiCjkFontPath, const std::string &monoFontPath,
                      float fontSize);
     void InvalidateFontAsset(const std::string &path);
@@ -65,7 +64,6 @@ class InxGUI
     {
         return m_guiFrameCounter;
     }
-    /// Observe live images independently of Python/ImGui layout cadence.
     [[nodiscard]] uint64_t RefreshPresentationRevision();
     [[nodiscard]] bool NeedsPresentation() const noexcept
     {
@@ -84,9 +82,7 @@ class InxGUI
         return m_editorFrameScheduler.Inspect();
     }
 
-    void RecordCommand(VkCommandBuffer cmdBuf);
-    // Publish dynamic font images after runtime UI extraction and before any
-    // Scene/Game UI pass consumes their descriptors.
+    void RecordCommand(rhi::CommandRecordingHandle command);
     void PrepareRuntimeFontTextures();
     void Shutdown();
 
@@ -115,24 +111,22 @@ class InxGUI
     void Unregister(const std::string &name);
     void QueueDockTabSelection(const std::string &windowId, bool allowDuringModal = false);
 
-    /// @brief Submit texture data for asynchronous GPU upload.
-    /// @param name Unique identifier for the texture
-    /// @param pixels RGBA pixel data
-    /// @param width Texture width
-    /// @param height Texture height
-    /// @param filter VK_FILTER_LINEAR (default) or VK_FILTER_NEAREST for point sampling
-    /// @return A monotonic submission version. Poll GetImGuiTextureVersion before consuming a replacement.
     uint64_t SubmitTextureForImGui(const std::string &name, const unsigned char *pixels, size_t byteCount, int width,
-                                   int height, VkFilter filter = VK_FILTER_LINEAR, bool pinned = false,
+                                   int height, rhi::FilterMode filter = rhi::FilterMode::Linear, bool pinned = false,
                                    std::function<bool()> canPublish = {});
     uint64_t SubmitTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
-                                   VkFilter filter, bool pinned, std::function<bool()> canPublish,
+                                   rhi::FilterMode filter, bool pinned, std::function<bool()> canPublish,
                                    std::shared_ptr<FrameCpuStorageClaim> storage = {});
+    uint64_t PublishImmediateRgba8TextureForImGui(const std::string &name, const unsigned char *pixels,
+                                                  size_t byteCount, int width, int height,
+                                                  rhi::FilterMode filter = rhi::FilterMode::Linear,
+                                                  bool pinned = false);
+    uint64_t PublishComputeBufferTextureForImGui(const std::string &name,
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &buffer,
+                                                 uint64_t byteOffset, int width, int height,
+                                                 rhi::FilterMode filter = rhi::FilterMode::Linear,
+                                                 bool pinned = false);
 
-    /// Present an already-resident engine texture in ImGui without decoding or
-    /// uploading a second CPU-authored preview texture.
-    /// ownedBytes charges an exclusively handed-off preview image. Borrowed
-    /// asset/RenderTexture views keep zero to avoid counting their owners twice.
     uint64_t PublishTextureViewForImGui(const std::string &name, std::shared_ptr<const rhi::TextureGpuView> texture,
                                         bool pinned = false, uint64_t ownedBytes = 0, bool displayEncoded = false);
     uint64_t PublishRenderTextureForImGui(const std::shared_ptr<rhi::RenderTexture> &texture,
@@ -142,53 +136,29 @@ class InxGUI
         uint64_t textureId = 0;
         std::shared_ptr<const void> pixels;
     };
-    /// A cached editor image resolves completed pixels at native command recording,
-    /// independently of Python layout frequency. The returned ID is layout-only.
     uint64_t PublishLiveImageForImGui(const std::string &name, std::shared_ptr<const rhi::TextureGpuView> initialView,
                                       std::function<FrameImage()> resolve,
                                       std::function<std::pair<uint64_t, uint64_t>()> revision);
-    [[nodiscard]] vk::RenderGraph::PersistentImageInitializations TakeRenderTextureInitializations();
-    /// Explicit CPU consumer; ordinary GUI display never requests this copy.
-    std::shared_ptr<vk::ImageReadbackTicket> RequestTextureReadback(const std::string &name);
+    std::shared_ptr<rhi::TextureReadbackTicket> RequestTextureReadback(const std::string &name);
     uint64_t SubmitDocumentTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
                                            std::function<bool()> canPublish,
                                            std::shared_ptr<FrameCpuStorageClaim> storage = {});
     std::shared_ptr<rhi::RenderTexture> ResolveImGuiRenderTexture(uint64_t textureId) const;
 
-    /// Invalidate queued uploads for a name without removing its currently
-    /// published texture. Completed stale tickets are discarded by generation.
     void SupersedePendingImGuiTextureUploads(const std::string &name);
-
-    /// @brief Remove a previously uploaded ImGui texture
-    /// @param name Texture identifier
     void RemoveImGuiTexture(const std::string &name);
-
-    /// @brief Check if a texture is already uploaded
-    /// @param name Texture identifier
-    /// @return true if texture exists
     bool HasImGuiTexture(const std::string &name) const;
-
-    /// @brief Get texture ID for an already uploaded texture
-    /// @param name Texture identifier
-    /// @return Texture ID or 0 if not found
     uint64_t GetImGuiTextureId(const std::string &name);
     void SetEditorIconsDirectory(const std::string &path);
     uint64_t GetEditorIconId(const std::string &name);
     [[nodiscard]] ImGuiTexturePublication GetImGuiTexturePublication(const std::string &name);
-    /// @brief Validate and mark a descriptor-backed ImGui texture as used by cached native UI commands.
-    /// @return false when the descriptor is no longer owned by the live texture registry.
     bool TouchImGuiTextureId(uint64_t textureId);
     std::shared_ptr<const ScreenUITexturePublication> AcquireScreenUITexturePublication(uint64_t textureId) const;
-    /// Optional immutable-pixel producer. GUI caches keep only a weak pin;
-    /// completed UI packets acquire the strong lease while selecting the source.
     void SetImGuiTexturePixelLease(uint64_t textureId, std::weak_ptr<const void> pixelLease);
     bool ImGuiTextureNeedsDisplayEncoding(uint64_t textureId) const;
-    /// Return whether the current ImDrawData publication still contains a
-    /// draw command that samples @p textureId. Render-target generations use
-    /// this to keep old image resources alive until every visible panel has
-    /// rebuilt against the replacement descriptor.
     [[nodiscard]] bool IsTextureReferencedByCurrentDrawData(uint64_t textureId) const;
-    [[nodiscard]] bool IsRenderTextureReferencedByCurrentDrawData(const std::shared_ptr<rhi::RenderTexture> &texture) const;
+    [[nodiscard]] bool
+    IsRenderTextureReferencedByCurrentDrawData(const std::shared_ptr<rhi::RenderTexture> &texture) const;
     [[nodiscard]] uint64_t GetImGuiTextureVersion(const std::string &name) const;
     [[nodiscard]] uint64_t GetFailedImGuiTextureVersion(const std::string &name) const;
 
@@ -206,10 +176,7 @@ class InxGUI
     {
         return m_textures_umap.size();
     }
-    [[nodiscard]] size_t GetPendingImGuiTextureUploadCount() const noexcept
-    {
-        return m_pendingTextureUploads.size();
-    }
+    [[nodiscard]] size_t GetPendingImGuiTextureUploadCount() const noexcept;
     [[nodiscard]] uint64_t GetPendingImGuiTextureUploadBytes() const noexcept
     {
         return m_pendingTextureUploadBytes;
@@ -235,17 +202,17 @@ class InxGUI
     [[nodiscard]] GpuEvictionCandidate PeekOldestImGuiTextureEvictable() const noexcept;
     [[nodiscard]] uint64_t EvictOldestImGuiTexture();
 
-    /// @brief Get the resource preview manager
     ResourcePreviewManager &GetResourcePreviewManager()
     {
         return m_resourcePreviewManager;
     }
 
   private:
+    struct BackendState;
     struct PendingTextureUpload;
     void DrawThemeSurface();
     uint64_t SubmitCpuTextureForImGui(const std::string &name, std::shared_ptr<const TextureCpuData> pixels,
-                                      VkFilter filter, bool pinned, bool displayEncoding,
+                                      rhi::FilterMode filter, bool pinned, bool displayEncoding,
                                       std::function<bool()> canPublish, std::shared_ptr<FrameCpuStorageClaim> storage);
     [[nodiscard]] bool RetireStaleTextureUpload(PendingTextureUpload &pending);
     void FailTextureUpload(PendingTextureUpload &pending, const char *error);
@@ -256,7 +223,7 @@ class InxGUI
     struct ImGuiTextureResource
     {
         std::shared_ptr<rhi::TextureResource> texture;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        uint64_t descriptorId = 0;
         uint64_t residentBytes = 0;
         uint64_t lastUsedFrame = 0;
         uint64_t uploadGeneration = 0;
@@ -284,32 +251,13 @@ class InxGUI
         uint64_t releaseFrame = 0;
     };
 
-    struct PendingTextureUpload
-    {
-        std::string name;
-        uint64_t generation = 0;
-        bool pinned = false;
-        std::shared_ptr<vk::TextureUploadTicket> ticket;
-        bool requiresDisplayEncoding = false;
-        std::function<bool()> canPublish;
-        std::shared_ptr<FrameCpuStorageClaim> storage;
-        std::shared_ptr<const TextureCpuData> pixels;
-        bool retired = false;
-
-        void ReleaseSource() noexcept
-        {
-            pixels.reset();
-            storage.reset();
-        }
-    };
-
-    InxVkCoreModular *m_vkCore_ptr = nullptr;
+    rhi::RendererBackendHost *m_backendHost = nullptr;
+    std::unique_ptr<BackendState> m_backend;
     std::array<std::vector<uint32_t>, 2> m_shaderBytecode;
     SDL_Window *m_window_ptr = nullptr;
     ImGuiContext *m_imguiContext_ptr = nullptr;
     std::unique_ptr<InxGUIContext> m_guiContext;
     float m_dpiScale = 1.0f;
-    VkDescriptorPool m_descriptorPool_vk = VK_NULL_HANDLE;
 
     std::unordered_map<std::string, std::shared_ptr<InxGUIRenderable>> m_renderables_umap;
     std::shared_ptr<EditorShortcutInput> m_editorShortcutInput;
@@ -326,16 +274,20 @@ class InxGUI
     std::unordered_map<std::string, ImGuiTextureResource> m_textures_umap;
     std::string m_editorIconsDirectory;
     std::unordered_map<std::string, std::string> m_editorIconTextures;
-    vk::RenderGraph::PersistentImageInitializations m_renderTextureInitializations;
-    std::unordered_map<VkDescriptorSet, std::string> m_textureNamesByDescriptor;
+    std::unordered_map<uint64_t, std::string> m_textureNamesByDescriptor;
     std::unordered_map<std::string, uint64_t> m_textureUploadGenerations;
     std::unordered_map<std::string, uint64_t> m_failedTextureUploadVersions;
-    std::vector<PendingTextureUpload> m_pendingTextureUploads;
     FrameWorkOwner *m_textureUploadOwner = nullptr;
     uint64_t m_textureUploadWorkSource = 0;
     size_t m_nextTextureUpload = 0;
     std::vector<std::string> m_pendingTextureRemovals;
     std::vector<DeferredTextureRelease> m_deferredTextureReleases;
+    struct RetiredFontBatch
+    {
+        std::vector<ImFont *> fonts;
+        std::atomic<bool> ready{false};
+    };
+    std::shared_ptr<RetiredFontBatch> m_retiredFonts;
     std::unordered_map<ImTextureData *, rhi::SubmissionSerial> m_atlasRetirementEpochs;
     uint64_t m_guiFrameCounter = 0;
     uint64_t m_textureBudgetBytes = 128ULL * 1024ULL * 1024ULL;

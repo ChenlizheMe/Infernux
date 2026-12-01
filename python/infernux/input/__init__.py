@@ -338,6 +338,9 @@ class Input(metaclass=_InputMeta):
     _game_focused: bool = True
     """When False, all queries return idle / zero values."""
 
+    _notified_game_focus: bool | None = None
+    _dispatching_focus: bool = False
+
     _automation_game_input_depth: int = 0
     """Internal scoped bypass used by background gameplay validation."""
 
@@ -366,9 +369,32 @@ class Input(metaclass=_InputMeta):
         When *focused* is ``False`` every query returns its "idle" value
         (``False`` for booleans, ``0.0`` for floats, ``""`` for strings).
         """
+        normalized = bool(focused)
         if _NativeInputManager.instance()._read_world_id == 0:
-            Input._game_focused = bool(focused)
-        _NativeInputManager.instance()._set_game_focused(bool(focused))
+            Input._game_focused = normalized
+        _NativeInputManager.instance()._set_game_focused(normalized)
+        if Input._dispatching_focus:
+            return
+        from infernux.lib import SceneManager
+
+        sm = SceneManager.instance()
+        if sm is None or not sm.is_playing() or sm.is_paused():
+            Input._notified_game_focus = None
+            return
+        if Input._notified_game_focus is normalized:
+            return
+        Input._notified_game_focus = normalized
+        Input._dispatching_focus = True
+        try:
+            from infernux.components._component_lifecycle import dispatch_application_lifecycle
+
+            dispatch_application_lifecycle(
+                "on_application_focus",
+                normalized,
+                world_ids=sm._runtime_world_ids,
+            )
+        finally:
+            Input._dispatching_focus = False
 
     @staticmethod
     def set_game_viewport_origin(x: float, y: float) -> None:

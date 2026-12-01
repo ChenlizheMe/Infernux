@@ -105,6 +105,16 @@ uint massUniformCount(uint lane, uint count)
     }
 }
 
+uint massGroupWorld(uint3 group, uint lane)
+{
+#ifdef INX_AWAKE_SOLVER_WORLDS
+    // All lanes must agree before entering the factorization barriers.
+    return massUniformCount(lane, solverDispatchId(group).y);
+#else
+    return group.y;
+#endif
+}
+
 void syncMassStorage()
 {
     __target_switch
@@ -196,7 +206,9 @@ void factorMassTile(DenseMassBlock block, uint n, uint matrix, uint lane)
 [numthreads(64, 1, 1)]
 void factor_sparse_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    group = solverDispatchId(group);
+    group.y = massGroupWorld(group, lane);
+    if (group.y == NoIndex)
+        return;
     const SparseMassBlock block = sparseBlock(group.x);
     const uint4 layout = factorLayout[0];
     const uint matrix = group.y * model[0].layout.w;
@@ -254,12 +266,12 @@ void solveDenseMass(DenseMassBlock block, uint world)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void factor_and_solve_small_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
     const uint4 layout = factorLayout[0];
-    if (id.x >= layout.z)
+    if (id.x >= layout.z || id.y == NoIndex)
         return;
     const DenseMassBlock block = smallBlocks[id.x];
     const ModelDimensions dimensions = model[0];
@@ -338,7 +350,7 @@ void factor_solve_and_damp_scene_mass(uint3 id : SV_DispatchThreadID)
 
     const uint body = firstDof.indices.x;
     SceneDampingDelta delta;
-    if (sceneDampingDelta(sceneBodies[body], sceneMotion[body], scenePoses[id.y * size.state.z + body].rotation,
+    if (sceneDampingDelta(worldBody(sceneBodies, id.y, body), sceneMotion[body], scenePoses[id.y * size.state.z + body].rotation,
             sceneTimestep[id.y],
             float3(sceneVelocity[row], sceneVelocity[row + 1], sceneVelocity[row + 2]),
             float3(sceneVelocity[row + 3], sceneVelocity[row + 4], sceneVelocity[row + 5]),
@@ -357,11 +369,11 @@ void factor_solve_and_damp_scene_mass(uint3 id : SV_DispatchThreadID)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+INX_WORLD_ELEMENT_THREADS
 void solve_small_mass(uint3 id : SV_DispatchThreadID)
 {
     id = solverDispatchId(id);
-    if (id.x < factorLayout[0].z)
+    if (id.x < factorLayout[0].z && id.y != NoIndex)
         solveDenseMass(smallBlocks[id.x], id.y);
 }
 
@@ -402,7 +414,9 @@ void solveMassTile<let Local : bool>(uint n, uint row, uint factor, uint lane)
 [numthreads(64, 1, 1)]
 void factor_and_solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    group = solverDispatchId(group);
+    group.y = massGroupWorld(group, lane);
+    if (group.y == NoIndex)
+        return;
     const DenseMassBlock block = tileBlocks[group.x];
     const uint n = massUniformCount(lane, block.dofCount);
     const uint matrix = group.y * model[0].layout.w;
@@ -418,7 +432,9 @@ void factor_and_solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupI
 [numthreads(64, 1, 1)]
 void solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    group = solverDispatchId(group);
+    group.y = massGroupWorld(group, lane);
+    if (group.y == NoIndex)
+        return;
     const DenseMassBlock block = tileBlocks[group.x];
     const uint n = massUniformCount(lane, block.dofCount);
     const uint row = group.y * model[0].state.y + block.firstDof;
@@ -430,7 +446,9 @@ void solve_tiled_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 [numthreads(64, 1, 1)]
 void solve_sparse_mass(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    group = solverDispatchId(group);
+    group.y = massGroupWorld(group, lane);
+    if (group.y == NoIndex)
+        return;
     const SparseMassBlock block = sparseBlock(group.x);
     const uint4 layout = factorLayout[0];
     const uint factor = group.y * layout.x + layout.y;
@@ -553,7 +571,7 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
     const uint world = id.y;
     const uint bodyIdx = id.x;
     const uint row = world * size.state.z + bodyIdx;
-    const BodyModel body = sceneBodies[bodyIdx];
+    const BodyModel body = worldBody(sceneBodies, world, bodyIdx);
     Pose pose;
     if (WithKinematics)
     {

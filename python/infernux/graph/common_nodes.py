@@ -794,6 +794,20 @@ COMMON_NODE_DEFINITIONS = (
         ),
         target_opcodes={"expression": "sample_texture2d"},
     ),
+    NodeDef(
+        "common.reroute",
+        "Reroute",
+        (
+            _input(
+                "value",
+                variable="T",
+                default=0.0,
+                dimension_policy=PortDimensionPolicy.PROMOTE,
+            ),
+            _output("out", variable="T"),
+        ),
+        target_opcodes={"expression": "reroute"},
+    ),
 )
 
 for _definition in COMMON_NODE_DEFINITIONS:

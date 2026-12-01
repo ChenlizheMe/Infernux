@@ -10,6 +10,8 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace infernux
@@ -27,21 +29,32 @@ namespace infernux::raytracing
 
 class RayWorldMaterialRequest;
 class RayWorldMaterialBuild;
+class RayWorldMaterialAtlas;
 
 struct RayWorldMaterialPublication
 {
     std::shared_ptr<const rhi::BufferResource> materials;
     std::array<std::shared_ptr<const rhi::TextureGpuView>, 2> pages;
-    uint64_t atlasBytes = 0;
+    std::shared_ptr<const RayWorldMaterialAtlas> atlas;
 };
 
 struct RayWorldMaterialBinding
 {
     std::shared_ptr<const RayWorldMaterialPublication> value;
     bool pending = false;
+    std::string error;
 };
 
 using ResolveRayPlaceholderTexture = std::function<std::shared_ptr<const rhi::TextureGpuView>(RayTexturePageClass)>;
+using CollectRayPageTiming = std::function<std::optional<uint64_t>(const rhi::WorkCompletionReceipt &)>;
+
+struct RaySourceTextureLease
+{
+    std::shared_ptr<const rhi::TextureGpuViewSlot> slot;
+};
+
+using ResolveRayWorldTexture = std::function<std::optional<RayLitTexture>(
+    const InxMaterial &, const RendererParameterBlock *, std::string_view, const std::shared_ptr<RaySourceTextureLease> &)>;
 
 /// A reusable one-texel array for a class used only by constant descriptors.
 [[nodiscard]] rhi::TextureUploadRequest RayPlaceholderTextureUpload(RayTexturePageClass pageClass) noexcept;
@@ -51,7 +64,7 @@ using ResolveRayPlaceholderTexture = std::function<std::shared_ptr<const rhi::Te
 class RayWorldMaterials final
 {
   public:
-    RayWorldMaterials(FrameWorkOwner &owner, rhi::Device &device, ResolveRayLitTexture resolver,
+    RayWorldMaterials(FrameWorkOwner &owner, rhi::Device &device, ResolveRayWorldTexture resolver,
                       ResolveRayPlaceholderTexture placeholders, uint64_t atlasByteBudget);
     ~RayWorldMaterials();
 
@@ -62,9 +75,11 @@ class RayWorldMaterials final
                                                   const std::shared_ptr<const ShaderTargetCode> &program,
                                                   uint64_t textureContentGeneration,
                                                   std::shared_ptr<const RayWorldMaterialRequest> &request);
+    [[nodiscard]] std::string
+    DescribePreparation(const std::shared_ptr<const RayWorldMaterialRequest> &request) const;
     [[nodiscard]] std::shared_ptr<RayTexturePageBatch> PreparePageBatch();
     /// Submitters retain the batch through its accepted GPU work and give its receipt the real queue ticket.
-    [[nodiscard]] bool AcceptPageBatch(const RayTexturePageBatch &batch) noexcept;
+    [[nodiscard]] bool AcceptPageBatch(const RayTexturePageBatch &batch, CollectRayPageTiming timing = {}) noexcept;
     /// Report a synchronous recording or submission failure for the batch just prepared by this owner.
     void FailPageBatch() noexcept;
 
@@ -83,9 +98,11 @@ class RayWorldMaterials final
     FrameWorkOwner &m_owner;
     rhi::Device &m_device;
     RayTexturePageRenderer m_pageRenderer;
-    ResolveRayLitTexture m_resolve;
+    ResolveRayWorldTexture m_resolve;
     ResolveRayPlaceholderTexture m_placeholder;
     uint64_t m_atlasByteBudget;
+    double m_pageNanosecondsPerPixel = 4.0;
+    bool m_hasPageTiming = false;
     FrameWorkOwner::SourceId m_source = 0;
     uint64_t m_revision = 0;
     struct ProgramLayout
@@ -96,7 +113,9 @@ class RayWorldMaterials final
     std::vector<ProgramLayout> m_layouts;
     std::vector<std::weak_ptr<RayWorldMaterialRequest>> m_requests;
     std::deque<std::weak_ptr<RayWorldMaterialRequest>> m_waiting;
-    std::vector<std::weak_ptr<const RayWorldMaterialPublication>> m_published;
+    std::shared_ptr<const RayWorldMaterialRequest> m_lastCompletedRequest;
+    std::vector<std::weak_ptr<const RayWorldMaterialAtlas>> m_atlases;
+    std::deque<std::shared_ptr<const RayWorldMaterialAtlas>> m_residentAtlases;
     std::array<std::shared_ptr<const rhi::TextureGpuView>, 2> m_emptyPages;
     std::unique_ptr<RayWorldMaterialBuild> m_active;
 };

@@ -118,6 +118,9 @@ def test_clean_external_scene_reloads_automatically_and_dirty_scene_keeps_draft(
             registry.publish_external_resource_change(str(source), guid=imported.guid)
             assert scene.find("Automatically reloaded owner") is not None
             assert document.state is DocumentState.READY and not document.is_dirty
+            conflicts = ExternalDocumentConflictService(registry)
+            conflicts.poll()
+            assert conflicts.active is None
             scene.create_game_object("Unsaved local edit")
             registry.mark_changed(document.document_id)
             before = scene.serialize_document()
@@ -125,6 +128,8 @@ def test_clean_external_scene_reloads_automatically_and_dirty_scene_keeps_draft(
             source.write_text(json.dumps(disk), encoding="utf-8")
             assert registry.preflight_external_resource_change(str(source), guid=imported.guid) is False
             assert document.state is DocumentState.CONFLICT and document.is_dirty
+            conflicts.poll()
+            assert conflicts.active.document_id == document.document_id
             assert scene.serialize_document() == before
             assert scene.find("Unsaved local edit") is not None
     finally:
@@ -240,15 +245,17 @@ def test_save_conflict_reports_document_state_to_automation(monkeypatch):
 
 
 @pytest.fixture
-def persisted_scene(scene, engine, tmp_path, monkeypatch):
+def persisted_scene(scene, engine, tmp_path, monkeypatch, request):
     from infernux.core.assets import AssetManager
 
     owner = scene.create_game_object("LocalTank")
-    path = tmp_path / "TankBattle.scene"
+    database = engine.get_asset_database()
+    directory = Path(database.assets_root) / uuid4().hex if getattr(request, "param", False) else tmp_path
+    directory.mkdir(exist_ok=True)
+    path = directory / "TankBattle.scene"
     path.write_text(json.dumps(encode_scene_document(scene.serialize_document())), encoding="utf-8")
     monkeypatch.setattr(SceneFileManager, "_instance", None)
     manager = SceneFileManager()
-    database = engine.get_asset_database()
     monkeypatch.setattr(AssetManager, "_asset_database", database)
     assert database.import_asset(str(path)).succeeded
     manager.set_asset_database(database)
@@ -264,7 +271,273 @@ def persisted_scene(scene, engine, tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "_prepare_native_scene_swap", lambda: None)
     monkeypatch.setattr(manager, "sync_all_prefab_instances", lambda _scene: None)
     registry = DocumentRegistry.instance()
-    return manager, registry, path, owner
+    yield manager, registry, path, owner
+    if directory != tmp_path:
+        for source in directory.glob("*.scene"):
+            if database.get_guid_from_path(str(source)):
+                database.delete_asset(str(source))
+            source.unlink()
+            source.with_name(source.name + ".meta").unlink(missing_ok=True)
+        directory.rmdir()
+
+
+@pytest.mark.parametrize("persisted_scene", [True], indirect=True)
+@pytest.mark.parametrize("when", ["automation", "queued-ui", "during-serialization"])
+def test_scene_save_serializes_after_native_catalog_refresh(persisted_scene, engine, monkeypatch, when):
+    from infernux.engine.interaction import DocumentActionStatus
+    from infernux.engine.resources_manager import ResourcesManager
+
+    manager, registry, path, owner = persisted_scene
+    database = engine.get_asset_database()
+    document_id = manager.document_id
+    original = path.read_bytes()
+    unrelated = path.with_name("Unrelated.scene")
+    unrelated.write_bytes(original)
+    guid = database.get_guid_from_path(str(path))
+    resources = ResourcesManager(database.project_root, engine)
+    receipt = None
+    deadline = time.monotonic() + 10
+
+    def start_refresh():
+        nonlocal receipt
+        receipt = resources.request_catalog_refresh()
+        while unrelated.as_posix() not in database.last_refresh_imported_paths:
+            assert time.monotonic() < deadline
+            assert not database.try_commit_refresh()
+            time.sleep(0.001)
+        with pytest.raises(RuntimeError, match="refresh commit is pending"):
+            database.reimport_asset(str(path))
+
+    try:
+        if when == "during-serialization":
+            scene_type = type(manager._binding_for_document(document_id).scene)
+            serialize = scene_type.serialize_asset
+
+            def serialize_during_refresh(scene):
+                payload = serialize(scene)
+                start_refresh()
+                return payload
+
+            monkeypatch.setattr(scene_type, "serialize_asset", serialize_during_refresh)
+        else:
+            start_refresh()
+        owner.name = "Edited while refresh was committing"
+        registry.mark_changed(document_id)
+        if when == "queued-ui":
+            assert registry.defer_save(document_id).status is DocumentActionStatus.PENDING
+            assert registry.process_deferred_saves() == ()
+            assert path.read_bytes() == original
+            owner.name = "Latest edit while the save waited"
+            registry.mark_changed(document_id)
+            while not receipt.done():
+                assert time.monotonic() < deadline
+                resources.process_pending_reloads()
+                time.sleep(0.001)
+            result, = registry.process_deferred_saves()
+            assert result.status is DocumentActionStatus.APPLIED, result.message
+        else:
+            assert EditorAutomationHost().save_scene() == str(path.resolve())
+        assert receipt.done()
+        receipt.result(timeout=0)
+        assert database.get_guid_from_path(str(path)) == guid
+        assert json.loads(path.read_bytes())["objects"][0]["name"] == owner.name
+        assert not registry.require(document_id).is_dirty
+        assert registry.active_save_ticket(document_id) is None
+    finally:
+        resources.cleanup()
+
+
+@pytest.mark.parametrize("external_edit", [False, True], ids=["retry-self-write", "preserve-external-edit"])
+def test_scene_save_after_durable_write_and_publication_failure(persisted_scene, monkeypatch, external_edit):
+    from infernux.core.assets import AssetManager
+    from infernux.core.document_store import capture_document_file_state
+    from infernux.engine.interaction import DocumentActionStatus
+
+    manager, registry, path, owner = persisted_scene
+    document = registry.require(manager.document_id)
+    owner.name = "First Attempt"
+    registry.mark_changed(document.document_id)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected catalog publication failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AssetManager, "reimport_asset", fail)
+        failed = registry.request_save(document.document_id)
+    assert failed.status is DocumentActionStatus.FAILED
+    assert document.is_dirty and document.state is DocumentState.READY
+    assert document.durable_file_state.content_hash == capture_document_file_state(str(path)).content_hash
+    written = json.loads(path.read_bytes())
+    assert written["objects"][0]["name"] == "First Attempt"
+
+    if external_edit:
+        written["objects"][0]["name"] = "External edit"
+        path.write_text(json.dumps(written), encoding="utf-8")
+    owner.name = "Second Attempt"
+    registry.mark_changed(document.document_id)
+    result = registry.request_save(document.document_id)
+    if external_edit:
+        assert result.status is DocumentActionStatus.FAILED
+        assert document.state is DocumentState.CONFLICT
+        assert document.is_dirty
+        assert json.loads(path.read_bytes()) == written
+    else:
+        assert result.status is DocumentActionStatus.APPLIED, result.message
+        assert not document.is_dirty
+        assert json.loads(path.read_bytes())["objects"][0]["name"] == "Second Attempt"
+
+
+def test_automation_save_persists_untracked_script_edit(persisted_scene):
+    manager, registry, path, owner = persisted_scene
+    owner.name = "Changed by script"
+    assert not registry.require(manager.document_id).is_dirty
+
+    assert EditorAutomationHost().save_scene() == str(path.resolve())
+    assert json.loads(path.read_text(encoding="utf-8"))["objects"][0]["name"] == owner.name
+    assert not registry.require(manager.document_id).is_dirty
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["timestamp", "same-bytes-replace"])
+def test_scene_save_after_unchanged_file_activity(persisted_scene, replace):
+    import os
+
+    from infernux.engine.interaction import DocumentActionStatus
+
+    manager, registry, path, owner = persisted_scene
+    if replace:
+        replacement = path.with_suffix(".tmp")
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    else:
+        previous = path.stat()
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns - 2_000_000_000))
+
+    owner.name = "Saved after unchanged file activity"
+    registry.mark_changed(manager.document_id)
+    assert registry.durable_resource_content_changed(str(path)) is False
+    assert registry.defer_save(manager.document_id).status is DocumentActionStatus.PENDING
+    result, = registry.process_deferred_saves()
+    assert result.status is DocumentActionStatus.APPLIED, result.message
+    assert json.loads(path.read_bytes())["objects"][0]["name"] == owner.name
+    assert not registry.require(manager.document_id).is_dirty
+
+
+def test_scene_save_preserves_external_edit_during_unchanged_file_retry(persisted_scene, monkeypatch):
+    from infernux.core import document_store
+    from infernux.engine.interaction import DocumentActionStatus
+
+    manager, registry, path, owner = persisted_scene
+    original = path.read_bytes()
+    replacement = path.with_suffix(".tmp")
+    replacement.write_bytes(original)
+    replacement.replace(path)
+    external = json.loads(original)
+    external["objects"][0]["name"] = "External edit during retry"
+    capture = document_store.capture_document_file_state
+
+    def capture_then_edit(target):
+        observed = capture(target)
+        monkeypatch.setattr(document_store, "capture_document_file_state", capture)
+        path.write_text(json.dumps(external), encoding="utf-8")
+        return observed
+
+    monkeypatch.setattr(document_store, "capture_document_file_state", capture_then_edit)
+    owner.name = "Local unsaved edit"
+    registry.mark_changed(manager.document_id)
+    result = registry.request_save(manager.document_id)
+    assert result.status is DocumentActionStatus.FAILED
+    assert registry.require(manager.document_id).state is DocumentState.CONFLICT
+    assert registry.require(manager.document_id).is_dirty
+    assert json.loads(path.read_bytes()) == external
+
+
+def test_clean_scene_watcher_recovers_invalid_guid_without_confirmation(persisted_scene, scene, engine, monkeypatch):
+    from infernux.core import asset_load_reporting
+    from infernux.engine.resources_manager import ResourceChangeHandler
+    from infernux.engine.ui.asset_load_errors import AssetLoadErrors
+
+    manager, registry, path, owner = persisted_scene
+    document = registry.require(manager.document_id)
+    database = engine.get_asset_database()
+    monkeypatch.setattr(AssetLoadErrors, "_instance", None)
+    monkeypatch.setattr(asset_load_reporting, "_presenter", None)
+    errors = AssetLoadErrors(database, None)
+    conflicts = ExternalDocumentConflictService(registry)
+    handler = ResourceChangeHandler(engine, project_path=str(path.parent))
+    event = SimpleNamespace(is_directory=False, src_path=str(path))
+    baseline = scene.serialize_asset_document()
+    bad = json.loads(json.dumps(baseline))
+    bad["objects"][0]["transform"]["component_id"] = 7
+    path.write_text(json.dumps(bad), encoding="utf-8")
+    handler.on_modified(event)
+    handler.process_pending_reloads(force=True)
+
+    assert scene.find("LocalTank") is owner
+    assert not document.is_dirty
+    assert "objects[0].transform.component_id" in errors.error(str(path))
+    errors.poll()
+    conflicts.poll()
+    assert conflicts.active is None
+
+    baseline["objects"][0]["name"] = "Repaired externally"
+    staging = path.with_suffix(".tmp")
+    staging.write_text(json.dumps(baseline), encoding="utf-8")
+    staging.replace(path)
+    handler.on_moved(SimpleNamespace(is_directory=False, src_path=str(staging), dest_path=str(path)))
+    handler.process_pending_reloads(force=True)
+    manager.poll_pending_writes()
+    errors.poll()
+
+    assert manager.document_id == document.document_id
+    assert scene.find("Repaired externally") is not None
+    assert document.state is DocumentState.READY and not document.is_dirty
+    assert not errors.error(str(path))
+
+
+def test_scene_inspector_reload_keeps_the_baseline_for_the_bytes_it_read(
+    persisted_scene, scene, engine, monkeypatch, request,
+):
+    from infernux.engine import scene_authoring
+    from infernux.engine.resources_manager import ResourceChangeHandler
+    from infernux.engine.ui.scene_asset_inspector import load_scene_asset
+
+    manager, registry, active_path, owner = persisted_scene
+    path = active_path.with_name("InspectorOnly.scene")
+    disk = scene.serialize_asset_document()
+    path.write_text(json.dumps(disk), encoding="utf-8-sig")
+    database = engine.get_asset_database()
+    assert database.import_asset(str(path)).succeeded
+    request.addfinalizer(lambda: database.delete_asset(str(path)))
+    document_id, _ = load_scene_asset(str(path))
+    document = registry.require(document_id)
+    assert manager.scene_for_document(document_id) is None
+
+    handler = ResourceChangeHandler(engine, project_path=str(path.parent))
+    event = SimpleNamespace(is_directory=False, src_path=str(path))
+    disk["physics_backend"] = "gpu"
+    path.write_text(json.dumps(disk), encoding="utf-8-sig")
+    decode = scene_authoring.decode_scene_document
+
+    def replace_while_loading(data):
+        path.write_text(json.dumps({**disk, "physics_backend": "cpu"}), encoding="utf-8-sig")
+        return decode(data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scene_authoring, "decode_scene_document", replace_while_loading)
+        handler.on_modified(event)
+        handler.process_pending_reloads(force=True)
+
+    assert document.controller.view.data["physics_backend"] == "gpu"
+    assert registry.durable_resource_content_changed(str(path)) is True
+    conflicts = ExternalDocumentConflictService(registry)
+    conflicts.poll()
+    assert conflicts.active is None
+
+    handler.on_modified(event)
+    handler.process_pending_reloads(force=True)
+    assert document.controller.view.data["physics_backend"] == "cpu"
+    assert document.state is DocumentState.READY and not document.is_dirty
+    assert scene.find("LocalTank") is owner
 
 
 @pytest.mark.parametrize("newer_write,dirty", [("none", False), ("before_choice", True), ("after_choice", False)])
@@ -504,3 +777,60 @@ def test_watcher_publishes_disk_change_after_scene_read_before_open_completes(
     finally:
         if database.get_guid_from_path(str(path)):
             database.delete_asset(str(path))
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "queued"])
+@pytest.mark.parametrize("newer_disk", [False, True], ids=["same-disk", "newer-disk"])
+def test_external_scene_reload_keeps_reconciled_content_dirty(
+    persisted_scene, scene, monkeypatch, deferred, newer_disk,
+):
+    from infernux.core.document_store import capture_document_file_state
+    from infernux.engine.interaction import DocumentActionStatus
+    import infernux.engine.deferred_task as deferred_tasks
+    import infernux.engine.model_instance_sync as model_sync
+
+    manager, registry, path, _owner = persisted_scene
+    document = registry.require(manager.document_id)
+    disk = encode_scene_document(scene.serialize_document())
+    disk["objects"][0]["name"] = "ExternalBeforeRepair"
+    path.write_text(json.dumps(disk), encoding="utf-8")
+    read_state = capture_document_file_state(str(path))
+
+    def reconcile(candidate, *, mark_dirty):
+        assert not mark_dirty
+        candidate.find("ExternalBeforeRepair").name = "ReconciledExternal"
+        return 1
+
+    monkeypatch.setattr(model_sync, "synchronize_scene_model_instances", reconcile)
+    if newer_disk:
+        finish = manager._finish_open_scene
+
+        def finish_after_newer_write(*args, **kwargs):
+            disk["objects"][0]["name"] = "LaterDiskOwner"
+            path.write_text(json.dumps(disk), encoding="utf-8")
+            return finish(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "_finish_open_scene", finish_after_newer_write)
+    if deferred:
+        monkeypatch.setattr(deferred_tasks.DeferredTaskRunner, "instance", lambda: SimpleNamespace(is_busy=False))
+        registry.mark_conflict(document.document_id)
+        manager._deferred_load_path = str(path)
+        assert registry.request_reload_external(document.document_id).status is DocumentActionStatus.PENDING
+        manager._deferred_load_path = None
+        assert manager.poll_pending_writes() == 1
+    else:
+        registry.publish_external_resource_change(str(path))
+
+    assert scene.find("ReconciledExternal") is not None
+    assert document.is_dirty and document.revision > document.saved_revision
+    assert document.durable_file_state.content_hash == read_state.content_hash
+    if newer_disk:
+        assert document.state is DocumentState.CONFLICT
+        assert document.external_file_state.content_hash == capture_document_file_state(str(path)).content_hash
+        assert not manager.save_current_scene()
+        assert json.loads(path.read_text(encoding="utf-8"))["objects"][0]["name"] == "LaterDiskOwner"
+    else:
+        assert document.state is DocumentState.READY
+        assert manager.save_current_scene()
+        assert not document.is_dirty
+        assert json.loads(path.read_text(encoding="utf-8"))["objects"][0]["name"] == "ReconciledExternal"

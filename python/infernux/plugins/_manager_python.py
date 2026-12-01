@@ -710,16 +710,23 @@ class _PythonDependencyMixin:
             yield str(path)
 
     def _project_python_executable(self) -> str:
-        candidates = (
-            os.path.join(
-                self.project_root,
-                ".runtime",
-                PYTHON_RUNTIME_DIRECTORY,
-                "python.exe",
-            ),
-            os.path.join(self.project_root, ".venv", "Scripts", "python.exe"),
-            os.path.join(self.project_root, ".venv", "bin", "python"),
+        runtime_root = os.path.join(
+            self.project_root,
+            ".runtime",
+            PYTHON_RUNTIME_DIRECTORY,
         )
+        if os.name == "nt":
+            candidates = (
+                os.path.join(runtime_root, "python.exe"),
+                os.path.join(self.project_root, ".venv", "Scripts", "python.exe"),
+            )
+        else:
+            candidates = (
+                os.path.join(runtime_root, "bin", "python"),
+                os.path.join(runtime_root, "bin", "python3"),
+                os.path.join(self.project_root, ".venv", "bin", "python"),
+                os.path.join(self.project_root, ".venv", "bin", "python3"),
+            )
         for candidate in candidates:
             if os.path.isfile(candidate):
                 return candidate

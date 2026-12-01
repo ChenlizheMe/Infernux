@@ -6,7 +6,7 @@ import os
 from infernux.components.value_ownership import scene_owner, typed_creation_owner, value_world
 import copy
 from dataclasses import dataclass
-from typing import Optional, Any
+from typing import Optional, Any, Generator
 from infernux.engine.project_context import resolve_script_guid_to_path, resolve_script_path
 
 
@@ -272,7 +272,22 @@ def _collect_scene_document_python_descriptors(document, *, object_id_field="id"
     return object_ids, native_types, descriptors
 
 
-def _prepare_python_component_records(
+def _finish_component_preflight(iterator):
+    try:
+        while True:
+            try:
+                next(iterator)
+            except StopIteration as completed:
+                return completed.value
+    finally:
+        iterator.close()
+
+
+def _prepare_python_component_records(*args, **kwargs) -> PreparedPythonComponentGraph:
+    return _finish_component_preflight(_iter_prepare_python_component_records(*args, **kwargs))
+
+
+def _iter_prepare_python_component_records(
     object_ids: set[int],
     native_types: set[tuple[int, str]],
     raw_descriptors: list[tuple[Optional[int], str, dict]],
@@ -283,7 +298,7 @@ def _prepare_python_component_records(
     allow_missing_scripts: bool = True,
     only_component_ids: set[int] | None = None,
     validate_only: bool = False,
-) -> PreparedPythonComponentGraph:
+) -> Generator[None, None, PreparedPythonComponentGraph]:
     pending_types: set[tuple[int, str]] = set()
     available_constraint_types: set[tuple[int, str]] = {
         (object_id, token)
@@ -335,6 +350,7 @@ def _prepare_python_component_records(
                 (descriptor.get("prefab_source_id", 0), descriptor.get("prefab_source_guid", "")),
             )
         )
+        yield
 
     from infernux.components.registry import component_constraint_type_id, get_component_constraints
 
@@ -363,6 +379,7 @@ def _prepare_python_component_records(
             module_name, qualified_name, enabled, execution_order, component_id, fields, prefab_source,
         ) in parsed:
             if only_component_ids is not None and component_id not in only_component_ids:
+                yield
                 continue
             _validate_reference_documents(
                 fields,
@@ -492,8 +509,9 @@ def _prepare_python_component_records(
                     prefab_source,
                 )
             )
+            yield
         return graph
-    except Exception:
+    except BaseException:
         graph.discard()
         raise
 
@@ -518,21 +536,28 @@ def preflight_scene_python_components(
     allow_missing_scripts: bool = True,
 ) -> PreparedPythonComponentGraph:
     """Resolve the graph before commit; repair placeholders are authoring-only."""
+    with value_world(scene_owner(reference_scene) if reference_scene is not None else typed_creation_owner()):
+        return _finish_component_preflight(_iter_preflight_scene_python_components(
+            document, asset_database, prefer_loaded_types=prefer_loaded_types,
+            reference_scene=reference_scene, allow_missing_scripts=allow_missing_scripts,
+        ))
+
+
+def _iter_preflight_scene_python_components(
+    document, asset_database=None, *, prefer_loaded_types=False,
+    reference_scene=None, allow_missing_scripts=True,
+):
+    """Detached preparation cursor; its caller owns every execution scope."""
     records = getattr(document, "_python_component_records", None)
     if callable(records):
         object_ids, native_types, raw_descriptors = records()
     else:
         object_ids, native_types, raw_descriptors = _collect_scene_document_python_descriptors(document)
-    with value_world(scene_owner(reference_scene) if reference_scene is not None else typed_creation_owner()):
-        return _prepare_python_component_records(
-            set(object_ids),
-            set(native_types),
-            list(raw_descriptors),
-            asset_database,
-            prefer_loaded_types=prefer_loaded_types,
-            reference_scene=reference_scene,
-            allow_missing_scripts=allow_missing_scripts,
-        )
+    return _iter_prepare_python_component_records(
+        set(object_ids), set(native_types), list(raw_descriptors), asset_database,
+        prefer_loaded_types=prefer_loaded_types, reference_scene=reference_scene,
+        allow_missing_scripts=allow_missing_scripts,
+    )
 
 
 def preflight_game_object_python_components(
@@ -708,6 +733,7 @@ def _publish_prepared_scene_python_components(
     *,
     clear_registries: bool = True,
     object_id_map: Optional[dict[int | tuple[int, int], int]] = None,
+    object_id_maps: Optional[list[dict[int | tuple[int, int], int]]] = None,
     component_id_map: Optional[dict[int, int]] = None,
     defer_lifecycle: bool = False,
 ) -> list:
@@ -720,7 +746,8 @@ def _publish_prepared_scene_python_components(
 
     targets = []
     pending_component_ids: set[int] = set()
-    for pc, item in zip(pending, prepared):
+    reference_maps = object_id_maps if object_id_maps is not None else [object_id_map] * len(prepared)
+    for pc, item, reference_map in zip(pending, prepared, reference_maps):
         fields = pc.fields_document
         if not isinstance(fields, dict):
             raise PythonComponentRestoreError("native pending fields document must be an object")
@@ -739,8 +766,8 @@ def _publish_prepared_scene_python_components(
         prepared_fields = dict(item.fields_document)
         prepared_fields.pop("__component_id__", None)
         published_game_object_id = (
-            object_id_map.get(item.game_object_id, item.game_object_id)
-            if object_id_map is not None and item.game_object_id is not None
+            reference_map.get(item.game_object_id, item.game_object_id)
+            if reference_map is not None and item.game_object_id is not None
             else item.game_object_id
         )
         if (
@@ -773,12 +800,12 @@ def _publish_prepared_scene_python_components(
     if len(consumed) != len(prepared):
         raise PythonComponentRestoreError("pending Python component queue changed during publish")
 
-    if object_id_map is not None:
-        try:
-            for item in prepared:
+    try:
+        for item, reference_map in zip(prepared, reference_maps):
+            if reference_map is not None:
                 remapped_fields = _remap_local_reference_document(
                     item.fields_document,
-                    object_id_map,
+                    reference_map,
                     f"{item.document_path}.py_fields",
                     component_id_map,
                 )
@@ -791,10 +818,10 @@ def _publish_prepared_scene_python_components(
                     remapped_fields,
                     _skip_on_after_deserialize=True,
                 )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise PythonComponentRestoreError(
-                f"failed to remap ObjectGraph-local Python references: {exc}"
-            ) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PythonComponentRestoreError(
+            f"failed to remap ObjectGraph-local Python references: {exc}"
+        ) from exc
 
     if clear_registries:
         from infernux.components.component import InxComponent
@@ -1217,15 +1244,16 @@ def instantiate_prepared_game_object_documents(
     created = []
     object_id_map: dict[int | tuple[int, int], int] = {}
     try:
-        for document, _prepared, parent in entries:
-            instance, native_ids = scene._instantiate_document(
-                _native_object_graph_document(document), parent
-            )
-            if instance is None:
-                raise PythonComponentRestoreError(
-                    "native ObjectGraph batch instantiate failed"
-                )
-            created.append(instance)
+        # Native preparation validates every detached root and its ID mapping
+        # before registering any object or running any lifecycle callback.
+        instantiated = scene._instantiate_documents(
+            [_native_object_graph_document(document) for document, _prepared, _parent in entries],
+            [parent for _document, _prepared, parent in entries],
+        )
+        created = [instance for instance, _native_ids in instantiated]
+        if len(created) != len(entries) or any(instance is None for instance in created):
+            raise PythonComponentRestoreError("native ObjectGraph batch instantiate failed")
+        for (document, _prepared, _parent), (_instance, native_ids) in zip(entries, instantiated):
             entry_map = _build_instantiated_object_id_map(document, native_ids)
             overlap = set(object_id_map).intersection(entry_map)
             if overlap:
@@ -1258,7 +1286,8 @@ def instantiate_prepared_game_object_documents(
             from infernux.debug import Debug
             Debug.log_suppressed("component_restore.clear_pending", exc)
         for instance in reversed(created):
-            scene._remove_game_object_immediately(instance)
+            if instance is not None:
+                scene._remove_game_object_immediately(instance)
         raise
 
 
@@ -1300,6 +1329,8 @@ def clone_game_object_transactionally(
     asset_database=None,
     *,
     instantiate_in_world_space: bool = False,
+    position=None,
+    rotation=None,
     configure_created=None,
 ):
     """Preflight a source snapshot before native subtree clone/publish."""
@@ -1319,6 +1350,8 @@ def clone_game_object_transactionally(
             source,
             parent,
             bool(instantiate_in_world_space),
+            position,
+            rotation,
         )
         if created is None:
             prepared.discard()
@@ -1339,6 +1372,47 @@ def clone_game_object_transactionally(
             scene._remove_game_object_immediately(created)
         raise
     return created
+
+
+def clone_game_objects_transactionally(
+    scene, source, positions, rotations, scales, parent, instantiate_in_world_space,
+):
+    """Clone the same source with one native admission and a separate reference map per instance."""
+    _require_clean_pending_queue(scene)
+    source_document = serialize_game_object_document_authoritatively(source)
+    _retire_copied_prefab_links(source_document)
+    prepared = PreparedPythonComponentGraph([])
+    component_counts = []
+    created = []
+    try:
+        for _ in range(len(positions)):
+            graph = preflight_game_object_python_components(
+                source_document,
+                preserve_document_ids=False,
+                prefer_loaded_types=True,
+                reference_scene=scene,
+            )
+            component_counts.append(len(graph.components))
+            prepared.components.extend(graph.components)
+            graph.consume()
+        instances = scene._clone_game_objects(
+            source, positions, rotations, scales, parent, instantiate_in_world_space, return_ids=True,
+        )
+        created = [instance for instance, _ in instances]
+        reference_maps = []
+        for count, (_, native_ids) in zip(component_counts, instances, strict=True):
+            reference_map = _build_instantiated_object_id_map(source_document, native_ids)
+            reference_maps.extend([reference_map] * count)
+        _publish_prepared_scene_python_components(
+            scene, prepared, clear_registries=False, object_id_maps=reference_maps,
+        )
+        return created
+    except Exception:
+        prepared.discard()
+        scene.take_pending_py_components()
+        for instance in reversed(created):
+            scene._remove_game_object_immediately(instance)
+        raise
 
 
 def resolve_script_from_guid(

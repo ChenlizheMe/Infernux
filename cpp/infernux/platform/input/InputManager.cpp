@@ -48,6 +48,14 @@ InputReadScope::InputReadScope(InputFrameLease lease, uint64_t worldId) noexcept
     s_readWorldId = worldId;
     s_readState = s_readInput && worldId ? InputManager::Instance().FindWorldReadState(worldId) : nullptr;
 }
+InputReadScope::InputReadScope(InputFrameLease lease, uint64_t worldId,
+                               std::shared_ptr<InputFrameReadState> readState) noexcept
+    : m_previous(std::move(s_readInput)), m_previousWorld(s_readWorldId), m_previousReadState(std::move(s_readState))
+{
+    s_readInput = std::move(lease);
+    s_readWorldId = worldId;
+    s_readState = s_readInput ? std::move(readState) : nullptr;
+}
 InputReadScope::~InputReadScope()
 {
     s_readInput = std::move(m_previous);
@@ -956,8 +964,8 @@ void InputManager::ProcessPointerButtonEvent(int button, bool pressed, bool game
             AppendSampleEvent({SampleEventKind::MouseUp, button});
         }
         m_mouseButtons[index] = 0;
-        if (m_editorMouseCaptured && (button == 1 || button == 2) &&
-            !GetEditorMouseButton(1) && !GetEditorMouseButton(2)) {
+        if (m_editorMouseCaptured && (button == 1 || button == 2) && !GetEditorMouseButton(1) &&
+            !GetEditorMouseButton(2)) {
             SetEditorMouseCapture(false);
             return;
         }

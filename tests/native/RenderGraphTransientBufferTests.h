@@ -8,7 +8,8 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
         vk::VkDeviceContext &context;
         vk::VulkanQueueManager queues;
         vk::VulkanSubmissionExecutor executor;
-        RenderGraph graph;
+        RhiRenderGraph viewGraph;
+        infernux::test::PreparedVulkanGraph graph{viewGraph};
         std::array<rhi::BufferHandle, 3> readbacks{};
         VkFence fence = VK_NULL_HANDLE;
         ~Owner()
@@ -97,7 +98,7 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
                         builder.TransferWrite(builder.CreateBuffer("Unused", bytes, rhi::BufferUsageFlags::TransferDestination));
                     return [](RenderContext &) { throw std::runtime_error("Culled branch executed"); };
                 });
-                if (!Require(owner.graph.Compile() && owner.graph.GetExecutionPassNames() == expectedOrder,
+                if (!Require(owner.graph.Compile() && owner.graph.CompiledGraph().CompiledPassNames() == expectedOrder,
                              "Independent branch lifetimes are not disjoint in the compiled order"))
                     return false;
                 const auto allocations = owner.graph.GetTransientAllocationCount();
@@ -125,14 +126,14 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
                 if (!Require(vkResetFences(resources.context.GetDevice(), 1, &owner.fence) == VK_SUCCESS,
                              "Transient buffer fence reset failed"))
                     return false;
-                owner.graph.BeginExecution();
                 vk::VulkanSubmissionExecutor::ExternalSync sync;
                 sync.completionFence = owner.fence;
                 sync.completionEpoch = owner.queues.ReserveCompletionEpoch();
                 const auto submitted = owner.executor.Execute(
-                    0, owner.graph.GetSubmissionPlan(),
+                    0, owner.viewGraph.SubmissionPlan(),
                     [&](uint32_t batch, VkCommandBuffer commands) {
-                        return owner.graph.RecordSubmissionBatch(batch, commands);
+                        vk::GraphRecording recording(owner.graph, {commands}, batch == 0);
+                        return owner.viewGraph.RecordPreparedBatch(batch, recording);
                     },
                     sync);
                 if (!Require(submitted.Succeeded() && vkWaitForFences(resources.context.GetDevice(), 1, &owner.fence,
@@ -162,7 +163,8 @@ bool VerifyTransientBufferIsolation(TestResources &resources)
 bool VerifyRebuildReusesGraphicsImages(TestResources &resources)
 {
     using namespace infernux;
-    RenderGraph graph;
+    infernux::RhiRenderGraph graphExecution;
+    infernux::test::PreparedVulkanGraph graph{graphExecution};
     graph.Initialize(&resources.context);
     const auto build = [&graph](uint32_t width) {
         graph.Reset();

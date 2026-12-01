@@ -4,7 +4,7 @@
     {
       "reference": "infernux/mcp",
       "name": "Infernux MCP",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "intro": "Independent standard MCP service connected to the engine Automation Host.",
       "intros": {
         "zh-CN": "独立的标准 MCP 服务，通过公共自动化接口连接引擎。"
@@ -15,8 +15,8 @@
       "repository": "https://github.com/InfernuxEngine/infernux_mcp",
       "source": {
         "type": "url",
-        "location": "https://github.com/InfernuxEngine/infernux_mcp/releases/download/v0.3.0/infernux.mcp.inxpkg",
-        "sha256": "f3e0182a6feb0ffaff00bd772af35c8979532a5f42c670c6e2062cfc247fc5f1"
+        "location": "https://github.com/InfernuxEngine/infernux_mcp/releases/download/v0.3.1/infernux.mcp.inxpkg",
+        "sha256": "7ff5a91ff0e1ad33d656fbef1d077ef4917e49424a11286df1a99f2ffdef9304"
       },
       "category": "editor_tools",
       "targets": [],

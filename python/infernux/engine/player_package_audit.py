@@ -58,6 +58,7 @@ from .python_abi import (
     LINUX_PYTHON_SHARED_PREFIX,
     PYTHON_VERSION,
     WINDOWS_PYTHON_DLL,
+    is_editor_only_native_library,
     is_windows_libffi_dll,
     player_native_library_filenames,
 )
@@ -990,6 +991,16 @@ def audit_player_package(
     forbidden.extend(
         f"{data_relative}/Runtime.inxrt::{path}: editor service is not a Player payload"
         for path in runtime_editor_services
+    )
+    runtime_editor_native_libs = sorted(
+        path
+        for path in runtime_entry_paths
+        if path.casefold().startswith("infernux/lib/")
+        and is_editor_only_native_library(Path(path).name)
+    )
+    forbidden.extend(
+        f"{data_relative}/Runtime.inxrt::{path}: editor authoring library is not a Player payload"
+        for path in runtime_editor_native_libs
     )
     runtime_required_native_files = set(RUNTIME_REQUIRED_NATIVE_FILES)
     runtime_required_native_files.update(

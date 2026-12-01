@@ -1,6 +1,7 @@
 #include "PyComponentProxy.h"
 #include "Collider.h"
 #include "GameObject.h"
+#include "Joint.h"
 #include "Scene.h"
 #include "SceneManager.h"
 #include "physics/PhysicsContactTypes.h"
@@ -216,7 +217,8 @@ PyComponentProxy::PyComponentProxy(PyComponentProxy &&other) noexcept
       m_executeInEditMode(other.m_executeInEditMode), m_overridesCollisionEnter(other.m_overridesCollisionEnter),
       m_overridesCollisionStay(other.m_overridesCollisionStay),
       m_overridesCollisionExit(other.m_overridesCollisionExit), m_overridesTriggerEnter(other.m_overridesTriggerEnter),
-      m_overridesTriggerStay(other.m_overridesTriggerStay), m_overridesTriggerExit(other.m_overridesTriggerExit)
+      m_overridesTriggerStay(other.m_overridesTriggerStay), m_overridesTriggerExit(other.m_overridesTriggerExit),
+      m_overridesJointBreak(other.m_overridesJointBreak)
 {
     other.m_pyComponent = py::none();
 }
@@ -247,6 +249,7 @@ PyComponentProxy &PyComponentProxy::operator=(PyComponentProxy &&other) noexcept
         m_overridesTriggerEnter = other.m_overridesTriggerEnter;
         m_overridesTriggerStay = other.m_overridesTriggerStay;
         m_overridesTriggerExit = other.m_overridesTriggerExit;
+        m_overridesJointBreak = other.m_overridesJointBreak;
         other.m_pyComponent = py::none();
     }
     return *this;
@@ -393,6 +396,7 @@ void PyComponentProxy::RefreshPythonLifecycleOverrideMask()
         m_overridesTriggerEnter = false;
         m_overridesTriggerStay = false;
         m_overridesTriggerExit = false;
+        m_overridesJointBreak = false;
         return;
     }
 
@@ -404,6 +408,7 @@ void PyComponentProxy::RefreshPythonLifecycleOverrideMask()
     m_overridesTriggerEnter = !pyType.attr("on_trigger_enter").is(inxComponentType.attr("on_trigger_enter"));
     m_overridesTriggerStay = !pyType.attr("on_trigger_stay").is(inxComponentType.attr("on_trigger_stay"));
     m_overridesTriggerExit = !pyType.attr("on_trigger_exit").is(inxComponentType.attr("on_trigger_exit"));
+    m_overridesJointBreak = !pyType.attr("on_joint_break").is(inxComponentType.attr("on_joint_break"));
 }
 
 void PyComponentProxy::RefreshPythonMirrorIdentity() noexcept
@@ -598,6 +603,14 @@ void PyComponentProxy::OnTriggerExit(Collider *other)
         return;
     CallPythonLifecycleOneArg(m_pyComponent, m_typeName, "_call_on_trigger_exit", "on_trigger_exit",
                               py::cast(other, py::return_value_policy::reference));
+}
+
+void PyComponentProxy::OnJointBreak(Joint &joint)
+{
+    PythonLifecyclePhaseScope acquire;
+    if (!m_pyComponent.is_none())
+        CallPythonLifecycleOneArg(m_pyComponent, m_typeName, "_call_on_joint_break", "on_joint_break",
+                                  py::cast(&joint, py::return_value_policy::reference));
 }
 
 const char *PyComponentProxy::GetTypeName() const

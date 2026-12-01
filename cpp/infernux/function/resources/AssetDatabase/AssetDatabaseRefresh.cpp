@@ -5,8 +5,53 @@
 
 #include "AssetDatabaseInternal.h"
 
+#include <function/resources/ShaderAsset/SlangCompiler.h>
+
+#include <charconv>
+#include <iterator>
+#ifndef INX_PLATFORM_WINDOWS
+#include <signal.h>
+#endif
+
 namespace infernux
 {
+namespace
+{
+bool IsOrphanedAtomicTempFile(const std::filesystem::path &path) noexcept
+{
+    if (!IsAtomicTemporaryPath(path))
+        return false;
+    const std::string name = FromFsPath(path.filename());
+    constexpr std::string_view marker = ".inx-tmp.";
+    const auto pos = name.rfind(marker);
+    if (pos == std::string::npos)
+        return false;
+    const size_t pidBegin = pos + marker.size();
+    const size_t pidEnd = name.find('.', pidBegin);
+    if (pidEnd == std::string::npos || pidEnd == pidBegin)
+        return false;
+    uint64_t ownerPid = 0;
+    const auto [ptr, ec] = std::from_chars(name.data() + pidBegin, name.data() + pidEnd, ownerPid);
+    if (ec != std::errc{} || ptr != name.data() + pidEnd || ownerPid == 0)
+        return false;
+#ifdef INX_PLATFORM_WINDOWS
+    if (ownerPid == ::GetCurrentProcessId())
+        return false;
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(ownerPid));
+    if (!proc) {
+        return ::GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    DWORD exitCode = 0;
+    const bool alive = ::GetExitCodeProcess(proc, &exitCode) && exitCode == STILL_ACTIVE;
+    ::CloseHandle(proc);
+    return !alive;
+#else
+    if (static_cast<pid_t>(ownerPid) == ::getpid())
+        return false;
+    return ::kill(static_cast<pid_t>(ownerPid), 0) != 0 && errno == ESRCH;
+#endif
+}
+} // namespace
 
 AssetDatabase::AssetScanRequest AssetDatabase::CaptureScanRequest() const
 {
@@ -56,12 +101,54 @@ AssetDatabase::AssetScanArtifact AssetDatabase::BuildScanArtifact(const AssetSca
             continue;
         }
 
-        for (auto iterator = std::filesystem::recursive_directory_iterator(rootPath);
+        std::unordered_set<std::string> visitedCanonicalDirs;
+        {
+            std::error_code rootEc;
+            const auto canonicalRoot = std::filesystem::weakly_canonical(rootPath, rootEc);
+            if (!rootEc)
+                visitedCanonicalDirs.insert(FoldFilesystemPathCase(FromFsPath(canonicalRoot)));
+        }
+
+        for (auto iterator = std::filesystem::recursive_directory_iterator(
+                 rootPath, std::filesystem::directory_options::skip_permission_denied);
              iterator != std::filesystem::recursive_directory_iterator(); ++iterator) {
             const auto &entry = *iterator;
             const std::filesystem::path filePath = entry.path();
+            std::error_code symEc;
+            if (entry.is_symlink(symEc) && !symEc) {
+                std::error_code targetEc;
+                const auto resolvedTarget = std::filesystem::weakly_canonical(filePath, targetEc);
+                if (targetEc) {
+                    if (entry.is_directory(symEc))
+                        iterator.disable_recursion_pending();
+                    continue;
+                }
+                const std::string resolvedKey = FoldFilesystemPathCase(FromFsPath(resolvedTarget));
+                // Prevent NTFS junction / symlink directory cycles and block writable
+                // scans from escaping the project root to write external .meta sidecars.
+                if (!scanRoot.readOnly && !request.normalizedProjectRoot.empty() &&
+                    !IsFilesystemPathKeyWithin(resolvedKey, request.normalizedProjectRoot, true)) {
+                    if (entry.is_directory(symEc))
+                        iterator.disable_recursion_pending();
+                    continue;
+                }
+                if (entry.is_directory(symEc) && !visitedCanonicalDirs.insert(resolvedKey).second) {
+                    iterator.disable_recursion_pending();
+                    continue;
+                }
+            } else if (entry.is_directory(symEc) && !symEc) {
+                visitedCanonicalDirs.insert(LexicalFilesystemPathKey(FromFsPath(filePath)));
+            }
+            // Collect orphaned atomic temporary files before filtering ignored import paths.
+            if (!scanRoot.readOnly) {
+                std::error_code regEc;
+                if (entry.is_regular_file(regEc) && !regEc && IsOrphanedAtomicTempFile(filePath)) {
+                    artifact.orphanedTempFiles.push_back(FromFsPath(filePath));
+                    continue;
+                }
+            }
             if (IsIgnoredImportPath(filePath)) {
-                if (entry.is_directory())
+                if (entry.is_directory(symEc))
                     iterator.disable_recursion_pending();
                 continue;
             }
@@ -373,10 +460,11 @@ FrameWorkSource AssetDatabase::GetCatalogWorkSource(FrameWorkOwner &owner)
     };
     source.describe = [this] {
         FrameWorkFacts facts;
+        const bool early = !m_frameWork->IsLate();
         const bool refresh = m_pendingAssetScan || m_pendingRefreshCommit;
-        bool advanceRefresh =
-            refresh && (m_refreshWork.Complete() ? !m_frameWork->IsLate() : CanSubmitCatalogWork(m_refreshWork));
-        if (advanceRefresh && m_refreshWork.Complete() && m_pendingRefreshCommit &&
+        // Owner transitions must run before rendering. Job submission uses the late allowance.
+        bool advanceRefresh = refresh && (early ? m_refreshWork.Complete() : CanSubmitCatalogWork(m_refreshWork));
+        if (advanceRefresh && early && m_pendingRefreshCommit &&
             m_pendingRefreshCommit->phase == PendingRefreshCommit::Phase::Import) {
             const auto &state = *m_pendingRefreshCommit;
             const auto waitingBytes = state.importStorageWaitBytes;
@@ -385,12 +473,13 @@ FrameWorkSource AssetDatabase::GetCatalogWorkSource(FrameWorkOwner &owner)
                                  : !waitingBytes || waitingBytes > m_frameWork->CpuStorageLimit() ||
                                        m_frameWork->CanReserveCpuStorage(waitingBytes);
         }
-        if (advanceRefresh && m_refreshWork.Complete() && m_pendingRefreshCommit &&
+        if (advanceRefresh && early && m_pendingRefreshCommit &&
             m_pendingRefreshCommit->phase == PendingRefreshCommit::Phase::MetadataOutputStage)
             advanceRefresh = AreMetadataOutputsComplete(*m_pendingRefreshCommit);
-        const bool advanceApply = CanAdvanceModelReimport();
-        const bool advanceWatcher = CanAdvanceWatcherImport();
-        const bool advanceRuntimeCatalog = CanSubmitCatalogWork(m_runtimeCatalogWork);
+        const bool advanceApply = (!early || m_applyWork.Complete()) && CanAdvanceModelReimport();
+        const bool advanceWatcher = (!early || m_watcherWork.Complete() || IsWatcherMetadataWaiting()) &&
+                                    CanAdvanceWatcherImport();
+        const bool advanceRuntimeCatalog = !early && CanSubmitCatalogWork(m_runtimeCatalogWork);
         facts.pending = refresh || !m_refreshWork.Complete() || IsModelReimportPending() || IsWatcherImportPending() ||
                         !m_runtimeCatalogWork.Complete();
         facts.workerBusy = !m_refreshWork.active.empty() || !m_applyWork.active.empty() ||
@@ -399,16 +488,16 @@ FrameWorkSource AssetDatabase::GetCatalogWorkSource(FrameWorkOwner &owner)
         const CatalogWork *selected = nullptr;
         if (advanceRefresh || advanceApply) {
             const bool apply = advanceApply && (m_preferApply || !advanceRefresh);
-            facts.host = {static_cast<uint64_t>(apply), 0, true, false};
+            facts.host = {static_cast<uint64_t>(apply), 0, true, early};
             selected = apply ? &m_applyWork : &m_refreshWork;
         } else if (advanceWatcher) {
-            facts.host = {3, 0, true, false};
+            facts.host = {3, 0, true, early};
             selected = &m_watcherWork;
         } else if (advanceRuntimeCatalog) {
             facts.host = {2, 0, true, false};
             selected = &m_runtimeCatalogWork;
         }
-        facts.ioReady = selected && CatalogStageResource(selected->stage) == FrameWorkResource::Io;
+        facts.ioReady = selected && !early && CatalogStageResource(selected->stage) == FrameWorkResource::Io;
         return facts;
     };
     source.advance = [this](bool, uint64_t token) {
@@ -435,6 +524,22 @@ FrameWorkSource AssetDatabase::GetCatalogWorkSource(FrameWorkOwner &owner)
 
 void AssetDatabase::BeginRefresh()
 {
+    QueueRefreshScan(false);
+}
+
+void AssetDatabase::BeginEditorStartupRefresh()
+{
+    QueueRefreshScan(true);
+}
+
+std::vector<ShaderDiagnostic> AssetDatabase::TakeEditorStartupShaderDiagnostics()
+{
+    AssertMutationThread("TakeEditorStartupShaderDiagnostics");
+    return std::exchange(m_editorStartupShaderDiagnostics, {});
+}
+
+void AssetDatabase::QueueRefreshScan(bool allowShaderDrafts)
+{
     AssertMutationThread("BeginRefresh");
     AssertNoPendingCommit("BeginRefresh");
     if (m_pendingAssetScan || !m_refreshWork.Complete() || m_refreshFailure)
@@ -443,7 +548,7 @@ void AssetDatabase::BeginRefresh()
         throw std::logic_error("AssetDatabase asynchronous refresh requires JobSystem");
 
     AssetScanRequest request = CaptureScanRequest();
-    auto state = std::make_shared<PendingAssetScan>(request.expectedQueryGeneration);
+    auto state = std::make_shared<PendingAssetScan>(request.expectedQueryGeneration, allowShaderDrafts);
     m_pendingAssetScan = state;
     try {
         QueueCatalogJob(m_refreshWork, CatalogIoStage::Scan, [state, request = std::move(request)] {
@@ -651,10 +756,10 @@ bool AssetDatabase::CommitReadyRefresh(bool managed, bool drain)
     if (!state->artifact)
         throw std::logic_error("AssetDatabase scan completed without an artifact");
     if (state->expectedQueryGeneration != m_queryGeneration) {
-        BeginRefresh();
+        QueueRefreshScan(state->allowShaderDrafts);
         return false;
     }
-    return CommitScanArtifact(std::move(*state->artifact), state->expectedQueryGeneration);
+    return CommitScanArtifact(std::move(*state->artifact), state->expectedQueryGeneration, state->allowShaderDrafts);
 }
 
 bool AssetDatabase::IsRefreshPending() const
@@ -849,7 +954,16 @@ void AssetDatabase::PrepareMetadata(WorkerMetadataPrepare &item, TextureSourceSn
             // the whole image solely to report an invalid cook configuration.
             TextureLoader::CreateSourceMeta(*textureSource->source, metadata, true);
         } else {
-            item.loader->CreateMeta(textureSource ? *textureSource->source : *source, metadata);
+            item.shaderDiagnostics.clear();
+            try {
+                item.loader->CreateMeta(textureSource ? *textureSource->source : *source, metadata);
+            } catch (const ShaderCompilationError &error) {
+                if (!item.allowShaderDrafts)
+                    throw;
+                // ShaderLoader has initialized the source identity. Author declarations
+                // remain absent until the draft passes the regular reimport.
+                item.shaderDiagnostics = error.diagnostics;
+            }
         }
         if (textureSource && textureSource->workingBytes &&
             !(textureSource->source->OpenedFile()->InspectRevision() == textureSource->revision.value()))
@@ -858,7 +972,8 @@ void AssetDatabase::PrepareMetadata(WorkerMetadataPrepare &item, TextureSourceSn
         item.createdGuid = metadata.GetGuid();
         item.inheritedGuid = !previousMetadataLoaded && !item.file.readOnly && !preservedGuid.empty();
 
-        metadata.InheritSettings(previousMetadata);
+        if (item.shaderDiagnostics.empty())
+            metadata.InheritSettings(previousMetadata);
         if (!preservedGuid.empty()) {
             metadata.AddMetadata("guid", preservedGuid);
         } else if (item.file.readOnly) {
@@ -874,6 +989,9 @@ void AssetDatabase::PrepareMetadata(WorkerMetadataPrepare &item, TextureSourceSn
         if (textureSource)
             textureSource->RequireCurrent(item.file.path);
         item.metadata = std::make_shared<InxResourceMeta>(std::move(metadata));
+    } catch (const ShaderCompilationError &exception) {
+        item.error = exception.what();
+        item.shaderDiagnostics = exception.diagnostics;
     } catch (const std::exception &exception) {
         item.error = Utf8Diagnostic(exception.what());
     } catch (...) {
@@ -947,7 +1065,8 @@ void AssetDatabase::PublishMissingMetadata(WorkerMetadataPrepare &item, const st
     }
 }
 
-bool AssetDatabase::CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration)
+bool AssetDatabase::CommitScanArtifact(AssetScanArtifact artifact, uint64_t expectedQueryGeneration,
+                                       bool allowShaderDrafts)
 {
     const auto commitStarted = std::chrono::steady_clock::now();
     if (m_queryGeneration != expectedQueryGeneration)
@@ -1082,6 +1201,7 @@ bool AssetDatabase::CommitScanArtifact(AssetScanArtifact artifact, uint64_t expe
         WorkerMetadataPrepare item;
         item.file = file;
         item.resourceType = type;
+        item.allowShaderDrafts = allowShaderDrafts && type == ResourceType::Shader && !file.readOnly;
         const auto loader = m_loaders.find(type);
         if (loader == m_loaders.end() || !loader->second)
             throw std::logic_error("AssetDatabase metadata preparation has no loader");
@@ -1227,7 +1347,14 @@ bool AssetDatabase::ContinuePendingMetadataMerge(const std::shared_ptr<PendingRe
     // Keep both passes inside the existing owner-thread merge budget.
     while (state->metadataIdentityCursor < state->workerMetadata.size() &&
            HasOwnerMergeBudget(m_frameWork, ownerStarted, processed)) {
-        const auto &item = state->workerMetadata[state->metadataIdentityCursor++];
+        auto &item = state->workerMetadata[state->metadataIdentityCursor++];
+        ++processed;
+        if (!item.allowShaderDrafts && !item.shaderDiagnostics.empty()) {
+            auto &diagnostics = state->metadataShaderDiagnostics;
+            diagnostics.insert(diagnostics.end(), std::make_move_iterator(item.shaderDiagnostics.begin()),
+                               std::make_move_iterator(item.shaderDiagnostics.end()));
+            continue;
+        }
         if (!item.error.empty())
             throw std::runtime_error("Metadata preparation failed for '" + item.file.path + "': " + item.error);
         if (!item.metadata)
@@ -1238,8 +1365,10 @@ bool AssetDatabase::ContinuePendingMetadataMerge(const std::shared_ptr<PendingRe
             if (!inserted && existing->second != item.file.path)
                 throw std::runtime_error("Duplicate asset GUID produced during refresh: " + guid);
         }
-        ++processed;
     }
+    if (state->metadataIdentityCursor == state->workerMetadata.size() && !state->metadataShaderDiagnostics.empty())
+        throw ShaderCompilationError(std::move(state->metadataShaderDiagnostics));
+
     while (state->metadataIdentityCursor == state->workerMetadata.size() &&
            state->metadataMergeCursor < state->workerMetadata.size() &&
            HasOwnerMergeBudget(m_frameWork, ownerStarted, processed)) {
@@ -1247,11 +1376,6 @@ bool AssetDatabase::ContinuePendingMetadataMerge(const std::shared_ptr<PendingRe
         auto &item = state->workerMetadata[metadataIndex];
         if (item.producerThread != m_ownerThread)
             ++m_lastRefreshWorkerMetadataCount;
-        if (!item.error.empty())
-            throw std::runtime_error("Metadata preparation failed for '" + item.file.path + "': " + item.error);
-        if (!item.metadata)
-            throw std::logic_error("Metadata worker completed without an artifact");
-
         if (item.inheritedGuid) {
             const std::string inherited = item.metadata->GetGuid();
             const auto authored = state->authoredGuidPaths.find(inherited);
@@ -1324,8 +1448,10 @@ bool AssetDatabase::ContinuePendingMetadataPublish(const std::shared_ptr<Pending
     while (state->metadataPublicationEraseCursor < state->metadataPublications.size() &&
            HasOwnerMergeBudget(m_frameWork, ownerStarted, processed)) {
         const auto index = state->metadataPublications[state->metadataPublicationEraseCursor++];
-        const auto &item = state->workerMetadata[index];
+        auto &item = state->workerMetadata[index];
         const auto &asset = state->pendingImports[index];
+        if (!item.allowShaderDrafts && !item.shaderDiagnostics.empty())
+            throw ShaderCompilationError(std::move(item.shaderDiagnostics));
         if (!item.error.empty())
             throw std::runtime_error("Metadata identity publication failed for '" + item.file.path +
                                      "': " + item.error);
@@ -1380,7 +1506,17 @@ bool AssetDatabase::ContinuePendingImportPrepare(const std::shared_ptr<PendingRe
            state->importRequestCursor < state->pendingImports.size() &&
            HasOwnerMergeBudget(m_frameWork, ownerStarted, processed)) {
         const size_t assetIndex = state->importRequestCursor++;
-        const auto &asset = state->pendingImports[assetIndex];
+        auto &asset = state->pendingImports[assetIndex];
+        auto &prepared = state->workerMetadata[assetIndex];
+        if (!prepared.shaderDiagnostics.empty()) {
+            workingSet.importResults[asset.guid] = {false, FormatShaderDiagnostics(prepared.shaderDiagnostics)};
+            asset.persistMetadata = false;
+            auto &diagnostics = state->metadataShaderDiagnostics;
+            diagnostics.insert(diagnostics.end(), std::make_move_iterator(prepared.shaderDiagnostics.begin()),
+                               std::make_move_iterator(prepared.shaderDiagnostics.end()));
+            ++processed;
+            continue;
+        }
         const std::string extension = asset_formats::SourceExtension(asset.path);
         AssetImporter *importer = m_importerRegistry.GetImporterForExtension(extension);
         if (!importer) {
@@ -1397,7 +1533,7 @@ bool AssetDatabase::ContinuePendingImportPrepare(const std::shared_ptr<PendingRe
         item.importer = importer;
         item.request = MakeImportRequestBase(asset.guid, asset.path, false, *metadata->second);
         item.expectedSource = asset.source;
-        item.error = std::move(state->workerMetadata[assetIndex].texturePlanningError);
+        item.error = std::move(prepared.texturePlanningError);
         state->workerImports.push_back(std::move(item));
         ++processed;
     }
@@ -1846,10 +1982,12 @@ void AssetDatabase::BeginRefreshMetadataTransaction(const std::shared_ptr<Pendin
                     state->journalApplyMilliseconds = stats.applyMilliseconds;
                     state->committedMetadataFingerprints.clear();
                     state->committedMetadataFingerprints.reserve(stats.committedFileStates.size());
+                    const auto metaSuffix = FoldFilesystemPathCase(".meta");
                     for (const auto &file : stats.committedFileStates) {
-                        if (file.path.size() > 5 && file.path.compare(file.path.size() - 5, 5, ".meta") == 0)
+                        if (file.path.size() > metaSuffix.size() &&
+                            file.path.compare(file.path.size() - metaSuffix.size(), metaSuffix.size(), metaSuffix) == 0)
                             state->committedMetadataFingerprints.emplace(
-                                file.path.substr(0, file.path.size() - 5),
+                                file.path.substr(0, file.path.size() - metaSuffix.size()),
                                 AssetFileFingerprint{file.state.size, file.state.modifiedNs});
                     }
                 } catch (...) {
@@ -1967,9 +2105,9 @@ std::shared_ptr<AssetDatabase::QuerySnapshot> AssetDatabase::BuildQuerySnapshotA
     auto catalog = std::make_shared<AssetCatalogSnapshot>();
     catalog->m_generation = generation;
     for (const auto &[guid, path] : guidToPath)
-        if (metas.at(guid)->GetResourceType() == ResourceType::Shader)
-            catalog->m_shaderSources.emplace_back(guid, path);
-    std::sort(catalog->m_shaderSources.begin(), catalog->m_shaderSources.end());
+        if (IsRaySurfaceCandidate(*metas.at(guid)))
+            catalog->m_raySurfaceSources.emplace_back(guid, path);
+    std::sort(catalog->m_raySurfaceSources.begin(), catalog->m_raySurfaceSources.end());
     if (!includeCatalog) {
         snapshot->catalog = std::move(catalog);
         return snapshot;
@@ -2135,6 +2273,8 @@ void AssetDatabase::FinalizePendingRefreshCommit(const std::shared_ptr<PendingRe
         state->ownerFinalizeMilliseconds +
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finalizeStarted).count();
     restorePreviousWorkingSet.Release();
+    if (!state->metadataShaderDiagnostics.empty())
+        m_editorStartupShaderDiagnostics = std::move(state->metadataShaderDiagnostics);
     PublishRefreshAssetEvents(previousWorkingSet);
     PublishModelSubAssetEvents(previousSnapshot);
     for (auto &item : state->workerMetadata)

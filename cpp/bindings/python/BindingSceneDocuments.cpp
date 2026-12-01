@@ -278,6 +278,7 @@ void BindSceneDocumentTypes(py::module_ &m)
         .def_property_readonly("object_id_remap", &SceneCommitToken::GetObjectIdRemap)
         .def_property_readonly("component_id_remap", &SceneCommitToken::GetComponentIdRemap)
         .def("rollback", &SceneCommitToken::Rollback)
+        .def("try_prepare_physics", &SceneCommitToken::TryPreparePhysics)
         .def("finalize", &SceneCommitToken::Finalize);
 
     py::class_<ScenePlayModeSnapshot, std::shared_ptr<ScenePlayModeSnapshot>>(m, "_ScenePlayModeSnapshot")

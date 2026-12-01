@@ -1,9 +1,13 @@
 """Built GPU model programs on the common artifact, Kernel and FIFO runtime."""
 import hashlib
+import json
 
 from infernux import compute
 from infernux._compiler.gpu_artifact import _encode_artifact, _read_artifact_payload
 from ._programs import ProgramSource, _key
+
+
+_SPECIALIZED_PLAN = "specialized-v1"
 
 
 def _forward(program):
@@ -16,6 +20,11 @@ def _forward(program):
 def _bind_family(program, variants, count):
     whole = _forward(program)
     contract = whole.continuation
+    if whole.native_dispatch:
+        if variants or count is not None or not contract.output_parameters:
+            raise ValueError("GPU native-dispatch program has invalid continuation metadata")
+        program._inner_variants = {}
+        return
     expected = set() if count is None else {"initial", "final"} | ({"resume"} if count > 2 else set())
     if (not contract.eligible or contract.inner_range is not None or not contract.output_parameters
             or contract.output_parameters != contract.fully_written_output_parameters
@@ -40,26 +49,75 @@ def _bind_family(program, variants, count):
     program._inner_variants = variants
 
 
-def build(programs):
+def _cross_target_arguments(artifact, parameters):
+    from infernux.engine.build.compute_aot import _gpu_buffer_descriptor
+
+    arguments = [
+        _gpu_buffer_descriptor((1,) * item[2], item[1]) if item[0] == "buffer"
+        else (0 if item[0] == "int32" else 0.0)
+        for item in parameters
+    ]
+    if artifact.explicit_dispatch:
+        arguments[-3:] = [1, 1, 1]
+    if (control := artifact.continuation.inner_range) is not None:
+        begin, end = {
+            "initial": (0, 1),
+            "resume": (1, 2),
+            "final": (control.count - 1, control.count),
+        }[control.kind]
+        arguments[control.begin_parameter] = begin
+        arguments[control.end_parameter] = end
+    return tuple(arguments)
+
+
+def build(programs, *, targets=None):
     """Collect actual prepared roles; no source recapture or native submission."""
     from ._primitives import program_family, inner_range
 
     entries, declarations, files, recipes = {}, {}, {}, {}
-    targets = set()
+    seen_targets = set()
+    extra_targets = None if targets is None else tuple(dict.fromkeys(targets))
+    if extra_targets is not None:
+        if not extra_targets or any(t not in ("spirv", "wgsl") for t in extra_targets):
+            raise ValueError("GPU bake targets must be a non-empty sequence of 'spirv' and/or 'wgsl'")
     for program in programs:
         for variant in program_family(program):
             roles = {}
-            for executable in variant._executables.values():
+            for _exec_key, executable in list(variant._executables.items()):
                 artifact = executable.artifact
-                targets.add(artifact.target)
-                payload = _encode_artifact(artifact, executable.specialization)
-                identity = hashlib.sha256(payload).hexdigest()
-                path = "programs/"+identity+".inxgpu"
-                entries[identity] = dict(identity=identity, path=path, bytes=len(payload))
-                files[path] = payload
-                previous = roles.setdefault(executable.specialization, identity)
-                if previous != identity:
-                    raise ValueError("GPU program contains ambiguous compiled specializations")
+                if extra_targets is None or artifact.target in extra_targets:
+                    seen_targets.add(artifact.target)
+                    payload = _encode_artifact(artifact, executable.specialization)
+                    identity = hashlib.sha256(payload).hexdigest()
+                    path = "programs/"+identity+".inxgpu"
+                    entries[identity] = dict(identity=identity, path=path, bytes=len(payload))
+                    files[path] = payload
+                    previous = roles.setdefault(executable.specialization, identity)
+                    if previous != identity:
+                        raise ValueError("GPU program contains ambiguous compiled specializations")
+                if extra_targets is not None:
+                    spec_record = json.loads(executable.specialization)
+                    for req_target in extra_targets:
+                        if req_target == artifact.target:
+                            continue
+                        alt_spec_record = dict(spec_record, target=req_target)
+                        alt_spec = json.dumps(alt_spec_record, sort_keys=True, separators=(",", ":"))
+                        if alt_spec in roles:
+                            continue
+                        alt_artifact = variant._compile_artifact(
+                            _cross_target_arguments(artifact, spec_record["parameters"]),
+                            None,
+                            spec_record["autodiff_mode"],
+                            tuple(spec_record["gradient_parameters"]),
+                            req_target,
+                        )
+                        seen_targets.add(req_target)
+                        alt_payload = _encode_artifact(alt_artifact, alt_spec)
+                        alt_id = hashlib.sha256(alt_payload).hexdigest()
+                        alt_path = "programs/" + alt_id + ".inxgpu"
+                        entries[alt_id] = dict(identity=alt_id, path=alt_path, bytes=len(alt_payload))
+                        files[alt_path] = alt_payload
+                        roles[alt_spec] = alt_id
             if not roles or not any(executable.artifact.autodiff_mode == "none" for executable in variant._executables.values()):
                 raise RuntimeError("complete GPU cold preparation before building the model")
             declarations[variant] = roles
@@ -85,17 +143,38 @@ def build(programs):
     rows = [dict(row, roles=tuple(row['roles'].values()),
                  variants={kind:tuple(roles.values()) for kind,roles in row['variants'].items()})
             for row in recipes.values()]
-    record = dict(device="gpu", entries=list(entries.values()), recipes=rows)
-    if len(targets) == 1:
-        record["target"] = next(iter(targets))
+    record = dict(device="gpu", static_plan=_SPECIALIZED_PLAN, entries=list(entries.values()), recipes=rows)
+    if len(seen_targets) == 1:
+        record["target"] = next(iter(seen_targets))
     return record, tuple(files.items())
 
 
 class GpuProgramSource(ProgramSource):
     def __init__(self, record):
         super().__init__(record)
+        plan = record.get("static_plan")
+        if plan not in (None, _SPECIALIZED_PLAN):
+            raise ValueError(f"unknown baked GPU Plan ABI: {plan!r}")
+        # Early GPU assets contain the WorkItem graph only. Assets produced
+        # before the ABI field was added can also declare static Slang recipes.
+        self.specialized_plan = plan == _SPECIALIZED_PLAN or any(
+            row["recipe"]["operation"] == "inline_slang" for row in record["recipes"]
+        )
         self.artifacts = {}
         self._bind_index = 0
+
+    def find_inline_kernel(self, name: str, domain: str | None, constants: dict[str, int] | None,
+                           complete_writes: tuple[str, ...]) -> compute.Kernel | None:
+        recipe = {
+            "operation": "inline_slang",
+            "name": name,
+            "entry_point": "main",
+            "domain": domain,
+            "constants": {} if constants is None else constants,
+            "complete_writes": list(complete_writes),
+            "device": "gpu",
+        }
+        return self.programs.get(_key(recipe))
 
     def declare_step(self):
         if self._recipe_index == len(self.record["recipes"]):

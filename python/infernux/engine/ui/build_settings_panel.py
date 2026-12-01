@@ -280,6 +280,7 @@ class BuildSettingsPanel(EditorPanel):
         self._splash_items = list(data["splash_items"])
         self._render_output = dict(data["render_output"])
         self._frame_pacing = dict(data["frame_pacing"])
+        self._editor_vsync = data["editor_vsync"]
         self._player_initial_world_count = data["player_initial_world_count"]
 
     def _capture_build_settings(self) -> dict:
@@ -295,6 +296,7 @@ class BuildSettingsPanel(EditorPanel):
             "splash_items": self._splash_items,
             "render_output": self._render_output,
             "frame_pacing": self._frame_pacing,
+            "editor_vsync": self._editor_vsync,
             "player_initial_world_count": self._player_initial_world_count,
         }, project_path=get_project_root())
 
@@ -434,11 +436,6 @@ class BuildSettingsPanel(EditorPanel):
                     ctx.separator()
                     self._render_display_section(ctx)
                     ctx.separator()
-                    if self._build_target.startswith(("windows-", "linux-", "android-")):
-                        self._render_frame_pacing_section(ctx)
-                        ctx.separator()
-                    self._render_game_output_section(ctx)
-                    ctx.separator()
                     self._render_splash_section(ctx)
                     ctx.separator()
                     self._render_scene_section(ctx)
@@ -520,7 +517,7 @@ class BuildSettingsPanel(EditorPanel):
             self._build_target = next_id
             self._save()
 
-        selected = target_by_id.get(next_id)
+        target_by_id.get(next_id)
         selected_support = support_by_id.get(next_id)
         if selected_support is not None:
             ctx.dummy(0.0, _metric(ctx, 4.0))
@@ -1469,21 +1466,6 @@ class BuildSettingsPanel(EditorPanel):
         if self._cancel_event.is_set():
             raise BuildCancelled()
 
-    def _prepare_asset_catalog_for_build(self) -> dict:
-        """Publish a durable asset catalog before the worker reads the project.
-
-        Asset writes intentionally invalidate ``Library/AssetIndex.json`` until
-        the native database has observed the new disk state.  Build startup is
-        an ownership boundary: finish coalesced writes and rebuild the derived
-        catalog on the editor thread before handing immutable inputs to the
-        background builder.
-        """
-        database = self.services.asset_database
-        project_root = get_project_root()
-        from infernux.engine.player_build_preflight import publish_player_asset_catalog
-
-        return publish_player_asset_catalog(project_root, database)
-
     def _make_build_request(self, catalog, target_id: str) -> BuildRequest:
         cancellation = BuildCancellationToken()
         self._build_cancellation = cancellation
@@ -1559,69 +1541,6 @@ class BuildSettingsPanel(EditorPanel):
         if not os.path.isfile(launcher):
             raise RuntimeError(f"Built Player launcher is missing: {launcher}")
         subprocess.Popen([launcher], cwd=output)
-
-    def _begin_asset_catalog_for_build(self):
-        """Begin durable writes without blocking the build button callback."""
-        from infernux.core.assets import AssetManager
-
-        AssetManager.begin_asset_write_flush()
-        return {"database": None, "catalog_started": False, "stage": "writes"}
-
-    def _poll_asset_catalog_for_build(self, state):
-        """Advance durability and the worker-backed scan between frames."""
-        from infernux.core.assets import AssetManager
-        from infernux.renderstack.discovery import discover_effect_features
-
-        if not AssetManager.asset_writes_idle():
-            state["stage"] = "writes"
-            return None
-        database = state.get("database")
-        if database is None:
-            # Feature discovery has to import Python provider modules on the
-            # editor thread, but it now occurs after the modal was presented
-            # and never competes with a synchronous filesystem flush.
-            discover_effect_features()
-            database = self.services.asset_database
-            if database is None:
-                raise RuntimeError("The editor asset database is unavailable")
-            database.begin_refresh()
-            state["database"] = database
-            state["catalog_started"] = True
-            state["stage"] = "scan"
-            return None
-        if database.refresh_pending and not database.try_commit_refresh():
-            state["stage"] = "scan"
-            return None
-        state["stage"] = "index"
-        database.flush_derived_index()
-        index_path = str(getattr(database, "asset_index_path", "") or "")
-        if not index_path or not os.path.isfile(index_path):
-            raise RuntimeError(
-                "The editor could not publish the current Library/AssetIndex.json"
-            )
-        from infernux.engine.runtime_artifact_catalog import load_asset_index
-
-        project_root = get_project_root()
-        if not project_root:
-            raise RuntimeError("No project root found")
-        from infernux.particle.artifact import ParticleArtifactRegistry
-
-        try:
-            ParticleArtifactRegistry.ensure_project_compiled(
-                project_root,
-                raise_on_error=True,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"Particle artifact compile failed: {exc}") from exc
-        database.flush_derived_index()
-        # Snapshot now. A later document transaction can invalidate
-        # AssetIndex.json before the worker starts; the frozen entries are
-        # the published catalog, not the live file.
-        from infernux.engine.player_build_preflight import capture_player_build_inputs
-
-        return capture_player_build_inputs(
-            project_root, load_asset_index(project_root), path=index_path,
-        )
 
     def _do_build(self, *, run_after: bool) -> bool:
         if self._building:
@@ -1767,8 +1686,6 @@ class BuildSettingsPanel(EditorPanel):
             _prepare_and_start(result)
 
         if not BuildPreflightProgressService.instance().begin(
-            begin_scan=self._begin_asset_catalog_for_build,
-            poll_scan=self._poll_asset_catalog_for_build,
             complete=_complete_preflight,
         ):
             self._building = False

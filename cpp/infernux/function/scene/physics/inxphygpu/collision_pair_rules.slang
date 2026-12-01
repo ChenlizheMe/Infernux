@@ -15,8 +15,9 @@ struct CollisionPairRule
 };
 
 CollisionPairRule collisionRule(uint first, uint second, uint4 one, uint4 two, bool filterParent,
-                                StructuredBuffer<uint4> pairRules)
+                                StructuredBuffer<uint4> pairRules, out uint exceptionIndex)
 {
+    exceptionIndex = 0xffffffffu;
     const uint a = min(first, second);
     const uint b = max(first, second);
     const uint4 bodyA = pairRules[first];
@@ -46,6 +47,7 @@ CollisionPairRule collisionRule(uint first, uint second, uint4 one, uint4 two, b
         const uint4 exception = pairRules[lo];
         if (exception.x == b)
         {
+            exceptionIndex = lo;
             const int policy = asint(exception.y);
             if (policy != -1)
                 rule.pair = policy;
@@ -55,6 +57,36 @@ CollisionPairRule collisionRule(uint first, uint second, uint4 one, uint4 two, b
                 rule.distanceSensor = true;
             }
             rule.margin = asfloat(exception.w);
+        }
+    }
+    return rule;
+}
+
+CollisionPairRule collisionRule(uint first, uint second, uint4 one, uint4 two, bool filterParent,
+                                StructuredBuffer<uint4> pairRules)
+{
+    uint exceptionIndex;
+    return collisionRule(first, second, one, two, filterParent, pairRules, exceptionIndex);
+}
+
+CollisionPairRule collisionRuleWithJointState(uint world, uint geometryCount, uint first, uint second,
+                                             uint4 one, uint4 two, bool filterParent,
+                                             StructuredBuffer<uint4> pairRules,
+                                             StructuredBuffer<uint4> jointState)
+{
+    uint exceptionIndex;
+    CollisionPairRule rule = collisionRule(first, second, one, two, filterParent, pairRules, exceptionIndex);
+    const uint4 header = pairRules[geometryCount];
+    if (exceptionIndex == 0xffffffffu || header.x == 0u || rule.pair == -2)
+        return rule;
+    const uint4 owners = pairRules[header.x + exceptionIndex - (geometryCount + 1u)];
+    for (uint index = 0u; index < owners.y; ++index)
+    {
+        const uint joint = pairRules[owners.x + index].x;
+        if (jointState[world * header.y + joint].x == 0u)
+        {
+            rule.pair = -2;
+            break;
         }
     }
     return rule;

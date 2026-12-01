@@ -7,11 +7,14 @@ import importlib.machinery
 import os
 import sys
 import builtins
+import hashlib
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from infernux.engine.path_utils import resolved_path
 from threading import get_ident
 from types import ModuleType
+
+from .owners import current_owner
 
 
 _constructing = ContextVar("reload_constructing_modules", default=None)
@@ -38,8 +41,6 @@ def loaded_native_modules(paths):
 
 
 def _remember_import(module, importer):
-    from .owners import current_owner
-
     owner = current_owner()
     if owner is None or owner.coordinator is None or module is None:
         return
@@ -50,27 +51,45 @@ def _remember_import(module, importer):
         owner.coordinator.record_import(importer, module, owner)
 
 
-def _observed_import_module(name, package=None):
-    importer = sys._getframe(1).f_globals.get("__name__", "")
-    token = _importing.set(importer)
-    try:
-        module = _import_module(name, package)
-    finally:
-        _importing.reset(token)
-    _remember_import(module, importer)
-    return module
+def _make_scoped_import_module(importer: str, namespace):
+    from infernux.engine.script_source import remember_source_import
+
+    def scoped_import_module(name, package=None):
+        token = _importing.set(importer)
+        try:
+            module = _import_module(name, package)
+        finally:
+            _importing.reset(token)
+        _remember_import(module, importer)
+        remember_source_import(namespace, module)
+        return module
+
+    scoped_import_module.__name__ = _import_module.__name__
+    scoped_import_module.__qualname__ = _import_module.__qualname__
+    scoped_import_module.__doc__ = _import_module.__doc__
+    return scoped_import_module
+
+
+class _ScopedImportlibProxy(ModuleType):
+    """Module-scoped importlib view that records dynamic imports without mutating global importlib."""
+
+    def __init__(self, importer: str, namespace):
+        super().__init__("importlib")
+        object.__setattr__(self, "_importer", importer)
+        object.__setattr__(self, "import_module", _make_scoped_import_module(importer, namespace))
+
+    def __getattribute__(self, attr: str):
+        if attr in {"import_module", "_importer", "__class__", "__dict__"}:
+            return object.__getattribute__(self, attr)
+        return getattr(importlib, attr)
 
 
 def observe_runtime_imports(coordinator):
-    if not _coordinators:
-        importlib.import_module = _observed_import_module
     _coordinators.add(coordinator)
 
 
 def stop_observing_runtime_imports(coordinator):
     _coordinators.discard(coordinator)
-    if not _coordinators and importlib.import_module is _observed_import_module:
-        importlib.import_module = _import_module
 
 
 def coordinator_for_path(path):
@@ -82,6 +101,8 @@ def coordinator_for_path(path):
 
 
 def _source_builtins(namespace):
+    from infernux.engine.script_source import remember_source_imports
+
     def source_import(name, globals=None, locals=None, fromlist=(), level=0):
         importer = namespace["__name__"]
         token = _importing.set(importer)
@@ -90,6 +111,9 @@ def _source_builtins(namespace):
         finally:
             _importing.reset(token)
         absolute = importlib.util.resolve_name("." * level + name, globals["__package__"]) if level else name
+        remember_source_imports(namespace, absolute, imported, fromlist)
+        if level == 0 and (name == "importlib" or (name.startswith("importlib.") and not fromlist)):
+            return _ScopedImportlibProxy(importer, namespace)
         _remember_import(imported, importer)
         target = sys.modules.get(absolute)
         if target is not imported:
@@ -238,6 +262,7 @@ class ModuleBatch(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         from infernux.renderstack.render_effect_compiler import _capture_source_effect_features
         from .contributions import contribution_scope
         from infernux.engine.path_utils import path_key
+        from infernux.engine.script_source import module_source_scope
 
         result = self.sources[module.__name__]
         self.modules[module.__name__] = module
@@ -249,6 +274,8 @@ class ModuleBatch(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             _candidate_serializable_scope(self.serializable_types, module.__name__),
             _capture_source_effect_features(result.path, self.effect_features, self.effect_sources),
             contribution_scope("source:" + path_key(result.path)),
+            module_source_scope(module, result.path,
+                                hashlib.sha256(result.source).hexdigest() if result.source is not None else None),
         ):
             exec(result.code, vars(module))
             for value in vars(module).values():

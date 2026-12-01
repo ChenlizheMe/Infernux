@@ -63,9 +63,6 @@ jobs:
       - name: Install documentation dependencies
         run: python -m pip install -r docs/wiki/requirements.txt
 
-      - name: Build hand-authored learning chapters
-        run: python docs/tools/build-learning-guides.py
-
       - name: Build bilingual release history
         run: python docs/tools/build-changelog.py
 
@@ -91,6 +88,9 @@ jobs:
 
       - name: Check README links and bilingual parity
         run: node docs/tools/check-readme.mjs
+
+      - name: Check Python example imports
+        run: node docs/tools/check-python-examples.mjs
 
       - name: Check README and website evidence media
         run: node docs/tools/check-image-variants.mjs

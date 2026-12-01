@@ -48,10 +48,10 @@ class WorkRuntime:
 
     def _prepare_work_sources(self):
         owner = self._cpu_work_owner
-        if owner is None:
-            self._cpu_work()  # Install the shared resource policy on first use.
-        else:
+        if owner is not None:
             owner._wake_pending(self._cpu_range_tasks, getattr(self, "_infernux_compute_host", None))
+        elif self._cpu_range_tasks:
+            self._cpu_work()
 
     @property
     def work_budget(self):

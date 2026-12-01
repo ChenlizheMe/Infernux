@@ -52,7 +52,8 @@ def is_unchanged_ui_value(instance, name: str, value) -> bool:
     return all(getattr(previous, axis) == getattr(normalized, axis) for axis in axes)
 
 
-def mark_runtime_ui_dirty(element=None, *, binding: bool = False, subtree: bool = False) -> int:
+def mark_runtime_ui_dirty(element=None, *, binding: bool = False, subtree: bool = False,
+                          alpha_only: bool = False) -> int:
     """Publish an element edit, or an inherited/global visual change.
 
     An element edit preserves other elements' extracted draw parameters.
@@ -73,21 +74,22 @@ def mark_runtime_ui_dirty(element=None, *, binding: bool = False, subtree: bool 
     if element is None:
         _shared_visual_revision += 1
     else:
-        _invalidate_ui_command_groups(element, subtree=subtree)
+        _invalidate_ui_command_groups(element, subtree_owner=owner if subtree else None,
+                                      alpha_only=alpha_only)
     return _runtime_ui_revision
 
 
-def _invalidate_ui_command_groups(element, *, subtree: bool = False, alpha_only: bool = False) -> None:
+def _invalidate_ui_command_groups(element, *, subtree_owner=None, alpha_only: bool = False) -> None:
     """Notify existing submission owners, without retaining an edit history."""
     for group in element.__dict__.get('_ui_command_groups', ()):
         if alpha_only:
             group.invalidate_alpha(element)
         else:
             group.invalidate(element)
-    if subtree:
+    if subtree_owner is not None:
         from .ui_canvas import UICanvas
 
-        pending = list(element.game_object.get_children())
+        pending = list(subtree_owner.get_children())
         while pending:
             owner = pending.pop()
             components = owner.get_py_components()

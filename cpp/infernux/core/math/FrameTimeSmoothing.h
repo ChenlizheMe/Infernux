@@ -19,8 +19,7 @@ class FrameTimeSmoother
 #if defined(__GNUC__) && !defined(__clang__)
     __attribute__((optimize("fp-contract=off")))
 #endif
-    float
-    Advance(double delta)
+    float Advance(double delta)
     {
 #if defined(__clang__)
 #pragma clang fp contract(off)

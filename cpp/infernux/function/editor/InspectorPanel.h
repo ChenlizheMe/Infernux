@@ -118,6 +118,9 @@ class InspectorPanel : public EditorPanel
         float sx = 1, sy = 1, sz = 1; // local scale
     };
     std::function<TransformData(uint64_t)> getTransformData;
+    /// Direct typed fast-path for pointer transform drags (avoids per-tick JSON dump/parse).
+    std::function<bool(const std::vector<uint64_t> &, const std::vector<std::array<float, 9>> &, const std::string &)>
+        setTransformsDirect;
 
     // ── Component enumeration callbacks ──────────────────────────────
 

@@ -66,11 +66,9 @@ def _lerp3(a: Vec3, b: Vec3, w: float) -> Vec3:
 
 
 def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tuple[Vec3, Vec3, Vec3]]:
-    """Sample ``(position, rotation, scale)`` at *t* from an already time-sorted list.
+    """Sample position, rotation, and scale from keys sorted by ascending time.
 
-    Hot-path helper shared by :meth:`AnimationTimeline.sample` (editor) and the
-    runtime (which caches the sorted list once per state, avoiding a per-frame
-    re-sort).  ``keys`` MUST be sorted ascending by ``time``.
+    The runtime caches the sorted keys for each animation state.
     """
     if not keys:
         return None
@@ -256,7 +254,9 @@ class AnimationTimeline:
 
     @classmethod
     def load(cls, path: str) -> Optional["AnimationTimeline"]:
-        if not path or not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if not path or not project_file_exists(path):
             return None
         try:
             from infernux.core.asset_document import read_asset_document

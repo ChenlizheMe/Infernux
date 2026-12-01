@@ -239,7 +239,7 @@ void collidePrimitivePair(uint4 pair, uint world, uint4 settings)
     const CartesianFrame frameB = geometryFrames[geometryBase + pair.y];
     const float3 centerA = frameA.position.xyz;
     const float3 centerB = frameB.position.xyz;
-    const ContactMaterial material = resolveMaterial(pair, settings.x);
+    const ContactMaterial material = resolveMaterial(world, pair, settings.x, contactSettings[1].w);
     if (boxPair)
     {
         const float margin = material.parameters.x + material.parameters.y;

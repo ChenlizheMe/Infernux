@@ -83,8 +83,14 @@ BodyMobility ReadMobility(const JPH::Body &body)
 }
 } // namespace
 
-PreparedCpuActor PrepareJoltCpuActor(PhysicsActorAuthoring actor)
+PreparedCpuActor PrepareJoltCpuActor(PhysicsActorAuthoring actor, bool authoring)
 {
+    if (actor.body && actor.body->articulation) {
+        if (!authoring)
+            throw std::invalid_argument("CPU physics does not support ArticulationBody; use PhysicsBackend.GPU");
+        // The Editor keeps a query proxy for the authored collider and pose.
+        actor.body->kinematic = true;
+    }
     PreparedCpuActor prepared;
     const auto layer = BodyLayer(actor);
     prepared.surfaces = std::move(actor.surfaces);
@@ -107,7 +113,7 @@ PreparedCpuActor PrepareJoltCpuActor(PhysicsActorAuthoring actor)
     settings = JPH::BodyCreationSettings(actor.shape, JPH::RVec3(position.x, position.y, position.z),
                                          JPH::Quat(rotation.x, rotation.y, rotation.z, rotation.w), motion, layer);
     settings.mAllowDynamicOrKinematic = body.has_value();
-    settings.mApplyGyroscopicForce = true;
+    settings.mApplyGyroscopicForce = false;
     settings.mIsSensor = !prepared.surfaces.empty() && std::all_of(prepared.surfaces.begin(), prepared.surfaces.end(),
                                                                    [](const auto &surface) { return surface.sensor; });
     // Preserve per-Collider material/filter/trigger identity in compounds.
@@ -171,17 +177,45 @@ JoltCpuScene::BodyRecord JoltCpuScene::CaptureBodyRecord(const PreparedCpuActor 
     return record;
 }
 
-JPH::BodyID JoltCpuScene::CreateBody(uint32_t bodyId, const PreparedCpuActor &actor)
+JoltCpuScene::BodyAllocation JoltCpuScene::PrepareBodyCreation(uint32_t bodyId, const PreparedCpuActor &actor,
+                                                               BodyDirectory &records)
 {
     const auto settings = CreationSettings(actor);
     auto record = CaptureBodyRecord(actor);
     record.awakeWhenDetached = settings.mMotionType != JPH::EMotionType::Static;
-    const auto native = CreateBody(bodyId, settings, std::move(record));
-    if (settings.mMotionType != JPH::EMotionType::Static) {
-        JPH::BodyLockWrite lock(m_system.GetBodyLockInterfaceNoLock(), native);
-        InstallInitialVelocities(lock.GetBody(), actor.settings);
+    const auto &reserved = actor.reservedCreation;
+    BodyAllocation allocation;
+    JPH::Body *body;
+    // Awake may change the authored model before this prefix is sealed. Use
+    // its latest settings on compatible storage, with no provisional ID.
+    if (reserved && reserved->m_scene.get() == this && reserved->m_body &&
+        reserved->m_body->CanBeKinematicOrDynamic() == settings.HasMassProperties()) {
+        body = reserved->m_body.get();
+        body->ApplyBodyCreationSettings(settings, m_system.GetBroadPhaseLayerInterface());
+        body->SetUserData(bodyId);
+    } else {
+        allocation = PrepareBodyAllocation(bodyId, settings);
+        body = allocation.get();
     }
-    return native;
+    if (record.awakeWhenDetached)
+        InstallInitialVelocities(*body, actor.settings);
+    records.emplace(bodyId, std::move(record));
+    return allocation;
+}
+
+std::shared_ptr<JoltCpuBodyReservation> JoltCpuScene::ReserveBodyCreation(
+    const std::shared_ptr<JoltCpuScene> &scene, const PreparedCpuActor &actor)
+{
+    auto allocation = scene->PrepareBodyAllocation(UINT32_MAX, CreationSettings(actor));
+    return std::shared_ptr<JoltCpuBodyReservation>(new JoltCpuBodyReservation(scene, std::move(allocation)));
+}
+
+void JoltCpuScene::InstallPreparedCreation(BodyDirectory::node_type record, BodyAllocation &allocation,
+                                           const PreparedCpuActor &actor)
+{
+    // PrepareBodyCreation left the borrowed body in its reservation so a
+    // failed preparation of any later entry leaves this prefix retryable.
+    InstallBodyCreation(std::move(record), allocation ? allocation : actor.reservedCreation->m_body);
 }
 
 bool JoltCpuScene::NeedsBodyReplacement(uint32_t bodyId, const PreparedCpuActor &actor) const
@@ -192,44 +226,44 @@ bool JoltCpuScene::NeedsBodyReplacement(uint32_t bodyId, const PreparedCpuActor 
     return !lock.GetBody().CanBeKinematicOrDynamic();
 }
 
-JPH::BodyID JoltCpuScene::ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor)
+JPH::BodyID JoltCpuScene::ReplaceBody(uint32_t bodyId, const PreparedCpuActor &actor,
+                                      const std::function<void()> &prepareCommit)
 {
     auto &current = m_bodies.at(bodyId);
-    if (m_constraints.HasBodyConstraints(bodyId))
-        throw std::logic_error("Retire the CPU body's constraints before replacing its allocation");
-    auto settings = CreationSettings(actor);
+    const auto settings = CreationSettings(actor);
     if (settings.mMotionType == JPH::EMotionType::Static)
         throw std::logic_error("CPU body replacement requires a complete Rigidbody model");
     auto next = CaptureBodyRecord(actor);
     next.ReuseQueryGeometry(current);
     const auto previousId = current.native;
-    std::optional<JPH::AABox> previousBounds;
     {
         JPH::BodyLockRead lock(m_system.GetBodyLockInterface(), previousId);
         const auto &body = lock.GetBody();
         if (!body.IsStatic() || body.CanBeKinematicOrDynamic())
             throw std::logic_error("CPU replacement requires the original collider-only allocation");
-        settings.mPosition = body.GetPosition();
-        settings.mRotation = body.GetRotation();
-        if (body.IsInBroadPhase())
-            previousBounds = body.GetWorldSpaceBounds();
     }
 
     auto &bodies = m_system.GetBodyInterface();
-    // Allocate before changing the old actor. Assign the released slot after
-    // preparing the replacement, so a full scene does not need extra ID capacity.
-    auto *replacement = bodies.CreateBodyWithoutID(settings);
-    replacement->SetUserData(bodyId);
+    // Finish candidate preparation before changing the old actor or its joints.
+    auto replacement = PrepareBodyAllocation(bodyId, settings);
+    ReserveBodyDirectory(m_bodies.size());
     InstallInitialVelocities(*replacement, actor.settings);
+    prepareCommit();
+    JPH_ASSERT(!m_constraints.HasBodyConstraints(bodyId));
+    std::optional<JPH::AABox> previousBounds;
+    {
+        JPH::BodyLockRead lock(m_system.GetBodyLockInterface(), previousId);
+        const auto &body = lock.GetBody();
+        replacement->SetPositionAndRotationInternal(body.GetPosition(), body.GetRotation());
+        if (body.IsInBroadPhase())
+            previousBounds = body.GetWorldSpaceBounds();
+    }
     const auto newBounds = replacement->GetWorldSpaceBounds();
     if (previousBounds)
         bodies.RemoveBody(previousId);
     auto *previous = bodies.UnassignBodyID(previousId);
     // This owner has just released an ID slot and the replacement has no ID.
-    const bool assigned = bodies.AssignBodyID(replacement);
-    JPH_ASSERT(assigned);
-    (void)assigned;
-    next.native = replacement->GetID();
+    next.native = InstallBodyAllocation(replacement);
     // The native free list returns the slot just released above, keeping
     // the same directory entry for this engine record.
     JPH_ASSERT(next.native.GetIndex() == previousId.GetIndex());
@@ -287,17 +321,13 @@ std::optional<JPH::AABox> JoltCpuScene::StartTemporaryStaticDrive(uint32_t bodyI
             settings.mMaxLinearVelocity = defaults.mMaxLinearVelocity;
             settings.mMaxAngularVelocity = defaults.mMaxAngularVelocity;
 
-            auto *replacement = bodies.CreateBodyWithoutID(settings);
-            replacement->SetUserData(bodyId);
+            auto replacement = PrepareBodyAllocation(bodyId, settings);
             replacement->GetMotionProperties()->SetKinematicDOFs(JPH::EAllowedDOFs::All);
             // Reuse the released ID slot even when the scene is full. The
             // shape, surfaces and published revision stay in the same record.
             bodies.RemoveBody(native);
             auto *previous = bodies.UnassignBodyID(native);
-            const bool assigned = bodies.AssignBodyID(replacement);
-            JPH_ASSERT(assigned);
-            (void)assigned;
-            record.native = replacement->GetID();
+            record.native = InstallBodyAllocation(replacement);
             JPH_ASSERT(record.native.GetIndex() == native.GetIndex());
             bodies.DestroyBodyWithoutID(previous);
             bodies.AddBody(record.native, JPH::EActivation::DontActivate);

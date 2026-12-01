@@ -632,24 +632,22 @@ void VkPipelineManager::DestroyDescriptorSetLayout(VkDescriptorSetLayout layout)
 
 std::vector<uint32_t> VkPipelineManager::ReadShaderFile(const std::string &filePath)
 {
-    std::ifstream file(ToFsPath(filePath), std::ios::ate | std::ios::binary);
-    if (!file.is_open()) {
+    try {
+        FileInput input(ToFsPath(filePath));
+        const uint64_t rawSize = input.Size();
+        if (rawSize % sizeof(uint32_t) != 0) {
+            INXLOG_ERROR("Invalid SPIR-V file size: ", rawSize, " bytes");
+            return {};
+        }
+        std::vector<uint32_t> buffer(static_cast<size_t>(rawSize / sizeof(uint32_t)));
+        if (!buffer.empty()) {
+            input.Read(buffer.data(), static_cast<size_t>(rawSize));
+        }
+        return buffer;
+    } catch (const std::exception &) {
         INXLOG_ERROR("Failed to open shader file: ", filePath);
         return {};
     }
-
-    size_t fileSize = static_cast<size_t>(file.tellg());
-    if (fileSize % sizeof(uint32_t) != 0) {
-        INXLOG_ERROR("Invalid SPIR-V file size: ", fileSize, " bytes");
-        return {};
-    }
-
-    std::vector<uint32_t> buffer(fileSize / sizeof(uint32_t));
-    file.seekg(0);
-    file.read(reinterpret_cast<char *>(buffer.data()), fileSize);
-    file.close();
-
-    return buffer;
 }
 
 } // namespace vk

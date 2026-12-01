@@ -206,3 +206,69 @@ class RenderTexture(ResourceProxy):
         """Change dimensions; return False if unchanged. Failure keeps ownership intact."""
         self._require_size(width, height)
         return self._native.resize(width, height)
+
+    @staticmethod
+    def _format_tensor_layout(fmt: PixelFormat) -> tuple[str, int]:
+        mapping = {
+            PixelFormat.R8_UNORM: ("uint8", 1),
+            PixelFormat.RG8_UNORM: ("uint8", 2),
+            PixelFormat.RGBA8_UNORM: ("uint8", 4),
+            PixelFormat.RGBA8_SRGB: ("uint8", 4),
+            PixelFormat.BGRA8_UNORM: ("uint8", 4),
+            PixelFormat.R16_SFLOAT: ("float16", 1),
+            PixelFormat.RG16_SFLOAT: ("float16", 2),
+            PixelFormat.RGBA16_SFLOAT: ("float16", 4),
+            PixelFormat.R32_SFLOAT: ("float32", 1),
+            PixelFormat.RG32_UINT: ("uint32", 2),
+            PixelFormat.RGBA32_UINT: ("uint32", 4),
+            PixelFormat.RGBA32_SFLOAT: ("float32", 4),
+            PixelFormat.RGB10A2_UNORM: ("uint32", 1),
+        }
+        entry = mapping.get(fmt)
+        if entry is None:
+            raise ValueError(f"RenderTexture format {fmt!r} does not have a packed uncompressed Tensor layout")
+        return entry
+
+    def copy_from_tensor(self, source, *, mip_level: int = 0, array_layer: int = 0, wait: bool = False) -> None:
+        """Copy a contiguous GPU ``nn.Tensor`` or ``compute.Buffer`` into this RenderTexture."""
+        from infernux import nn
+
+        t = nn.as_tensor(source)
+        if t.device != "gpu":
+            t = t.to(device="gpu")
+        if not t.is_contiguous():
+            t = t.contiguous()
+        t.copy_to_texture(self, mip_level=mip_level, array_layer=array_layer, wait=wait)
+
+    def copy_to_tensor(self, out=None, *, dtype=None, mip_level: int = 0, array_layer: int = 0, wait: bool = False):
+        """Copy this RenderTexture mip/layer directly into a GPU ``nn.Tensor`` without host staging."""
+        from infernux import nn
+
+        w = max(1, int(self.width) >> int(mip_level))
+        h = max(1, int(self.height) >> int(mip_level))
+        default_dt, channels = self._format_tensor_layout(self.format)
+        resolved_dt = default_dt if dtype is None else dtype
+        if out is None:
+            shape = (h, w) if channels == 1 else (h, w, channels)
+            out = nn.Tensor.empty(shape, dtype=resolved_dt, device="gpu")
+        out.copy_from_texture(self, mip_level=mip_level, array_layer=array_layer, wait=wait)
+        return out
+
+    def to_tensor(self, *, dtype=None, mip_level: int = 0, array_layer: int = 0, wait: bool = True):
+        """Return a fresh GPU ``nn.Tensor`` populated from this RenderTexture."""
+        return self.copy_to_tensor(out=None, dtype=dtype, mip_level=mip_level, array_layer=array_layer, wait=wait)
+
+    def copy_from_buffer(self, buffer, *, mip_level: int = 0, array_layer: int = 0, wait: bool = False) -> None:
+        """Copy a GPU ``compute.Buffer`` into this RenderTexture."""
+        self.copy_from_tensor(buffer, mip_level=mip_level, array_layer=array_layer, wait=wait)
+
+    def copy_to_buffer(self, buffer, *, mip_level: int = 0, array_layer: int = 0, wait: bool = False):
+        """Copy this RenderTexture mip/layer into a writable GPU ``compute.Buffer``."""
+        from infernux import compute, nn
+
+        if not isinstance(buffer, compute.Buffer) or buffer.device != "gpu":
+            raise TypeError("copy_to_buffer expects a writable GPU compute.Buffer")
+        buffer._require_writable()
+        t_view = nn.as_tensor(buffer)
+        t_view.copy_from_texture(self, mip_level=mip_level, array_layer=array_layer, wait=wait)
+        return buffer

@@ -150,7 +150,7 @@ PhysicsGpuRenderPoses::PhysicsGpuRenderPoses(rhi::ComputeHost &host, const Shade
                                                                                     : rhi::ShaderSourceLanguage::Wgsl,
                                            code->code.data(), code->code.size()};
         entry.kernel = std::make_shared<rhi::ComputeKernel>(m_host, module, code->name, std::move(bindings), 0,
-                                                            rhi::ComputeKernel::PipelineCreation::FirstDispatch);
+                                                            rhi::ComputeKernel::PipelineCreation::Immediate);
         return entry;
     };
     m_nodes = build("export_body_pose_nodes", (1u << Parameters) | (1u << Nodes) | (1u << States) | (1u << NodeModels));
@@ -175,8 +175,8 @@ void PhysicsGpuRenderPoses::InputCache::Set(const void *data, size_t byteSize)
     buffer.reset();
 }
 
-void PhysicsGpuRenderPoses::PrepareLayout(
-    const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs, uint32_t bodyCount) const
+void PhysicsGpuRenderPoses::PrepareLayout(const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs,
+                                          uint32_t bodyCount) const
 {
     if (m_layout.bodyCount == bodyCount && m_layout.inputs.size() == inputs.size() &&
         std::equal(inputs.begin(), inputs.end(), m_layout.inputs.begin(),
@@ -297,8 +297,9 @@ void PhysicsGpuRenderPoses::PrepareLayout(
     m_layout = std::move(layout);
 }
 
-PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
-    const PhysicsGpuPoseSource &source, const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs) const
+PhysicsGpuRenderPoseBatch
+PhysicsGpuRenderPoses::Prepare(const PhysicsGpuPoseSource &source,
+                               const std::vector<std::shared_ptr<const PhysicsGpuRenderPoseInputs>> &inputs) const
 {
     if (inputs.empty())
         return {};
@@ -337,21 +338,53 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
     bindInput(Nodes, m_nodeInputs);
     bindInput(Bindings, m_bindingInputs);
     buffers[States] = states;
-    // Reserve these mutable slots through the output receipt. Published
-    // readers then retain the frozen generation through ordinary RHI COW.
-    const bool reusableOutputs = m_pendingOutput.expired();
-    const auto outputBuffer = [&](std::shared_ptr<rhi::ComputeBuffer> &cache, uint64_t records) {
-        if (!reusableOutputs || !cache || cache->GetByteSize() != records * sizeof(Float4)) {
-            cache = std::make_shared<rhi::ComputeBuffer>(
-                host, rhi::ComputeBufferDesc{records, rhi::ComputeScalarType::Float32, 4});
-            cache->EnableOverwriteStorageReuse();
+    // Sub-allocate disjoint output slices inside one persistent models/bounds
+    // buffer pair so VkBuffer handles stay invariant across pipelined steps.
+    const uint64_t maxRingRecords =
+        bindingLimit ? bindingLimit / sizeof(Float4) : std::numeric_limits<uint64_t>::max() / sizeof(Float4);
+    const uint64_t paddedSlotCount = (uint64_t(count) + 3ull) & ~3ull;
+    const bool canUseSharedRing =
+        paddedSlotCount <= UINT32_MAX / (kOutputRingSlots * 4u) &&
+        paddedSlotCount * 4u * kOutputRingSlots <= maxRingRecords;
+    OutputSlot *selectedSlot = nullptr;
+    size_t selectedSlotIndex = 0;
+    std::shared_ptr<const void> sliceLease;
+    if (canUseSharedRing) {
+        for (size_t probe = 0; probe < m_outputSlots.size(); ++probe) {
+            const size_t idx = (m_nextOutputSlot + probe) % m_outputSlots.size();
+            if (m_outputSlots[idx].sliceLease.expired()) {
+                selectedSlot = &m_outputSlots[idx];
+                selectedSlotIndex = idx;
+                m_nextOutputSlot = (idx + 1) % m_outputSlots.size();
+                sliceLease = std::make_shared<const uint8_t>(0);
+                selectedSlot->sliceLease = sliceLease;
+                break;
+            }
         }
-        return cache;
+    }
+    const auto outputBuffer = [&](std::shared_ptr<rhi::ComputeBuffer> *cache, uint64_t records, bool disjointRing) {
+        if (!cache || !*cache || (*cache)->GetByteSize() != records * sizeof(Float4)) {
+            auto fresh = std::make_shared<rhi::ComputeBuffer>(
+                host, rhi::ComputeBufferDesc{records, rhi::ComputeScalarType::Float32, 4});
+            if (disjointRing)
+                fresh->EnableDisjointRingStorageReuse();
+            else
+                fresh->EnableOverwriteStorageReuse();
+            if (!cache)
+                return fresh;
+            *cache = std::move(fresh);
+        }
+        return *cache;
     };
-    buffers[NodeModels] = outputBuffer(m_nodeModels, uint64_t(nodeCount) * 8);
+    const uint32_t slotFirstOutput =
+        selectedSlot ? static_cast<uint32_t>(selectedSlotIndex * paddedSlotCount) : 0u;
+    const uint64_t slotCapacity = selectedSlot ? paddedSlotCount : uint64_t(count);
+    const uint64_t ringFactor = selectedSlot ? kOutputRingSlots : 1u;
+    buffers[NodeModels] =
+        outputBuffer(selectedSlot ? &selectedSlot->nodeModels : nullptr, uint64_t(nodeCount) * 8, false);
     buffers[NodeModelsRead] = buffers[NodeModels];
-    buffers[Models] = outputBuffer(m_models, uint64_t(count) * 4);
-    buffers[Bounds] = outputBuffer(m_bounds, uint64_t(count) * 2);
+    buffers[Models] = outputBuffer(selectedSlot ? &m_models : nullptr, slotCapacity * 4 * ringFactor, selectedSlot != nullptr);
+    buffers[Bounds] = outputBuffer(selectedSlot ? &m_bounds : nullptr, slotCapacity * 2 * ringFactor, selectedSlot != nullptr);
 
     const auto dispatch = [&](const Entry &entry, uint32_t workCount, uint32_t first, bool nodeLevel) {
         rhi::ComputeDispatchDesc result;
@@ -370,6 +403,11 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
             } else if (port == States) {
                 result.bufferAccesses.push_back(rhi::ComputeBufferAccess::Read);
                 proof.reads.push_back({binding, stateOffset, stateBytes});
+            } else if (!nodeLevel && (port == Models || port == Bounds)) {
+                result.bufferAccesses.push_back(rhi::ComputeBufferAccess::Write);
+                const uint64_t vectorsPerMesh = port == Models ? 4u : 2u;
+                proof.writes.push_back({binding, uint64_t(slotFirstOutput) * vectorsPerMesh * sizeof(Float4),
+                                        uint64_t(count) * vectorsPerMesh * sizeof(Float4)});
             } else {
                 result.bufferAccesses.push_back(Writer(port) ? rhi::ComputeBufferAccess::Write
                                                              : rhi::ComputeBufferAccess::Read);
@@ -390,12 +428,13 @@ PhysicsGpuRenderPoseBatch PhysicsGpuRenderPoses::Prepare(
         bindInput(Parameters, m_levelParameters[level]);
         dispatches.push_back(dispatch(m_nodes, levelCount, first, true));
     }
-    const PoseParams parameters{{nodeCount, count, 0, 0}, {}};
-    m_parameters.Set(&parameters, sizeof(parameters));
-    bindInput(Parameters, m_parameters);
+    const PoseParams parameters{{nodeCount, count, 0, 0}, {0, slotFirstOutput, 0, 0}};
+    InputCache &meshParamsCache = selectedSlot ? selectedSlot->meshParameters : m_parameters;
+    meshParamsCache.Set(&parameters, sizeof(parameters));
+    bindInput(Parameters, meshParamsCache);
     dispatches.push_back(dispatch(m_meshes, count, 0, false));
-    auto output = std::make_shared<PhysicsGpuRenderPoseOutput>(PhysicsGpuRenderPoseOutput{buffers[Models], buffers[Bounds]});
-    m_pendingOutput = output;
+    auto output = std::make_shared<PhysicsGpuRenderPoseOutput>(
+        PhysicsGpuRenderPoseOutput{buffers[Models], buffers[Bounds], slotFirstOutput, std::move(sliceLease)});
     return {std::move(uploads), std::move(dispatches), std::move(output)};
 }
 
@@ -467,10 +506,12 @@ PhysicsGpuRenderPoses::PrepareBoxes(const PhysicsGpuBoxExport &input,
     return PrepareFields(m_box, input.poses, std::move(packed), stride, outputs, scatter);
 }
 
-void PhysicsGpuRenderPoses::AppendMotionReadback(
-    const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows, uint32_t mask, uint32_t lanes,
-    std::vector<rhi::ComputeBufferUpdate> &updates, std::vector<rhi::ComputeDispatchDesc> &dispatches,
-    std::vector<rhi::ComputeBufferRead> &reads, const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus) const
+void PhysicsGpuRenderPoses::AppendMotionReadback(const PhysicsGpuPoseSource &source, const std::vector<uint32_t> &rows,
+                                                 uint32_t mask, uint32_t lanes,
+                                                 std::vector<rhi::ComputeBufferUpdate> &updates,
+                                                 std::vector<rhi::ComputeDispatchDesc> &dispatches,
+                                                 std::vector<rhi::ComputeBufferRead> &reads,
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &fixedStatus) const
 {
     auto host = m_host;
     const uint64_t laneCount = uint64_t{lanes} * rows.size();
@@ -498,8 +539,18 @@ void PhysicsGpuRenderPoses::AppendMotionReadback(
         upload(rowCache.buffer, rows.data(), rowsBytes);
         rowCache.bytes = updates.back().data;
     }
-    const std::array<uint32_t, 12> parameters{static_cast<uint32_t>(source.firstRow), 0, 0, 0,
-                                               0, static_cast<uint32_t>(rows.size()), 0, 0, lanes, 0, mask, 0};
+    const std::array<uint32_t, 12> parameters{static_cast<uint32_t>(source.firstRow),
+                                              0,
+                                              0,
+                                              0,
+                                              0,
+                                              static_cast<uint32_t>(rows.size()),
+                                              0,
+                                              0,
+                                              lanes,
+                                              0,
+                                              mask,
+                                              0};
     const auto uniform = reserve({parameters.size(), rhi::ComputeScalarType::UInt32, 1});
     upload(uniform, parameters.data(), sizeof(parameters));
     if (!m_packedMotion || m_packedMotion->GetByteSize() < storageBytes)
@@ -514,9 +565,11 @@ void PhysicsGpuRenderPoses::AppendMotionReadback(
     for (const auto port : entry.ports) {
         const auto slot = static_cast<uint32_t>(dispatch.buffers.size());
         const bool writing = port == MotionReadback;
-        const auto &buffer = port == MotionParameters ? uniform : port == MotionRows ? rowCache.buffer
-                            : port == States ? source.states
-                            : port == MotionFixedStatus ? fixedStatus : m_packedMotion;
+        const auto &buffer = port == MotionParameters    ? uniform
+                             : port == MotionRows        ? rowCache.buffer
+                             : port == States            ? source.states
+                             : port == MotionFixedStatus ? fixedStatus
+                                                         : m_packedMotion;
         dispatch.buffers.push_back(buffer);
         dispatch.bufferAccesses.push_back(writing ? rhi::ComputeBufferAccess::Write : rhi::ComputeBufferAccess::Read);
         if (writing)
@@ -528,7 +581,7 @@ void PhysicsGpuRenderPoses::AppendMotionReadback(
             proof.reads.push_back({slot, 0, buffer->GetByteSize()});
     }
     dispatches.push_back(std::move(dispatch));
-    reads.push_back({m_packedMotion, 0, laneCount * sizeof(Float4) + (fixedStatus ? sizeof(uint32_t) : 0)});
+    reads.push_back({m_packedMotion, 0, laneCount * sizeof(Float4) + (fixedStatus ? 2 * sizeof(uint32_t) : 0)});
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> PhysicsGpuRenderPoses::PrepareFields(

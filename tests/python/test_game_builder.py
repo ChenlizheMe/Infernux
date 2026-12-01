@@ -1264,6 +1264,7 @@ def test_requested_build_scene_guids_override_disk_and_remain_a_snapshot(tmp_pat
     assert json.loads(settings.read_text(encoding="utf-8")) == {
         "scene_guids": ["requested-guid", "scene-guid"],
         "player_initial_world_count": 4,
+        "frame_pacing": {"vsync": True, "max_fps": 0},
     }
     assert json.loads((project / "ProjectSettings/BuildSettings.json").read_text(encoding="utf-8")) == {
         "scene_guids": ["scene-guid"],

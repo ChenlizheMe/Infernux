@@ -189,6 +189,19 @@ def ref(path: str):
     return path
 
 
+def lib(_target=None, *, differentiable: bool = False):
+    """Mark a ``.shaderlib.py`` function or namespace class, optionally ``[Differentiable]``."""
+
+    def _decorate(obj):
+        setattr(obj, "__infernux_shader_lib__", True)
+        setattr(obj, "__infernux_shader_differentiable__", bool(differentiable))
+        return obj
+
+    if _target is not None:
+        return _decorate(_target)
+    return _decorate
+
+
 class mesh_input:
     """Interpolated mesh data in the current geometry view."""
 
@@ -443,54 +456,321 @@ class _Parameter:
     range: tuple[float, float] | None = None
     label: str | None = None
     hdr: bool = False
+    section: str | None = None
+    tooltip: str | None = None
+    slider: bool = True
+    step: float | None = None
+    choices: tuple[str, ...] | None = None
+    inline: str | None = None
+    st: bool = False
+    indent: int = 0
+    visible_if: str | tuple[str, object] | None = None
+    enabled_if: str | tuple[str, object] | None = None
+    hidden: bool = False
 
 
 class _Parameters:
     @staticmethod
-    def texture_2d(default="white", *, label=None):
+    def texture_2d(
+        default="white",
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        inline=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
         """A material image using the referenced asset's import format and sampler."""
-        return _Parameter("texture_2d", default, label=label)
+        return _Parameter(
+            "texture_2d",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            inline=inline,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def float(default=0.0, *, range=None, label=None):
-        return _Parameter("float", default, range, label)
+    def float(
+        default=0.0,
+        *,
+        range=None,
+        label=None,
+        section=None,
+        tooltip=None,
+        slider=True,
+        step=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "float",
+            default,
+            range,
+            label,
+            section=section,
+            tooltip=tooltip,
+            slider=slider,
+            step=step,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def int(default=0, *, range=None, label=None):
-        return _Parameter("int", default, range, label)
+    def int(
+        default=0,
+        *,
+        range=None,
+        label=None,
+        section=None,
+        tooltip=None,
+        slider=True,
+        step=None,
+        choices=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "int",
+            default,
+            range,
+            label,
+            section=section,
+            tooltip=tooltip,
+            slider=slider,
+            step=step,
+            choices=choices,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def uint(default=0, *, range=None, label=None):
-        return _Parameter("uint", default, range, label)
+    def uint(
+        default=0,
+        *,
+        range=None,
+        label=None,
+        section=None,
+        tooltip=None,
+        slider=True,
+        step=None,
+        choices=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "uint",
+            default,
+            range,
+            label,
+            section=section,
+            tooltip=tooltip,
+            slider=slider,
+            step=step,
+            choices=choices,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def vec2(default=(0.0, 0.0), *, label=None):
-        return _Parameter("vec2", default, label=label)
+    def vec2(
+        default=(0.0, 0.0),
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        step=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "vec2",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            step=step,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def vec3(default=(0.0, 0.0, 0.0), *, label=None):
-        return _Parameter("vec3", default, label=label)
+    def vec3(
+        default=(0.0, 0.0, 0.0),
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        step=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "vec3",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            step=step,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def vec4(default=(0.0, 0.0, 0.0, 0.0), *, label=None):
-        return _Parameter("vec4", default, label=label)
+    def vec4(
+        default=(0.0, 0.0, 0.0, 0.0),
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        step=None,
+        st=False,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "vec4",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            step=step,
+            st=st,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def mat3(default=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), *, label=None):
-        return _Parameter("mat3", default, label=label)
+    def mat3(
+        default=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "mat3",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def mat4(default=((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0),
-                      (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)), *, label=None):
-        return _Parameter("mat4", default, label=label)
+    def mat4(
+        default=((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0),
+                 (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "mat4",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def bool(default=False, *, label=None):
-        return _Parameter("bool", default, label=label)
+    def bool(
+        default=False,
+        *,
+        label=None,
+        section=None,
+        tooltip=None,
+        inline=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "bool",
+            default,
+            label=label,
+            section=section,
+            tooltip=tooltip,
+            inline=inline,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
     @staticmethod
-    def color(default=(1.0, 1.0, 1.0, 1.0), *, label=None, hdr=False):
-        return _Parameter("color", default, label=label, hdr=hdr)
+    def color(
+        default=(1.0, 1.0, 1.0, 1.0),
+        *,
+        label=None,
+        hdr=False,
+        section=None,
+        tooltip=None,
+        indent=0,
+        visible_if=None,
+        enabled_if=None,
+        hidden=False,
+    ):
+        return _Parameter(
+            "color",
+            default,
+            label=label,
+            hdr=hdr,
+            section=section,
+            tooltip=tooltip,
+            indent=indent,
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=hidden,
+        )
 
 
 class _MaterialParameters(_Parameters):
@@ -597,4 +877,4 @@ class _RayQueries:
 
 ray = _RayQueries()
 
-__all__ = ["fullscreen", "frag", "surface", "particle", "ParticleContext", "shadingmodel", "vert", "VertexData", "VertexContext", "ProjectionContext", "CameraContext", "ViewContext", "FragmentOutput", "ref", "lighting", "ShadingContext", "LightData", "fragment_input", "multisample_input", "mesh_input", "SurfaceContext", "SurfaceData", "ray", "RaySurfaceHit", "parameter", "material", "Color2D", "History2D", "Depth2D", "UInt2D", "Color3D", "Color2DMS", "Depth2DMS", "UInt2DMS", "Buffer", "input", "sample", "sample_level", "sample_bias", "sample_grad", "load", "dimensions", "sample_count", "clip", "frame_time", "frame_delta_time", "view", "camera", *TYPES, *INTRINSICS]
+__all__ = ["fullscreen", "frag", "surface", "particle", "ParticleContext", "shadingmodel", "vert", "VertexData", "VertexContext", "ProjectionContext", "CameraContext", "ViewContext", "FragmentOutput", "ref", "lib", "lighting", "ShadingContext", "LightData", "fragment_input", "multisample_input", "mesh_input", "SurfaceContext", "SurfaceData", "ray", "RaySurfaceHit", "parameter", "material", "Color2D", "History2D", "Depth2D", "UInt2D", "Color3D", "Color2DMS", "Depth2DMS", "UInt2DMS", "Buffer", "input", "sample", "sample_level", "sample_bias", "sample_grad", "load", "dimensions", "sample_count", "clip", "frame_time", "frame_delta_time", "view", "camera", *TYPES, *INTRINSICS]

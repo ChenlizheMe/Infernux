@@ -372,6 +372,9 @@ class ShaderCompileTicket
 
 void RegisterShaderCompilerBindings(py::module_ &m)
 {
+#ifndef __EMSCRIPTEN__
+    RegisterWebStartupGraphicsCook(m);
+#endif
     g_shaderCompilationError =
         PyErr_NewException("infernux.lib._Infernux.ShaderCompilationError", PyExc_RuntimeError, nullptr);
     m.add_object("ShaderCompilationError", py::reinterpret_steal<py::object>(g_shaderCompilationError));
@@ -400,7 +403,8 @@ void RegisterShaderCompilerBindings(py::module_ &m)
     }
     SlangCompiler::Get().SetAuthorFrontend([](const ShaderSourceModule &source, const ShaderTextReader &reader,
                                               ShaderAuthorPhase phase, const ShaderSourceModule &vertex,
-                                              const ShaderAuthorSurfaceReader &surfaces) {
+                                              const ShaderAuthorSurfaceReader &surfaces,
+                                              const ShaderAuthorIdResolver &resolveId) {
         py::gil_scoped_acquire acquire;
         try {
             const auto prepare = py::module_::import("infernux._compiler.shader").attr("_prepare_source");
@@ -410,7 +414,8 @@ void RegisterShaderCompilerBindings(py::module_ &m)
                 py::arg("metadata_only") = phase == ShaderAuthorPhase::Metadata,
                 py::arg("vertex_source") = vertex.path.empty()
                                                ? py::object(py::none())
-                                               : py::object(py::make_tuple(vertex.path, vertex.source)));
+                                               : py::object(py::make_tuple(vertex.path, vertex.source)),
+                py::arg("resolve_id") = resolveId ? py::object(py::cpp_function(resolveId)) : py::object(py::none()));
             const auto fields = py::cast<py::tuple>(prepared);
             ShaderAuthorSource result;
             result.source = {source.name, source.path, py::cast<std::string>(fields[0])};

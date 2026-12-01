@@ -26,7 +26,7 @@ def prepare(function, params, **facts):
         raise ValueError("numerical work buffers must use one device")
     if device == "cpu":
         from infernux.jit import _prepare_cpu_work_item, _compile_cpu_work_item, _compile_reduction_work_item
-        prepared = _prepare_cpu_work_item(bound, params)
+        prepared = _prepare_cpu_work_item(bound, params, _allow_portable_fallback=True)
         item, _, _, proof, _ = prepared
     else:
         from infernux._compiler.work_item import normalize_work_item
@@ -69,6 +69,7 @@ class Continuation:
     def __init__(self, declaration, params):
         if not isinstance(declaration, inx.compute.Kernel) or not isinstance(params, tuple):
             raise TypeError("prepare_continuation requires a Kernel and a params tuple")
+        params = inx.compute._coerce_compute_params(params)
         buffers = tuple(value for value in params if isinstance(value, Buffer))
         if not buffers or any(value.dtype not in ("float32", "int32", "uint32", "int64")
                               or len(value.shape) != 1 for value in buffers):
@@ -106,6 +107,8 @@ class Continuation:
                      "float32" if isinstance(value, (float, np.floating)) else None for value in params)
 
     def _validate(self, params, *, allow_sources=False):
+        if isinstance(params, tuple):
+            params = inx.compute._coerce_compute_params(params)
         if not isinstance(params, tuple) or self._layout(params) != self.layout:
             raise ValueError("continuation arguments differ from preparation; prepare their current layout")
         for value in params:
@@ -133,6 +136,8 @@ class Continuation:
 
     def submit(self, params, *, finish_within_frames=None, finish_within_ms=None, budget=None):
         from infernux.application import Application
+        if isinstance(params, tuple):
+            params = inx.compute._coerce_compute_params(params)
         engine = Application._current_engine()
         if engine is None:
             raise RuntimeError("continuation submission requires an active Engine")
@@ -260,6 +265,7 @@ class _Operation:
     params: tuple
     reverse: bool = False
     copy: bool = False
+    gpu_override: tuple | None = None
 
 
 @dataclass(frozen=True, eq=False)

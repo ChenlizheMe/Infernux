@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -77,8 +76,9 @@ class _PreparedRuntimeTypes:
 
 
 def install_runtime_type_registry(path: str) -> int:
-    with open(path, "r", encoding="utf-8") as stream:
-        return _prepare_runtime_type_registry(json.load(stream)).publish()
+    from infernux.engine.platform_player_bootstrap import read_project_json
+
+    return _prepare_runtime_type_registry(read_project_json(path)).publish()
 
 
 def _prepare_runtime_type_registry(

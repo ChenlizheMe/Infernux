@@ -216,6 +216,15 @@ struct GpuParticleVectorFieldLayoutProgram
     std::vector<GpuParticleTexture2DParameterProgram> textureParameters;
 };
 
+struct GpuParticleExternalTensorProgram
+{
+    std::string stableId;
+    uint32_t bindingSlot = 0;
+    std::shared_ptr<rhi::ComputeBuffer> buffer;
+    uint64_t byteOffset = 0;
+    uint64_t byteSize = 0;
+};
+
 using GpuParticleVectorFieldTextureResolver = std::function<GpuBillboardTextureLease(
     const std::string &textureGuid, bool linearFiltering, bool repeat, GpuParticleTextureRequest request)>;
 
@@ -251,6 +260,7 @@ struct GpuParticleEmitterProgram
     GpuParticleContinuationProgram continuationProgram;
     std::vector<GpuParticleMeshInterfaceProgram> meshInterfaces;
     GpuParticleVectorFieldLayoutProgram vectorFields;
+    std::vector<GpuParticleExternalTensorProgram> externalTensors;
     std::vector<GpuParticleOutputProgram> outputs;
 };
 

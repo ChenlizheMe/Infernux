@@ -29,6 +29,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Queue one keyboard transition through the engine event path.",
             _key,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "key": {"type": ["string", "integer"]},
@@ -45,6 +46,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.WORKFLOW,
             "Press a key chord in order and release it in reverse order.",
             _key_chord,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "keys": {"type": "array", "items": {"type": ["string", "integer"]}},
@@ -59,6 +61,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.WORKFLOW,
             "Hold one key through the engine input queue for an explicit duration.",
             _key_hold,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "key": {"type": ["string", "integer"]},
@@ -77,6 +80,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Move the editor pointer in window coordinates.",
             _pointer_move,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "x": {"type": "number"},
@@ -94,6 +98,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Queue one editor pointer-button transition.",
             _pointer_button,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "button": {"type": "integer"},
@@ -111,6 +116,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.WORKFLOW,
             "Move, press, and release the editor pointer at one window coordinate.",
             _pointer_click,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "x": {"type": "number"},
@@ -127,6 +133,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Queue one editor pointer-wheel event.",
             _wheel,
+            thread="mixed",
             capability="input.write",
             input_properties={
                 "horizontal": {"type": "number", "default": 0.0},
@@ -141,6 +148,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Send UTF-8 text to the Editor's logical input target.",
             _text,
+            thread="mixed",
             capability="input.write",
             input_properties={"text": {"type": "string"}, **common},
             required=("text",),
@@ -152,6 +160,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.COMMAND,
             "Request Editor window close through the normal input path.",
             _close,
+            thread="mixed",
             capability="input.write",
             input_properties=common,
             side_effects=("Requests the Editor's normal close lifecycle.",),
@@ -162,6 +171,7 @@ def build_input_operations() -> tuple[Operation, ...]:
             OperationKind.QUERY,
             "Wait until one queued synthetic-input sequence reaches the Editor.",
             _wait,
+            thread="mixed",
             capability="input.read",
             input_properties={
                 "sequence": {"type": "integer"},

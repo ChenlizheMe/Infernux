@@ -2,15 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "convex_sweep.slang"
+#include "ccd_angular_cast.slang"
 #include "box_contacts.slang"
 #include "collision_pair_rules.slang"
 #include "contact_publish.slang"
 #include "contact_report_layout.slang"
 #include "prescribed_motion.slang"
+#include "ray_bvh_layout.slang"
 #include "scene_motion.slang"
 #include "fixed_world_selection.slang"
+#include "integrate_position.slang"
+#include "joint_kinematics.slang"
+#include "scene_ccd_response.slang"
+#include "collision_bounds.slang"
 
 static const uint CcdLanes = 8;
+static const uint CcdMaxBouncedBodies = 64;
 static const float CcdSolved = 1.0, CcdSkipped = 2.0, CcdExhausted = 3.0, CcdUnresolved = 4.0;
 
 struct SweepMotion
@@ -21,10 +28,9 @@ struct SweepMotion
     float4 angular;
 };
 
-[[vk::binding(8, 0)]] StructuredBuffer<ModelDimensions> ccdModel;
 [[vk::binding(9, 0)]] StructuredBuffer<BodyModel> ccdBodies;
-// First row holds impact capacity, threshold, minimum rebound speed, filter parents.
-// Body rows hold qpos, qvel, mode and inner radius.
+// Settings, model dimensions, table offsets, factor layout, then the body rows.
+// Body rows hold free qpos, free qvel or the last reduced DOF, mode and radius.
 [[vk::binding(10, 0)]] StructuredBuffer<uint4> ccdTable;
 [[vk::binding(11, 0)]] RWStructuredBuffer<float> ccdPositions;
 [[vk::binding(12, 0)]] RWStructuredBuffer<float> ccdVelocities;
@@ -41,10 +47,33 @@ struct SweepMotion
 [[vk::binding(23, 0)]] RWStructuredBuffer<SceneBodyActivity> ccdActivity;
 [[vk::binding(24, 0)]] StructuredBuffer<uint> ccdFixedSteps;
 [[vk::binding(25, 0)]] StructuredBuffer<float> ccdTimeSteps;
+[[vk::binding(26, 0)]] StructuredBuffer<uint4> ccdJointState;
+[[vk::binding(27, 0)]] StructuredBuffer<LocalBound> ccdLocalBounds;
+[[vk::binding(28, 0)]] StructuredBuffer<RayBvhBounds> ccdBvhBounds;
+[[vk::binding(30, 0)]] RWStructuredBuffer<float> ccdWork;
+[[vk::binding(31, 0)]] StructuredBuffer<float> ccdFactors;
+[[vk::binding(32, 0)]] StructuredBuffer<float> ccdInverseDiagonal;
+
+// Per world: control {active, impact, bouncedCount, selection}, remaining
+// duration, three selected-hit records, sixteen packed bounced-ID rows, and
+// five records for the current contact and axis input/output.
+static const uint CcdContinuationRows = 26u;
+static const uint CcdPointFrictionRow = 21u;
+static const uint CcdNormalImpulseRow = 22u;
+static const uint CcdIncomingPhaseRow = 23u;
+static const uint CcdAxisTargetRow = 24u;
+static const uint CcdDeliveredLimitRow = 25u;
+static const uint CcdNormalAxis = 1u, CcdFrictionAxis = 2u;
+[[vk::binding(33, 0)]] RWStructuredBuffer<uint4> ccdContinuation;
+// Four scalar words per round in alternating argument banks. A response binds
+// only the opposite bank as storage, never its current indirect-read buffer.
+[[vk::binding(34, 0)]] RWStructuredBuffer<Atomic<uint>> ccdRoundGrid;
+[[vk::binding(35, 0)]] RWStructuredBuffer<Atomic<uint>> ccdOddRoundGrid;
 
 groupshared ShapeCastHit ccdHits[CcdLanes];
-groupshared uint ccdSelection;
-groupshared uint ccdImpactLimit;
+groupshared uint4 ccdContinuationControl;
+groupshared uint ccdBouncedBodies[CcdMaxBouncedBodies];
+groupshared uint ccdBouncedCount;
 
 void syncSweepMotion()
 {
@@ -62,18 +91,33 @@ float4 inverseRotation(float4 rotation)
 
 uint4 ccdBodyRow(uint index)
 {
-    return ccdTable[index + 1u];
+    return ccdTable[5u + index];
+}
+
+ModelDimensions ccdDimensions()
+{
+    return {ccdTable[1], ccdTable[2]};
+}
+
+uint ccdSweepAt(uint index)
+{
+    return rayIndexAt(ccdTable, ccdTable[3].y, index);
+}
+
+bool isCcdReduced(uint4 row)
+{
+    return row.x == NoIndex && row.y != NoIndex;
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void prepare_scene_ccd(uint3 id : SV_DispatchThreadID)
 {
-    const ModelDimensions size = ccdModel[0];
+    const ModelDimensions size = ccdDimensions();
     if (id.x >= size.state.z)
         return;
     const uint index = id.y * size.state.z + id.x;
-    const BodyModel body = ccdBodies[id.x];
+    const BodyModel body = worldBody(ccdBodies, id.y, id.x);
     const Pose old = ccdStart[index];
     const float dt = ccdTimeSteps[id.y];
     SweepMotion motion = {float4(old.position.xyz + rotateVector(body.inertialPosition.xyz, old.rotation), 0.0),
@@ -83,11 +127,12 @@ void prepare_scene_ccd(uint3 id : SV_DispatchThreadID)
     {
         const uint p = id.y * size.state.x + row.x;
         const uint v = id.y * size.state.y + row.y;
-        motion.rotation = float4(ccdPositions[p + 3], ccdPositions[p + 4], ccdPositions[p + 5], ccdPositions[p + 6]);
+        const float4 endRotation =
+            float4(ccdPositions[p + 3], ccdPositions[p + 4], ccdPositions[p + 5], ccdPositions[p + 6]);
         motion.angular.xyz =
             rotateVector(float3(ccdVelocities[v + 3], ccdVelocities[v + 4], ccdVelocities[v + 5]), motion.rotation);
         const float3 end = float3(ccdPositions[p], ccdPositions[p + 1], ccdPositions[p + 2]) +
-                           rotateVector(body.inertialPosition.xyz, motion.rotation);
+                           rotateVector(body.inertialPosition.xyz, endRotation);
         motion.linear.xyz = (end - motion.center.xyz) / dt;
     }
     else
@@ -102,7 +147,7 @@ void prepare_scene_ccd(uint3 id : SV_DispatchThreadID)
                 // Sweep over its commanded translation with the new orientation.
                 motion.center.xyz = drive.center - dt * drive.linear.xyz;
                 motion.linear = drive.linear;
-                motion.angular = drive.angular;
+                motion.angular.xyz = drive.angular.xyz;
             }
         }
     }
@@ -114,10 +159,22 @@ void prepare_scene_ccd(uint3 id : SV_DispatchThreadID)
     ccdMotion[index] = motion;
 }
 
-CartesianFrame sweepFrame(uint geometry, SweepMotion motion)
+void advanceCcdBody(uint index, uint4 row, float duration)
+{
+    SweepMotion motion = ccdMotion[index];
+    motion.center.xyz += motion.linear.xyz * duration;
+    if (row.x != NoIndex)
+    {
+        const float3 spin = rotateVector(motion.angular.xyz, inverseRotation(motion.rotation));
+        motion.rotation = integrateQuat(motion.rotation, spin, duration);
+    }
+    ccdMotion[index] = motion;
+}
+
+CartesianFrame sweepFrame(uint world, uint geometry, SweepMotion motion)
 {
     const GeomModel shape = ccdGeoms[geometry];
-    const float3 offset = shape.position.xyz - ccdBodies[shape.indices.x].inertialPosition.xyz;
+    const float3 offset = shape.position.xyz - worldBody(ccdBodies, world, shape.indices.x).inertialPosition.xyz;
     return cartesianFrame(motion.center.xyz + rotateVector(offset, motion.rotation),
                           mulQuat(motion.rotation, shape.rotation));
 }
@@ -127,13 +184,196 @@ float3 pointVelocity(SweepMotion motion, float3 arm)
     return motion.linear.xyz + cross(motion.angular.xyz, arm);
 }
 
-float3 impactPoint(ShapeCastHit hit, SweepMotion first, SweepMotion second, inout float3 normal)
+uint ccdWorkBase(ModelDimensions size, uint world)
+{
+    return world * (size.state.x + 10u * size.state.y);
+}
+
+CcdReducedLayout ccdReducedLayout(ModelDimensions size, uint world)
+{
+    const uint velocity = ccdWorkBase(size, world) + size.state.x;
+    const uint count = size.state.y;
+    return {ccdTable[3].w, velocity + 2u * count, velocity, velocity + count,
+            world * ccdTable[4].y, world * count};
+}
+
+JointModel ccdJoint(uint row)
+{
+    const uint index = ccdTable[3].z + 3u * row;
+    return {ccdTable[index], asfloat(ccdTable[index + 1u]), asfloat(ccdTable[index + 2u])};
+}
+
+float3 ccdReadVector(uint index)
+{
+    return float3(ccdWork[index], ccdWork[index + 1u], ccdWork[index + 2u]);
+}
+
+float4 ccdReadQuat(uint index)
+{
+    return float4(ccdWork[index], ccdWork[index + 1u], ccdWork[index + 2u], ccdWork[index + 3u]);
+}
+
+void ccdWriteTwist(inout SpatialMotion velocity, CcdReducedLayout layout, uint dof,
+                   float3 angular, float3 linear)
+{
+    const uint index = layout.twists + 8u * dof;
+    for (uint axis = 0; axis < 3; ++axis)
+    {
+        ccdWork[index + axis] = angular[axis];
+        ccdWork[index + 4u + axis] = linear[axis];
+    }
+    const float speed = ccdWork[layout.qvel + dof];
+    velocity.angular.xyz += angular * speed;
+    velocity.linear.xyz += linear * speed;
+}
+
+void ccdWriteRotation(inout SpatialMotion velocity, CcdReducedLayout layout, uint dof,
+                      float4 rotation, float3 rootMinusAnchor)
+{
+    for (uint axis = 0; axis < 3; ++axis)
+    {
+        float3 localAxis = float3(0.0);
+        localAxis[axis] = 1.0;
+        const float3 angular = rotateVector(localAxis, rotation);
+        ccdWriteTwist(velocity, layout, dof + axis, angular, cross(angular, rootMinusAnchor));
+    }
+}
+
+// Model rows are parent-first. Each twist is measured about the same root COM
+// for a chain so the point Jacobian can merge the two endpoint ancestries.
+[noinline]
+void ccdUpdateReducedMotion(ModelDimensions size, uint world)
+{
+    const uint base = world * size.state.z;
+    const uint coordinates = ccdWorkBase(size, world);
+    const CcdReducedLayout layout = ccdReducedLayout(size, world);
+    for (uint row = 1; row < size.state.z; ++row)
+    {
+        const BodyModel body = worldBody(ccdBodies, world, row);
+        const uint parent = body.hierarchy.x;
+        if (parent == 0u && !isCcdReduced(ccdBodyRow(row)))
+            continue;
+        const uint index = base + row;
+        const uint root = body.subtree.x;
+        SweepMotion motion = ccdMotion[index];
+        Pose pose;
+        SpatialMotion velocity;
+        if (parent == 0u)
+        {
+            const JointModel joint = ccdJoint(body.hierarchy.y);
+            const uint pos = coordinates + joint.indices.y;
+            const uint dof = joint.indices.z;
+            pose = {float4(ccdReadVector(pos), 0.0), normalize(ccdReadQuat(pos + 3u))};
+            const float3 offset = rotateVector(body.inertialPosition.xyz, pose.rotation);
+            motion.center.xyz = pose.position.xyz + offset;
+            velocity = spatial(float3(0.0), float3(0.0));
+            for (uint axis = 0; axis < 3; ++axis)
+            {
+                float3 direction = float3(0.0);
+                direction[axis] = 1.0;
+                ccdWriteTwist(velocity, layout, dof + axis, float3(0.0), direction);
+            }
+            ccdWriteRotation(velocity, layout, dof + 3u, pose.rotation, offset);
+        }
+        else
+        {
+            const SweepMotion above = ccdMotion[base + parent];
+            const float3 rootCenter = ccdMotion[base + root].center.xyz;
+            const BodyModel parentBody = worldBody(ccdBodies, world, parent);
+            const float3 local = body.position.xyz - parentBody.inertialPosition.xyz;
+            pose = {float4(above.center.xyz + rotateVector(local, above.rotation), 0.0),
+                    mulQuat(above.rotation, body.rotation)};
+            velocity = spatial(above.angular.xyz, pointVelocity(above, rootCenter - above.center.xyz));
+            for (uint localJoint = 0; localJoint < body.hierarchy.z; ++localJoint)
+            {
+                const JointModel joint = ccdJoint(body.hierarchy.y + localJoint);
+                const uint type = joint.indices.x;
+                const uint pos = coordinates + joint.indices.y;
+                const uint dof = joint.indices.z;
+                const JointPose frame = worldJointFrame(pose, joint);
+                float4 value = float4(ccdWork[pos], 0.0, 0.0, 0.0);
+                if (type == JointBall)
+                    value = ccdReadQuat(pos);
+                applyJointCoordinates(pose, joint, frame, value);
+                const float3 axis = frame.axis.xyz;
+                const float3 arm = rootCenter - frame.anchor.xyz;
+                if (type == JointBall)
+                    ccdWriteRotation(velocity, layout, dof, pose.rotation, arm);
+                else if (type == JointSlide)
+                    ccdWriteTwist(velocity, layout, dof, float3(0.0), axis);
+                else
+                    ccdWriteTwist(velocity, layout, dof, axis, cross(axis, arm));
+            }
+            pose.rotation = normalize(pose.rotation);
+            motion.center.xyz = pose.position.xyz + rotateVector(body.inertialPosition.xyz, pose.rotation);
+            velocity.linear.xyz += cross(velocity.angular.xyz, motion.center.xyz - rootCenter);
+            motion.angular.w = parentBody.hierarchy.x == 0u && parentBody.dofs.y == 0u &&
+                               body.subtree.y == 1u && body.hierarchy.z == 1u &&
+                               ccdJoint(body.hierarchy.y).indices.x == JointHinge &&
+                               all(above.linear.xyz == 0.0) && all(above.angular.xyz == 0.0) ? 1.0 : 0.0;
+        }
+        motion.rotation = pose.rotation;
+        motion.linear.xyz = velocity.linear.xyz;
+        motion.angular.xyz = velocity.angular.xyz;
+        ccdMotion[index] = motion;
+    }
+}
+
+[noinline]
+void ccdAdvanceReducedCoordinates(ModelDimensions size, uint world, float duration)
+{
+    const uint coordinates = ccdWorkBase(size, world);
+    const uint velocity = coordinates + size.state.x;
+    for (uint row = 0; row < size.state.w; ++row)
+    {
+        const JointModel joint = ccdJoint(row);
+        if (!isCcdReduced(ccdBodyRow(joint.indices.w)))
+            continue;
+        const uint type = joint.indices.x;
+        const uint first = velocity + joint.indices.z;
+        float3 linear = float3(0.0), angular = float3(0.0);
+        if (type == JointFree)
+        {
+            linear = ccdReadVector(first);
+            angular = ccdReadVector(first + 3u);
+        }
+        else if (type == JointBall)
+            angular = ccdReadVector(first);
+        else
+            linear.x = ccdWork[first];
+        integrateJointPosition(type, coordinates + joint.indices.y, linear, angular, duration, ccdWork, ccdWork);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void capture_scene_ccd_coordinates(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = ccdDimensions();
+    if (id.x < size.state.x)
+        ccdWork[ccdWorkBase(size, id.y) + id.x] = ccdPositions[id.y * size.state.x + id.x];
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void prepare_reduced_scene_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    const ModelDimensions size = ccdDimensions();
+    const uint velocity = ccdWorkBase(size, group.y) + size.state.x;
+    for (uint row = lane; row < size.state.y; row += 64u)
+        ccdWork[velocity + row] = ccdVelocities[group.y * size.state.y + row];
+    syncSweepMotion();
+    if (lane == 0u)
+        ccdUpdateReducedMotion(size, group.y);
+}
+
+float3 impactPoint(uint world, ShapeCastHit hit, SweepMotion first, SweepMotion second, inout float3 normal)
 {
     const CollisionShape a = shapes[hit.identity.x], b = shapes[hit.identity.y];
     if (a.type.x != GeomBox || b.type.x != GeomBox)
         return hit.point.xyz;
-    const BoxManifold manifold = boxBoxContact(sweepFrame(hit.identity.x, first), a.size.xyz,
-                                               sweepFrame(hit.identity.y, second), b.size.xyz, 2.0e-5);
+    const BoxManifold manifold = boxBoxContact(sweepFrame(world, hit.identity.x, first), a.size.xyz,
+                                               sweepFrame(world, hit.identity.y, second), b.size.xyz, 2.0e-5);
     if (manifold.count == 0)
         return hit.point.xyz;
     normal = -manifold.normal;
@@ -143,81 +383,253 @@ float3 impactPoint(ShapeCastHit hit, SweepMotion first, SweepMotion second, inou
     return point / float(manifold.count);
 }
 
-ShapeCastHit earliestLaneImpact(uint world, uint lane, float duration, bool threshold)
+CollisionPairRule ccdCollisionRule<let TrackJoints : bool>(uint world, uint first, uint second,
+                                                         uint4 one, uint4 two, bool filterParent)
 {
-    const ModelDimensions size = ccdModel[0];
+    if (TrackJoints)
+        return collisionRuleWithJointState(world, ccdDimensions().layout.x, first, second, one, two,
+                                           filterParent, ccdRules, ccdJointState);
+    return collisionRule(first, second, one, two, filterParent, ccdRules);
+}
+
+bool ccdAngularEndpoint(uint4 row, SweepMotion motion)
+{
+    return motion.angular.w == 1.0 || row.x != NoIndex ||
+           (row.y == NoIndex && all(motion.angular.xyz == 0.0));
+}
+
+float3 angularLocalPivot(BodyModel body, SweepMotion motion)
+{
+    return motion.angular.w == 1.0 ? ccdJoint(body.hierarchy.y).anchor.xyz : body.inertialPosition.xyz;
+}
+
+bool ccdSweepsArc(uint world, uint geometry, uint kind, uint4 row, SweepMotion motion)
+{
+    if (!any(motion.angular.xyz != 0.0) || (motion.angular.w != 1.0 && row.x == NoIndex))
+        return false;
+    const GeomModel shape = ccdGeoms[geometry];
+    const BodyModel body = worldBody(ccdBodies, world, shape.indices.x);
+    // A sphere rotates into the same space only when centered on its pivot.
+    return kind != GeomSphere || any(shape.position.xyz != angularLocalPivot(body, motion));
+}
+
+CcdAngularTrajectory angularTrajectory(uint world, uint geometry, SweepMotion motion)
+{
+    const GeomModel shape = ccdGeoms[geometry];
+    const BodyModel body = worldBody(ccdBodies, world, shape.indices.x);
+    const bool hinge = motion.angular.w == 1.0;
+    const float3 localPivot = angularLocalPivot(body, motion);
+    const float3 pivot = motion.center.xyz + rotateVector(localPivot - body.inertialPosition.xyz, motion.rotation);
+    const LocalBound bounds = ccdLocalBounds[geometry];
+    const float3 center = shape.position.xyz + rotateVector(bounds.center.xyz, shape.rotation);
+    const float radius = length(center - localPivot) + length(bounds.halfExtent.xyz);
+    const bool spinningSphere = shapes[geometry].type.x == GeomSphere && all(center == localPivot);
+    return {pivot, motion.rotation, hinge ? float3(0.0) : motion.linear.xyz,
+            spinningSphere ? float3(0.0) : motion.angular.xyz, localPivot, radius};
+}
+
+bool testCcdCandidate<let TrackJoints : bool, let Angular : bool>(
+    uint world, uint base, uint4 settings, float duration, bool threshold,
+    uint first, uint4 firstGeometry, uint a, uint4 source, SweepMotion motion,
+    CartesianFrame movingFrame, ConvexGeometry moving, float3 extent, ConvexPolytope workspace,
+    CcdAngularTrajectory trajectory, uint second, inout ShapeCastHit result)
+{
+    const uint4 secondGeometry = ccdGeoms[second].indices;
+    const uint b = secondGeometry.x;
+    if (a == b || (ccdRules[second].z & 2u) != 0)
+        return false;
+    const uint4 target = ccdBodyRow(b);
+    if (target.y != NoIndex && max(source.z, target.z) < 2u)
+        return false;
+    const CollisionPairRule rule = ccdCollisionRule<TrackJoints>(
+        world, first, second, firstGeometry, secondGeometry, settings.w != 0);
+    if (rule.pair < -1 || rule.sensor >= 0)
+        return false;
+    const SweepMotion other = ccdMotion[base + b];
+    const CollisionShape shape = shapes[second];
+    const uint firstKind = moving.shape.type.x, secondKind = shape.type.x;
+    const bool angularPair = firstKind >= GeomSphere && firstKind <= GeomMesh &&
+                             secondKind >= GeomSphere && secondKind <= GeomMesh &&
+                             ccdAngularEndpoint(source, motion) && ccdAngularEndpoint(target, other) &&
+                             (ccdSweepsArc(world, first, firstKind, source, motion) ||
+                              ccdSweepsArc(world, second, secondKind, target, other));
+    if (angularPair != Angular)
+        return false;
+    const uint4 identity = uint4(first, second, NoIndex, NoIndex);
+    if (Angular)
+    {
+        const CcdAngularTrajectory targetMotion = angularTrajectory(world, second, other);
+        const float speed = length(trajectory.linear - targetMotion.linear) +
+                            length(trajectory.angular) * trajectory.angularRadius +
+                            length(targetMotion.angular) * targetMotion.angularRadius;
+        if (threshold && speed * duration < asfloat(settings.y) * asfloat(source.w))
+            return false;
+        castCcdAngularPair(trajectory, ccdGeoms[first], moving.shape, targetMotion, ccdGeoms[second], shape,
+                           duration, threshold, identity, ccdGeometry, result);
+        return result.point.w != 0.0;
+    }
+    const float3 relative = motion.linear.xyz - other.linear.xyz;
+    const float speed = length(relative);
+    const float distance = speed * duration;
+    if (speed <= 1.0e-5 || (duration > 0.0 && distance <= CastContactTolerance) ||
+        (threshold && distance < asfloat(settings.y) * asfloat(source.w)))
+        return false;
+    const float3 direction = relative / speed;
+    CartesianFrame frame = sweepFrame(world, second, other);
+    frame.position.xyz -= movingFrame.position.xyz;
+    ShapeCastHit hit = {float4(0, 0, 0, result.normalDistance.w * speed), uint4(NoIndex), float4(0.0)};
+    const RaySlabs ray = raySlabs(float3(0.0), direction);
+    castSweptShape(moving, frame, shape, extent, ray, direction, 1.0e-5, identity, workspace,
+                   ccdGeometry, ccdScratch, ccdHorizon, hit);
+    if (hit.point.w != 0.0)
+    {
+        result = hit;
+        return true;
+    }
+    if (hit.identity.x == NoIndex)
+        return false;
+    const float travel = hit.normalDistance.w;
+    const float time = travel / speed;
+    hit.normalDistance.w = time;
+    hit.point.xyz += movingFrame.position.xyz + other.linear.xyz * time;
+    if (travel <= CastContactTolerance)
+    {
+        SweepMotion firstAtHit = motion, secondAtHit = other;
+        firstAtHit.center.xyz += motion.linear.xyz * time;
+        secondAtHit.center.xyz += other.linear.xyz * time;
+        float3 normal = hit.normalDistance.xyz;
+        const float3 point = impactPoint(world, hit, firstAtHit, secondAtHit, normal);
+        const float3 incoming = pointVelocity(secondAtHit, point - secondAtHit.center.xyz) -
+                                pointVelocity(firstAtHit, point - firstAtHit.center.xyz);
+        const float closing = dot(incoming, normal);
+        if (closing <= 0.0 || (duration > 0.0 && closing * duration <= CastContactTolerance))
+            return false;
+    }
+    if (castPrecedes(hit, result))
+        result = hit;
+    return false;
+}
+
+void recordBouncedBody(uint bodyIdx)
+{
+    if (bodyIdx == 0 || ccdBodyRow(bodyIdx).y == NoIndex)
+        return;
+    const uint n = ccdBouncedCount;
+    for (uint i = 0; i < min(n, CcdMaxBouncedBodies); ++i)
+        if (ccdBouncedBodies[i] == bodyIdx)
+            return;
+    if (n < CcdMaxBouncedBodies)
+        ccdBouncedBodies[n] = bodyIdx;
+    ccdBouncedCount = n + 1u;
+}
+
+struct CcdCandidateCursor
+{
+    uint plane;
+    uint node;
+    uint leaf, leafEnd;
+    uint bounced, geometry, geometryEnd;
+};
+
+uint nextCcdCandidate(inout CcdCandidateCursor cursor, uint body, uint geometryCount,
+                      uint rayBase, uint4 bvh, uint nodeCount, uint boundsBase,
+                      uint bouncedCount, float3 low, float3 high)
+{
+    if (bouncedCount > CcdMaxBouncedBodies)
+        return cursor.plane < geometryCount ? cursor.plane++ : NoIndex;
+    if (cursor.plane < bvh.w)
+        return rayIndexAt(ccdTable, rayBase + bvh.z, cursor.plane++);
+    if (cursor.leaf < cursor.leafEnd)
+        return rayIndexAt(ccdTable, rayBase + bvh.y, cursor.leaf++);
+
+    while (cursor.node < nodeCount)
+    {
+        const uint node = cursor.node;
+        const uint4 links = ccdTable[rayBase + bvh.x + node];
+        const RayBvhBounds bounds = ccdBvhBounds[boundsBase + node];
+        const bool overlaps = all(low <= bounds.high.xyz) && all(high >= bounds.low.xyz);
+        const bool leaf = (links.y & BvhLeaf) != 0;
+        cursor.node = overlaps && !leaf ? links.x : links.z;
+        if (overlaps && leaf)
+        {
+            cursor.leaf = links.x;
+            cursor.leafEnd = links.x + (links.y & ~BvhLeaf);
+            return rayIndexAt(ccdTable, rayBase + bvh.y, cursor.leaf++);
+        }
+    }
+
+    while (cursor.geometry == cursor.geometryEnd && cursor.bounced < bouncedCount)
+    {
+        const uint candidate = ccdBouncedBodies[cursor.bounced++];
+        if (candidate == body)
+            continue;
+        const uint span = 1u + 2u * candidate;
+        cursor.geometry = ccdSweepAt(span);
+        cursor.geometryEnd = ccdSweepAt(span + 1u);
+    }
+    return cursor.geometry < cursor.geometryEnd ? cursor.geometry++ : NoIndex;
+}
+
+ShapeCastHit earliestLaneImpact<let TrackJoints : bool, let Angular : bool>(uint world, uint lane, float duration,
+                                                                          bool threshold, ShapeCastHit result)
+{
+    const ModelDimensions size = ccdDimensions();
     const uint base = world * size.state.z;
     const uint4 settings = ccdTable[0];
-    ShapeCastHit result = {float4(0, 0, 0, duration), uint4(NoIndex), float4(0.0)};
     const ConvexPolytope workspace = castWorkspace(world * CcdLanes + lane);
-    for (uint first = lane; first < size.layout.x; first += CcdLanes)
+    const uint sourceCount = ccdSweepAt(0);
+    const uint sourceOffset = 1u + 2u * size.state.z;
+    const uint rayBase = ccdTable[3].x;
+    const uint4 bvhHeader = ccdTable[rayBase];
+    const uint nodeCount = ccdTable[rayBase + 1u].x;
+    const uint boundsBase = world * nodeCount;
+    const uint bouncedCount = ccdBouncedCount;
+
+    for (uint srcIdx = lane; srcIdx < sourceCount; srcIdx += CcdLanes)
     {
+        const uint first = ccdSweepAt(sourceOffset + srcIdx);
         const uint4 firstGeometry = ccdGeoms[first].indices;
         const uint a = firstGeometry.x;
         const uint4 source = ccdBodyRow(a);
         if (source.z == 0 || (ccdRules[first].z & 2u) != 0)
             continue;
         const SweepMotion motion = ccdMotion[base + a];
-        const CartesianFrame movingFrame = sweepFrame(first, motion);
+        if (Angular && !ccdAngularEndpoint(source, motion))
+            continue;
+        const CartesianFrame movingFrame = sweepFrame(world, first, motion);
         ConvexGeometry moving = queryConvexGeometry(movingFrame, shapes[first]);
         moving.frame.position.xyz = float3(0.0);
-        float3 minimum, maximum;
-        castBounds(moving, ccdGeometry, minimum, maximum);
-        const float3 extent = max(abs(minimum), abs(maximum));
-        for (uint second = 0; second < size.layout.x; ++second)
+        float3 extent, sweepCenter = movingFrame.position.xyz, sweepVelocity = motion.linear.xyz;
+        CcdAngularTrajectory trajectory = {};
+        if (Angular)
         {
-            const uint4 secondGeometry = ccdGeoms[second].indices;
-            const uint b = secondGeometry.x;
-            if (a == b || (ccdRules[second].z & 2u) != 0)
-                continue;
-            const uint4 target = ccdBodyRow(b);
-            if (target.x != NoIndex && max(source.z, target.z) < 2u)
-                continue;
-            const CollisionPairRule rule = collisionRule(
-                first, second, firstGeometry, secondGeometry, settings.w != 0, ccdRules);
-            if (rule.pair < -1 || rule.sensor >= 0)
-                continue;
-            const SweepMotion other = ccdMotion[base + b];
-            const float3 relative = motion.linear.xyz - other.linear.xyz;
-            const float speed = length(relative);
-            const float distance = speed * duration;
-            if (speed <= 1.0e-5 || (duration > 0.0 && distance <= CastContactTolerance) ||
-                (threshold && distance < asfloat(settings.y) * asfloat(source.w)))
-                continue;
-            const float3 direction = relative / speed;
-            const CollisionShape shape = shapes[second];
-            CartesianFrame frame = sweepFrame(second, other);
-            frame.position.xyz -= movingFrame.position.xyz;
-            const uint4 identity = uint4(first, second, NoIndex, NoIndex);
-            ShapeCastHit hit = {float4(0, 0, 0, result.normalDistance.w * speed), uint4(NoIndex), float4(0.0)};
-            const RaySlabs ray = raySlabs(float3(0.0), direction);
-            castSweptShape(moving, frame, shape, extent, ray, direction, 1.0e-5, identity, workspace,
-                           ccdGeometry, ccdScratch, ccdHorizon, hit);
-            if (hit.point.w != 0.0)
-                return hit;
-            if (hit.identity.x == NoIndex)
-                continue;
-            const float travel = hit.normalDistance.w;
-            const float time = travel / speed;
-            hit.normalDistance.w = time;
-            hit.point.xyz += movingFrame.position.xyz + other.linear.xyz * time;
-            if (travel <= CastContactTolerance)
-            {
-                // The cast sees translation. At an existing contact use the
-                // impulse solver's feature and include angular point velocity.
-                SweepMotion firstAtHit = motion, secondAtHit = other;
-                firstAtHit.center.xyz += motion.linear.xyz * time;
-                secondAtHit.center.xyz += other.linear.xyz * time;
-                float3 normal = hit.normalDistance.xyz;
-                const float3 point = impactPoint(hit, firstAtHit, secondAtHit, normal);
-                const float3 incoming = pointVelocity(secondAtHit, point - secondAtHit.center.xyz) -
-                                        pointVelocity(firstAtHit, point - firstAtHit.center.xyz);
-                const float closing = dot(incoming, normal);
-                if (closing <= 0.0 || (duration > 0.0 && closing * duration <= CastContactTolerance))
-                    continue;
-            }
-            if (castPrecedes(hit, result))
-                result = hit;
+            trajectory = angularTrajectory(world, first, motion);
+            sweepCenter = trajectory.center;
+            sweepVelocity = trajectory.linear;
+            extent = float3(trajectory.angularRadius);
+        }
+        else
+        {
+            float3 minimum, maximum;
+            castBounds(moving, ccdGeometry, minimum, maximum);
+            extent = max(abs(minimum), abs(maximum));
+        }
+        const float3 padExtent = extent + float3(2.0e-3);
+        CcdCandidateCursor candidates = {};
+        // Let planes, BVH leaves and bodies moved by impacts share one cast call site.
+        while (true)
+        {
+            const float maxTime = min(duration, result.normalDistance.w);
+            const float3 qDisp = sweepVelocity * maxTime;
+            const float3 qLow = sweepCenter - padExtent + min(float3(0.0), qDisp);
+            const float3 qHigh = sweepCenter + padExtent + max(float3(0.0), qDisp);
+            const uint second = nextCcdCandidate(candidates, a, size.layout.x, rayBase, bvhHeader, nodeCount,
+                                                 boundsBase, bouncedCount, qLow, qHigh);
+            if (second == NoIndex)
+                break;
+            if (testCcdCandidate<TrackJoints, Angular>(world, base, settings, duration, threshold, first,
+                    firstGeometry, a, source, motion, movingFrame, moving, extent, workspace, trajectory, second, result))
+                return result;
         }
     }
     return result;
@@ -231,20 +643,20 @@ float3 inverseSpin(BodyModel body, float4 rotation, float3 torque)
     return projectSceneAxes(rotateVector(local / body.inertiaMass.xyz, inertia), axes);
 }
 
-SpatialMotion impulseResponse(uint row, SweepMotion motion, float3 arm, float3 axis)
+SpatialMotion impulseResponse(uint world, uint row, SweepMotion motion, float3 arm, float3 axis)
 {
     if (ccdBodyRow(row).x == NoIndex)
         return spatial(float3(0.0), float3(0.0));
-    const BodyModel body = ccdBodies[row];
+    const BodyModel body = worldBody(ccdBodies, world, row);
     return spatial(inverseSpin(body, motion.rotation, cross(arm, axis)),
                    projectSceneAxes(axis, body.subtree.w) / body.inertiaMass.w);
 }
 
-float axisImpulse(uint2 bodies, float3 r1, float3 r2, float3 axis, float targetSpeed,
+float axisImpulse(uint world, uint2 bodies, float3 r1, float3 r2, float3 axis, float targetSpeed,
                   float limit, inout SweepMotion first, inout SweepMotion second)
 {
-    const SpatialMotion response1 = impulseResponse(bodies.x, first, r1, axis);
-    const SpatialMotion response2 = impulseResponse(bodies.y, second, r2, axis);
+    const SpatialMotion response1 = impulseResponse(world, bodies.x, first, r1, axis);
+    const SpatialMotion response2 = impulseResponse(world, bodies.y, second, r2, axis);
     const float effective = dot(response1.linear.xyz + response2.linear.xyz +
                                 cross(response1.angular.xyz, r1) + cross(response2.angular.xyz, r2), axis);
     const float speed = dot(pointVelocity(first, r1) - pointVelocity(second, r2), axis);
@@ -256,25 +668,57 @@ float axisImpulse(uint2 bodies, float3 r1, float3 r2, float3 axis, float targetS
     return impulse;
 }
 
-ContactReport solveImpact(uint world, ShapeCastHit hit)
+CcdReducedPoint ccdPoint(uint base, uint row, SweepMotion motion, float3 point)
 {
-    const ModelDimensions size = ccdModel[0];
+    const uint4 body = ccdBodyRow(row);
+    if (!isCcdReduced(body))
+        return {NoIndex, float3(0.0), pointVelocity(motion, point - motion.center.xyz)};
+    const uint root = ccdBodies[row].subtree.x;
+    const SweepMotion anchor = ccdMotion[base + root];
+    const float3 driven = ccdBodyRow(root).y == NoIndex
+        ? pointVelocity(anchor, point - anchor.center.xyz) : float3(0.0);
+    return {body.y, anchor.center.xyz, driven};
+}
+
+CcdReducedMassBlock ccdMassBlock(CcdReducedPoint endpoint)
+{
+    if (endpoint.lastDof == NoIndex)
+        return {0u, 0u, 0u, 0u};
+    const uint4 block = ccdTable[ccdTable[4].x + endpoint.lastDof];
+    return {block.x, block.y, block.z, block.w};
+}
+
+void ccdMarkReducedTree(uint base, uint row)
+{
+    if (!isCcdReduced(ccdBodyRow(row)))
+        return;
+    const uint root = ccdBodies[row].subtree.x;
+    const uint last = root + ccdBodies[root].subtree.y;
+    ccdMotion[base + root].center.w = 1.0;
+    for (uint child = root; child < last; ++child)
+        recordBouncedBody(child);
+}
+
+void applyFreeCcdImpact<let TrackJoints : bool>(uint world, uint state, ShapeCastHit hit)
+{
+    const ModelDimensions size = ccdDimensions();
     const uint base = world * size.state.z;
     const uint4 geomA = ccdGeoms[hit.identity.x].indices, geomB = ccdGeoms[hit.identity.y].indices;
     const uint a = geomA.x, b = geomB.x;
     SweepMotion first = ccdMotion[base + a], second = ccdMotion[base + b];
     float3 normal = hit.normalDistance.xyz;
-    const float3 point = impactPoint(hit, first, second, normal);
+    const float3 point = impactPoint(world, hit, first, second, normal);
     const float3 r1 = point - first.center.xyz, r2 = point - second.center.xyz;
     const float3 incoming = pointVelocity(second, r2) - pointVelocity(first, r1);
     const float speed = -dot(incoming, normal);
     const uint4 settings = ccdTable[0];
-    const CollisionPairRule rule = collisionRule(hit.identity.x, hit.identity.y, geomA, geomB,
-                                                  settings.w != 0u, ccdRules);
-    const ContactMaterial material = resolveMaterial(uint4(hit.identity.xy, asuint(rule.pair), NoIndex), size.layout.x);
+    const CollisionPairRule rule = ccdCollisionRule<TrackJoints>(world, hit.identity.x, hit.identity.y, geomA,
+                                                               geomB, settings.w != 0u);
+    const ContactMaterial material = resolveMaterial(world, uint4(hit.identity.xy, asuint(rule.pair), NoIndex),
+                                                     size.layout.x, ccdTable[4].w);
     const float rebound = speed < -asfloat(settings.z) ? -speed * material.extra.z : 0.0;
     const uint2 pair = uint2(a, b);
-    const float impulse = axisImpulse(pair, r1, r2, normal, rebound, 1.0e30, first, second);
+    const float impulse = axisImpulse(world, pair, r1, r2, normal, rebound, 1.0e30, first, second);
     float3 delivered = impulse * normal;
     const float3 relative = pointVelocity(first, r1) - pointVelocity(second, r2);
     const float3 tangent = relative - normal * dot(relative, normal);
@@ -282,116 +726,489 @@ ContactReport solveImpact(uint world, ShapeCastHit hit)
     if (slip > 1.0e-5 && material.friction.x > 0.0)
     {
         const float3 axis = -tangent / slip;
-        delivered += axis * axisImpulse(pair, r1, r2, axis, 0.0, impulse * material.friction.x, first, second);
+        const float limit = impulse * material.friction.x;
+        delivered += axis * axisImpulse(world, pair, r1, r2, axis, 0.0, limit, first, second);
     }
-    first.center.w = 1.0;
-    second.center.w = 1.0;
     ccdMotion[base + a] = first;
     ccdMotion[base + b] = second;
-    // Like the CPU swept callback, the hit supplies a point and impulse without a separation sample.
-    return {float4(point, 0.0), float4(-normal, 0.0), float4(incoming, 0.0),
-            float4(-delivered, 0.0), uint4(hit.identity.xy, NoIndex, hit.identity.z),
-            uint4(hit.identity.w == NoIndex ? 0u : hit.identity.w, 0u, 1u, ContactReportUnknownSeparation)};
+    ccdContinuation[state + CcdPointFrictionRow].xyz = asuint(point);
+    ccdContinuation[state + CcdNormalImpulseRow] = asuint(float4(normal, impulse));
+    ccdContinuation[state + CcdIncomingPhaseRow].xyz = asuint(incoming);
+    ccdContinuation[state + CcdDeliveredLimitRow].xyz = asuint(delivered);
 }
 
-void solveSceneCcd<let Report : bool>(uint lane, uint world)
+// The whole finite sequence is recorded before submission. A response arms
+// the next round only when at least one world has another interval to search.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void init_scene_ccd_rounds()
 {
-    const uint bodies = ccdModel[0].state.z;
-    const uint base = world * bodies;
-    const uint reportBase = world * (ccdTable[0].x + 1u);
-    if (lane == 0)
+    const uint capacity = ccdTable[0].x;
+    const uint worlds = ccdTable[4].z;
+    const uint rows = capacity / 2u + 1u;
+    for (uint row = 0u; row < rows; ++row)
     {
-        ccdSelection = ccdMotion[base].center.w != 0.0 ? 1u : 0u;
-        ccdImpactLimit = ccdTable[0].x;
+        const uint index = 4u * row;
+        ccdRoundGrid[index].store(row == 0u ? 1u : 0u);
+        ccdRoundGrid[index + 1u].store(worlds);
+        ccdRoundGrid[index + 2u].store(1u);
+        ccdRoundGrid[index + 3u].store(0u);
+        ccdOddRoundGrid[index].store(0u);
+        ccdOddRoundGrid[index + 1u].store(worlds);
+        ccdOddRoundGrid[index + 2u].store(1u);
+        ccdOddRoundGrid[index + 3u].store(0u);
+    }
+}
+
+void initializeSceneCcd<let Report : bool>(uint lane, uint world)
+{
+    const uint first = world * CcdContinuationRows;
+    if (lane < CcdContinuationRows)
+        ccdContinuation[first + lane] = uint4(0u);
+    syncSweepMotion();
+    if (lane == 0u)
+    {
+        const uint base = world * ccdDimensions().state.z;
+        const SweepMotion motion = ccdMotion[base];
+        ccdContinuation[first] = uint4(motion.center.w == 0.0 ? 1u : 0u, 0u, 0u, 0u);
+        ccdContinuation[first + 1u] = uint4(asuint(motion.linear.w), 0u, 0u, 0u);
         if (Report)
-            ccdReports[reportBase].identity.x = 0u;
+            ccdReports[world * (ccdTable[0].x + 1u)].identity.x = 0u;
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void init_scene_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    initializeSceneCcd<false>(lane, group.y);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void init_scene_ccd_with_reports(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    initializeSceneCcd<true>(lane, group.y);
+}
+
+uint4 activeCcdControl(uint lane, uint first)
+{
+    if (lane == 0u)
+        ccdContinuationControl = ccdContinuation[first];
+    GroupMemoryBarrierWithGroupSync();
+    return workgroupUniformLoad(ccdContinuationControl);
+}
+
+void loadCcdBouncedBodies(uint lane, uint first)
+{
+    if (lane == 0u)
+        ccdBouncedCount = ccdContinuation[first].z;
+    for (uint row = lane; row < CcdMaxBouncedBodies / 4u; row += CcdLanes)
+    {
+        const uint4 bodies = ccdContinuation[first + 5u + row];
+        for (uint axis = 0u; axis < 4u; ++axis)
+            ccdBouncedBodies[4u * row + axis] = bodies[axis];
     }
     GroupMemoryBarrierWithGroupSync();
-    if (workgroupUniformLoad(ccdSelection) != 0u)
+}
+
+void searchSceneCcd<let TrackJoints : bool, let Angular : bool>(uint lane, uint world)
+{
+    const uint first = world * CcdContinuationRows;
+    const uint4 control = activeCcdControl(lane, first);
+    if (control.x == 0u || (Angular && control.w == NoIndex))
         return;
-    const uint capacity = workgroupUniformLoad(ccdImpactLimit);
-    float duration = ccdMotion[base].linear.w;
-    // Check the remaining interval once more after using the last record.
-    for (uint impact = 0; impact <= capacity; ++impact)
+    loadCcdBouncedBodies(lane, first);
+    const uint impact = control.y;
+    const float duration = asfloat(ccdContinuation[first + 1u].x);
+    ShapeCastHit seed = {float4(0, 0, 0, duration), uint4(NoIndex), float4(0.0)};
+    if (Angular && control.w != 0u)
+        seed = {asfloat(ccdContinuation[first + 2u]), ccdContinuation[first + 3u],
+                asfloat(ccdContinuation[first + 4u])};
+    ccdHits[lane] = earliestLaneImpact<TrackJoints, Angular>(world, lane, duration, impact == 0u, seed);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
     {
-        ccdHits[lane] = earliestLaneImpact(world, lane, duration, impact == 0);
-        GroupMemoryBarrierWithGroupSync();
-        if (lane == 0)
+        uint best = 0u;
+        bool unresolved = ccdHits[0].point.w != 0.0;
+        for (uint i = 1u; i < CcdLanes; ++i)
         {
-            uint best = 0;
-            bool unresolved = ccdHits[0].point.w != 0.0;
-            for (uint i = 1; i < CcdLanes; ++i)
-            {
-                unresolved = unresolved || ccdHits[i].point.w != 0.0;
-                if (castPrecedes(ccdHits[i], ccdHits[best]))
-                    best = i;
-            }
-            ccdSelection = unresolved ? NoIndex : (ccdHits[best].identity.x != NoIndex ? best + 1u : 0u);
+            unresolved = unresolved || ccdHits[i].point.w != 0.0;
+            if (castPrecedes(ccdHits[i], ccdHits[best]))
+                best = i;
         }
-        GroupMemoryBarrierWithGroupSync();
-        const uint selection = workgroupUniformLoad(ccdSelection);
-        if (selection == NoIndex)
-        {
-            if (lane == 0)
-                ccdMotion[base].center.w = CcdUnresolved;
-            break;
-        }
-        const bool found = selection != 0u;
-        if (!found && impact == 0)
-            break;
-        if (found && impact == capacity)
-        {
-            if (lane == 0)
-                ccdMotion[base].center.w = CcdExhausted;
-            break;
-        }
-        const ShapeCastHit earliest = ccdHits[found ? selection - 1u : 0u];
-        const float advance = found ? earliest.normalDistance.w : duration;
-        for (uint body = lane; body < bodies; body += CcdLanes)
-        {
-            const uint index = base + body;
-            SweepMotion motion = ccdMotion[index];
-            motion.center.xyz += motion.linear.xyz * advance;
-            ccdMotion[index] = motion;
-        }
-        if (!found)
-            break;
-        syncSweepMotion();
-        if (lane == 0)
-        {
-            const ContactReport report = solveImpact(world, earliest);
-            if (Report)
-            {
-                ccdReports[reportBase + 1u + impact] = report;
-                ccdReports[reportBase].identity.x = impact + 1u;
-            }
-            ccdMotion[base].center.w = CcdSolved;
-        }
-        syncSweepMotion();
-        GroupMemoryBarrierWithGroupSync();
-        duration -= advance;
+        const ShapeCastHit selected = ccdHits[best];
+        uint4 state = ccdContinuation[first];
+        state.w = unresolved ? NoIndex : (selected.identity.x != NoIndex ? best + 1u : 0u);
+        ccdContinuation[first] = state;
+        ccdContinuation[first + 2u] = asuint(selected.normalDistance);
+        ccdContinuation[first + 3u] = selected.identity;
+        ccdContinuation[first + 4u] = asuint(selected.point);
     }
 }
 
 [shader("compute")]
 [numthreads(CcdLanes, 1, 1)]
-void solve_scene_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+void search_scene_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
-    solveSceneCcd<false>(lane, group.y);
+    searchSceneCcd<false, false>(lane, group.y);
 }
 
 [shader("compute")]
 [numthreads(CcdLanes, 1, 1)]
-void solve_scene_ccd_with_reports(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+void search_scene_ccd_with_joint_state(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
-    solveSceneCcd<true>(lane, group.y);
+    searchSceneCcd<true, false>(lane, group.y);
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void search_scene_ccd_angular(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    searchSceneCcd<false, true>(lane, group.y);
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void search_scene_ccd_angular_with_joint_state(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    searchSceneCcd<true, true>(lane, group.y);
+}
+
+bool hasSelectedCcdImpact(uint4 control)
+{
+    return control.x != 0u && control.w != 0u && control.w != NoIndex;
+}
+
+ShapeCastHit readSelectedCcdImpact(uint first)
+{
+    return {asfloat(ccdContinuation[first + 2u]), ccdContinuation[first + 3u],
+            asfloat(ccdContinuation[first + 4u])};
+}
+
+uint2 ccdImpactBodies(uint4 hitIdentity)
+{
+    return uint2(ccdGeoms[hitIdentity.x].indices.x, ccdGeoms[hitIdentity.y].indices.x);
+}
+
+void advanceCcd<let Reduced : bool>(uint lane, uint world)
+{
+    const uint first = world * CcdContinuationRows;
+    const uint4 control = activeCcdControl(lane, first);
+    if (control.x == 0u)
+        return;
+
+    const ModelDimensions size = ccdDimensions();
+    const uint base = world * size.state.z;
+    const bool found = hasSelectedCcdImpact(control);
+    const bool exhausted = found && control.y == ccdTable[0].x;
+    if (control.w == NoIndex || exhausted || (!found && control.y == 0u))
+    {
+        if (lane == 0u)
+        {
+            if (control.w == NoIndex)
+                ccdMotion[base].center.w = CcdUnresolved;
+            else if (exhausted)
+                ccdMotion[base].center.w = CcdExhausted;
+            ccdContinuation[first].x = 0u;
+        }
+        return;
+    }
+
+    const float remaining = asfloat(ccdContinuation[first + 1u].x);
+    const float duration = found ? asfloat(ccdContinuation[first + 2u].w) : remaining;
+    for (uint row = lane + 1u; row < size.state.z; row += CcdLanes)
+    {
+        const uint4 layout = ccdBodyRow(row);
+        if (!Reduced || !isCcdReduced(layout))
+            advanceCcdBody(base + row, layout, duration);
+    }
+
+    if (lane == 0u)
+    {
+        if (Reduced)
+            ccdAdvanceReducedCoordinates(size, world, duration);
+        ccdContinuation[first + 1u].x = asuint(remaining - duration);
+        if (!found)
+            ccdContinuation[first].x = 0u;
+    }
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void advance_reduced_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    advanceCcd<true>(lane, group.y);
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void advance_free_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    advanceCcd<false>(lane, group.y);
+}
+
+void resolveFreeCcd<let TrackJoints : bool>(uint world)
+{
+    const uint state = world * CcdContinuationRows;
+    const uint4 control = ccdContinuation[state];
+    if (hasSelectedCcdImpact(control))
+        applyFreeCcdImpact<TrackJoints>(world, state, readSelectedCcdImpact(state));
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void resolve_free_ccd(uint3 group : SV_GroupID)
+{
+    resolveFreeCcd<false>(group.y);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void resolve_free_ccd_with_joint_state(uint3 group : SV_GroupID)
+{
+    resolveFreeCcd<true>(group.y);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void refresh_reduced_ccd(uint3 group : SV_GroupID)
+{
+    const uint first = group.y * CcdContinuationRows;
+    if (hasSelectedCcdImpact(ccdContinuation[first]))
+        ccdUpdateReducedMotion(ccdDimensions(), group.y);
+}
+
+void prepareReducedCcdAxis<let TrackJoints : bool>(uint world)
+{
+    const uint first = world * CcdContinuationRows;
+    if (!hasSelectedCcdImpact(ccdContinuation[first]))
+        return;
+
+    const ShapeCastHit hit = readSelectedCcdImpact(first);
+    const uint4 geomA = ccdGeoms[hit.identity.x].indices, geomB = ccdGeoms[hit.identity.y].indices;
+    const ModelDimensions size = ccdDimensions();
+    const uint base = world * size.state.z;
+    const SweepMotion a = ccdMotion[base + geomA.x], b = ccdMotion[base + geomB.x];
+    float3 normal = hit.normalDistance.xyz;
+    const float3 point = impactPoint(world, hit, a, b, normal);
+    const float3 incoming = pointVelocity(b, point - b.center.xyz) - pointVelocity(a, point - a.center.xyz);
+    const float normalSpeed = -dot(incoming, normal);
+    const uint4 settings = ccdTable[0];
+    const CollisionPairRule rule = ccdCollisionRule<TrackJoints>(world, hit.identity.x, hit.identity.y, geomA,
+                                                               geomB, settings.w != 0u);
+    const ContactMaterial material = resolveMaterial(world, uint4(hit.identity.xy, asuint(rule.pair), NoIndex),
+                                                     size.layout.x, ccdTable[4].w);
+    const float rebound = normalSpeed < -asfloat(settings.z) ? -normalSpeed * material.extra.z : 0.0;
+
+    ccdContinuation[first + CcdPointFrictionRow] = asuint(float4(point, material.friction.x));
+    ccdContinuation[first + CcdNormalImpulseRow] = asuint(float4(normal, 0.0));
+    ccdContinuation[first + CcdIncomingPhaseRow] = uint4(asuint(incoming), CcdNormalAxis);
+    ccdContinuation[first + CcdAxisTargetRow] = asuint(float4(normal, rebound));
+    ccdContinuation[first + CcdDeliveredLimitRow] = asuint(float4(0.0, 0.0, 0.0, 1.0e30));
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_reduced_ccd_axis(uint3 group : SV_GroupID)
+{
+    prepareReducedCcdAxis<false>(group.y);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_reduced_ccd_axis_with_joint_state(uint3 group : SV_GroupID)
+{
+    prepareReducedCcdAxis<true>(group.y);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void apply_reduced_ccd_axis(uint3 group : SV_GroupID)
+{
+    const uint world = group.y;
+    const uint first = world * CcdContinuationRows;
+    if (!hasSelectedCcdImpact(ccdContinuation[first]))
+        return;
+    const uint phase = ccdContinuation[first + CcdIncomingPhaseRow].w;
+    if (phase == 0u)
+        return;
+
+    const ModelDimensions size = ccdDimensions();
+    const uint base = world * size.state.z;
+    const uint2 rows = ccdImpactBodies(ccdContinuation[first + 3u]);
+    SweepMotion a = ccdMotion[base + rows.x], b = ccdMotion[base + rows.y];
+    const float3 point = asfloat(ccdContinuation[first + CcdPointFrictionRow].xyz);
+    const float4 axisTarget = asfloat(ccdContinuation[first + CcdAxisTargetRow]);
+    const float3 axis = axisTarget.xyz;
+    const float4 delivered = asfloat(ccdContinuation[first + CcdDeliveredLimitRow]);
+    const float3 armA = point - a.center.xyz, armB = point - b.center.xyz;
+    const CcdReducedPoint endpointA = ccdPoint(base, rows.x, a, point);
+    const CcdReducedPoint endpointB = ccdPoint(base, rows.y, b, point);
+    const SpatialMotion freeA = impulseResponse(world, rows.x, a, armA, axis);
+    const SpatialMotion freeB = impulseResponse(world, rows.y, b, armB, axis);
+    const float independent = dot(freeA.linear.xyz + freeB.linear.xyz + cross(freeA.angular.xyz, armA) +
+                                  cross(freeB.angular.xyz, armB), axis);
+    const float impulse = ccdApplyReducedAxisImpulse(endpointA, endpointB, ccdMassBlock(endpointA),
+        ccdMassBlock(endpointB), point, axis, independent, axisTarget.w, delivered.w, ccdReducedLayout(size, world),
+        ccdTable, ccdWork, ccdFactors, ccdInverseDiagonal);
+
+    a.linear.xyz += freeA.linear.xyz * impulse;
+    a.angular.xyz += freeA.angular.xyz * impulse;
+    b.linear.xyz -= freeB.linear.xyz * impulse;
+    b.angular.xyz -= freeB.angular.xyz * impulse;
+    ccdMotion[base + rows.x] = a;
+    ccdMotion[base + rows.y] = b;
+    ccdContinuation[first + CcdDeliveredLimitRow].xyz = asuint(delivered.xyz + axis * impulse);
+    if (phase == CcdNormalAxis)
+        ccdContinuation[first + CcdNormalImpulseRow].w = asuint(impulse);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void prepare_reduced_ccd_friction(uint3 group : SV_GroupID)
+{
+    const uint world = group.y;
+    const uint first = world * CcdContinuationRows;
+    if (!hasSelectedCcdImpact(ccdContinuation[first]))
+        return;
+
+    ccdContinuation[first + CcdIncomingPhaseRow].w = 0u;
+    const float4 pointFriction = asfloat(ccdContinuation[first + CcdPointFrictionRow]);
+    const float4 normalImpulse = asfloat(ccdContinuation[first + CcdNormalImpulseRow]);
+    const float limit = pointFriction.w * normalImpulse.w;
+    if (!(limit > 0.0))
+        return;
+
+    const ModelDimensions size = ccdDimensions();
+    const uint base = world * size.state.z;
+    const uint2 rows = ccdImpactBodies(ccdContinuation[first + 3u]);
+    const float3 point = pointFriction.xyz, normal = normalImpulse.xyz;
+    const CcdReducedPoint a = ccdPoint(base, rows.x, ccdMotion[base + rows.x], point);
+    const CcdReducedPoint b = ccdPoint(base, rows.y, ccdMotion[base + rows.y], point);
+    const float3 relative = ccdReducedRelativeVelocity(a, b, point, ccdReducedLayout(size, world), ccdTable, ccdWork);
+    const float3 tangent = relative - normal * dot(relative, normal);
+    const float slip = length(tangent);
+    if (slip > 1.0e-5)
+    {
+        ccdContinuation[first + CcdAxisTargetRow] = asuint(float4(-tangent / slip, 0.0));
+        ccdContinuation[first + CcdDeliveredLimitRow].w = asuint(limit);
+        ccdContinuation[first + CcdIncomingPhaseRow].w = CcdFrictionAxis;
+    }
+}
+
+// Impulses change velocities at the current pose. Reuse the twists produced
+// at that pose and propagate parent motion only through affected trees.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void refresh_reduced_ccd_velocity(uint3 group : SV_GroupID)
+{
+    const uint world = group.y;
+    const uint first = world * CcdContinuationRows;
+    if (!hasSelectedCcdImpact(ccdContinuation[first]) ||
+        !(asfloat(ccdContinuation[first + CcdNormalImpulseRow].w) > 0.0))
+        return;
+
+    const uint2 rows = ccdImpactBodies(ccdContinuation[first + 3u]);
+    const uint rootA = isCcdReduced(ccdBodyRow(rows.x)) ? ccdBodies[rows.x].subtree.x : NoIndex;
+    const uint rootB = isCcdReduced(ccdBodyRow(rows.y)) ? ccdBodies[rows.y].subtree.x : NoIndex;
+    const ModelDimensions size = ccdDimensions();
+    const uint base = world * size.state.z;
+    const CcdReducedLayout layout = ccdReducedLayout(size, world);
+    for (uint row = 1u; row < size.state.z; ++row)
+    {
+        const BodyModel body = ccdBodies[row];
+        const uint root = body.subtree.x, parent = body.hierarchy.x;
+        if ((root != rootA && root != rootB) || !isCcdReduced(ccdBodyRow(row)))
+            continue;
+
+        SweepMotion motion = ccdMotion[base + row];
+        const float3 rootArm = motion.center.xyz - ccdMotion[base + root].center.xyz;
+        float3 linear = float3(0.0), angular = float3(0.0);
+        if (parent != 0u)
+        {
+            const SweepMotion above = ccdMotion[base + parent];
+            linear = pointVelocity(above, motion.center.xyz - above.center.xyz);
+            angular = above.angular.xyz;
+        }
+        for (uint local = 0u; local < body.dofs.y; ++local)
+        {
+            const uint dof = body.dofs.x + local;
+            const uint twist = layout.twists + 8u * dof;
+            const float speed = ccdWork[layout.qvel + dof];
+            const float3 spin = ccdReadVector(twist);
+            linear += (ccdReadVector(twist + 4u) + cross(spin, rootArm)) * speed;
+            angular += spin * speed;
+        }
+        motion.linear.xyz = linear;
+        motion.angular.xyz = angular;
+        ccdMotion[base + row] = motion;
+    }
+}
+
+void finishSceneCcd<let Report : bool>(uint lane, uint world)
+{
+    const uint first = world * CcdContinuationRows;
+    const uint4 control = activeCcdControl(lane, first);
+    if (!hasSelectedCcdImpact(control))
+        return;
+    loadCcdBouncedBodies(lane, first);
+    if (lane == 0u)
+    {
+        const uint base = world * ccdDimensions().state.z;
+        const uint4 hit = ccdContinuation[first + 3u];
+        const uint2 rows = ccdImpactBodies(hit);
+        ccdMotion[base + rows.x].center.w = 1.0;
+        ccdMotion[base + rows.y].center.w = 1.0;
+        recordBouncedBody(rows.x);
+        recordBouncedBody(rows.y);
+        const float4 normal = asfloat(ccdContinuation[first + CcdNormalImpulseRow]);
+        if (normal.w > 0.0)
+        {
+            ccdMarkReducedTree(base, rows.x);
+            ccdMarkReducedTree(base, rows.y);
+        }
+        if (Report)
+        {
+            const float3 point = asfloat(ccdContinuation[first + CcdPointFrictionRow].xyz);
+            const float3 incoming = asfloat(ccdContinuation[first + CcdIncomingPhaseRow].xyz);
+            const float3 delivered = asfloat(ccdContinuation[first + CcdDeliveredLimitRow].xyz);
+            const uint reportBase = world * (ccdTable[0].x + 1u);
+            ccdReports[reportBase + 1u + control.y] = {float4(point, 0.0), float4(-normal.xyz, 0.0),
+                float4(incoming, 0.0), float4(-delivered, 0.0), uint4(hit.xy, NoIndex, hit.z),
+                uint4(hit.w == NoIndex ? 0u : hit.w, 0u, 1u, ContactReportUnknownSeparation)};
+            ccdReports[reportBase].identity.x = control.y + 1u;
+        }
+        ccdMotion[base].center.w = CcdSolved;
+        const uint nextImpact = control.y + 1u;
+        ccdContinuation[first] = uint4(1u, nextImpact, ccdBouncedCount, 0u);
+        ccdRoundGrid[4u * (nextImpact / 2u)].or(1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint row = lane; row < CcdMaxBouncedBodies / 4u; row += CcdLanes)
+        ccdContinuation[first + 5u + row] = uint4(ccdBouncedBodies[4u * row], ccdBouncedBodies[4u * row + 1u],
+                                                 ccdBouncedBodies[4u * row + 2u], ccdBouncedBodies[4u * row + 3u]);
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void finish_scene_ccd(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    finishSceneCcd<false>(lane, group.y);
+}
+
+[shader("compute")]
+[numthreads(CcdLanes, 1, 1)]
+void finish_scene_ccd_with_reports(uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+    finishSceneCcd<true>(lane, group.y);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void publish_scene_ccd(uint3 id : SV_DispatchThreadID)
 {
-    const ModelDimensions size = ccdModel[0];
+    const ModelDimensions size = ccdDimensions();
     if (id.x >= size.state.z)
         return;
     const float phase = ccdMotion[id.y * size.state.z].center.w;
@@ -406,14 +1223,16 @@ void publish_scene_ccd(uint3 id : SV_DispatchThreadID)
         return;
     const uint index = id.y * size.state.z + id.x;
     const SweepMotion motion = ccdMotion[index];
-    const BodyModel body = ccdBodies[id.x];
+    if (motion.center.w == 0.0)
+        return;
+    const BodyModel body = worldBody(ccdBodies, id.y, id.x);
     const float3 offset = rotateVector(body.inertialPosition.xyz, motion.rotation);
     const float3 position = motion.center.xyz - offset;
     const uint p = id.y * size.state.x + row.x;
     for (uint axis = 0; axis < 3; ++axis)
         ccdPositions[p + axis] = position[axis];
-    if (motion.center.w == 0.0)
-        return;
+    for (uint lane = 0; lane < 4; ++lane)
+        ccdPositions[p + 3u + lane] = motion.rotation[lane];
     const float3 velocity = motion.linear.xyz - cross(motion.angular.xyz, offset);
     const float3 spin = rotateVector(motion.angular.xyz, inverseRotation(motion.rotation));
     const uint v = id.y * size.state.y + row.y;
@@ -424,4 +1243,32 @@ void publish_scene_ccd(uint3 id : SV_DispatchThreadID)
     }
     ccdActivity[index].group = NoIndex;
     ccdActivity[index].marker = 0u;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void publish_reduced_scene_ccd(uint3 id : SV_DispatchThreadID)
+{
+    const ModelDimensions size = ccdDimensions();
+    const uint base = id.y * size.state.z;
+    if (id.x >= size.state.w || ccdMotion[base].center.w != CcdSolved)
+        return;
+    const JointModel joint = ccdJoint(id.x);
+    const uint row = joint.indices.w;
+    if (!isCcdReduced(ccdBodyRow(row)) || ccdMotion[base + ccdBodies[row].subtree.x].center.w == 0.0)
+        return;
+    const uint type = joint.indices.x;
+    const uint nq = type == JointFree ? 7u : (type == JointBall ? 4u : 1u);
+    const uint nv = type == JointFree ? 6u : (type == JointBall ? 3u : 1u);
+    const uint pos = joint.indices.y, vel = joint.indices.z;
+    const uint workspace = ccdWorkBase(size, id.y);
+    for (uint axis = 0; axis < nq; ++axis)
+        ccdPositions[id.y * size.state.x + pos + axis] = ccdWork[workspace + pos + axis];
+    for (uint axis = 0; axis < nv; ++axis)
+        ccdVelocities[id.y * size.state.y + vel + axis] = ccdWork[workspace + size.state.x + vel + axis];
+    if (id.x == ccdBodies[row].hierarchy.y)
+    {
+        ccdActivity[base + row].group = NoIndex;
+        ccdActivity[base + row].marker = 0u;
+    }
 }

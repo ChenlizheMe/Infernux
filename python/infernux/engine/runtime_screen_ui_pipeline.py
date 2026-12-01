@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from infernux.lib import RenderPipelineCallback
+from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 
 
 class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
@@ -54,7 +55,7 @@ class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
     def should_render_view(self, view) -> bool:
         return self._delegate.should_render_view(view)
 
-    def render(self, context, view) -> None:
+    def _prepare_screen_ui(self, context, view) -> bool:
         completed = context.capturing_completed_world
         published_world_ui = context._uses_published_world_ui
         if not context._has_screen_ui_snapshot and not context._uses_shared_scene_ui:
@@ -67,8 +68,20 @@ class RuntimeScreenUIRenderPipeline(RenderPipelineCallback):
                 include_world=not published_world_ui,
             )
             if completed and not self._submission.capture_completed(context):
-                return
-        self._delegate.render(context, view)
+                return False
+        return True
+
+    def render(self, context, view) -> None:
+        render = self._delegate.render
+        if (
+            type(self._delegate) is RenderStackPipeline
+            and context.capturing_completed_world
+            and view.render_to_texture
+            and getattr(render, "__func__", None) is RenderStackPipeline.render
+        ):
+            self._delegate._render(context, view, prepare_screen_ui=self._prepare_screen_ui)
+        elif self._prepare_screen_ui(context, view):
+            render(context, view)
 
     def dispose(self) -> None:
         self._delegate.dispose()

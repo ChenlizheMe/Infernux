@@ -15,12 +15,14 @@ struct SceneBodyActivity
     uint jointEdited;
 };
 
+[Differentiable]
 float3 clampSceneSpeed(float3 velocity, float limit)
 {
     const float squared = dot(velocity, velocity);
     return squared > limit * limit ? velocity * (limit * rsqrt(squared)) : velocity;
 }
 
+[Differentiable]
 float3 projectSceneAxes(float3 value, uint frozenAxes)
 {
     return float3((frozenAxes & 1u) != 0u ? 0.0 : value.x,
@@ -28,6 +30,7 @@ float3 projectSceneAxes(float3 value, uint frozenAxes)
                   (frozenAxes & 4u) != 0u ? 0.0 : value.z);
 }
 
+[Differentiable]
 float3 projectSceneSpin(float3 localSpin, float4 rotation, uint frozenAxes)
 {
     if (frozenAxes == 0u)
@@ -36,9 +39,64 @@ float3 projectSceneSpin(float3 localSpin, float4 rotation, uint frozenAxes)
     return rotateVector(worldSpin, float4(rotation.x, -rotation.yzw));
 }
 
+[Differentiable]
 float3 centerTransport(float3 spin, float3 offset)
 {
     return cross(spin, cross(spin, offset));
+}
+
+struct SceneRigidState : IDifferentiable
+{
+    float3 position;
+    float4 orientation; // wxyz
+    float3 originVelocity;
+    float3 localSpin;
+};
+
+// Shared by the standalone and fused Euler advances. Accelerations include
+// whatever damping and contact impulses the caller's production solve chose.
+[Differentiable]
+SceneRigidState integrateSceneRigidBody(SceneRigidState initial, float3 linearAcceleration,
+                                        float3 angularAcceleration, no_diff float3 center,
+                                        no_diff float2 velocityLimit, uint frozenAxes, no_diff float dt)
+{
+    const float4 rotation = initial.orientation;
+    const float3 offset = rotateVector(center, rotation);
+    const float3 originVelocity = initial.originVelocity + dt * linearAcceleration;
+    const float3 integratedSpin = initial.localSpin + dt * angularAcceleration;
+    const float3 integratedCenter = originVelocity + cross(rotateVector(integratedSpin, rotation), offset) +
+        dt * centerTransport(rotateVector(initial.localSpin, rotation), offset);
+    const float3 centerVelocity = clampSceneSpeed(projectSceneAxes(integratedCenter, frozenAxes), velocityLimit.x);
+    const float3 spin = clampSceneSpeed(projectSceneSpin(integratedSpin, rotation, frozenAxes >> 3u), velocityLimit.y);
+    const float4 next = integrateQuat(rotation, spin, dt);
+    const float3 nextOffset = rotateVector(center, next);
+    const float3 translation = dt * centerVelocity + offset - nextOffset;
+    return {initial.position + translation, next,
+            centerVelocity - cross(rotateVector(spin, next), nextOffset), spin};
+}
+
+SceneRigidState loadSceneRigidState(uint pos, uint vel, RWStructuredBuffer<float> qpos,
+                                    RWStructuredBuffer<float> qvel)
+{
+    return {float3(qpos[pos], qpos[pos + 1], qpos[pos + 2]),
+            float4(qpos[pos + 3], qpos[pos + 4], qpos[pos + 5], qpos[pos + 6]),
+            float3(qvel[vel], qvel[vel + 1], qvel[vel + 2]),
+            float3(qvel[vel + 3], qvel[vel + 4], qvel[vel + 5])};
+}
+
+void storeSceneRigidState(SceneRigidState state, uint pos, uint vel, RWStructuredBuffer<float> qpos,
+                         RWStructuredBuffer<float> qvel)
+{
+    [unroll]
+    for (uint axis = 0; axis < 3; ++axis)
+    {
+        qpos[pos + axis] = state.position[axis];
+        qvel[vel + axis] = state.originVelocity[axis];
+        qvel[vel + 3 + axis] = state.localSpin[axis];
+    }
+    [unroll]
+    for (uint lane = 0; lane < 4; ++lane)
+        qpos[pos + 3 + lane] = state.orientation[lane];
 }
 
 struct SceneDampingDelta

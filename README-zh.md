@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://infernux-engine.com/">官网</a> ·
   <a href="https://infernux-engine.com/download.html">下载</a> ·
-  <a href="https://infernux-engine.com/tutorials.html">教程</a> ·
+  <a href="https://infernux-engine.com/start.html">开始使用</a> ·
   <a href="https://infernux-engine.com/wiki/site/zh/api/index.html">API</a> ·
   <a href="https://infernux-engine.com/roadmap.html">路线图</a> ·
   <a href="https://infernux-engine.discourse.group/">社区</a> ·
@@ -49,14 +49,14 @@ class Spin(inx.InxComponent):
 <sub>一个普通的 Python 类。`speed` 会出现在 Inspector 中，游戏运行时也能随时调整。</sub>
 
 > [!WARNING]
-> 熔炉仍是 **Alpha 阶段** 的软件，正在积极开发中。不同版本之间 API 仍会变化，下文中的神经网络能力属于路线图目标，尚未交付。它适合实验、工具开发和小型游戏，暂不适合有严格排期的商业项目。
+> 熔炉仍是 **Alpha 阶段** 的软件，正在积极开发中。不同版本之间 API 仍会变化；虽然原生 CPU/Vulkan 神经网络执行与多世界并行步进已经落地，完整回放工具与跨目标 Player 推理仍在路线图中。它适合实验、工具开发和小型游戏，暂不适合有严格排期的商业项目。
 
 ## 亮点
 
 - **Python 优先。** 带 Inspector 字段的组件、协程与 Prefab；项目脚本和插件支持事务式热重载，已经存在的实例也会随之更新行为。
 - **可以编写的渲染器。** 用 Python 描述 RenderStack，由原生 RenderGraph 执行：Forward、Forward+ 与 Deferred 路径，PBR、阴影、后处理、GPU 粒子图、蒙皮动画，以及屏幕与世界空间 UI。
 - **完整的游戏工作流。** 多场景编辑，FBX 与 Blender 导入并实时同步源文件，Jolt 刚体与场景查询，音频、动画状态机与 Timeline。
-- **把计算带进游戏。** 用 NumPy 批量读写世界数据，CPU/GPU JIT 与 Taichi 集成支撑计算驱动的玩法，这也是模型将来接入世界的数据通道。
+- **把计算带进游戏。** 用 NumPy 批量读写世界数据，结合 CPU/GPU JIT 内核与原生 CPU/Vulkan 神经网络执行支撑计算驱动的玩法，这正是模型接入世界的数据通道。
 - **可以扩展的编辑器。** 用 Python 编写可停靠面板与菜单；InxPackage 插件可携带组件、工具、资源与平台导出器；可选的 MCP 插件让 Agent 通过与你相同的命令和撤销路径操作编辑器。
 - **经得起检查。** 资源从导入到 Player 构建始终保有 GUID 身份；Player 读取打包后的资源索引，而不依赖你的项目目录。
 
@@ -73,7 +73,7 @@ class Spin(inx.InxComponent):
 
 ## 开始使用
 
-**直接使用引擎。** 安装 [InfernuxHub](https://infernux-engine.com/download.html)，选择引擎版本并创建项目。Hub 会替你管理 Python 环境与 Android 工具，无需安装原生编译器。然后跟着 [五步入门](https://infernux-engine.com/start.html) 写出第一个让方块旋转的组件，再继续学习 [系列课程](https://infernux-engine.com/learn.html)。
+**直接使用引擎。** 安装 [InfernuxHub](https://infernux-engine.com/download.html)，选择引擎版本并创建项目。Hub 会替你管理 Python 环境与 Android 工具，无需安装原生编译器。然后跟着 [五步入门](https://infernux-engine.com/start.html) 写出第一个让方块旋转的组件，并查阅 [API 参考](https://infernux-engine.com/wiki/site/zh/api/index.html)。
 
 **从源码构建。** Windows 需要安装带 C++ 桌面开发工作负载的 Visual
 Studio、CMake 3.25+、Vulkan SDK 与 Python 3.13。Windows 预设会让 CMake
@@ -100,9 +100,9 @@ Linux 上先运行 `scripts/setup/install_linux_dependencies.sh` 与 `bash scrip
 | 阶段 | 状态 | 带来的能力 |
 | --- | --- | --- |
 | Python 创作、批量世界 API、CPU/GPU 计算 | ✅ 已可用 | 模型与玩法共用同一条进入世界的数据通道 |
-| 确定性步进、快照与回放 | 🔜 规划中 | 可复现的运行，用于调试与学习 |
-| 批量世界与张量数据面 | 🔜 规划中 | 多个环境并行推进，数据交换无需胶水代码 |
-| Player 内的可移植推理 | 🔜 规划中 | 训练好的模型随游戏发布到每个平台 |
+| 种子化定步确定性、快照与回放 | 🟡 进行中 | 种子化定步与重置确定性已交付；完整回放执行器规划中 |
+| 多世界并行步进与关节机器人批处理 | ✅ 已可用 | CPU 多世界真正并发推进，刚体/铰链/足端接触批量直连 |
+| 原生 CPU/Vulkan 神经执行与跨平台 Player 推理 | 🟡 进行中 | 原生 CPU/Vulkan 训练与推理已交付；全目标平台 Player 部署规划中 |
 
 十张交互式星图标出了 [路线图](https://infernux-engine.com/roadmap.html) 上的每个系统；版本说明见 [更新日志](UpdateLog-zh.md)。
 
@@ -110,12 +110,12 @@ Linux 上先运行 `scripts/setup/install_linux_dependencies.sh` 与 `bash scrip
 
 - 💬 提问、展示与讨论：[社区论坛](https://infernux-engine.discourse.group/)
 - 🐛 可复现的问题：[GitHub Issues](https://github.com/ChenlizheMe/Infernux/issues)
-- 🧩 插件开发：[创作指南](https://infernux-engine.com/wiki/site/zh/plugin-package-content.html) 与 [插件模板](https://github.com/InfernuxEngine/infernux_plugin_template)
+- 🧩 插件开发：[插件模板](https://github.com/InfernuxEngine/infernux_plugin_template)
 - 🛠️ 参与贡献：从 [CONTRIBUTING.md](CONTRIBUTING.md) 开始
 
 ## 许可
 
-熔炉以 [MIT 协议](LICENSE) 开源，永久免费，不抽成。第三方版权声明集中索引在 [licenses](licenses/README.md)。Windows 构建由 [SignPath.io](https://signpath.io/) 免费签名，证书由 [SignPath Foundation](https://signpath.org/) 提供，详见 [代码签名政策](licenses/signing/CODE_SIGNING_POLICY-zh.md)。
+熔炉以 [MIT 协议](LICENSE) 开源，永久免费，不抽成。第三方版权声明集中索引在 [licenses](licenses/README.md)。Windows 代码签名将在审核通过后由 [SignPath.io](https://signpath.io/) 免费提供，证书由 [SignPath Foundation](https://signpath.org/) 颁发（详见[代码签名政策](licenses/signing/CODE_SIGNING_POLICY-zh.md)——当前构建暂未签名）。
 
 <details>
 <summary>引用熔炉</summary>

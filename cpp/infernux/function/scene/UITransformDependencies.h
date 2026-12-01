@@ -63,6 +63,37 @@ class UIHierarchyDependencies
     {
         return m_topologyRevision;
     }
+
+    uint64_t RectInputRevision()
+    {
+        Poll();
+        auto &store = TransformECSStore::Instance();
+        const auto sourceRevision = store.RectLayoutInputRevision();
+        if (m_rectInputStore != &store || m_rectInputTopologyRevision != m_topologyRevision) {
+            m_rectInputs.clear();
+            for (const auto &entry : m_snapshot) {
+                if (entry.identity == entry.object) {
+                    const auto handle = entry.object->GetTransform()->GetECSHandle();
+                    m_rectInputs.push_back({handle, store.RectLayoutInputRevision(handle)});
+                }
+            }
+            m_rectInputStore = &store;
+            m_rectInputTopologyRevision = m_topologyRevision;
+            ++m_rectInputRevision;
+        } else if (m_rectInputSourceRevision != sourceRevision) {
+            bool changed = false;
+            for (auto &entry : m_rectInputs) {
+                const auto revision = store.RectLayoutInputRevision(entry.handle);
+                changed |= entry.revision != revision;
+                entry.revision = revision;
+            }
+            if (changed)
+                ++m_rectInputRevision;
+        }
+        m_rectInputSourceRevision = sourceRevision;
+        return m_rectInputRevision;
+    }
+
     const std::vector<GameObject *> &GetPolicyChanges() const noexcept
     {
         return m_policyChanges;
@@ -82,6 +113,12 @@ class UIHierarchyDependencies
             return identity == other.identity && handle == other.handle && parent == other.parent &&
                    enabled == other.enabled;
         }
+    };
+
+    struct RectInput
+    {
+        TransformECSStore::Handle handle;
+        uint64_t revision;
     };
 
     void Append(GameObject *object)
@@ -105,6 +142,11 @@ class UIHierarchyDependencies
     uint64_t m_topologyRevision = 0;
     std::vector<Entry> m_current, m_snapshot;
     std::vector<GameObject *> m_policyChanges;
+    const TransformECSStore *m_rectInputStore = nullptr;
+    uint64_t m_rectInputTopologyRevision = 0;
+    uint64_t m_rectInputSourceRevision = 0;
+    uint64_t m_rectInputRevision = 0;
+    std::vector<RectInput> m_rectInputs;
 };
 
 /// Geometry dependencies of a recorded UI command list. Retain ECS lifetime

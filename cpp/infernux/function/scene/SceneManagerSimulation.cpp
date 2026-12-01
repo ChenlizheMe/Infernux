@@ -11,12 +11,15 @@
 #include "SkinnedMeshRenderer.h"
 #include "Transform.h"
 #include "TransformECSStore.h"
+#include "WorldSnapshot.h"
 #include "physics/PhysicsDomain.h"
 #include "physics/PhysicsECSStore.h"
+#include "physics/PhysicsParticipant.h"
 #include "physics/PhysicsWorld.h"
 #include <algorithm>
 #include <core/log/InxLog.h>
 #include <core/threading/FrameWorkOwner.h>
+#include <core/threading/JobSystem.h>
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
 #include <function/audio/AudioEngine.h>
 #endif
@@ -41,14 +44,21 @@ void SceneManager::PublishPhysicsTransformsToRenderer() noexcept
 void SceneManager::PublishPhysicsStateToRenderer()
 {
     const auto publication = PhysicsWorld::Instance().PublishRenderPoses();
-    m_lastFrameProfile.rigidbodySyncCandidates += static_cast<double>(publication.syncedBodies);
-    m_lastFrameProfile.interpolationCandidates += static_cast<double>(publication.interpolatedBodies);
+    if (IsOwnerThreadOrUnset()) {
+        m_lastFrameProfile.rigidbodySyncCandidates += static_cast<double>(publication.syncedBodies);
+        m_lastFrameProfile.interpolationCandidates += static_cast<double>(publication.interpolatedBodies);
+    }
 }
 
-void SceneManager::NotifyPhysicsPresentation()
+void SceneManager::NotifyPhysicsPresentation(bool invalidateCpuTransforms)
 {
     InvalidatePhysicsSkeletonPoses();
-    PublishPhysicsTransformsToRenderer();
+    if (invalidateCpuTransforms) {
+        PublishPhysicsTransformsToRenderer();
+    } else {
+        PhysicsECSStore::Instance().NotifyCollisionSceneChanged();
+        CurrentWorld().transformPublicationPending = true;
+    }
 }
 
 float SceneManager::ConsumeFrameDeltaTime(RuntimeWorld &world, float deltaTime) const noexcept
@@ -121,7 +131,7 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
         return facts;
     }
     const auto eligible = [&](const auto &world) {
-        if (world->handle->state == "failed")
+        if (world->handle->state == "failed" || world->physics->retainingSceneTopology)
             return false;
         const bool failed = world->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed;
         const bool step = world->simulation.isPaused && world->simulation.pausedStepPending;
@@ -153,6 +163,28 @@ FrameWorkFacts SceneManager::DescribeRuntimeFrames()
     }
     facts.host = {(*selected)->id, 0, true, early};
     return facts;
+}
+
+void SceneManager::ReportFailedPhysicsWorld(RuntimeWorld &world, const char *reason)
+{
+    const WorldExecutionScope scope(&world);
+    auto &simulation = world.simulation;
+    world.handle->error = reason;
+    world.handle->state = "failed";
+    world.handle->retirementOutcome = "failed";
+    world.handle->pendingPrimary = false;
+    simulation.isPaused = true;
+    simulation.isStepping = false;
+    simulation.pausedStepPending = false;
+    simulation.stepFrameOpen = false;
+    world.frame.stepInput.reset();
+    world.frame.stepLogicalFrameTarget = 0;
+    world.ClearPendingFrames();
+    INXLOG_ERROR("World ", world.id, " physics failed; last published Fixed ", simulation.publishedFixedStepIndex, ". ",
+                 world.handle->error);
+    // Keep the Scene and its last complete display available until Stop.
+    RuntimeLifecycleScopeEnd lifecycleEnd{world, m_runtimeLifecycleEnd};
+    CloseRuntimeFrame(false);
 }
 
 bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
@@ -192,31 +224,10 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
             return progressed;
         auto *world = m_runtimeWorlds[slot].get();
         slot = slot + 1 == count ? 0 : slot + 1;
-        if (!world->simulation.isPlaying || world->handle->state == "failed")
+        if (!world->simulation.isPlaying || world->handle->state == "failed" || world->physics->retainingSceneTopology)
             continue;
         if (world->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed) {
-            // A GPU receipt may fail outside this World's execution scope. Its
-            // observer pauses the solver; this ordinary Host quantum reports the
-            // retained failure without admitting or replaying another Fixed.
-            const WorldExecutionScope scope(world);
-            world->handle->error = "The physical step failed; stop Play before restarting the simulation";
-            world->handle->state = "failed";
-            world->handle->retirementOutcome = "failed";
-            world->handle->pendingPrimary = false;
-            world->simulation.isPaused = true;
-            world->simulation.isStepping = false;
-            world->simulation.pausedStepPending = false;
-            world->simulation.stepFrameOpen = false;
-            world->frame.stepInput.reset();
-            world->frame.stepLogicalFrameTarget = 0;
-            world->ClearPendingFrames();
-            INXLOG_ERROR("World ", world->id, " physical step ", world->simulation.fixedStepIndex,
-                         " failed before publication; last complete Fixed ", world->simulation.publishedFixedStepIndex,
-                         ". ", world->handle->error);
-            // Keep the Scene and its last complete display publication available
-            // until normal Stop retires this World and restores the authored graph.
-            RuntimeLifecycleScopeEnd lifecycleEnd{*world, m_runtimeLifecycleEnd};
-            CloseRuntimeFrame(false);
+            ReportFailedPhysicsWorld(*world, "The physical step failed; stop Play before restarting the simulation");
             return true;
         }
         const bool step = world->simulation.isPaused && world->simulation.pausedStepPending;
@@ -253,7 +264,15 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
         };
         const auto before = cursor();
         const auto progress = work->ProgressSerial();
-        const bool published = ServiceCurrentWorldFrame();
+        bool published;
+        try {
+            published = ServiceCurrentWorldFrame();
+        } catch (const std::exception &error) {
+            if (!world->physics->UsesGpu() || world->simulation.fixedPhase != RuntimeWorld::FixedPhase::Failed)
+                throw;
+            ReportFailedPhysicsWorld(*world, error.what());
+            return true;
+        }
         const bool externalProgress = work->ProgressSerial() != progress;
         if (revision != m_publishedWorldOrderRevision)
             return true;
@@ -280,7 +299,7 @@ bool SceneManager::AdvanceRuntimeFrame(bool gpu, uint64_t worldId)
 
 void SceneManager::RecordHostFrame(RuntimeWorld &world, float deltaTime, bool automaticHost)
 {
-    if (!world.simulation.isPlaying || world.simulation.isPaused ||
+    if (!world.simulation.isPlaying || world.simulation.isPaused || world.physics->retainingSceneTopology ||
         (world.scenes.loaded.empty() && !world.scenes.persistent))
         return;
     const auto *primary = GetPrimaryRuntimeWorld();
@@ -295,10 +314,13 @@ void SceneManager::RecordHostFrame(RuntimeWorld &world, float deltaTime, bool au
             auto &pending = world.frame.pending.back();
             const double previous = pending.deltaTime;
             pending.AppendAutomatic(admission, simulation.maxFixedDeltaTime);
-            world.queuedAutomaticSeconds += pending.deltaTime - previous;
+            world.queuedAutomaticSeconds =
+                (std::min)(world.queuedAutomaticSeconds + (pending.deltaTime - previous),
+                           static_cast<double>(simulation.maxFixedDeltaTime));
             return;
         }
-        world.queuedAutomaticSeconds += scaledTime;
+        world.queuedAutomaticSeconds =
+            (std::min)(world.queuedAutomaticSeconds + scaledTime, static_cast<double>(simulation.maxFixedDeltaTime));
     } else if (!world.frame.pending.empty() && world.frame.pending.back().AppendIdenticalExplicit(admission)) {
         return;
     }
@@ -309,24 +331,13 @@ bool SceneManager::CanAdmitRuntimeFrame(const RuntimeWorld &world) const noexcep
 {
     // Publication in late service after DrawFrame owns the next render
     // decision. Even an early publication uses this Host's logical turn.
-    if (m_runtimeHasRenderOpportunity && world.frame.awaitingRenderDecision)
+    if (world.physics->retainingSceneTopology || (m_runtimeHasRenderOpportunity && world.frame.awaitingRenderDecision))
         return false;
     if (m_runtimeFramePeriod > 0 && !world.simulation.isPaused && !world.frame.pending.empty() &&
         world.frame.pending.front().automaticHost && m_runtimeFrameNow < world.frame.nextAutomaticStart)
         return false;
-    if (!m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
-        world.frame.automaticCompletionOpportunity != m_runtimeFrameWork->Opportunity())
-        return true;
-    // When an in-flight GPU physics step harvested in early service has already
-    // been consumed by this opportunity's DrawFrame, allow late service to
-    // pipeline the next automatic frame's GPU fixed step on the device while
-    // holding its logical publication until the following host opportunity.
-    if (!world.physics || !world.physics->UsesGpu() || !m_runtimeFrameWork->IsLate() ||
-        world.frame.automaticCompletionWasLate || world.frame.awaitingRenderDecision || world.frame.pending.empty() ||
-        !world.frame.pending.front().automaticHost)
-        return false;
-    return world.simulation.fixedTimeAccumulator + world.frame.pending.front().deltaTime >=
-           world.simulation.fixedTimeStep;
+    return !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
+           world.frame.automaticCompletionOpportunity != m_runtimeFrameWork->Opportunity();
 }
 
 void SceneManager::FinishRuntimeRenderOpportunity(const std::function<bool(const RuntimeWorld &)> &acceptsNextFrame)
@@ -344,6 +355,14 @@ void SceneManager::FinishRuntimeRenderOpportunity(const std::function<bool(const
 void SceneManager::AdmitRuntimeFrame(RuntimeWorld::FrameAdmission admission)
 {
     auto &world = CurrentWorld();
+    if (admission.automaticHost) {
+        const double maxCatchup =
+            (std::max)(world.simulation.fixedTimeAccumulator,
+                       static_cast<double>(world.simulation.maxFixedDeltaTime) +
+                           static_cast<double>(world.simulation.fixedTimeStep));
+        if (world.simulation.fixedTimeAccumulator + admission.deltaTime > maxCatchup)
+            admission.deltaTime = (std::max)(0.0, maxCatchup - world.simulation.fixedTimeAccumulator);
+    }
     ++world.frame.generation;
     world.frame.logicMilliseconds = 0;
     world.frame.phase = RuntimeWorld::FramePhase::Input;
@@ -607,22 +626,9 @@ void SceneManager::ContinueRuntimeUpdate()
         return;
     if (world.frame.phase == RuntimeWorld::FramePhase::Fixed) {
         const bool automatic = world.inputTimeline && world.inputTimeline->automaticFrame;
-        int64_t lastFixedCost = 0;
         while (HasPendingFixedStep() || world.simulation.fixedTimeAccumulator >= world.simulation.fixedTimeStep) {
-            // Allow a logical frame to publish before spending its next host
-            // opportunity on additional Fixed catch-up. Leave the debt and
-            // the corresponding input samples intact for the next frame.
-            if (lastFixedCost != 0 && m_runtimeFrameWork->IsAccepting() &&
-                m_runtimeFrameWork->ServiceRemaining() < lastFixedCost)
-                break;
-            const auto begin = automatic && m_runtimeFrameWork && m_runtimeFrameWork->IsActive()
-                                   ? ProfileClock::now()
-                                   : ProfileClock::time_point{};
             if (!CanContinueRuntimeFrame() || !RunFixedSimulationStep(useRuntimeScheduler, admittedState))
                 return;
-            if (begin != ProfileClock::time_point{} && m_runtimeFrameWork && m_runtimeFrameWork->IsActive())
-                lastFixedCost =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - begin).count();
         }
         if (automatic)
             world.frame.input = world.inputTimeline->updateInput;
@@ -745,6 +751,7 @@ void SceneManager::LateUpdate(float deltaTime)
 
 void SceneManager::FinalizeRuntimeTransforms(bool completed)
 {
+    const ScenePhaseTimer timer{IsOwnerThreadOrUnset() ? &m_lastFrameProfile.finalizeTransformsMs : nullptr};
     auto &world = CurrentWorld();
     const auto admittedState = GetSimulationState();
     if (completed)
@@ -776,7 +783,7 @@ bool SceneManager::IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) co
     const auto &owner = PhysicsWorld::Instance();
     if (!owner.HasRunningGpuFixed(physics) || !world.simulation.isPlaying ||
         (world.simulation.isPaused && !world.simulation.pausedStepPending) || world.pausedAuthor.Pending() ||
-        world.lifecycle.runtimeLifecycleFrameOpen || TransformECSStore::Instance().IsFrameCacheActive() ||
+        world.lifecycle.runtimeLifecycleFrameOpen || world.stores.transforms->IsFrameCacheActive() ||
         world.frame.phase != RuntimeWorld::FramePhase::Fixed ||
         world.simulation.fixedPhase != RuntimeWorld::FixedPhase::Integration || !physics.stepPending ||
         physics.stepCompleted || !physics.solverStarted ||
@@ -798,6 +805,8 @@ bool SceneManager::IsRuntimeFrameWaitingForPhysics(const RuntimeWorld &world) co
 bool SceneManager::ServiceCurrentWorldFrame()
 {
     auto &world = CurrentWorld();
+    if (world.physics->retainingSceneTopology)
+        return false;
     const bool pausedAuthorPending = world.pausedAuthor.Pending();
     if (!ServicePausedAuthorPresentation())
         return false;
@@ -843,7 +852,8 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     if (!work.IsAccepting())
         return;
     FrameWorkOwner::Scope accounting(work);
-    CollectRetiredRuntimeWorlds();
+    if (!hasRenderOpportunity)
+        CollectRetiredRuntimeWorlds();
     if (!work.IsAccepting())
         return;
     UpdateHostFrame(hostDeltaTime);
@@ -892,18 +902,54 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
     // late service.
     uint64_t requiredNanoseconds = 0;
     if (requiredPeriod != (std::numeric_limits<double>::max)()) {
-        if (pacing.framesPerSecond > 0.0f)
+        if (hasRenderOpportunity || explicitDelta) {
+            for (const auto &world : m_runtimeWorlds) {
+                if (world->simulation.isPlaying) {
+                    requiredPeriod =
+                        (std::max)(requiredPeriod, static_cast<double>(world->simulation.maxFixedDeltaTime) * 2.0);
+                }
+            }
+            requiredPeriod = (std::max)(requiredPeriod, 0.25);
+        } else if (pacing.framesPerSecond > 0.0f) {
             requiredPeriod = (std::min)(requiredPeriod, 1.0 / pacing.framesPerSecond);
+        }
         constexpr auto maxNanoseconds = (std::numeric_limits<int64_t>::max)();
         const double nanoseconds = requiredPeriod * 1'000'000'000.0;
         requiredNanoseconds = nanoseconds < maxNanoseconds ? static_cast<uint64_t>(nanoseconds) : maxNanoseconds;
     }
     const FrameWorkOwner::RequiredHostAllowanceScope required(work, requiredNanoseconds);
     work.Wake(m_runtimeFrameSource);
-    PhysicsWorld::Instance().ServiceAdmittedGpuBatches();
-    if (work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; }))
+    auto &physics = PhysicsWorld::Instance();
+    physics.ServiceAdmittedGpuBatches();
+    bool pending = work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; });
+    physics.ServiceAdmittedGpuBatches();
+    // Settle in-flight GPU physics within every rendered or explicit-delta host visit so
+    // each DrawFrame presents an advanced world frame without uncounted intermediate draws.
+    const bool waitForSubmittedFixed = explicitDelta || hasRenderOpportunity;
+    if (pending && waitForSubmittedFixed) {
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(250);
+        while (pending && work.IsAccepting()) {
+            const auto now = Clock::now();
+            if (now >= deadline)
+                break;
+            const auto remainingNs =
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+            {
+                const ScenePhaseTimer timer{&m_lastFrameProfile.gpuFixedWaitMs};
+                if (!physics.WaitForSubmittedFixedBatch((std::min)(remainingNs, uint64_t{50'000'000})))
+                    break;
+            }
+            physics.ServiceAdmittedGpuBatches();
+            const auto progress = work.ProgressSerial();
+            pending = work.AdvanceRequired(m_runtimeFrameSource, [] { return FrameGpuAvailability::Ready; });
+            physics.ServiceAdmittedGpuBatches();
+            if (work.ProgressSerial() == progress && !physics.HasReadyInxPhyGpuBatch())
+                break;
+        }
+    }
+    if (pending)
         m_runtimeContinuationNanoseconds = requiredNanoseconds;
-    PhysicsWorld::Instance().ServiceAdmittedGpuBatches();
 }
 
 void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
@@ -1040,7 +1086,8 @@ bool SceneManager::EndRuntimeFrame(bool completeStep)
                 return false;
         }
         FlushPersistentPromotions();
-        m_lastFrameProfile.endFrameMs += ProfileMsSince(t0);
+        if (IsOwnerThreadOrUnset())
+            m_lastFrameProfile.endFrameMs += ProfileMsSince(t0);
     }
     const bool published = TryPublishRuntimeFrame();
     FinishStepPresentation(completeStep);
@@ -1058,7 +1105,9 @@ void SceneManager::SyncCollidersToPhysics(float fixedDeltaTime)
     });
     auto &store = PhysicsECSStore::Instance();
     const auto &dirtyColliders = store.ConsumeDirtyActors(world);
-    m_lastFrameProfile.colliderSyncCandidates += static_cast<double>(dirtyColliders.size());
+    const bool onOwner = IsOwnerThreadOrUnset();
+    if (onOwner)
+        m_lastFrameProfile.colliderSyncCandidates += static_cast<double>(dirtyColliders.size());
     static thread_local std::vector<PhysicsBodyPoseUpdate> staticPoseBatch;
     staticPoseBatch.clear();
     staticPoseBatch.reserve(dirtyColliders.size());
@@ -1069,7 +1118,7 @@ void SceneManager::SyncCollidersToPhysics(float fixedDeltaTime)
         const auto &actor = store.GetActor(handle);
         if (!actor.owner || !IsRuntimeScene(actor.owner->GetScene()))
             continue;
-        const bool profilesRigidbodySync = actor.rigidbody && actor.rigidbody->IsEnabled();
+        const bool profilesRigidbodySync = onOwner && actor.rigidbody && actor.rigidbody->IsEnabled();
         const auto syncStart = profilesRigidbodySync ? ProfileClock::now() : ProfileClock::time_point{};
         store.SyncActorTransform(handle, fixedDeltaTime, &staticPoseBatch);
         if (profilesRigidbodySync)
@@ -1112,8 +1161,9 @@ bool SceneManager::CanBatchResidentFixedTicks(RuntimeWorld &world)
 {
     const auto &lifecycle = world.lifecycle;
     if (!world.physics->UsesGpu() || !m_runtimeFrameWork || !m_runtimeFrameWork->IsActive() ||
-        world.frame.hadRuntimeLifecycleScope || lifecycle.runtimeLifecycleWorkAvailable ||
-        lifecycle.runtimePhysicsPreparationPending || lifecycle.runtimeResultConsumersPresent ||
+        world.physics->gpuObservedJointCount != 0 ||
+        lifecycle.runtimeLifecycleFixedUpdateCount > 0 || lifecycle.runtimePhysicsPreparationPending ||
+        lifecycle.runtimeResultConsumersPresent ||
         (m_runtimeResultConsumer && !m_runtimeResultConsumerTracksWorldWork) ||
         (m_runtimeFrameBarrier && (!m_runtimeFrameBarrierTracksWorldWork || lifecycle.HasTransformConsumers())))
         return false;
@@ -1187,6 +1237,10 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         world.simulation.admittedFixedDeltaTime = world.simulation.fixedTimeStep;
         world.simulation.fixedHasPhysics = false;
         ++world.simulation.fixedStepIndex;
+        auto *stepTiming = FindOrCreateFixedStepTiming(world, world.simulation.fixedStepIndex);
+        const uint64_t admittedNs = GameFrameClockNanoseconds();
+        stepTiming->admittedNs = admittedNs;
+        stepTiming->fixedUpdateStartNs = admittedNs;
         world.simulation.fixedTime += static_cast<double>(world.simulation.admittedFixedDeltaTime);
         world.simulation.admittedFixedUnscaledDeltaTime =
             world.simulation.timeScale > 0.0f
@@ -1208,7 +1262,8 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         if (useRuntimeScheduler && world.lifecycle.runtimeLifecycleFixedUpdateCount > 0)
             if (auto callback = m_runtimeLifecycleFixedUpdate)
                 callback(world.simulation.admittedFixedDeltaTime);
-        m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
+        if (IsOwnerThreadOrUnset())
+            m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
         if (!current())
             return false;
     }
@@ -1227,7 +1282,8 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         }
         if (!TransformECSStore::Instance().IsFrameCacheActive())
             FlushPersistentPromotions();
-        m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
+        if (IsOwnerThreadOrUnset())
+            m_lastFrameProfile.fixedUpdateMs += ProfileMsSince(phaseStart);
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Control;
         EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformToPhysics);
         if (!current())
@@ -1240,12 +1296,15 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         // admitted dt belongs to this step even when settings changed while waiting.
         FlushPendingBroadphase();
         SyncCollidersToPhysics(world.simulation.admittedFixedDeltaTime);
+        FindOrCreateFixedStepTiming(world, world.simulation.fixedStepIndex)->fixedUpdateEndNs =
+            GameFrameClockNanoseconds();
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Integration;
         EmitRuntimeFrameBarrier(RuntimeFrameBarrier::PhysicsSimulation);
         if (!current())
             return false;
     }
     if (world.simulation.fixedPhase == RuntimeWorld::FixedPhase::Integration) {
+        const uint64_t initialStepIndex = world.simulation.fixedStepIndex;
         const auto accountFixed = [&](uint32_t completedTicks, bool failed) {
             auto &simulation = world.simulation;
             const auto dt = simulation.admittedFixedDeltaTime;
@@ -1260,7 +1319,8 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
             simulation.fixedTimeAccumulator -= double(dt) * completedTicks;
             if (world.inputTimeline && world.inputTimeline->automaticFrame)
                 world.inputTimeline->fixedTime += double(dt) * completedTicks;
-            m_lastFrameProfile.fixedSteps += completedTicks;
+            if (IsOwnerThreadOrUnset())
+                m_lastFrameProfile.fixedSteps += completedTicks;
         };
         auto &physics = PhysicsWorld::Instance();
         const bool pending = physics.HasPendingStep();
@@ -1283,16 +1343,32 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 Pause();
                 throw;
             }
-            m_lastFrameProfile.physicsStepMs += ProfileMsSince(phaseStart);
-            m_lastFrameProfile.physicsPrepareMs += profile.prepareNs * 1e-6;
-            m_lastFrameProfile.physicsCCDMs += profile.ccdNs * 1e-6;
-            m_lastFrameProfile.physicsJoltMs += profile.joltNs * 1e-6;
-            m_lastFrameProfile.physicsFinishMs += profile.finishNs * 1e-6;
+            if (IsOwnerThreadOrUnset()) {
+                m_lastFrameProfile.physicsStepMs += ProfileMsSince(phaseStart);
+                m_lastFrameProfile.physicsPrepareMs += profile.prepareNs * 1e-6;
+                m_lastFrameProfile.physicsCCDMs += profile.ccdNs * 1e-6;
+                m_lastFrameProfile.physicsJoltMs += profile.joltNs * 1e-6;
+                m_lastFrameProfile.physicsFinishMs += profile.finishNs * 1e-6;
+            }
             if (!completed)
                 return false;
             completedTicks = world.physics->completedFixedTicks;
         }
         accountFixed(completedTicks, false);
+        if (auto *stepTiming = FindOrCreateFixedStepTiming(world, initialStepIndex)) {
+            stepTiming->stepIndex = world.simulation.completedFixedStepIndex;
+            stepTiming->batchedTicks = completedTicks;
+            if (world.simulation.fixedHasPhysics) {
+                stepTiming->physicsSubmitNs = world.physics->lastStepSubmitNs;
+                stepTiming->physicsCompleteNs = world.physics->lastStepCompleteNs;
+                stepTiming->physicsDeviceNs = world.physics->lastStepDeviceNs;
+            } else {
+                const uint64_t nowNs = GameFrameClockNanoseconds();
+                stepTiming->physicsSubmitNs = nowNs;
+                stepTiming->physicsCompleteNs = nowNs;
+                stepTiming->physicsDeviceNs = 0;
+            }
+        }
         if (world.simulation.fixedHasPhysics)
             world.physics->stepIndex = world.simulation.fixedStepIndex;
         // Mark before user collision callbacks: a Pause or delayed publication
@@ -1307,8 +1383,11 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
         // are not replayed. Stop/epoch changes invalidate the retained batch.
         if (world.simulation.fixedHasPhysics) {
             const auto phaseStart = ProfileClock::now();
-            m_lastFrameProfile.contactEvents += static_cast<double>(PhysicsWorld::Instance().DispatchContactEvents());
-            m_lastFrameProfile.physicsEventsMs += ProfileMsSince(phaseStart);
+            const double events = static_cast<double>(PhysicsWorld::Instance().DispatchContactEvents());
+            if (IsOwnerThreadOrUnset()) {
+                m_lastFrameProfile.contactEvents += events;
+                m_lastFrameProfile.physicsEventsMs += ProfileMsSince(phaseStart);
+            }
         }
         if (!current() || !validWorld())
             return false;
@@ -1319,9 +1398,13 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
             // The world published one completed GPU generation. Invalidating
             // consumers here does not read every body back into Transform.
             PublishPhysicsStateToRenderer();
-            m_lastFrameProfile.syncRigidbodiesMs += ProfileMsSince(phaseStart);
+            PhysicsWorld::Instance().PublishFixedTopologyEdits(*world.physics);
+            if (IsOwnerThreadOrUnset())
+                m_lastFrameProfile.syncRigidbodiesMs += ProfileMsSince(phaseStart);
         }
         world.simulation.publishedFixedStepIndex = world.simulation.completedFixedStepIndex;
+        FindOrCreateFixedStepTiming(world, world.simulation.publishedFixedStepIndex)->publishedNs =
+            GameFrameClockNanoseconds();
         world.simulation.fixedPhase = RuntimeWorld::FixedPhase::PostNotification;
         if (!current())
             return false;
@@ -1334,6 +1417,13 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
     }
     if (!RuntimeResultsReady(RuntimeFrameBarrier::PhysicsPostScript) || !current())
         return false;
+    if (auto failure = std::exchange(world.physics->deferredFixedFailure, {})) {
+        PhysicsWorld::Instance().FailStep(*world.physics);
+        world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;
+        world.simulation.pausedStepPending = false;
+        Pause();
+        std::rethrow_exception(failure);
+    }
     world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Idle;
     return true;
 }
@@ -1341,7 +1431,8 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
 void SceneManager::FlushPendingBroadphase()
 {
     auto &world = CurrentWorld();
-    MeshCollider::FlushCompletedCooking();
+    if (IsOwnerThreadOrUnset())
+        MeshCollider::FlushCompletedCooking();
     auto &store = PhysicsECSStore::Instance();
     auto &pw = PhysicsWorld::Instance();
     if (!pw.IsInitialized())
@@ -1428,5 +1519,452 @@ void SceneManager::ForceAllBodiesToCurrentTransform()
         glm::vec3 pos = tf->GetPosition();
         pw.SetBodyPosition(col->GetBodyId(), pos, rot);
     });
+}
+
+WorldSnapshot SceneManager::SaveWorldSnapshot(uint64_t worldId)
+{
+    if (!IsOwnerThreadOrUnset())
+        throw std::logic_error("World snapshots require the engine owner thread");
+    RuntimeWorld *world = worldId == 0 ? &CurrentWorld() : FindRuntimeWorld(worldId);
+    if (!world)
+        throw std::invalid_argument("SaveWorldSnapshot: world not found");
+    return WorldSnapshot::Capture(*world);
+}
+
+void SceneManager::RestoreWorldSnapshot(uint64_t worldId, const WorldSnapshot &snapshot)
+{
+    if (!IsOwnerThreadOrUnset())
+        throw std::logic_error("World snapshots require the engine owner thread");
+    RuntimeWorld *world = worldId == 0 ? &CurrentWorld() : FindRuntimeWorld(worldId);
+    if (!world)
+        throw std::invalid_argument("RestoreWorldSnapshot: world not found");
+    WorldSnapshot::Restore(*world, snapshot);
+}
+
+size_t SceneManager::ResetWorldsMasked(const std::vector<uint64_t> &worldIds, const std::vector<uint8_t> &mask,
+                                       const std::vector<const WorldSnapshot *> &snapshots)
+{
+    if (!IsOwnerThreadOrUnset())
+        throw std::logic_error("World snapshot restore requires the engine owner thread");
+    if (worldIds.size() != mask.size())
+        throw std::invalid_argument("ResetWorldsMasked: worldIds and mask lengths must match");
+    if (snapshots.size() != 1 && snapshots.size() != worldIds.size())
+        throw std::invalid_argument("ResetWorldsMasked: snapshots must have length 1 or match worldIds");
+
+    struct SelectedEntry
+    {
+        RuntimeWorld *world = nullptr;
+        const WorldSnapshot *snapshot = nullptr;
+        uint32_t maskIndex = 0;
+        std::shared_ptr<const physics::inxphygpu::InxPhyGpuFixedPublication> gpuPublication;
+    };
+    std::vector<SelectedEntry> selected;
+    selected.reserve(worldIds.size());
+    for (size_t i = 0; i < worldIds.size(); ++i) {
+        if (!mask[i])
+            continue;
+        RuntimeWorld *w = FindRuntimeWorld(worldIds[i]);
+        const WorldSnapshot *snap = snapshots.size() == 1 ? snapshots[0] : snapshots[i];
+        if (!w || !snap)
+            throw std::invalid_argument("ResetWorldsMasked: invalid world or null snapshot");
+        WorldSnapshot::ValidateRestore(*w, *snap);
+        selected.push_back({w, snap, static_cast<uint32_t>(i), nullptr});
+    }
+    if (selected.empty())
+        return 0;
+
+    // Batch GPU world restores per shared InxPhyGpuSceneRuntime into one VRAM->VRAM submission.
+    using GpuRuntime = physics::inxphygpu::InxPhyGpuSceneRuntime;
+    std::unordered_map<GpuRuntime *, std::vector<size_t>> gpuGroups;
+    std::vector<size_t> cpuIndices;
+    for (size_t idx = 0; idx < selected.size(); ++idx) {
+        auto *w = selected[idx].world;
+        if (w->physics->UsesGpu())
+            gpuGroups[w->physics->nativeRuntime.get()].push_back(idx);
+        else
+            cpuIndices.push_back(idx);
+    }
+    for (auto &[runtime, groupIndices] : gpuGroups) {
+        std::vector<GpuRuntime::WorldSnapshotRestoreItem> items;
+        items.reserve(groupIndices.size());
+        for (size_t idx : groupIndices) {
+            const auto &entry = selected[idx];
+            items.push_back({entry.world->id, entry.maskIndex, &entry.snapshot->gpuState});
+        }
+        auto pub = runtime->RestoreWorldSnapshotsBatch(items);
+        for (size_t idx : groupIndices)
+            selected[idx].gpuPublication = pub;
+    }
+
+    if (cpuIndices.size() > 1 && JobSystem::IsAvailable()) {
+        std::vector<std::exception_ptr> cpuErrors(cpuIndices.size());
+        JobSystem::Get().ParallelFor(
+            static_cast<uint32_t>(cpuIndices.size()),
+            [&](uint32_t i) {
+                const auto &entry = selected[cpuIndices[i]];
+                try {
+                    WorldSnapshot::RestoreValidated(*entry.world, *entry.snapshot, nullptr, false);
+                } catch (...) {
+                    cpuErrors[i] = std::current_exception();
+                }
+            },
+            JobDomain::Physics, JobPriority::Critical);
+        for (auto &err : cpuErrors)
+            if (err)
+                std::rethrow_exception(err);
+    } else {
+        for (size_t idx : cpuIndices) {
+            const auto &entry = selected[idx];
+            WorldSnapshot::RestoreValidated(*entry.world, *entry.snapshot, nullptr, false);
+        }
+    }
+
+    for (const auto &[runtime, groupIndices] : gpuGroups) {
+        (void)runtime;
+        for (size_t idx : groupIndices) {
+            const auto &entry = selected[idx];
+            WorldSnapshot::RestoreValidated(*entry.world, *entry.snapshot, entry.gpuPublication, false);
+        }
+    }
+
+    for (const auto &entry : selected) {
+        const WorldExecutionScope scope(entry.world);
+        PublishPhysicsTransformsToRenderer();
+    }
+    return selected.size();
+}
+
+size_t SceneManager::ResetWorldsGpuPhysicsMasked(const std::vector<uint64_t> &worldIds,
+                                                 const std::shared_ptr<rhi::ComputeBuffer> &maskBuffer,
+                                                 uint64_t maskByteOffset, uint32_t maskMode,
+                                                 const std::vector<const WorldSnapshot *> &snapshots)
+{
+    if (!IsOwnerThreadOrUnset())
+        throw std::logic_error("World snapshot restore requires the engine owner thread");
+    if (worldIds.empty())
+        return 0;
+    if (!maskBuffer)
+        throw std::invalid_argument("ResetWorldsGpuPhysicsMasked requires a non-null GPU mask buffer");
+    if (snapshots.size() != 1 && snapshots.size() != worldIds.size())
+        throw std::invalid_argument("ResetWorldsGpuPhysicsMasked: snapshots must have length 1 or match worldIds");
+
+    using GpuRuntime = physics::inxphygpu::InxPhyGpuSceneRuntime;
+    struct ParticipantRestore
+    {
+        std::shared_ptr<PhysicsParticipant> owner;
+        PhysicsParticipant::MaskedRestorePreparation prepared;
+    };
+    struct Candidate
+    {
+        RuntimeWorld *world = nullptr;
+        const WorldSnapshot *snapshot = nullptr;
+        uint32_t maskIndex = 0;
+        std::vector<ParticipantRestore> participants;
+    };
+    std::unordered_map<GpuRuntime *, std::vector<Candidate>> groups;
+    std::unordered_set<uint64_t> seenIds;
+    seenIds.reserve(worldIds.size());
+    for (size_t i = 0; i < worldIds.size(); ++i) {
+        if (!seenIds.insert(worldIds[i]).second)
+            throw std::invalid_argument("ResetWorldsGpuPhysicsMasked: duplicate world id in batch");
+        RuntimeWorld *w = FindRuntimeWorld(worldIds[i]);
+        const WorldSnapshot *snap = snapshots.size() == 1 ? snapshots[0] : snapshots[i];
+        if (!w || (w->handle && w->handle->destroyRequested) || !snap)
+            throw std::invalid_argument("ResetWorldsGpuPhysicsMasked: invalid world or snapshot");
+        if (!w->physics->UsesGpu())
+            throw std::invalid_argument("ResetWorldsGpuPhysicsMasked requires GPU physics worlds");
+        const WorldExecutionScope participantScope(w);
+        WorldSnapshot::ValidateRestore(*w, *snap);
+        Candidate candidate{w, snap, static_cast<uint32_t>(i), {}};
+        size_t participantIndex = 0;
+        for (const auto &weak : w->physics->participants)
+            if (auto owner = weak.lock(); owner && !owner->IsRetired()) {
+                auto prepared = owner->PrepareMaskedRestoreCheckpoint(snap->participantStates.at(participantIndex++));
+                candidate.participants.push_back({std::move(owner), std::move(prepared)});
+            }
+        groups[w->physics->nativeRuntime.get()].push_back(std::move(candidate));
+    }
+    // Fix observations at the preceding complete boundary before any selected
+    // state can be overwritten. RW bindings below retain their frozen storage
+    // through the shared RHI copy-on-write path.
+    for (const auto &[runtime, candidates] : groups)
+        for (const auto &candidate : candidates) {
+            const WorldExecutionScope participantScope(candidate.world);
+            PhysicsWorld::Instance().FreezeParticipantOutputs(*candidate.world->physics);
+        }
+    for (auto &[runtime, candidates] : groups) {
+        std::vector<GpuRuntime::WorldSnapshotRestoreItem> items;
+        items.reserve(candidates.size());
+        for (const auto &cand : candidates) {
+            items.push_back({cand.world->id, cand.maskIndex, &cand.snapshot->gpuState});
+            auto &item = items.back();
+            for (const auto &participant : cand.participants) {
+                item.participantRanges.insert(item.participantRanges.end(), participant.prepared.ranges.begin(),
+                                               participant.prepared.ranges.end());
+                item.participantUploads.insert(item.participantUploads.end(), participant.prepared.uploads.begin(),
+                                                participant.prepared.uploads.end());
+            }
+        }
+        auto pub = runtime->RestoreWorldSnapshotsDeviceMask(maskBuffer, maskByteOffset, maskMode, items);
+        for (const auto &cand : candidates) {
+            for (const auto &participant : cand.participants)
+                participant.owner->AcceptMaskedRestoreCheckpoint(participant.prepared);
+            auto &domain = *cand.world->physics;
+            domain.nativeFixedPublication = pub;
+            domain.restoredJointPublication = pub->HasRestoredJointState() ? pub : nullptr;
+            domain.requestedMotion.clear();
+            domain.cachedJointMotion.clear();
+            domain.presentationPoseReads.reset();
+            domain.queryGeneration.fetch_add(1, std::memory_order_release);
+            domain.rendering.ready.reset();
+            domain.rendering.pendingAsync.reset();
+            domain.rendering.acceptedKeys.reset();
+            domain.RequestInxPhyGpuAuthorPresentation();
+        }
+    }
+    return worldIds.size();
+}
+
+size_t SceneManager::StepWorldsParallel(const std::vector<uint64_t> &worldIds, float deltaTime, bool runFixedUpdate)
+{
+    if (!IsOwnerThreadOrUnset())
+        throw std::logic_error("StepWorldsParallel requires the engine owner thread");
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0f)
+        throw std::invalid_argument("StepWorldsParallel: deltaTime must be positive and finite");
+    if (worldIds.empty())
+        return 0;
+
+    std::vector<RuntimeWorld *> worlds;
+    worlds.reserve(worldIds.size());
+    std::unordered_set<uint64_t> seenIds;
+    seenIds.reserve(worldIds.size());
+    for (uint64_t id : worldIds) {
+        if (!seenIds.insert(id).second)
+            throw std::invalid_argument("StepWorldsParallel: duplicate world id in batch");
+        RuntimeWorld *w = FindRuntimeWorld(id);
+        if (!w || (w->handle && w->handle->destroyRequested))
+            throw std::invalid_argument("StepWorldsParallel: world not found or retiring");
+        if (!w->simulation.isPlaying)
+            throw std::logic_error("StepWorldsParallel requires active Play worlds");
+        if (w->simulation.fixedPhase == RuntimeWorld::FixedPhase::Failed)
+            throw std::runtime_error("StepWorldsParallel: physical step previously failed on target world");
+        if (w->frame.phase != RuntimeWorld::FramePhase::Idle || w->simulation.fixedExecuting ||
+            w->physics->retainingSceneTopology ||
+            w->simulation.fixedPhase != RuntimeWorld::FixedPhase::Idle || w->physics->stepPending)
+            throw std::logic_error("StepWorldsParallel requires worlds at an idle frame boundary");
+        worlds.push_back(w);
+    }
+
+    // Callbacks can retire other members while this batch still holds their
+    // native owners. The execution scope also prevents reentrant Fixed admission.
+    struct FixedBatchScope
+    {
+        const std::vector<RuntimeWorld *> &worlds;
+        explicit FixedBatchScope(const std::vector<RuntimeWorld *> &selected) : worlds(selected)
+        {
+            for (auto *world : worlds) {
+                ++world->executionScopes;
+                world->simulation.fixedExecuting = true;
+            }
+        }
+        ~FixedBatchScope()
+        {
+            for (auto *world : worlds) {
+                world->simulation.fixedExecuting = false;
+                --world->executionScopes;
+            }
+        }
+    } batchScope(worlds);
+    const auto live = [](const RuntimeWorld &world) {
+        return world.simulation.isPlaying && !world.handle->destroyRequested && !world.physics->retiring;
+    };
+    if (!runFixedUpdate && worlds.size() > 1 && JobSystem::IsAvailable()) {
+        JobSystem::Get().ParallelFor(
+            static_cast<uint32_t>(worlds.size()),
+            [&](uint32_t index) {
+                RuntimeWorld *w = worlds[index];
+                if (!live(*w))
+                    return;
+                auto &tfStore = *w->stores.transforms;
+                for (const auto &scene : w->scenes.loaded)
+                    if (scene)
+                        tfStore.SyncSceneWorldMatrices(scene.get());
+                if (w->scenes.persistent)
+                    tfStore.SyncSceneWorldMatrices(w->scenes.persistent.get());
+            },
+            JobDomain::Runtime, JobPriority::Critical);
+    }
+    auto &physics = PhysicsWorld::Instance();
+    std::vector<PhysicsDomain *> physicsDomains;
+    physicsDomains.reserve(worlds.size());
+
+    for (RuntimeWorld *world : worlds) {
+        if (!live(*world))
+            continue;
+        const WorldExecutionScope worldScope(world);
+        const bool wasStepping = world->simulation.isStepping;
+        if (world->simulation.isPaused)
+            world->simulation.isStepping = true;
+        struct SteppingRestore
+        {
+            RuntimeWorld &target;
+            bool previous;
+            ~SteppingRestore()
+            {
+                target.simulation.isStepping = previous;
+            }
+        } steppingRestore{*world, wasStepping};
+
+        auto &sim = world->simulation;
+        const auto epoch = sim.simulationEpoch;
+        const auto current = [&] { return live(*world) && sim.simulationEpoch == epoch; };
+        sim.admittedFixedDeltaTime = deltaTime;
+        sim.admittedFixedUnscaledDeltaTime =
+            sim.timeScale > 0.0f ? static_cast<double>(deltaTime / sim.timeScale) : 0.0;
+        ++sim.fixedStepIndex;
+        const uint64_t admittedNs = GameFrameClockNanoseconds();
+        auto *stepTiming = FindOrCreateFixedStepTiming(*world, sim.fixedStepIndex);
+        stepTiming->admittedNs = admittedNs;
+        stepTiming->fixedUpdateStartNs = admittedNs;
+        sim.fixedTime += static_cast<double>(deltaTime);
+        sim.fixedUnscaledTime += sim.admittedFixedUnscaledDeltaTime;
+
+        for (const auto &scene : world->scenes.loaded) {
+            if (scene)
+                scene->ProcessPendingStarts();
+            if (!current())
+                break;
+        }
+        if (!current())
+            continue;
+        if (world->scenes.persistent)
+            world->scenes.persistent->ProcessPendingStarts();
+        if (!current())
+            continue;
+
+        FlushPendingBroadphase();
+        if (runFixedUpdate) {
+            RuntimeLifecycleScopeEnd lifecycleEnd{*world, m_runtimeLifecycleEnd};
+            const bool useScheduler = BeginRuntimeLifecycleFrame();
+            if (current() && useScheduler && world->lifecycle.runtimeLifecycleFixedUpdateCount > 0 &&
+                m_runtimeLifecycleFixedUpdate)
+                m_runtimeLifecycleFixedUpdate(deltaTime);
+            if (!current())
+                continue;
+            std::vector<uint64_t> sceneWorlds;
+            for (const auto &scene : world->scenes.loaded)
+                if (scene)
+                    sceneWorlds.push_back(scene->GetWorldId());
+            if (world->scenes.persistent)
+                sceneWorlds.push_back(world->scenes.persistent->GetWorldId());
+            for (uint64_t sceneId : sceneWorlds) {
+                if (auto *scene = GetSceneByWorldId(sceneId))
+                    scene->FixedUpdate(deltaTime);
+                if (!current())
+                    break;
+            }
+            if (!current())
+                continue;
+            if (!TransformECSStore::Instance().IsFrameCacheActive())
+                FlushPersistentPromotions();
+            EmitRuntimeFrameBarrier(RuntimeFrameBarrier::TransformToPhysics);
+        }
+        if (!current())
+            continue;
+
+        FlushPendingBroadphase();
+        SyncCollidersToPhysics(deltaTime);
+        FindOrCreateFixedStepTiming(*world, sim.fixedStepIndex)->fixedUpdateEndNs = GameFrameClockNanoseconds();
+
+        const bool hasPhysics = physics.HasPendingControl() ||
+                                PhysicsECSStore::Instance().GetAliveRigidbodyCount(*world) > 0 ||
+                                physics.HasActiveParticipants();
+        sim.fixedHasPhysics = hasPhysics;
+        if (hasPhysics)
+            physicsDomains.push_back(world->physics.get());
+    }
+    for (auto *domain : physicsDomains)
+        if (live(domain->owner))
+            domain->owner.simulation.fixedPhase = RuntimeWorld::FixedPhase::Integration;
+
+    size_t published = 0;
+    const auto publish = [&](RuntimeWorld &target) {
+        if (!live(target))
+            return;
+        auto *world = &target;
+        const WorldExecutionScope worldScope(&target);
+        auto &sim = world->simulation;
+        const auto epoch = sim.simulationEpoch;
+        const auto current = [&] { return live(target) && sim.simulationEpoch == epoch; };
+        const uint32_t ticks =
+            (sim.fixedHasPhysics && world->physics->completedFixedTicks > 0) ? world->physics->completedFixedTicks : 1u;
+        const uint32_t extraTicks = ticks - 1u;
+        sim.completedFixedStepIndex = sim.fixedStepIndex + extraTicks;
+        for (uint32_t t = 0; t < extraTicks; ++t) {
+            sim.fixedTime += static_cast<double>(deltaTime);
+            sim.fixedUnscaledTime += sim.admittedFixedUnscaledDeltaTime;
+        }
+        sim.fixedStepIndex += extraTicks;
+        sim.fixedTimeAccumulator = (std::max)(0.0, sim.fixedTimeAccumulator - static_cast<double>(deltaTime) * ticks);
+        if (auto *stepTiming = FindOrCreateFixedStepTiming(*world, sim.completedFixedStepIndex)) {
+            stepTiming->stepIndex = sim.completedFixedStepIndex;
+            stepTiming->batchedTicks = ticks;
+            if (sim.fixedHasPhysics) {
+                stepTiming->physicsSubmitNs = world->physics->lastStepSubmitNs;
+                stepTiming->physicsCompleteNs = world->physics->lastStepCompleteNs;
+                stepTiming->physicsDeviceNs = world->physics->lastStepDeviceNs;
+            } else {
+                const uint64_t nowNs = GameFrameClockNanoseconds();
+                stepTiming->physicsSubmitNs = nowNs;
+                stepTiming->physicsCompleteNs = nowNs;
+                stepTiming->physicsDeviceNs = 0;
+            }
+        }
+        if (sim.fixedHasPhysics) {
+            sim.fixedPhase = RuntimeWorld::FixedPhase::Publication;
+            world->physics->stepIndex = sim.fixedStepIndex;
+            (void)physics.DispatchContactEvents();
+            if (!current())
+                return;
+            PublishPhysicsStateToRenderer();
+            if (!current())
+                return;
+            physics.PublishFixedTopologyEdits(*world->physics);
+        }
+        sim.publishedFixedStepIndex = sim.completedFixedStepIndex;
+        FindOrCreateFixedStepTiming(*world, sim.publishedFixedStepIndex)->publishedNs = GameFrameClockNanoseconds();
+        ++published;
+        if (runFixedUpdate) {
+            sim.fixedPhase = RuntimeWorld::FixedPhase::PostStep;
+            EmitRuntimeFrameBarrier(RuntimeFrameBarrier::PhysicsToTransform);
+        }
+        if (current())
+            sim.fixedPhase = RuntimeWorld::FixedPhase::Idle;
+    };
+    const auto failures = physics.StepDomainsParallel(physicsDomains, deltaTime, publish);
+    for (auto *world : worlds)
+        if (!world->simulation.fixedHasPhysics)
+            publish(*world);
+
+    // Finish unrelated worlds before surfacing the batch's first error.
+    std::exception_ptr firstFailure;
+    for (const auto &failure : failures) {
+        auto &world = failure.domain->owner;
+        if (!live(world))
+            continue;
+        if (!firstFailure)
+            firstFailure = failure.error;
+        world.simulation.fixedPhase = RuntimeWorld::FixedPhase::Failed;
+        try {
+            std::rethrow_exception(failure.error);
+        } catch (const std::exception &error) {
+            ReportFailedPhysicsWorld(world, error.what());
+        } catch (...) {
+            ReportFailedPhysicsWorld(world, "Unknown error during the physical step");
+        }
+    }
+    if (firstFailure)
+        std::rethrow_exception(firstFailure);
+    return published;
 }
 } // namespace infernux

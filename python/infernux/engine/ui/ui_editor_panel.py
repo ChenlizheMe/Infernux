@@ -1139,7 +1139,7 @@ class UIEditorPanel(UIEditorCanvasOps, UIEditorGeometryMixin, UIEditorAlignmentM
                     if cgo.id != hovered_canvas_id:
                         continue
                     pp = self._canvas_panel_positions.get(cgo.id, [0.0, 0.0])
-                    ox = area_min_x + pp[0] * self._zoom
+                    area_min_x + pp[0] * self._zoom
                     oy = area_min_y + pp[1] * self._zoom
                     ct_y = round(oy + self._pan_y)
                     in_header = inp.mouse_y < ct_y

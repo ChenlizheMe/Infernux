@@ -12,6 +12,7 @@ import uuid
 from typing import Any
 
 from infernux.engine.path_utils import is_path_within, resolved_path
+from infernux.engine.filesystem import replace_path
 
 
 _MAX_COMMAND_BYTES = 64 * 1024
@@ -1368,7 +1369,7 @@ def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
             json.dump(payload, stream, ensure_ascii=False)
             stream.write("\n")
             stream.flush()
-        os.replace(temporary_path, path)
+        replace_path(temporary_path, path)
     except Exception:
         try:
             os.remove(temporary_path)

@@ -182,8 +182,7 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
                 if normalized not in selected_paths:
                     selected_paths.add(normalized)
                     selected.append(file_path)
-    # Packaged projects contain only curated bytecode, which cannot be
-    # inspected cheaply. Preserve the existing unconditional player behavior.
+    # Players load packaged bytecode, so skip source-level discovery there.
     selected.extend(bytecode)
     return selected
 

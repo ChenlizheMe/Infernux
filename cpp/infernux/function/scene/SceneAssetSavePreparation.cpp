@@ -1,12 +1,12 @@
 #include "SceneAssetSavePreparation.h"
-#include "Scene.h"
 #include "MeshRenderer.h"
 #include "RuntimeWorld.h"
+#include "Scene.h"
 
+#include <filesystem>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <platform/filesystem/InxPath.h>
-#include <filesystem>
 #include <unordered_map>
 
 namespace infernux
@@ -48,7 +48,8 @@ void PrepareSceneAssetReferencesForSave(const Scene &scene)
                         if (guid.empty()) {
                             const auto imported = database->ImportAsset(path);
                             if (!imported.succeeded)
-                                throw std::runtime_error("Scene material import failed: " + path + ": " + imported.error);
+                                throw std::runtime_error("Scene material import failed: " + path + ": " +
+                                                         imported.error);
                             guid = imported.guid;
                         }
                     }

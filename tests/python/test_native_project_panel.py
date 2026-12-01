@@ -43,7 +43,7 @@ def test_asset_creation_writes_current_documents_and_imports_guids(engine, tmp_p
     assert ok, error
     material_path = directory / "NewMaterial.mat"
     document = json.loads(material_path.read_text(encoding="utf-8"))
-    assert document["shaders"]["vertex"]["shader_id"] == "Standard"
+    assert document["shaders"]["vertex"]["shader_id"] == "infernux/standard"
     assert document["shaders"]["fragment"]["shader_id"] == "infernux/lit"
     assert document["name"] == "NewMaterial" and document["builtin"] is False
     material = InxMaterial()
@@ -74,6 +74,101 @@ def test_asset_creation_writes_current_documents_and_imports_guids(engine, tmp_p
     group = parse_render_effect_document(group_path.read_text(encoding="utf-8"))
     assert isinstance(group, RenderEffectGroupAsset) and group.entries == ()
     assert database.get_guid_from_path(str(group_path))
+
+
+@pytest.mark.parametrize("via_panel", [True, False])
+def test_material_creation_during_catalog_commit(engine, tmp_path, via_panel):
+    import time
+    from types import SimpleNamespace
+
+    from infernux.engine._bootstrap_wiring import BootstrapWiringMixin
+    from infernux.engine.interaction import CommandSource, EditorInteractionCore
+    from infernux.engine.resources_manager import ResourcesManager
+    from infernux.engine.ui.core_panel_interactions import project_panel_interaction
+    from infernux.engine.ui.project_file_ops import get_unique_name
+    from infernux.engine.undo import UndoManager
+
+    class Bootstrap(BootstrapWiringMixin):
+        pass
+
+    database = engine.get_asset_database()
+    resources = ResourcesManager(database.project_root, engine)
+    core = EditorInteractionCore()
+    history = UndoManager(core.action_journal)
+    directory = Path(database.assets_root) / tmp_path.name
+    directory.mkdir()
+    assert create_material(str(directory), "External")
+    external = directory / "External.mat"
+    created = directory / "Created.mat"
+    panel = ProjectPanel()
+    panel.set_root_path(database.project_root)
+    assert panel.set_current_path(str(directory))
+    core.project_assets.configure(database.project_root, database)
+    core.project_asset_interactions.configure(
+        unique_name=get_unique_name,
+        create=lambda _kind, folder, name, _variant: create_material(folder, name, database),
+        open_asset=lambda *_: False,
+        reveal=lambda *_: False,
+        read_external_clipboard=lambda: (),
+        request_delete=lambda *_: False,
+    )
+    core.panels.register_type("project", project_panel_interaction(
+        core.project_asset_interactions, core.navigation, core.tree_views, core.directory_navigation,
+    ))
+    core.panels.bind_view("project", "project", panel)
+    bootstrap = Bootstrap()
+    bootstrap.interaction_core = core
+    bootstrap.engine = SimpleNamespace(_play_mode_manager=None)
+    bootstrap.project_panel = panel
+    bootstrap._register_core_editor_commands(
+        SimpleNamespace(get_registered_types=lambda: {}), SimpleNamespace(),
+    )
+    core.focus.activate_panel("project", view_id="project")
+
+    try:
+        receipt = resources.request_catalog_refresh()
+        deadline = time.monotonic() + 20
+        while external.as_posix() not in database.last_refresh_imported_paths:
+            assert time.monotonic() < deadline, "refresh did not reach catalog commit"
+            assert not database.try_commit_refresh()
+            time.sleep(.001)
+        with pytest.raises(RuntimeError, match="refresh commit is pending"):
+            database.import_asset(str(external))
+
+        if via_panel:
+            result = core.commands.execute(
+                "asset.create", source=CommandSource.CONTEXT_MENU,
+                payload={"kind": "material", "base_name": "Created", "extension": ".mat"},
+            )
+            assert result.accepted, result.message
+            assert not created.exists() and not receipt.done()
+            assert not core.action_journal.applied_entries()
+            # The queued command owns the original directory even after navigation.
+            assert panel.set_current_path(database.assets_root)
+            deadline = time.monotonic() + 20
+            while not created.exists():
+                assert time.monotonic() < deadline, "queued creation never completed"
+                resources.process_pending_reloads()
+                time.sleep(.001)
+            assert Path(panel.get_current_path()) == Path(database.assets_root)
+        else:
+            result = core.project_asset_interactions.create(
+                "material", str(directory), "Created", ".mat",
+            )
+            assert Path(result) == created
+
+        receipt.result(timeout=0)
+        guid = database.get_guid_from_path(str(created))
+        assert guid and database.get_guid_from_path(str(external))
+        assert len(core.action_journal.applied_entries()) == 1
+        history.undo()
+        assert not created.exists() and not Path(str(created) + ".meta").exists()
+        history.redo()
+        assert database.get_guid_from_path(str(created)) == guid
+    finally:
+        resources.cleanup()
+        core.shutdown()
+        history.shutdown()
 
 
 def test_create_prefab_links_source_to_the_imported_saved_asset(engine, scene, tmp_path):

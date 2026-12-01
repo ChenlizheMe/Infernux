@@ -8,7 +8,14 @@ from typing import Callable, Optional
 from infernux.debug import Debug
 from infernux.engine.i18n import t
 
-from .editor_modal import begin_editor_modal, end_editor_modal
+from .editor_modal import (
+    PROGRESS_MODAL_HEIGHT,
+    PROGRESS_MODAL_WIDTH,
+    begin_editor_modal,
+    end_editor_modal,
+    render_editor_activity_progress,
+    render_editor_activity_status,
+)
 
 
 @dataclass(slots=True)
@@ -178,11 +185,9 @@ class AssetImportProgressService:
         if transaction is None:
             return
         self._transaction = None
-        try:
-            transaction.complete(bool(success), str(message or ""))
-        finally:
-            if self._registered_service is not None:
-                self._registered_service.deactivate(self.MODAL_ID)
+        if self._registered_service is not None:
+            self._registered_service.deactivate(self.MODAL_ID)
+        transaction.complete(bool(success), str(message or ""))
 
     def render(self, ctx) -> bool:
         transaction = self._transaction
@@ -195,15 +200,15 @@ class AssetImportProgressService:
             title=title,
             semantic_id=self.MODAL_ID,
             request_open=not transaction.presented_phase,
-            width=520.0,
-            height=170.0,
+            width=PROGRESS_MODAL_WIDTH,
+            height=PROGRESS_MODAL_HEIGHT,
         ):
             return False
         ctx.text_wrapped(transaction.message)
         ctx.spacing()
-        ctx.progress_bar(float(transaction.progress), -1.0, 22.0, "")
+        render_editor_activity_progress(ctx, float(transaction.progress), height=22.0)
         ctx.spacing()
-        ctx.text_wrapped(transaction.path)
+        render_editor_activity_status(ctx, transaction.path)
         end_editor_modal(ctx)
         transaction.presented_phase = transaction.phase
         return True

@@ -1,12 +1,12 @@
-#include "InxRenderer.h"
 #include "GameScreenOutputs.h"
-#include "InxVkCoreModular.h"
+#include "InxRenderer.h"
 #include "SceneRenderGraph.h"
 #include "ScriptableRenderContext.h"
 #include "gui/InxGUI.h"
 #include "particle/ParticleGpuSystemManager.h"
-#include "vk/RenderGraph.h"
+#include "rhi/RhiBackendHost.h"
 #include <algorithm>
+#include <function/scene/LightingData.h>
 #include <function/scene/SceneManager.h>
 #include <numeric>
 
@@ -78,6 +78,9 @@ RendererFrameTelemetrySnapshot InxRenderer::GetFrameTelemetrySnapshot()
         snapshot.gameRenderGraphCurrentExecuted = m_gameRenderGraph->HasExecutedCurrentGraph();
         snapshot.gameRenderGraphPassNames = m_gameRenderGraph->GetExecutedPassNames();
         snapshot.gameRenderGraphDebug = m_gameRenderGraph->GetDebugString();
+        const auto transition = m_gameLightingTransitions.find(m_gameRenderGraph->GetCachedCameraView().cameraId);
+        if (transition != m_gameLightingTransitions.end() && transition->second.graph)
+            snapshot.gameRenderGraphDebug += "\nPending lighting graph:\n" + transition->second.graph->GetDebugString();
         snapshot.gameShadowViewCount = m_gameRenderGraph->GetCameraShadowViewCount();
         snapshot.gameShadowAssignmentCount = m_gameRenderGraph->GetCameraShadowAssignmentCount();
         snapshot.gameShadowResourceIdentity = m_gameRenderGraph->GetShadowResourceIdentity();
@@ -246,37 +249,55 @@ RendererFramePerformanceSnapshot InxRenderer::GetFramePerformanceWindow() const
         snapshot.unavailableGpuFrames += sample.gpuSlotUnavailable;
     }
 
-    const auto summarize = [](std::vector<double> values) {
+    std::vector<double> scratch;
+    scratch.reserve(count);
+    const auto metric = [&](auto select) {
         UIPerformanceMetricStats stats;
-        stats.sampleCount = values.size();
-        if (values.empty())
+        stats.sampleCount = count;
+        if (count == 0)
             return stats;
-
-        stats.meanMs = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
-        std::sort(values.begin(), values.end());
-        const auto percentile = [&values](double fraction) {
-            if (values.size() == 1)
-                return values.front();
-            const double position = fraction * static_cast<double>(values.size() - 1);
+        scratch.clear();
+        double sum = 0.0;
+        double minVal = (std::numeric_limits<double>::max)();
+        double maxVal = std::numeric_limits<double>::lowest();
+        for (const auto &sample : m_framePerformanceHistory) {
+            const double val = select(sample);
+            scratch.push_back(val);
+            sum += val;
+            if (val < minVal)
+                minVal = val;
+            if (val > maxVal)
+                maxVal = val;
+        }
+        stats.meanMs = sum / static_cast<double>(count);
+        stats.maxMs = maxVal;
+        if (minVal == maxVal || count == 1) {
+            stats.medianMs = minVal;
+            stats.p95Ms = minVal;
+            stats.p99Ms = minVal;
+            return stats;
+        }
+        const auto selectFraction = [&](double fraction, size_t partitionEnd) {
+            const double position = fraction * static_cast<double>(count - 1);
             const size_t lower = static_cast<size_t>(std::floor(position));
             const size_t upper = static_cast<size_t>(std::ceil(position));
+            std::nth_element(scratch.begin(), scratch.begin() + static_cast<ptrdiff_t>(upper),
+                             scratch.begin() + static_cast<ptrdiff_t>(partitionEnd));
+            const double upperVal = scratch[upper];
             if (lower == upper)
-                return values[lower];
-            return values[lower] + (values[upper] - values[lower]) * (position - static_cast<double>(lower));
+                return std::pair<double, size_t>{upperVal, upper};
+            const double lowerVal = *std::max_element(scratch.begin(), scratch.begin() + static_cast<ptrdiff_t>(upper));
+            return std::pair<double, size_t>{
+                lowerVal + (upperVal - lowerVal) * (position - static_cast<double>(lower)), upper};
         };
-        stats.medianMs = percentile(0.50);
-        stats.p95Ms = percentile(0.95);
-        stats.p99Ms = percentile(0.99);
-        stats.maxMs = values.back();
+        const auto [p99, end99] = selectFraction(0.99, count);
+        const auto [p95, end95] = selectFraction(0.95, end99 + 1);
+        const auto [p50, end50] = selectFraction(0.50, end95 + 1);
+        (void)end50;
+        stats.p99Ms = p99;
+        stats.p95Ms = p95;
+        stats.medianMs = p50;
         return stats;
-    };
-
-    const auto metric = [&](auto select) {
-        std::vector<double> values;
-        values.reserve(count);
-        for (const auto &sample : m_framePerformanceHistory)
-            values.push_back(select(sample));
-        return summarize(std::move(values));
     };
     snapshot.frame = metric([](const auto &sample) { return sample.frameMs; });
     snapshot.host = metric([](const auto &sample) { return sample.hostMs; });

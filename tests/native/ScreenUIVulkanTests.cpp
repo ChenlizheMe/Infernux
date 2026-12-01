@@ -1,15 +1,17 @@
+#include "PreparedVulkanGraphFixture.h"
 #include "ImGuiTestFont.h"
 #include <SDL3/SDL.h>
+#include <core/threading/JobSystem.h>
 #include <core/types/ShaderBuildStatistics.h>
-#include <function/renderer/InxVkCoreModular.h>
-#include <function/renderer/VkShaderCache.h>
+#include <function/renderer/vk/runtime/InxVkCoreModular.h>
+#include <function/renderer/vk/runtime/VkShaderCache.h>
 #include <function/renderer/gui/InxGUIContext.h>
 #include <function/renderer/gui/InxScreenUIRenderer.h>
 #include <function/renderer/gui/InxTextGeometry.h>
 #include <function/renderer/gui/InxTextLayout.h>
 #include <function/renderer/gui/UIMaterialTextureResolver.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
-#include <function/renderer/vk/RenderGraph.h>
+#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
@@ -17,6 +19,7 @@
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <function/resources/ShaderAsset/SlangUIModule.h>
 #include <function/scene/SceneManager.h>
+#include <function/scene/SceneRenderExtractor.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
@@ -28,6 +31,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <thread>
 #include <unordered_map>
 
 using namespace infernux;
@@ -290,6 +294,7 @@ int main(int argc, char **argv)
     config.enableValidationLayers = argc == 1;
     std::cout << "UI_BENCH_VALIDATION requested=" << config.enableValidationLayers << std::endl;
     assert(window && context.Initialize(window, config));
+    JobSystem::Initialize(2);
     auto &device = context.GetRhiDevice();
     rhi::SubmissionSerial epoch = 1;
     device.UseSubmissionSerials([&] { return epoch; });
@@ -421,11 +426,11 @@ int main(int argc, char **argv)
     viewGroupDesc.layout = globalsLayout;
     viewGroupDesc.buffers[0] = {0, rhi::BindingType::UniformBuffer, globalsBuffer, 0, sizeof(globalsData)};
     const auto globalsGroup = device.CreateBindGroup(viewGroupDesc);
-    const std::array<VkDescriptorSetLayout, 2> viewLayouts{device.Resolve(cameraLayout), device.Resolve(globalsLayout)};
+    const std::array<rhi::BindingLayoutHandle, 2> viewLayouts{cameraLayout, globalsLayout};
     const std::array<rhi::BindGroupHandle, 2> viewSets{cameraGroup, globalsGroup};
     InxScreenUIRenderer renderer;
-    assert(renderer.Initialize(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 4,
-                               viewLayouts));
+    assert(renderer.Initialize(device, rhi::PixelFormat::RGBA8UNorm, rhi::PixelFormat::D32SFloat,
+                               rhi::SampleCount::One, 4, viewLayouts));
     // Graph passes name their attachments explicitly, even for the target
     // whose built-in pipeline was already created during initialization.
     rhi::GraphicsRenderingSignature screenTarget;
@@ -500,18 +505,16 @@ int main(int argc, char **argv)
                                                  const MaterialTextureSampler *) {
             assert(guid == "white" && name == "detailTex");
             ++textureResolutions;
-            TextureResolveResult result;
+            rhi::MaterialTextureResolution result;
             if (textureFailed)
                 return result;
             if (texturePending) {
                 ++pendingTextureResolutions;
-                result.status = TextureResolveStatus::Pending;
+                result.status = rhi::MaterialTextureStatus::Pending;
                 return result;
             }
-            result.status = TextureResolveStatus::Ready;
-            result.binding.imageView = device.Resolve(view);
-            result.binding.sampler = device.Resolve(sampler);
-            result.binding.gpuView = whitePublication;
+            result.status = rhi::MaterialTextureStatus::Ready;
+            result.gpuView = whitePublication;
             return result;
         };
         renderer.SetMaterialTextureResolver(propertyTextureResolver);
@@ -748,7 +751,9 @@ int main(int argc, char **argv)
         float clearDepth = 0.0f;
         double renderMs = 0;
         InxScreenUIRenderer *activeRenderer = &renderer;
-        vk::RenderGraph graph;
+        InxScreenUIRenderer::Snapshot screenSnapshot;
+        infernux::RhiRenderGraph graphExecution;
+        infernux::test::PreparedVulkanGraph graph{graphExecution};
         vk::ResourceHandle color;
         auto buildGraph = [&] {
             graph.Destroy();
@@ -769,17 +774,21 @@ int main(int argc, char **argv)
                         // A shared writable buffer makes the red quad disappear.
                         activeRenderer->BeginFrame(128, 128);
                         activeRenderer->AddFilledRect(list, 8, 8, 56, 120, 1, 0, 0, 1);
-                        activeRenderer->Render(ctx.GetCommandBuffer(), list, 128, 128, 0, viewSets);
+                        activeRenderer->Render(rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, list, 128, 128, 0,
+                                               viewSets);
                         activeRenderer->BeginFrame(128, 128);
                         activeRenderer->AddFilledRect(list, 72, 8, 120, 120, 0, 1, 0, 1);
-                        activeRenderer->Render(ctx.GetCommandBuffer(), list, 128, 128, 3, viewSets);
+                        activeRenderer->Render(rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, list, 128, 128, 3,
+                                               viewSets);
                         return;
                     }
                     if (list == ScreenUIList::World)
-                        activeRenderer->RenderWorld(ctx.GetCommandBuffer(), 128, 128, camera, signature, frameSlot,
-                                                    cullingMask, viewSets, cameraView, cameraProjection, billboardView);
+                        activeRenderer->RenderWorld(rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, 128, 128,
+                                                    camera, signature, frameSlot, cullingMask, viewSets, cameraView,
+                                                    cameraProjection, billboardView);
                     else
-                        activeRenderer->Render(ctx.GetCommandBuffer(), list, 128, 128, frameSlot, viewSets);
+                        activeRenderer->Render(rhi::CommandRecordingHandle{ctx.GetCommandBuffer()}, list, 128, 128,
+                                               frameSlot, viewSets, screenSnapshot);
                     renderMs =
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 };
@@ -805,8 +814,19 @@ int main(int argc, char **argv)
             assert(graph.Compile());
         };
         auto frame = [&] {
+            const bool world = list == ScreenUIList::World;
+            if (world) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!activeRenderer->PrepareWorldPipelines(signature, cameraView, cullingMask, 0, 0xffffffffu)) {
+                    assert(std::chrono::steady_clock::now() < deadline);
+                    std::this_thread::yield();
+                }
+            }
+            const auto graphicsBefore = GetShaderBuildStatistics().graphicsPipelineCreationAttempts;
             begin();
-            graph.Execute(command);
+            infernux::test::RecordPreparedGraph(graphExecution, graph, command);
+            if (world)
+                assert(GetShaderBuildStatistics().graphicsPipelineCreationAttempts == graphicsBefore);
             VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -1349,7 +1369,7 @@ int main(int argc, char **argv)
         auto builtinSlot = std::make_shared<rhi::TextureGpuViewSlot>("ui-sampler-test");
         assert(builtinSlot->TryPublish(whitePublication));
         const auto inherited = ResolveBuiltinUIMaterialTexture(builtinSlot, device, nullptr);
-        assert(inherited.status == TextureResolveStatus::Ready && inherited.binding.gpuView == whitePublication);
+        assert(inherited.status == rhi::MaterialTextureStatus::Ready && inherited.gpuView == whitePublication);
         std::unordered_map<std::string, std::shared_ptr<InxMaterial>> samplerMaterials = {
             {dualScreenMaterial->GetGuid(), dualScreenMaterial}, {dualWorldMaterial->GetGuid(), dualWorldMaterial}};
         renderer.SetMaterialAssetResolver([&](const std::string &guid, uint64_t generation) {
@@ -1361,7 +1381,7 @@ int main(int argc, char **argv)
         {
             std::string guid;
             std::string name;
-            MaterialDescriptorSet::TextureBinding binding;
+            rhi::MaterialTextureResolution resolution;
         };
         std::vector<SamplerResolution> samplerResolutions;
         renderer.SetMaterialTextureResolver(
@@ -1370,7 +1390,7 @@ int main(int argc, char **argv)
                 assert(authoredSampler);
                 assert(*authoredSampler == (name == "detailTex" ? detailSampler : iconSampler));
                 auto resolved = ResolveBuiltinUIMaterialTexture(builtinSlot, device, authoredSampler);
-                samplerResolutions.push_back({guid, name, resolved.binding});
+                samplerResolutions.push_back({guid, name, resolved});
                 return resolved;
             });
         renderer.SetMaterialTextureGenerationResolver([](const std::string &) { return uint64_t{1}; });
@@ -1397,10 +1417,9 @@ int main(int argc, char **argv)
                 std::find_if(first, last, [](const auto &entry) { return entry.name == "detailTex"; });
             const auto iconEntry = std::find_if(first, last, [](const auto &entry) { return entry.name == "iconTex"; });
             assert(detailEntry != last && iconEntry != last);
-            const auto &detail = detailEntry->binding;
-            const auto &icon = iconEntry->binding;
-            assert(detail.imageView == icon.imageView);
-            assert(detail.sampler != icon.sampler);
+            const auto &detail = detailEntry->resolution;
+            const auto &icon = iconEntry->resolution;
+            assert(detail.gpuView->GetView() == icon.gpuView->GetView());
             assert(detail.gpuView->GetSampler() != icon.gpuView->GetSampler());
         };
         verifyDualMaterial(dualScreenMaterial, *dualScreenProperties);
@@ -1489,7 +1508,7 @@ int main(int argc, char **argv)
         const auto retirementsBeforeRemoval = retirement.GetStats().pushed;
         renderer.BeginFrame(128, 128);
         begin();
-        graph.Execute(command);
+        infernux::test::RecordPreparedGraph(graphExecution, graph, command);
         assert(renderer.GetMaterialPipelineVariantCount() == 0);
         assert(retirement.GetStats().pushed > retirementsBeforeRemoval);
         assert(std::find(releasedProgramKeys.begin(), releasedProgramKeys.end(), reloadedScreen->key) !=
@@ -1926,6 +1945,36 @@ int main(int argc, char **argv)
         assert(screenAfterRotateScale != screenAfter);
         screenPacket.reset();
 
+        // Completed UI can be presented through more than one GPU slot. Later
+        // edits to the live draw list must not change its uploaded geometry.
+        RenderWorldSnapshot renderWorld;
+        SceneRenderExtractor extractor;
+        (void)extractor.ExtractRuntimeFrame(renderWorld, SceneManager::Instance().CurrentWorld());
+        renderer.BeginFrame(128, 128);
+        renderer.AddFilledRect(list, 8, 8, 56, 56, 1, 0, 0, 1);
+        auto firstSnapshot = renderer.CaptureCompletedWorld(renderWorld.Acquire());
+        assert(firstSnapshot);
+        renderer.BeginFrame(128, 128);
+        renderer.AddFilledRect(list, 8, 8, 56, 56, 0, 1, 0, 1);
+        (void)extractor.ExtractRuntimeFrame(renderWorld, SceneManager::Instance().CurrentWorld());
+        auto secondSnapshot = renderer.CaptureCompletedWorld(renderWorld.Acquire());
+        assert(secondSnapshot);
+        const auto uploadsBeforeSnapshots = renderer.GetGeometryStats(list).uploads;
+        for (uint32_t slot = 0; slot < 4; ++slot) {
+            frameSlot = slot;
+            for (int colorChannel : {0, 1}) {
+                screenSnapshot = colorChannel == 0 ? firstSnapshot : secondSnapshot;
+                frame();
+                assert(device.ReadBuffer(output, 0, pixels.data(), pixels.size()));
+                const size_t center = (24 * 128 + 24) * 4;
+                assert(pixels[center + colorChannel] == 255 && pixels[center + 1 - colorChannel] == 0);
+            }
+        }
+        assert(renderer.GetGeometryStats(list).uploads - uploadsBeforeSnapshots == 2);
+        screenSnapshot.reset();
+        firstSnapshot.reset();
+        secondSnapshot.reset();
+
         // Cached screen poses are shared CPU state, but each GPU frame slot
         // must consume every change since its own last draw. Compare all four
         // slots with freshly published geometry, including overlapping changes
@@ -2126,8 +2175,8 @@ int main(int argc, char **argv)
         assert(uiOwners.at(sharedKey) == 1);
 
         auto replacementUI = std::make_unique<InxScreenUIRenderer>();
-        assert(replacementUI->Initialize(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
-                                         4, viewLayouts));
+        assert(replacementUI->Initialize(device, rhi::PixelFormat::RGBA8UNorm, rhi::PixelFormat::D32SFloat,
+                                         rhi::SampleCount::One, 4, viewLayouts));
         replacementUI->SetRetirementQueue(&retirement);
         replacementUI->SetMaterialProgramAcquire(acquireUI);
         replacementUI->SetMaterialProgramRelease(releaseUI);
@@ -2198,6 +2247,7 @@ int main(int argc, char **argv)
     device.CollectDescriptorRetirements(epoch);
     device.CollectResourceRetirements(epoch);
     retirement.FlushAll();
+    JobSystem::Shutdown();
     vkDestroyFence(context.GetDevice(), fence, nullptr);
     vkDestroyCommandPool(context.GetDevice(), pool, nullptr);
     context.Destroy();

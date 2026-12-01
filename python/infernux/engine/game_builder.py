@@ -418,6 +418,8 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
             self._compile_user_scripts(final_dir)
             self._compile_player_plugin_scripts(final_dir)
             self._write_runtime_asset_records(final_dir, package_builtin_resources=True)
+            resource_root = Path(final_dir, "Data", "infernux", "resources")
+            self._stage_cpu_work_artifacts(final_dir, architecture=platform_host.get("architecture"))
             if gpu_compute_aot:
                 from infernux.engine.build.compute_aot import stage_compute_artifacts
 
@@ -434,9 +436,9 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                     os.path.join(final_dir, "Data"),
                     target=target_name,
                     source_snapshots=self._player_python_source_texts,
-                    resource_root=Path(final_dir, "Data", "infernux", "resources"),
+                    resource_root=resource_root,
                 )
-            self._stage_scene_shader_programs(final_dir, package_builtin_resources=True)
+            self._stage_scene_shader_programs(final_dir, resource_root)
             self._process_build_icon(final_dir)
             self._process_splash_items(final_dir)
             self._relativize_scenes(final_dir)
@@ -502,6 +504,8 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         user_packages = self._collect_user_dependencies()
         from infernux.engine.build.compute_aot import stage_compute_artifacts
 
+        resource_root = Path(final_dir, "infernux", "resources")
+        self._stage_cpu_work_artifacts(final_dir)
         stage_compute_artifacts(
             self.project_path,
             self.cooked_python_source_paths(),
@@ -512,9 +516,9 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
                 else "Player/Linux"
             ),
             source_snapshots=self._player_python_source_texts,
-            resource_root=_resources.resources_path,
+            resource_root=resource_root,
         )
-        self._stage_scene_shader_programs(final_dir)
+        self._stage_scene_shader_programs(final_dir, resource_root)
 
         _p(t("build.step.processing_splash"), 0.93)
         self._process_build_icon(final_dir)
@@ -1235,6 +1239,13 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         for name in sorted(files):
             shutil.copy2(os.path.join(source_root, name), os.path.join(destination_root, name))
 
+    def _stage_cpu_work_artifacts(self, final_dir: str, *, architecture=None) -> None:
+        from infernux.engine.build.cpu_work_aot import stage_cpu_work_artifacts
+
+        stage_cpu_work_artifacts(self.project_path, self._player_python_source_texts,
+                                 os.path.join(final_dir, "Data"), platform=self._runtime_platform,
+                                 architecture=architecture)
+
     def cooked_python_source_paths(self) -> tuple[str, ...]:
         """Return Python sources selected by this build's frozen cook closure.
 
@@ -1438,14 +1449,15 @@ class GameBuilder(BuildSplashMixin, BuildDependencyMixin, BuildRuntimeLayoutMixi
         self._runtime_script_guid_map = guid_map
         self._finalize_runtime_script_catalog(data_dir)
 
-    def _stage_scene_shader_programs(self, final_dir, *, package_builtin_resources=False):
-        from infernux.engine.build.shader_programs import stage_scene_shader_programs
+    def _stage_scene_shader_programs(self, final_dir, resource_root):
+        from infernux.engine.build.shader_programs import WEB_STARTUP_GRAPHICS_FILENAME, stage_scene_shader_programs
 
         data_root = Path(final_dir, "Data")
-        resources = data_root / "infernux" / "resources" if package_builtin_resources else _resources.resources_path
+        web = self._runtime_platform == "web"
+        startup_graphics = Path(final_dir, WEB_STARTUP_GRAPHICS_FILENAME) if web else None
         stage_scene_shader_programs(data_root, data_root / "Library" / self._RUNTIME_ASSET_RECORDS_FILENAME,
-                                    self._cooked_asset_entries, self._build_scene_guids(), resources,
-                                    Path(self.project_path, "Cache"), self._runtime_platform == "web")
+                                    self._cooked_asset_entries, self._build_scene_guids(), resource_root,
+                                    Path(self.project_path, "Cache"), web, startup_graphics=startup_graphics)
 
 
     # Splash items

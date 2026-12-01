@@ -296,6 +296,92 @@ class _ParticleGpuBindingMixin:
             shape.mesh, "ParticleGraph Mesh emitter shape"
         )
 
+    def set_external_tensor(self, target: int | str, tensor) -> None:
+        """Bind a Tensor, compute.Buffer, or _TensorBuffer snapshot to an external set=4 slot."""
+        from infernux.compute import Buffer
+        from infernux.lib import _Infernux
+        from infernux.nn._tensor import Tensor, as_tensor
+
+        tb_cls = getattr(_Infernux, "_TensorBuffer", None)
+        store = self.__dict__.setdefault("_external_tensor_bindings", {})
+        if tensor is None:
+            store.pop(target, None)
+        elif tb_cls is not None and isinstance(tensor, tb_cls):
+            snapshot = as_tensor(tensor).detach()
+            if snapshot.device == "cpu":
+                snapshot = snapshot.clone()
+            snapshot._shared_input = True
+            store[target] = snapshot
+        elif isinstance(tensor, Tensor):
+            snapshot = tensor.detach()
+            if snapshot.device == "cpu":
+                snapshot = snapshot.clone()
+            snapshot._shared_input = True
+            store[target] = snapshot
+        elif isinstance(tensor, Buffer):
+            store[target] = tensor.view(readonly=True)
+        else:
+            raise TypeError(
+                f"ParticleSystem.set_external_tensor expects an nn.Tensor, compute.Buffer, or _TensorBuffer, got {type(tensor).__name__}"
+            )
+        self._runtime_rebuild_pending = True
+
+    def get_external_tensor(self, target: int | str):
+        from infernux.nn._tensor import Tensor
+
+        store = self.__dict__.get("_external_tensor_bindings")
+        snapshot = None if store is None else store.get(target)
+        if snapshot is None:
+            return None
+        return snapshot.detach() if isinstance(snapshot, Tensor) else snapshot
+
+    def _resolve_external_tensor_gpu_buffer(self, encoded: dict[str, object]):
+        import numpy as np
+        from infernux.compute import Buffer
+        from infernux import nn
+        from infernux.particle.data_interface import ExternalTensorInterface
+
+        iface = ExternalTensorInterface.from_dict(dict(encoded))
+        store = self.__dict__.get("_external_tensor_bindings") or {}
+        keys = (iface.stable_id, iface.name, iface.binding_slot)
+        candidate = next((store[key] for key in keys if key in store), None)
+        if candidate is None:
+            raise ValueError(f"Particle external buffer {iface.name!r} is unbound")
+        if isinstance(candidate, Buffer):
+            if candidate.device != "gpu" or candidate._dtype.scalar != np.dtype(np.float32):
+                converted = nn.as_tensor(candidate).to(dtype=nn.float32, device="gpu").contiguous()
+                self.__dict__.setdefault("_gpu_external_tensor_cache", {})[iface.stable_id] = converted
+                buf = converted._data
+                return buf._native, int(buf._byte_offset), int(converted.nbytes)
+            if iface.expected_float_count > 0 and candidate.nbytes < iface.expected_float_count * 4:
+                raise ValueError(
+                    f"Particle external buffer {iface.name!r} requires at least {iface.expected_float_count} floats"
+                )
+            if int(candidate._byte_offset) % 256 != 0:
+                converted = nn.as_tensor(candidate).contiguous()
+                self.__dict__.setdefault("_gpu_external_tensor_cache", {})[iface.stable_id] = converted
+                buf = converted._data
+                return buf._native, int(buf._byte_offset), int(converted.nbytes)
+            self.__dict__.setdefault("_gpu_external_tensor_cache", {})[iface.stable_id] = candidate
+            return candidate._native, int(candidate._byte_offset), int(candidate.nbytes)
+
+        if iface.expected_float_count > 0 and candidate.numel() < iface.expected_float_count:
+            raise ValueError(
+                f"Particle external buffer {iface.name!r} requires at least {iface.expected_float_count} floats"
+            )
+        t_gpu = candidate.detach()
+        if t_gpu.device != "gpu" or t_gpu.dtype != nn.float32 or not t_gpu.is_contiguous():
+            t_gpu = t_gpu.to(dtype=nn.float32, device="gpu").contiguous()
+        buf = t_gpu._data
+        eff_offset = int(buf._byte_offset) + int(t_gpu.storage_offset) * 4
+        if eff_offset % 256 != 0:
+            t_gpu = t_gpu.contiguous()
+            buf = t_gpu._data
+            eff_offset = int(buf._byte_offset)
+        eff_bytes = max(4, int(t_gpu.numel()) * 4)
+        self.__dict__.setdefault("_gpu_external_tensor_cache", {})[iface.stable_id] = t_gpu
+        return buf._native, eff_offset, eff_bytes
+
     def _gpu_data_interface_layout(
         self, emitter, source_emitter, parameters, *, parameter_overrides=None
     ) -> dict[str, object]:
@@ -312,7 +398,8 @@ class _ParticleGpuBindingMixin:
         mesh_layouts = layout.get("mesh_interfaces")
         if type(mesh_layouts) is not list:
             raise RuntimeError("ParticleGraph GPU Mesh resource layout is invalid")
-        if not volume_layouts and not texture_layouts and not mesh_layouts:
+        external_tensor_layouts = list(layout.get("external_tensor_interfaces") or ())
+        if not volume_layouts and not texture_layouts and not mesh_layouts and not external_tensor_layouts:
             return dict(layout)
 
         from infernux.lib import AssetRegistry
@@ -486,6 +573,20 @@ class _ParticleGpuBindingMixin:
             )
             decoded_meshes.append(decoded)
         result["mesh_interfaces"] = decoded_meshes
+        if external_tensor_layouts:
+            decoded_ext = []
+            for encoded in external_tensor_layouts:
+                if type(encoded) is not dict:
+                    raise RuntimeError("ParticleGraph GPU ExternalTensorInterface layout is invalid")
+                native_buf, byte_offset, byte_size = self._resolve_external_tensor_gpu_buffer(encoded)
+                ext_entry = dict(encoded)
+                ext_entry.update(
+                    native_buffer=native_buf,
+                    byte_offset=byte_offset,
+                    byte_size=byte_size,
+                )
+                decoded_ext.append(ext_entry)
+            result["external_tensor_interfaces"] = decoded_ext
         return result
 
     def _resolve_vector_field(self, emitter_id: str, interface: VectorField):

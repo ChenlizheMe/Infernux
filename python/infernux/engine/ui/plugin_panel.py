@@ -284,7 +284,7 @@ class PluginPanel(_PluginFeedback, EditorPanel):
         for value in manager.registry.available():
             row = dict(value)
             key = str(row.get("reference", "")).casefold()
-            theme_package = is_theme_package(key)
+            is_theme_package(key)
             row["_registry"] = True
             row["_category_key"] = row_category(key, row)
             source = row.get("source", {})
@@ -913,6 +913,19 @@ class PluginPanel(_PluginFeedback, EditorPanel):
         from .plugin_reload_progress import PluginReloadProgressService
 
         def complete(ok: bool, _states: tuple[object, ...], message: str) -> None:
+            restart_refs = tuple(
+                str(getattr(state, "reference", ""))
+                for state in _states
+                if getattr(state, "restart_required", False)
+            )
+            if restart_refs:
+                from .editor_restart_dialog import notify_editor_restart_required
+
+                notify_editor_restart_required(
+                    manager.project_root,
+                    restart_refs,
+                    owner_id="plugins",
+                )
             self._set_message(
                 t("plugins.reload_complete").format(count=len(_states)) if ok else message or t("plugins.reload_failed"),
                 "success" if ok else "error",
@@ -1037,9 +1050,28 @@ class PluginPanel(_PluginFeedback, EditorPanel):
             manager = PluginManager.instance()
             if manager is not None and manager.pending_install is not None:
                 self._set_message(t("plugins.dependencies_pending"), "warning")
+                from .plugin_install_confirmation import PluginInstallConfirmationCoordinator
+
+                PluginInstallConfirmationCoordinator.instance().request_restart(manager)
                 return
-            reference = getattr(result, "reference", "")
-            if reference:
+            restart_needed = bool(
+                getattr(result, "restart_required", False)
+                or (isinstance(result, Mapping) and result.get("restart_required"))
+            )
+            reference = (
+                result.get("reference", "")
+                if isinstance(result, Mapping)
+                else getattr(result, "reference", "")
+            )
+            if restart_needed and manager is not None:
+                from .editor_restart_dialog import notify_editor_restart_required
+
+                notify_editor_restart_required(
+                    manager.project_root,
+                    (str(reference),) if reference else (),
+                    owner_id="plugins",
+                )
+            if reference and action != "uninstall":
                 self._selected_reference = str(reference)
             elif action == "uninstall":
                 self._selected_reference = ""

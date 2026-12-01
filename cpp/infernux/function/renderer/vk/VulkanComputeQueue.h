@@ -6,6 +6,8 @@
 #include "VulkanSubmissionExecutor.h"
 #include <function/renderer/rhi/RhiComputeQueue.h>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace infernux::vk
 {
@@ -20,7 +22,7 @@ class VulkanComputeQueue final : public rhi::ComputeQueue
     INFERNUX_VULKAN_BACKEND_API VulkanComputeQueue();
     INFERNUX_VULKAN_BACKEND_API ~VulkanComputeQueue() override;
     INFERNUX_VULKAN_BACKEND_API bool Initialize(VkDeviceContext &context, VulkanQueueManager &queues,
-                                                uint32_t slots = 3);
+                                                uint32_t slots = 16);
     INFERNUX_VULKAN_BACKEND_API void Destroy() noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept
     {
@@ -55,14 +57,26 @@ class VulkanComputeQueue final : public rhi::ComputeQueue
     }
 
   private:
+    /// Diagnostic per-dispatch timestamps, created while kernel timing is enabled.
+    struct KernelTimestamps
+    {
+        static constexpr uint32_t Capacity = 4096;
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::vector<std::string> names;
+        uint32_t count = 0;
+    };
     struct Slot
     {
         VkFence fence = VK_NULL_HANDLE;
         rhi::SubmissionTicket ticket;
         rhi::SubmissionSerial epoch = rhi::InvalidSubmissionSerial;
         rhi::ComputeSubmissionResources resources;
+        KernelTimestamps kernels;
     };
     void Complete(uint32_t index);
+    void CheckWaitResult(VkResult status, const char *error);
+    void CollectKernelTimestamps(Slot &slot);
+    void DestroyKernelTimestamps() noexcept;
     uint32_t Find(rhi::SubmissionTicket ticket) const;
     uint32_t FindFreeSlot() const noexcept;
     std::optional<rhi::SubmissionTicket> SubmitToSlot(uint32_t index, const Recorder &record,

@@ -93,7 +93,7 @@ class PreviewScope:
 
         def restore():
             try:
-                if not material.apply_dict(document):
+                if not material.deserialize_document(document):
                     raise RuntimeError("Could not restore the previewed material")
             finally:
                 material._preview_active = False

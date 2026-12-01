@@ -1,8 +1,8 @@
 #pragma once
 
-#include <function/renderer/rhi/RhiDevice.h>
 #include <array>
 #include <cstddef>
+#include <function/renderer/rhi/RhiDevice.h>
 
 namespace infernux::particle
 {
@@ -16,7 +16,7 @@ struct ParticleStageResources
     size_t textureCount = 0;
 };
 
-using ParticleStageInputs = std::array<ParticleStageResources, 4>;
+using ParticleStageInputs = std::array<ParticleStageResources, 5>;
 using ParticleStageGroups = std::array<rhi::BindGroupHandle, rhi::ComputePipelineDesc::MaxBindingLayouts>;
 
 } // namespace infernux::particle

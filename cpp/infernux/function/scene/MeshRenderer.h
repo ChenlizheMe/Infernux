@@ -197,10 +197,27 @@ class MeshRenderer : public Component
     void MarkMeshBufferDirty()
     {
         m_meshBufferDirty = true;
+        s_globalMeshBufferDirtyRevision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] static uint64_t GetGlobalMeshBufferDirtyRevision() noexcept
+    {
+        return s_globalMeshBufferDirtyRevision.load(std::memory_order_relaxed);
     }
 
     /// @brief Check and consume the dirty flag
     [[nodiscard]] bool ConsumeMeshBufferDirty();
+
+    /// @brief Inline check for pending non-procedural mesh buffer dirty flag
+    [[nodiscard]] bool HasRawMeshBufferDirty() const noexcept
+    {
+        return m_meshBufferDirty;
+    }
+
+  private:
+    inline static std::atomic<uint64_t> s_globalMeshBufferDirtyRevision{1};
+
+  public:
 
     /// @brief Check if this renderer uses inline mesh data
     [[nodiscard]] bool HasInlineMesh() const
@@ -227,7 +244,10 @@ class MeshRenderer : public Component
         return HasSharedInlineMesh() && !m_inlineMeshName.empty() ? BuiltinMeshGuidPrefix + m_inlineMeshName : "";
     }
 
-    [[nodiscard]] std::shared_ptr<const void> GetSharedInlineMeshOwner() const { return m_cachedInlineMesh; }
+    [[nodiscard]] std::shared_ptr<const void> GetSharedInlineMeshOwner() const
+    {
+        return m_cachedInlineMesh;
+    }
 
     /// @brief Get inline vertex data
     [[nodiscard]] const std::vector<Vertex> &GetInlineVertices() const
@@ -394,24 +414,21 @@ class MeshRenderer : public Component
 
     /// Imported hierarchy instances consume node-local geometry; ordinary mesh
     /// assignments retain the merged model-space view. Persisted with the binding.
-    void SetModelNodePath(std::vector<std::string> path);
+    void SetModelMeshAsset(const std::string &guid, std::shared_ptr<InxMesh> mesh, std::vector<std::string> path);
     [[nodiscard]] const std::vector<std::string> &GetModelNodePath() const noexcept
     {
         return m_modelNodePath;
     }
     /// Stable imported subresource identity used to reconcile DCC renames.
-    void SetModelSubresourceId(std::string id)
-    {
-        m_modelSubresourceId = std::move(id);
-    }
     [[nodiscard]] const std::string &GetModelSubresourceId() const noexcept
     {
         return m_modelSubresourceId;
     }
     [[nodiscard]] bool IsModelNodeLocal() const noexcept
     {
-        return !m_modelNodePath.empty();
+        return !m_modelNodePath.empty() || !m_modelSubresourceId.empty();
     }
+    [[nodiscard]] bool IsModelNodeMissing() const noexcept { return IsModelNodeLocal() && m_nodeGroup < 0; }
     [[nodiscard]] std::shared_ptr<const MeshGeometry> GetAssetGeometry() const;
 
     [[nodiscard]] bool CastsShadows() const
@@ -541,6 +558,7 @@ class MeshRenderer : public Component
     /// assignments and authored material edits survive model reimport.
     void ApplyEmbeddedMaterialsFromMesh(const std::shared_ptr<InxMesh> &mesh);
     void ResolveModelNodeBinding();
+    void ApplyMeshAsset(AssetRef<InxMesh> asset, std::vector<std::string> path, std::string identity, int32_t group);
     [[nodiscard]] bool IsUnmodifiedEmbeddedMaterial(size_t slot) const;
 
     void MarkMeshSourceDirty()

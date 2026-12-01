@@ -107,6 +107,8 @@ def add_forward_indirect(pipeline, graph, samples, captured):
         lighting.set_param("gi_saturation", pipeline.gi_saturation)
         lighting.set_param("ssao_strength", pipeline.ssao_strength)
         lighting.set_param("ssao_contrast", pipeline.ssao_contrast)
+        lighting.set_param("ssao_min_visibility", pipeline.ssao_min_visibility)
+        lighting.set_param("ssao_contact_offset", pipeline.ssao_contact_offset)
         lighting.set_param("diffuse_enabled", diffuse is not None)
         lighting.write_color(delta)
         lighting.fullscreen_quad("infernux/internal/forward_indirect_delta")

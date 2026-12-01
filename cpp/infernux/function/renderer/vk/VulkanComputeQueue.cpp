@@ -1,4 +1,5 @@
 #include "VulkanComputeQueue.h"
+#include "GpuPassTiming.h"
 #include "RhiVulkanTypes.h"
 #include "VkDeviceContext.h"
 #include "VulkanQueueManager.h"
@@ -8,6 +9,11 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#if defined(__ANDROID__)
+// Temporary first-step CCD diagnostics; remove after the Android hang is resolved.
+#include <SDL3/SDL_log.h>
+#include <atomic>
+#endif
 
 namespace infernux::vk
 {
@@ -44,6 +50,27 @@ class VulkanComputeReplayPool
 
 namespace
 {
+#if defined(__ANDROID__)
+std::atomic<uint64_t> androidCcdSubmitAttempts{0};
+std::atomic<uint64_t> androidCcdFencePendingPolls{0};
+std::atomic<uint64_t> androidCcdNoSlotPolls{0};
+
+void TraceAndroidCcdFence(uint32_t slot, uint64_t serial, VkResult result)
+{
+    if (result == VK_NOT_READY) {
+        const auto poll = androidCcdFencePendingPolls.fetch_add(1, std::memory_order_relaxed) + 1;
+        // Exponential sampling bounds output even if the host polls continuously.
+        if (poll > 4 && (poll & (poll - 1)) != 0)
+            return;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD fence_pending slot=%u serial=%llu poll=%llu", slot,
+                            static_cast<unsigned long long>(serial), static_cast<unsigned long long>(poll));
+    } else if (serial <= 16 || result != VK_SUCCESS) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD fence_result slot=%u serial=%llu result=%d", slot,
+                            static_cast<unsigned long long>(serial), static_cast<int>(result));
+    }
+}
+#endif
+
 class VulkanRecordedCompute final : public rhi::RecordedComputeCommands
 {
   public:
@@ -67,9 +94,18 @@ class VulkanRecordedCompute final : public rhi::RecordedComputeCommands
 class RecordingContext final : public rhi::ComputeRecordingContext
 {
   public:
+    struct KernelSink
+    {
+        VkQueryPool pool;
+        std::vector<std::string> &names;
+        uint32_t &count;
+        uint32_t capacity;
+    };
+
     RecordingContext(VkDeviceContext &device, VkCommandBuffer commands, VulkanQueueManager &queues,
-                     VulkanSubmissionExecutor::ExternalSync &sync, std::shared_ptr<VulkanComputeReplayPool> &replay)
-        : m_device(device), m_commands(commands), m_queues(queues), m_sync(sync), m_replay(replay)
+                     VulkanSubmissionExecutor::ExternalSync &sync, std::shared_ptr<VulkanComputeReplayPool> &replay,
+                     KernelSink *kernels = nullptr)
+        : m_device(device), m_commands(commands), m_queues(queues), m_sync(sync), m_replay(replay), m_kernels(kernels)
     {
         auto &rhi = device.GetRhiDevice();
         m_compute = rhi.MakeComputeCommandEncoder(m_computeContext, commands);
@@ -107,9 +143,68 @@ class RecordingContext final : public rhi::ComputeRecordingContext
                              rhi::ToVkPipelineStages(destination, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT), 0, 1, &barrier,
                              0, nullptr, 0, nullptr);
     }
+    void TransitionTexture(const rhi::TextureAccessBarrier &transition) override
+    {
+        const VkImage image = m_device.GetRhiDevice().Resolve(transition.texture);
+        if (image == VK_NULL_HANDLE)
+            return;
+        const auto toVkLayout = [](rhi::TextureLayout layout) noexcept -> VkImageLayout {
+            switch (layout) {
+            case rhi::TextureLayout::General:
+                return VK_IMAGE_LAYOUT_GENERAL;
+            case rhi::TextureLayout::ColorAttachment:
+                return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            case rhi::TextureLayout::DepthStencilAttachment:
+                return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            case rhi::TextureLayout::DepthStencilReadOnly:
+                return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            case rhi::TextureLayout::ShaderReadOnly:
+                return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            case rhi::TextureLayout::TransferSource:
+                return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            case rhi::TextureLayout::TransferDestination:
+                return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            case rhi::TextureLayout::Present:
+                return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            case rhi::TextureLayout::Automatic:
+            case rhi::TextureLayout::Undefined:
+            default:
+                return VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+        };
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = rhi::ToVkAccessFlags(transition.srcAccess);
+        barrier.dstAccessMask = rhi::ToVkAccessFlags(transition.dstAccess);
+        barrier.oldLayout = toVkLayout(transition.oldLayout);
+        barrier.newLayout = toVkLayout(transition.newLayout);
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange.aspectMask =
+            transition.aspect == rhi::TextureAspect::Depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+            : transition.aspect == rhi::TextureAspect::Stencil ? VK_IMAGE_ASPECT_STENCIL_BIT
+            : transition.aspect == rhi::TextureAspect::DepthStencil
+                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                : VK_IMAGE_ASPECT_COLOR_BIT;
+        barrier.subresourceRange.baseMipLevel = 0;
+        barrier.subresourceRange.levelCount = (std::max)(1u, transition.mipLevels);
+        barrier.subresourceRange.baseArrayLayer = 0;
+        barrier.subresourceRange.layerCount = (std::max)(1u, transition.arrayLayers);
+        vkCmdPipelineBarrier(m_commands, rhi::ToVkPipelineStages(transition.srcStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                             rhi::ToVkPipelineStages(transition.dstStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT), 0, 0,
+                             nullptr, 0, nullptr, 1, &barrier);
+    }
     bool SupportsComputeReplay() const noexcept override
     {
-        return true;
+        // Timed submissions record every dispatch directly into the primary buffer.
+        return m_kernels == nullptr;
+    }
+    void AfterDispatch(std::string_view name) override
+    {
+        if (!m_kernels || m_kernels->count >= m_kernels->capacity)
+            return;
+        vkCmdWriteTimestamp(m_commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, m_kernels->pool, m_kernels->count++);
+        m_kernels->names.emplace_back(name);
     }
     bool ExecuteComputeCommands(std::shared_ptr<rhi::RecordedComputeCommands> &commands,
                                 const Recorder &record) override
@@ -154,6 +249,7 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     VulkanQueueManager &m_queues;
     VulkanSubmissionExecutor::ExternalSync &m_sync;
     std::shared_ptr<VulkanComputeReplayPool> &m_replay;
+    KernelSink *m_kernels;
     VulkanComputeCommandContext m_computeContext;
     VulkanTransferCommandContext m_transferContext;
     rhi::ComputeCommandEncoder m_compute;
@@ -208,13 +304,17 @@ void VulkanComputeQueue::Destroy() noexcept
         return;
     for (uint32_t i = 0; i < m_slots.size(); ++i) {
         auto &slot = m_slots[i];
-        if (slot.ticket.IsValid() &&
-            vkWaitForFences(m_context->GetDevice(), 1, &slot.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
-            Complete(i);
+        if (slot.ticket.IsValid()) {
+            if (vkWaitForFences(m_context->GetDevice(), 1, &slot.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+                Complete(i);
+            else if (slot.resources.receipt)
+                slot.resources.receipt->Resolve(false);
+        }
         if (slot.fence != VK_NULL_HANDLE)
             vkDestroyFence(m_context->GetDevice(), slot.fence, nullptr);
     }
     m_timestamps.reset();
+    DestroyKernelTimestamps();
     m_executor.Destroy();
     if (m_replayPool)
         m_replayPool->Close();
@@ -231,7 +331,14 @@ void VulkanComputeQueue::Destroy() noexcept
 void VulkanComputeQueue::Complete(uint32_t index)
 {
     auto &slot = m_slots[index];
+#if defined(__ANDROID__)
+    const auto traceSerial = slot.ticket.serial;
+    if (traceSerial <= 16)
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD complete_begin slot=%u serial=%llu", index,
+                            static_cast<unsigned long long>(traceSerial));
+#endif
     const auto timing = m_timestamps ? m_timestamps->CollectCompletedFrame(index) : std::nullopt;
+    CollectKernelTimestamps(slot);
     m_executor.CompleteFrame(index);
     m_queues->CompleteCompletionEpoch(slot.epoch);
     m_completed = (std::max)(m_completed, slot.ticket.serial);
@@ -246,8 +353,52 @@ void VulkanComputeQueue::Complete(uint32_t index)
     }
     // Publish completion before releasing owners whose older tickets may be queried.
     if (slot.resources.receipt)
-        slot.resources.receipt->complete = true;
+        slot.resources.receipt->Resolve(true);
     slot.resources = {};
+#if defined(__ANDROID__)
+    if (traceSerial <= 16)
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD complete_end slot=%u serial=%llu", index,
+                            static_cast<unsigned long long>(traceSerial));
+#endif
+}
+
+void VulkanComputeQueue::CheckWaitResult(VkResult status, const char *error)
+{
+    if (status == VK_SUCCESS)
+        return;
+    if (status == VK_ERROR_DEVICE_LOST) {
+        for (const auto &slot : m_slots)
+            if (slot.resources.receipt)
+                slot.resources.receipt->Resolve(false);
+        throw std::runtime_error("Vulkan compute device lost");
+    }
+    throw std::runtime_error(error);
+}
+
+void VulkanComputeQueue::CollectKernelTimestamps(Slot &slot)
+{
+    auto &timed = slot.kernels;
+    if (timed.count < 2)
+        return;
+    std::vector<uint64_t> values(timed.count);
+    if (vkGetQueryPoolResults(m_context->GetDevice(), timed.pool, 0, timed.count, values.size() * sizeof(uint64_t),
+                              values.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const double period = m_context->GetDeviceProperties().limits.timestampPeriod * 1.0e-6;
+        for (uint32_t i = 1; i < timed.count; ++i)
+            gpu_pass_timing::AccumulateComputeKernel(timed.names[i - 1],
+                                                     static_cast<double>(values[i] - values[i - 1]) * period);
+    }
+    timed.count = 0;
+    timed.names.clear();
+}
+
+void VulkanComputeQueue::DestroyKernelTimestamps() noexcept
+{
+    for (auto &slot : m_slots)
+        if (slot.kernels.pool != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(m_context->GetDevice(), slot.kernels.pool, nullptr);
+            slot.kernels.pool = VK_NULL_HANDLE;
+        }
 }
 
 uint32_t VulkanComputeQueue::Find(rhi::SubmissionTicket ticket) const
@@ -280,8 +431,7 @@ bool VulkanComputeQueue::WaitFor(rhi::SubmissionTicket ticket, uint64_t timeoutN
     RecordWait(std::chrono::duration<double, std::milli>(end - begin).count());
     if (status == VK_TIMEOUT)
         return false;
-    if (status != VK_SUCCESS)
-        throw std::runtime_error("Compute submission wait failed");
+    CheckWaitResult(status, "Compute submission wait failed");
     Complete(index);
     Collect();
     return true;
@@ -293,10 +443,12 @@ bool VulkanComputeQueue::IsComplete(rhi::SubmissionTicket ticket)
     if (index == UINT32_MAX)
         return true;
     const auto status = vkGetFenceStatus(m_context->GetDevice(), m_slots[index].fence);
+#if defined(__ANDROID__)
+    TraceAndroidCcdFence(index, ticket.serial, status);
+#endif
     if (status == VK_NOT_READY)
         return false;
-    if (status != VK_SUCCESS)
-        throw std::runtime_error("Compute fence query failed");
+    CheckWaitResult(status, "Compute fence query failed");
     Complete(index);
     return true;
 }
@@ -309,10 +461,13 @@ void VulkanComputeQueue::Collect()
         if (!m_slots[i].ticket.IsValid())
             continue;
         const auto status = vkGetFenceStatus(m_context->GetDevice(), m_slots[i].fence);
+#if defined(__ANDROID__)
+        TraceAndroidCcdFence(i, m_slots[i].ticket.serial, status);
+#endif
         if (status == VK_SUCCESS)
             Complete(i);
         else if (status != VK_NOT_READY)
-            throw std::runtime_error("Compute fence query failed");
+            CheckWaitResult(status, "Compute fence query failed");
     }
     // The engine's central retirement pass consumes the completed epoch.
 }
@@ -372,8 +527,15 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::TrySubmit(const Recorde
         throw std::invalid_argument("Compute submission requires an initialized host and recorder");
     Collect();
     const auto index = FindFreeSlot();
-    if (index == UINT32_MAX)
+    if (index == UINT32_MAX) {
+#if defined(__ANDROID__)
+        const auto poll = androidCcdNoSlotPolls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (poll <= 4 || (poll & (poll - 1)) == 0)
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_no_slot poll=%llu slots=%u",
+                                static_cast<unsigned long long>(poll), static_cast<unsigned int>(m_slots.size()));
+#endif
         return std::nullopt;
+    }
     return SubmitToSlot(index, record, resources, true, admit);
 }
 
@@ -393,6 +555,14 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
                                                                       bool managed, const Admission &admit)
 {
     const auto submitBegin = std::chrono::steady_clock::now();
+#if defined(__ANDROID__)
+    const auto traceAttempt = androidCcdSubmitAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool traceSubmit = traceAttempt <= 16;
+    if (traceSubmit)
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_prepare_begin attempt=%llu slot=%u bytes=%llu managed=%d",
+                            static_cast<unsigned long long>(traceAttempt), index,
+                            static_cast<unsigned long long>(resources.uploadStagingBytes), static_cast<int>(managed));
+#endif
     auto &uploads = m_executor.CommandUploads(index, rhi::QueueRole::Compute);
     auto &slot = m_slots[index];
     struct PendingSubmission
@@ -413,12 +583,23 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
         }
     } pending{uploads, *m_queues, slot};
     if ((managed || resources.uploadStagingBytes) && !uploads.Prepare(resources.uploadStagingBytes, managed)) {
+#if defined(__ANDROID__)
+        if (traceSubmit)
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_upload_refused attempt=%llu slot=%u",
+                                static_cast<unsigned long long>(traceAttempt), index);
+#endif
         if (managed)
             return std::nullopt;
         throw std::runtime_error("Failed to allocate compute command upload storage");
     }
-    if (admit && !admit())
+    if (admit && !admit()) {
+#if defined(__ANDROID__)
+        if (traceSubmit)
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD submit_readback_refused attempt=%llu slot=%u",
+                                static_cast<unsigned long long>(traceAttempt), index);
+#endif
         return std::nullopt;
+    }
     if (vkResetFences(m_context->GetDevice(), 1, &slot.fence) != VK_SUCCESS)
         throw std::runtime_error("Compute fence reset failed");
     slot.epoch = m_queues->ReserveCompletionEpoch();
@@ -427,12 +608,36 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
     sync.completionEpoch = slot.epoch;
     std::exception_ptr recordingError;
     const VulkanSubmissionExecutor::BatchRecorder recorder = [&](uint32_t, VkCommandBuffer commands) {
+#if defined(__ANDROID__)
+        if (traceSubmit)
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD record_begin attempt=%llu slot=%u",
+                                static_cast<unsigned long long>(traceAttempt), index);
+#endif
         rhi::TimestampRegionHandle region;
         if (m_timestamps) {
             m_timestamps->BeginFrame(commands, index, false);
             region = m_timestamps->BeginRegion(commands, "compute_submission", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         }
-        RecordingContext context(*m_context, commands, *m_queues, sync, m_replayPool);
+        std::optional<RecordingContext::KernelSink> kernels;
+        auto &timed = slot.kernels;
+        timed.count = 0;
+        timed.names.clear();
+        if (gpu_pass_timing::ComputeKernelsEnabled()) {
+            if (timed.pool == VK_NULL_HANDLE) {
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = KernelTimestamps::Capacity + 1;
+                if (vkCreateQueryPool(m_context->GetDevice(), &info, nullptr, &timed.pool) != VK_SUCCESS)
+                    throw std::runtime_error("Failed to create compute kernel timestamp pool");
+            }
+            vkCmdResetQueryPool(commands, timed.pool, 0, KernelTimestamps::Capacity + 1);
+            // Query zero is the start of the first dispatch; each later query ends one dispatch.
+            vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timed.pool, 0);
+            timed.count = 1;
+            kernels.emplace(
+                RecordingContext::KernelSink{timed.pool, timed.names, timed.count, KernelTimestamps::Capacity + 1});
+        }
+        RecordingContext context(*m_context, commands, *m_queues, sync, m_replayPool, kernels ? &*kernels : nullptr);
         bool recorded = false;
         try {
             recorded = record(context);
@@ -443,10 +648,28 @@ std::optional<rhi::SubmissionTicket> VulkanComputeQueue::SubmitToSlot(uint32_t i
             m_timestamps->EndRegion(commands, region, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             m_timestamps->FinishFrame(commands, index);
         }
+#if defined(__ANDROID__)
+        if (traceSubmit)
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD record_end attempt=%llu slot=%u recorded=%d exception=%d",
+                                static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(recorded),
+                                static_cast<int>(static_cast<bool>(recordingError)));
+#endif
         return recorded;
     };
     pending.recording = true; // Execute now owns abandonment or retirement.
+#if defined(__ANDROID__)
+    if (traceSubmit)
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD execute_begin attempt=%llu slot=%u epoch=%llu",
+                            static_cast<unsigned long long>(traceAttempt), index, static_cast<unsigned long long>(slot.epoch));
+#endif
     const auto result = m_executor.Execute(index, m_plan, recorder, sync);
+#if defined(__ANDROID__)
+    if (traceSubmit || !result.Succeeded())
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "InfernuxCCD execute_end attempt=%llu slot=%u result=%d accepted_batches=%zu serial=%llu elapsed_ms=%.3f",
+                            static_cast<unsigned long long>(traceAttempt), index, static_cast<int>(result.result),
+                            result.submittedBatchCount, static_cast<unsigned long long>(result.completionTicket.serial),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitBegin).count());
+#endif
     pending.submitted = result.submittedBatchCount != 0;
     if (!result.Succeeded()) {
         if (recordingError)

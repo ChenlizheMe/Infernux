@@ -379,11 +379,20 @@ class RuntimeExecutionScheduler:
         return type_id
 
     @classmethod
+    def _has_active_field_tracking(cls) -> bool:
+        for scheduler in cls._live_schedulers:
+            if scheduler._change_journal._field_tracking:
+                return True
+        return False
+
+    @classmethod
     def _notify_component_value(
         cls,
         component: Any,
         field_id: Any,
     ) -> None:
+        if not cls._has_active_field_tracking():
+            return
         schedulers = cls._component_schedulers(component)
         if not schedulers:
             return
@@ -400,7 +409,7 @@ class RuntimeExecutionScheduler:
         field_id: Any,
     ) -> None:
         """Publish one homogeneous batch write without per-component calls."""
-        if not components:
+        if not components or not cls._has_active_field_tracking():
             return
         type_id = cls._journal_type_id(type(components[0]))
         by_owner = {}
@@ -764,20 +773,24 @@ class RuntimeExecutionScheduler:
             self._counters["execution_snapshot_hits"] += 1
             return snapshot
 
-        components: dict[int, tuple[Any, tuple[Any, ...]]] = {}
+        components: dict[int, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {}
         for phase_components in self._phase_plan.values():
             for component in phase_components:
                 component_key = id(component)
                 if component_key in components:
                     continue
                 descriptor = epoch.require_descriptor(type(component))
-                components[component_key] = (component, descriptor.phase_invokers)
+                components[component_key] = (component, descriptor.phase_invokers, descriptor.phase_fast_invokers)
 
         dispatch_plan: dict[str, tuple[_DispatchEntry, ...]] = {}
         for phase, phase_components in self._phase_plan.items():
             invoker_index = _PHASE_INDEX[phase]
             dispatch_plan[phase] = tuple(
-                _DispatchEntry(component, components[id(component)][1][invoker_index])
+                _DispatchEntry(
+                    component,
+                    components[id(component)][1][invoker_index],
+                    components[id(component)][2][invoker_index],
+                )
                 for component in phase_components
             )
 
@@ -828,7 +841,7 @@ class RuntimeExecutionScheduler:
         global _record_commands_fn
         record_commands = _record_commands_fn
         if record_commands is None:
-            from infernux.compute import _record_commands
+            from infernux._compute_recording import _record_commands
             record_commands = _record_commands_fn = _record_commands
 
         callbacks = () if editor_only else frame.update_callbacks.get(phase, ())
@@ -846,59 +859,155 @@ class RuntimeExecutionScheduler:
         tick_coroutines = (
             phase == "update" or phase == "fixed_update" or phase == "late_update"
         )
-        can_continue = _get_scene_manager(self._native_scene_manager)._can_continue_runtime_frame
+        manager = _get_scene_manager(self._native_scene_manager)
+        fast_guard = getattr(manager, "_check_runtime_phase_guard", None)
+        make_fast_guard = getattr(manager, "_make_fast_phase_guard", None)
+        make_loop_guard = getattr(manager, "_make_loop_phase_guard", None)
+        can_continue = manager._can_continue_runtime_frame
+        from infernux.execution import _current_owner, _ensure_fast_execution_bindings
+        import infernux.execution as _exec_mod
+        if _exec_mod._decode_world_var is None:
+            _ensure_fast_execution_bindings()
+        decode_var = _exec_mod._decode_world_var
+        reload_var = _exec_mod._reload_current_var
+        world_id = self.world_id
+
         with record_commands(), execution_phase():
             admitted_state = simulation_state()
+            ep, pl, pa, gen, wid = admitted_state
+            zero_arg_guard = (
+                make_fast_guard(ep, pl, pa, gen, wid)
+                if make_fast_guard is not None
+                else None
+            )
+            loop_guard = (
+                make_loop_guard(ep, pl, pa, gen, wid)
+                if make_loop_guard is not None
+                else None
+            )
             cursor = [0, 0, 0, None] if cursor is None else cursor
             entries = frame.dispatch_plan[phase]
             entry_count = len(entries)
-            while cursor[0] < entry_count:
-                if not can_continue():
-                    return
-                component, invoke = entries[cursor[0]]
-                if simulation_state() != admitted_state:
-                    break
-                # The cursor names both the receiver and its coroutine tail.
-                # Pause after a callback resumes that tail, never the callback.
-                owner = component._reload_owner
-                if component._physics_preparing or component._is_destroyed or not component._runtime_active_in_hierarchy or (
-                        editor_only and not component._execute_in_edit_mode) or (owner is not None and not owner.active):
-                    counters["phase_skips"] += 1
-                    cursor[0] += 1
-                    cursor[1] = 0
-                    cursor[3] = None
-                    continue
-                if cursor[1] == 0:
-                    cursor[1] = 1
-                    if component._enabled:
-                        try:
-                            if override_epoch:
-                                descriptor = execution_epoch.require_descriptor(type(component))
-                                invoke = descriptor.phase_invokers[phase_index]
-                            invoke(component, delta_time)
-                        except Exception as exc:
-                            self._report_phase_error(component, exc, phase)
-                if simulation_state() != admitted_state or not can_continue():
-                    return
-                if tick_coroutines and not component._is_destroyed and component._runtime_active_in_hierarchy:
-                    scheduler = component.__dict__.get("_runtime_coroutine_scheduler")
-                    if scheduler is not None and scheduler.count > 0:
-                        try:
-                            if phase == "update":
-                                scheduler.tick_update(delta_time, epoch=execution_epoch)
-                            elif phase == "fixed_update":
-                                if cursor[3] is None:
-                                    cursor[3] = []
-                                if not scheduler.tick_fixed_update(delta_time, epoch=execution_epoch, continuation=cursor[3]):
-                                    return
-                            else:
-                                scheduler.tick_late_update(delta_time, epoch=execution_epoch)
-                        except Exception as exc:
-                            self._report_phase_error(component, exc, "coroutine." + phase)
-                cursor[0] += 1
-                cursor[1] = 0
-                cursor[3] = None
-                counters["phase_dispatches"] += 1
+
+            if entry_count > cursor[0]:
+                if zero_arg_guard is not None:
+                    guard = zero_arg_guard()
+                    if guard == 2:
+                        return
+                    if guard == 1:
+                        entry_count = cursor[0]
+                elif fast_guard is not None:
+                    guard = fast_guard(ep, pl, pa, gen, wid)
+                    if guard == 2:
+                        return
+                    if guard == 1:
+                        entry_count = cursor[0]
+                else:
+                    if not can_continue():
+                        return
+                    if simulation_state() != admitted_state:
+                        entry_count = cursor[0]
+
+                if entry_count > cursor[0]:
+                    base_reload = reload_var.get()
+                    active_reload = base_reload
+                    owner_token = _current_owner.set(None)
+                    reload_token = reload_var.set(base_reload)
+                    decode_token = decode_var.set(world_id) if world_id else None
+                    world_scope = None
+                    if world_id and wid != world_id:
+                        world_scope = _exec_mod._infernux_mod._RuntimeWorldScope(world_id)
+                        world_scope.__enter__()
+                    try:
+                        while cursor[0] < entry_count:
+                            entry = entries[cursor[0]]
+                            component = entry.component
+                            owner = component._reload_owner
+                            if (
+                                component._physics_preparing
+                                or component._is_destroyed
+                                or not component._runtime_active_in_hierarchy
+                                or (editor_only and not component._execute_in_edit_mode)
+                                or (owner is not None and not owner.active)
+                            ):
+                                counters["phase_skips"] += 1
+                                cursor[0] += 1
+                                cursor[1] = 0
+                                cursor[3] = None
+                                continue
+                            if cursor[1] == 0:
+                                cursor[1] = 1
+                                if component._enabled:
+                                    _current_owner.set(component)
+                                    target_reload = owner if owner is not None else base_reload
+                                    if target_reload is not active_reload:
+                                        reload_var.set(target_reload)
+                                        active_reload = target_reload
+                                    try:
+                                        if override_epoch:
+                                            descriptor = execution_epoch.require_descriptor(type(component))
+                                            fast_fn = descriptor.phase_fast_invokers[phase_index]
+                                        else:
+                                            fast_fn = entry.fast_invoke
+                                        fast_fn(component, delta_time)
+                                    except Exception as exc:
+                                        self._report_phase_error(component, exc, phase)
+                                    if loop_guard is not None:
+                                        if loop_guard() is not None:
+                                            return
+                                    elif zero_arg_guard is not None:
+                                        if zero_arg_guard() != 0:
+                                            return
+                                    elif fast_guard is not None:
+                                        if fast_guard(ep, pl, pa, gen, wid) != 0:
+                                            return
+                                    elif simulation_state() != admitted_state or not can_continue():
+                                        return
+                            if tick_coroutines and not component._is_destroyed and component._runtime_active_in_hierarchy:
+                                scheduler = component.__dict__.get("_runtime_coroutine_scheduler")
+                                if scheduler is not None and scheduler.count > 0:
+                                    _current_owner.set(component)
+                                    target_reload = owner if owner is not None else base_reload
+                                    if target_reload is not active_reload:
+                                        reload_var.set(target_reload)
+                                        active_reload = target_reload
+                                    try:
+                                        if phase == "update":
+                                            scheduler.tick_update(delta_time, epoch=execution_epoch)
+                                        elif phase == "fixed_update":
+                                            if cursor[3] is None:
+                                                cursor[3] = []
+                                            if not scheduler.tick_fixed_update(
+                                                delta_time, epoch=execution_epoch, continuation=cursor[3]
+                                            ):
+                                                return
+                                        else:
+                                            scheduler.tick_late_update(delta_time, epoch=execution_epoch)
+                                    except Exception as exc:
+                                        self._report_phase_error(component, exc, "coroutine." + phase)
+                                    if loop_guard is not None:
+                                        if loop_guard() is not None:
+                                            return
+                                    elif zero_arg_guard is not None:
+                                        if zero_arg_guard() != 0:
+                                            return
+                                    elif fast_guard is not None:
+                                        if fast_guard(ep, pl, pa, gen, wid) != 0:
+                                            return
+                                    elif simulation_state() != admitted_state or not can_continue():
+                                        return
+                            cursor[0] += 1
+                            cursor[1] = 0
+                            cursor[3] = None
+                            counters["phase_dispatches"] += 1
+                    finally:
+                        if world_scope is not None:
+                            world_scope.__exit__(None, None, None)
+                        if decode_token is not None:
+                            decode_var.reset(decode_token)
+                        reload_var.reset(reload_token)
+                        _current_owner.reset(owner_token)
+
             callback_count = len(callbacks)
             while cursor[2] < callback_count and simulation_state() == admitted_state:
                 if not can_continue():
@@ -1114,7 +1223,7 @@ class RuntimeExecutionScheduler:
         self._counters["native_frame_ends"] += 1
 
     def profiler_snapshot(self) -> dict[str, int]:
-        """Return cheap integer counters; no formatting or logging occurs."""
+        """Return integer runtime counters without formatting or logging."""
         return dict(self._counters)
 
     def reset_profiler(self) -> None:
@@ -1158,16 +1267,11 @@ class _RuntimeExecutionSnapshot:
 
 
 class _DispatchEntry(NamedTuple):
-    """One component and the phase invoker captured for this frame epoch.
-
-    The entry removes two steady-state costs from the dispatch loop: the
-    ``id(component)`` snapshot lookup and the per-phase invoker tuple index.
-    Phase membership and the invoker are both immutable for the frame; only
-    the runtime state flags are read per phase.
-    """
+    """One component and the phase invokers captured for this frame epoch."""
 
     component: Any
     invoke: Any
+    fast_invoke: Any = _missing_runtime_phase
 
 
 class RuntimeExecutionFrame:
@@ -1326,6 +1430,76 @@ def notify_runtime_component_value_changed(component: Any, field_id: Any) -> Non
 def notify_runtime_component_values(components: tuple[Any, ...], field_id: Any) -> None:
     """Publish one homogeneous batch write (CDS scatter) in a single pass."""
     RuntimeExecutionScheduler._notify_component_values(components, field_id)
+
+
+def dispatch_application_lifecycle(
+    method_name: str,
+    *args: Any,
+    world_ids: Any = None,
+) -> int:
+    """Dispatch Unity-aligned application lifecycle hooks (focus, pause, quit).
+
+    Only awakened, active-and-enabled components whose class actually overrides
+    *method_name* are invoked, ordered deterministically by
+    ``(execution_order, component_id)`` per RuntimeWorld.
+    """
+    from infernux.components.component import InxComponent
+    from infernux.engine.runtime_dispatch import _MISSING as _DISPATCH_MISSING, _find_raw_method
+    from infernux.engine.runtime_worlds import component_world_id
+    from infernux.lib import SceneManager, _Infernux
+
+    if world_ids is None:
+        sm = SceneManager.instance()
+        world_ids = tuple(int(w) for w in sm._runtime_world_ids) if sm is not None else ()
+    else:
+        world_ids = tuple(int(w) for w in world_ids)
+    target_worlds = set(world_ids)
+
+    override_cache: dict[type, bool] = {}
+    by_world: dict[int, list[Any]] = defaultdict(list)
+
+    for instances in tuple(InxComponent._active_instances.values()):
+        for comp in tuple(instances):
+            cls = type(comp)
+            has_override = override_cache.get(cls)
+            if has_override is None:
+                has_override = _find_raw_method(cls, method_name) is not _DISPATCH_MISSING
+                override_cache[cls] = has_override
+            if not has_override:
+                continue
+            if comp._is_destroyed or not getattr(comp, "_awake_called", False):
+                continue
+            if comp.__dict__.get("_initialization_error") is not None:
+                continue
+            if not comp.enabled:
+                continue
+            go = comp._try_get_game_object()
+            if go is None or not go.is_active_in_hierarchy():
+                continue
+            wid = int(component_world_id(comp))
+            if target_worlds and wid not in target_worlds:
+                continue
+            by_world[wid].append(comp)
+
+    dispatched = 0
+    ordered_worlds = world_ids if world_ids else tuple(sorted(by_world.keys()))
+    for wid in ordered_worlds:
+        bucket = by_world.get(wid)
+        if not bucket:
+            continue
+        bucket.sort(key=lambda c: (int(getattr(c, "execution_order", 0)), int(getattr(c, "_component_id", 0))))
+        if wid > 0:
+            with _Infernux._RuntimeWorldScope(wid):
+                for comp in bucket:
+                    if not comp._is_destroyed and comp.enabled:
+                        if comp._safe_lifecycle_call(method_name, *args):
+                            dispatched += 1
+        else:
+            for comp in bucket:
+                if not comp._is_destroyed and comp.enabled:
+                    if comp._safe_lifecycle_call(method_name, *args):
+                        dispatched += 1
+    return dispatched
 
 
 class ComponentLifecycleMixin:
@@ -1592,7 +1766,13 @@ class ComponentLifecycleMixin:
             self._cds_finalizer.atexit = False
 
     def _release_component_data_slot(self):
-        """Relinquish the numeric-field slot exactly once."""
+        """Relinquish the numeric-field slot and detach live AdaptiveListProxy handles."""
+        proxies = self.__dict__.pop("_adaptive_list_proxies", None)
+        if proxies:
+            for proxy in tuple(proxies.values()):
+                detach = getattr(proxy, "_detach_from_owner", None)
+                if callable(detach):
+                    detach()
         cds_slot = getattr(self, '_cds_slot', None)
         cds_class_id = getattr(self, '_cds_class_id', None)
         self._set_component_data_slot(None, None)

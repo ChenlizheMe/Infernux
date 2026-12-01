@@ -1,4 +1,5 @@
 """Player scene publication cannot succeed with authoring repair placeholders."""
+from contextlib import ExitStack
 import json
 import time
 
@@ -11,7 +12,10 @@ from infernux.engine.component_restore import preflight_scene_python_components
 from infernux.engine.player_scene import PlayerSceneService
 from infernux.engine.player_service_graph import PlayerRuntimeAssetCatalog
 from infernux.engine.scene_authoring import encode_runtime_scene_artifact
-from infernux.lib import SceneManager, _cds_alive_count
+from infernux.lib import SceneManager, _cds_alive_count, _Infernux
+from test_player_resident_scene_api import (
+    player_runtime, _activate_player, _configure_player_contract,
+)
 
 
 class _BoundaryHealthyComponent(InxComponent):
@@ -24,7 +28,7 @@ class _BoundaryAllocationFailure(InxComponent):
 
 
 @pytest.fixture
-def missing_script_scene(scene, tmp_path):
+def missing_script_scene(scene, tmp_path, player_runtime):
     witness = scene.create_game_object('ExistingWorldWitness')
     witness.add_py_component(_BoundaryHealthyComponent())
     baseline = scene.serialize_document()
@@ -56,7 +60,8 @@ def missing_script_scene(scene, tmp_path):
 
 @pytest.mark.parametrize('mode', ['initial', 'single', 'additive'])
 @pytest.mark.parametrize('failure', ['absent', 'constructor', 'placeholder'])
-def test_player_rejects_missing_script_before_publishing_world(missing_script_scene, tmp_path, mode, failure):
+def test_player_rejects_missing_script_before_publishing_world(
+        missing_script_scene, tmp_path, mode, failure, player_runtime):
     scene, witness, baseline, candidate, service = missing_script_scene
     descriptor = candidate['objects'][0]['components'][-1]
     expected_error = 'MissingGameplay'
@@ -77,32 +82,40 @@ def test_player_rejects_missing_script_before_publishing_world(missing_script_sc
             error='existing authoring repair placeholder',
         )
         placeholder._call_on_destroy()
-    manager = SceneManager.instance()
-    if mode != 'initial':
-        manager.play()
-        baseline = scene.serialize_document()
-    component = witness.get_py_component(_BoundaryHealthyComponent)
-    class_id = get_class_info(_BoundaryHealthyComponent)[0]
-    alive = _cds_alive_count(class_id)
-    worlds = {manager.get_scene_at(index).world_id for index in range(manager.scene_count)}
-    if mode == 'initial':
-        assert service.load_initial('broken-scene') is False
-    else:
-        assert service.request_prepared_load('broken-scene', mode=mode)
-        deadline = time.monotonic() + 5
-        while service.is_load_pending and time.monotonic() < deadline:
-            service.process_pending_load()
-            time.sleep(0.001)
-        assert not service.is_load_pending
-    assert expected_error in service.last_error
-    assert 'objects[0].components[1]' in service.last_error
-    assert manager.get_active_scene() is scene
-    assert scene.find('ExistingWorldWitness') is witness
-    assert witness.get_py_component(_BoundaryHealthyComponent) is component
-    assert component.value == 37
-    assert _cds_alive_count(class_id) == alive
-    assert scene.serialize_document() == baseline
-    assert {manager.get_scene_at(index).world_id for index in range(manager.scene_count)} == worlds
+    with ExitStack() as stack:
+        manager = SceneManager.instance()
+        if mode != 'initial':
+            _configure_player_contract(player_runtime.session, service._runtime_catalog)
+            _activate_player(player_runtime)
+            identity = player_runtime.session._runtime_world_id
+            stack.enter_context(_Infernux._RuntimeWorldScope(identity))
+            scene = manager.get_active_scene()
+            witness = scene.find('ExistingWorldWitness')
+            baseline = scene.serialize_document()
+            domain = player_runtime.host._world_runtimes[identity]
+            service = domain.scene_loads._runtime_scene_service
+        component = witness.get_py_component(_BoundaryHealthyComponent)
+        class_id = get_class_info(_BoundaryHealthyComponent)[0]
+        alive = _cds_alive_count(class_id)
+        worlds = {manager.get_scene_at(index).world_id for index in range(manager.scene_count)}
+        if mode == 'initial':
+            assert service.load_initial('broken-scene') is False
+        else:
+            assert service.request_prepared_load('broken-scene', mode=mode)
+            deadline = time.monotonic() + 5
+            while service.is_load_pending and time.monotonic() < deadline:
+                service.process_pending_load()
+                time.sleep(0.001)
+            assert not service.is_load_pending
+        assert expected_error in service.last_error
+        assert f"objects[id={candidate['objects'][0]['id']}].components[1]" in service.last_error
+        assert manager.get_active_scene() is scene
+        assert scene.find('ExistingWorldWitness') is witness
+        assert witness.get_py_component(_BoundaryHealthyComponent) is component
+        assert component.value == 37
+        assert _cds_alive_count(class_id) == alive
+        assert scene.serialize_document() == baseline
+        assert {manager.get_scene_at(index).world_id for index in range(manager.scene_count)} == worlds
 
 
 def test_editor_preflight_preserves_missing_script_for_repair(missing_script_scene):

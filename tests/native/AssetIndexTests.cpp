@@ -32,25 +32,27 @@ void TestModelMeshIdentityResolution()
     using Json = nlohmann::json;
     const Json original = {{"subresource_id", "mesh-id"}, {"path", {"Assembly", "Upper"}}};
     const Json valid = Json::array({original});
-    Require(infernux::ResolveModelMeshIdentityPath(valid, "mesh-id") == std::vector<std::string>({"Assembly", "Upper"}),
+    const infernux::ModelMeshIdentityIndex index(valid);
+    const auto *path = index.FindPath("mesh-id");
+    Require(path && *path == std::vector<std::string>({"Assembly", "Upper"}),
             "Model mesh identity did not resolve its authoritative path");
+    Require(!index.FindPath("retired-id"), "Retired identity must remain unresolved");
 
     auto duplicate = original;
     duplicate["path"] = {"Assembly", "Duplicate identity"};
-    const auto rejects = [](const Json &manifest, const std::string &identity, const char *diagnostic) {
+    const auto rejects = [](const Json &manifest, const char *diagnostic) {
         try {
-            infernux::ResolveModelMeshIdentityPath(manifest, identity);
+            const infernux::ModelMeshIdentityIndex invalid(manifest);
         } catch (const std::invalid_argument &error) {
             Require(std::string(error.what()) == diagnostic, "Model mesh identity produced the wrong diagnostic");
             return;
         }
         throw std::runtime_error("Model mesh identity accepted an invalid manifest");
     };
-    rejects(Json::array({original, duplicate}), "mesh-id", "Model mesh identity is ambiguous");
-    rejects(valid, "missing-id", "Model mesh identity no longer exists");
-    rejects(Json::object(), "mesh-id", "Model mesh identity manifest must be an array");
-    rejects(Json::array({Json{{"subresource_id", "mesh-id"}}}), "mesh-id", "Model mesh identity has no node path");
-    rejects(Json::array({Json{{"subresource_id", "mesh-id"}, {"path", Json::array()}}}), "mesh-id",
+    rejects(Json::array({original, duplicate}), "Model mesh identity is ambiguous");
+    rejects(Json::object(), "Model mesh identity manifest must be an array");
+    rejects(Json::array({Json{{"subresource_id", "mesh-id"}}}), "Model mesh identity has no node path");
+    rejects(Json::array({Json{{"subresource_id", "mesh-id"}, {"path", Json::array()}}}),
             "Model mesh identity has no node path");
 }
 

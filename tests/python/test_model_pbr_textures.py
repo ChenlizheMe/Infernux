@@ -84,7 +84,8 @@ def test_all_pbr_maps_survive_binary_reload_extraction_and_none(imported_model, 
             assert {key: props[key]["guid"] for key in expected} == expected
             assert material.get_float("normal_scale") == pytest.approx(0.35)
             assert material.get_float("smoothness") == pytest.approx(0.4)
-            assert material.get_float("smoothness_from_roughness") == 1
+            assert material.get_int("smoothness_source") == 3
+            assert material.get_bool("emission_enabled") is True
             assert material.get_float("occlusion_strength") == pytest.approx(0.4)
             metal_channels = material.get_vector4("metallic_channels")
             rough_channels = material.get_vector4("smoothness_channels")

@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +80,18 @@ class LinkedShaderProgramLoadTicket final
     std::shared_ptr<State> m_state;
 };
 
+class ShaderAuthorReloadTicket final
+{
+  public:
+    void Cancel() noexcept;
+    [[nodiscard]] bool IsSuperseded() const noexcept;
+
+  private:
+    struct State;
+    friend class Infernux;
+    std::shared_ptr<State> m_state;
+};
+
 class Infernux
 {
   public:
@@ -118,8 +131,10 @@ class Infernux
         return m_exitRequested.load(std::memory_order_acquire);
     }
     void Cleanup();
+    void RequireOwnerThread() const;
     void RequireCleanupBoundary() const;
     void RequireFrameInactive() const;
+    [[nodiscard]] bool HasActiveFrameDriver() const;
     [[nodiscard]] std::unique_ptr<rhi::ComputeHost> AcquireComputeHost();
     [[nodiscard]] bool HasGpuCompute() const noexcept;
     [[nodiscard]] std::shared_ptr<rhi::RenderTexture> CreateRenderTexture(const rhi::RenderTextureDesc &description);
@@ -162,11 +177,13 @@ class Infernux
     AssetDatabase *GetAssetDatabase() const;
     [[nodiscard]] std::vector<AssetRuntimeRecord> GetAssetRuntimeRecords() const;
 
-    /// Compile linked shader programs referenced by already-loaded materials
+    /// Compile linked shader programs referenced by loaded or ready unpublished materials
     /// on the engine JobSystem, then publish them explicitly on the owner
     /// thread before a scene becomes live.
     [[nodiscard]] std::shared_ptr<LinkedShaderProgramLoadTicket>
-    BeginPrepareLinkedShaderPrograms(const std::vector<std::string> &materialGuids);
+    BeginPrepareLinkedShaderPrograms(
+        const std::vector<std::string> &materialGuids,
+        const std::vector<std::shared_ptr<AssetLoadTicket>> &materialTickets = {});
     bool TryCommitLinkedShaderPrograms(const std::shared_ptr<LinkedShaderProgramLoadTicket> &ticket);
 
     // ========================================================================
@@ -287,6 +304,13 @@ class Infernux
     /// @return Empty string on success, or error message on failure.
     std::string ReloadShaderRuntime(const std::string &shaderPath, const std::string &previousShaderId,
                                     const std::string &previousSourcePath = "");
+    [[nodiscard]] std::shared_ptr<ShaderAuthorReloadTicket>
+    BeginShaderAuthorReload(const std::string &path, const std::string &removedSurface = {},
+                            const std::vector<std::string> &refreshedSources = {});
+    [[nodiscard]] std::vector<std::vector<std::string>>
+    GroupRefreshedShaderSources(const std::vector<std::string> &guids) const;
+    [[nodiscard]] std::optional<std::string>
+    TryCommitShaderAuthorReload(const std::shared_ptr<ShaderAuthorReloadTicket> &ticket, bool wait = false);
     const std::vector<std::string> &GetShaderReloadSources() const
     {
         return m_shaderReloadSources;
@@ -318,6 +342,11 @@ class Infernux
     uint64_t QueryOrScheduleMaterialPreview(const std::string &resourceKey, const std::string &matFilePath,
                                             const std::string &materialJson = "", uint64_t fileMtimeHint = 0,
                                             bool authoring = false);
+
+    /// @brief Zero-JSON live material preview scheduling directly from an in-memory InxMaterial.
+    uint64_t QueryOrScheduleLiveMaterialPreview(const std::string &resourceKey, const std::string &matFilePath,
+                                                const std::shared_ptr<InxMaterial> &liveMaterial,
+                                                bool authoring = true);
 
     /// @brief Release Inspector ownership while preserving the shared preview texture.
     void ReleasePreviewAuthoring(const std::string &resourceKey);
@@ -543,7 +572,8 @@ class Infernux
         std::string resourceKey;
         std::string matFilePath;
         uint64_t generation = 0;
-        std::string materialJson; ///< Live document when the asset is being edited.
+        std::string materialJson; ///< Live document when the asset is being edited via JSON.
+        std::shared_ptr<InxMaterial> sourceLiveMaterial; ///< Direct zero-JSON live InxMaterial snapshot.
         std::shared_ptr<AssetLoadTicket> loadTicket;
         std::shared_ptr<InxMaterial> material;
         std::shared_ptr<MaterialPreviewRaster> raster;
@@ -606,6 +636,11 @@ class Infernux
         // the newest generation instead of waiting for another UI query.
         std::string latestMatFilePath;
         std::string latestMaterialJson;
+        std::shared_ptr<InxMaterial> latestLiveMaterial;
+        // The original author identity is independent of the retained preview
+        // clone. Versions belong to individual materials and can coincide.
+        std::weak_ptr<InxMaterial> latestLiveMaterialSource;
+        uint64_t latestLiveMaterialVersion = 0;
 
         bool HasPendingWork() const noexcept
         {
@@ -704,10 +739,11 @@ class Infernux
     [[nodiscard]] FrameGpuAvailability BackgroundGpuAvailability(bool foregroundReady);
 
     InxAppMetadata m_metadata{"Infernux", 0, 1, 0, "com.infrenderer.Infernux"};
+    const std::thread::id m_ownerThread = std::this_thread::get_id();
     RuntimeMode m_runtimeMode = RuntimeMode::Graphical;
 
     std::unique_ptr<AssetDatabase> m_assetDatabase;
-    std::unique_ptr<vk::VulkanBackendContext> m_gpuServices;
+    std::unique_ptr<rhi::BackendContext> m_gpuServices;
     std::unique_ptr<InxRenderer> m_renderer;
 
     LogLevel m_logLevel = LogLevel::LOG_INFO;
@@ -730,6 +766,7 @@ class Infernux
     std::function<bool()> m_observePausedStep;
     FrameWorkOwner m_frameWork;
     uint64_t m_submittedRenderFrames = 0;
+    bool m_lastLateWorkPending = false;
     PresentationReceipt m_lastPresentation;
 
     // Selection tracking for outline updates

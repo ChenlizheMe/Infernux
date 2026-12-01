@@ -1,9 +1,7 @@
-"""
-Minimal setup.py to force platform-specific wheel tags.
+"""Set platform-specific wheel tags for the bundled native extensions.
 
-Infernux ships pre-built native extensions (.pyd / .dll) as package data,
-so the wheel must NOT be tagged 'py3-none-any'.  Overriding has_ext_modules()
-makes setuptools produce a platform wheel (e.g. cp313-win_amd64).
+Overriding ``has_ext_modules()`` makes setuptools select a platform wheel
+such as ``cp313-win_amd64``.
 """
 
 from setuptools import setup

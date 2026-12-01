@@ -14,12 +14,12 @@ from . import _primitives as p
 from ._plan import _Definition, _InputSpec, _Layer, _ParameterSpec
 from ._tensor import Parameter, Tensor, _empty, _copy_storage, _check_options, _check_storage
 from .modules import Module
-from .optim import Optimizer, SGD, Adam
+from .optim import Optimizer, SGD, Adam, AdamW
 
 
 class _FixedModule(Module):
     """A captured value graph with canonical named parameters, no author class."""
-    def __init__(self, definition, parameters, gradients, device):
+    def __init__(self, definition, parameters, gradients, device, *, buffers=(), constants=()):
         super().__init__()
         self._frozen_definition = definition
         if not definition.parameters:
@@ -27,6 +27,12 @@ class _FixedModule(Module):
         object.__setattr__(self, "training", definition.training)
         temporary = []
         try:
+            for name, value, shape, dtype in buffers:
+                if value.device != device:
+                    value = _copy_storage(value, device)
+                    temporary.append(value)
+                self._buffers[name] = Tensor._from_buffer(value, shape, dtype_desc=dtype)
+            self._frozen_constants = tuple(constants)
             for spec, value, gradient in zip(definition.parameters, parameters, gradients):
                 if value.device != device:
                     value = _copy_storage(value, device)
@@ -48,13 +54,24 @@ class _FixedModule(Module):
         finally:
             p.retire(temporary, flush=False)
 
-    def _capture_definition(self, inputs):
+    def _capture_definition_with_constants(self, inputs):
         definition = self._frozen_definition
         if tuple(_InputSpec.from_value(x) for x in inputs) != definition.inputs:
             raise ValueError("loaded model requires its exported input shape and gradient signature")
         if self.training != definition.training:
             raise ValueError("loaded model only contains its exported capture mode")
-        return _Definition.from_module(self, inputs, definition.layers, definition.result)
+        return (_Definition.from_module(self, inputs, definition.layers, definition.result),
+                self._frozen_constants)
+
+    def forward(self, *inputs):
+        from ._plan import _capture
+
+        capture = _capture.get()
+        values = [capture.materialize(value) for value in inputs]
+        definition = self._frozen_definition
+        if tuple(_InputSpec.from_value(value) for value in values) != definition.inputs:
+            raise ValueError("loaded model requires its exported input shape and gradient signature")
+        return capture.inline_definition(self, values, definition, self._frozen_constants)
 
     def train(self, mode=True):
         if type(mode) is not bool:
@@ -62,6 +79,26 @@ class _FixedModule(Module):
         if mode != self._frozen_definition.training:
             raise ValueError("loaded model only contains its exported capture mode")
         return super().train(mode)
+
+    def to(self, device=None, *, dtype=None):
+        if dtype is not None:
+            from .dtypes import resolve_dtype
+
+            if resolve_dtype(dtype).name != "float32":
+                raise ValueError("loaded fixed graphs retain their exported float32 parameter encoding")
+        moved = []
+        try:
+            constants = []
+            for value in self._frozen_constants:
+                if device is not None and value.device != device:
+                    value = _copy_storage(value, device)
+                    moved.append(value)
+                constants.append(value.view(readonly=True))
+            super().to(device, dtype=dtype)
+            self._frozen_constants = tuple(constants)
+        finally:
+            p.retire(moved, flush=False)
+        return self
 
 
 def _snapshot(model, optimizer, *, plan=None, work_owner=None):
@@ -74,7 +111,7 @@ def _snapshot(model, optimizer, *, plan=None, work_owner=None):
         plan = root._plan if plan is None else plan
         if root is not model or plan is None or plan.entry is not root or not plan._is_current():
             raise ValueError("prepare a clean model before exporting its fixed graph")
-        _check_options(None, plan.device)
+        _check_options(None, plan.device, require_unrecorded=True)
         engine = Application._current_engine()
         owner = None if engine is None else engine._cpu_work_owner
         if owner is not None and owner._training_writer(root) is not None:
@@ -83,16 +120,35 @@ def _snapshot(model, optimizer, *, plan=None, work_owner=None):
             if optimizer._root is not root:
                 raise ValueError("checkpoint optimizer belongs to another model")
             optimizer._check_domain()
+            if getattr(optimizer, "_uses_general_step", False):
+                raise ValueError("fixed graph checkpoints require a static SGD/Adam/AdamW update; use save_neural_asset for general optimizer state")
         record = dict(kind="model" if optimizer is None else "checkpoint", dtype="float32-le")
+        # Captured buffers and anonymous tensor constants are graph inputs too.
+        # Persist raw 32-bit lanes so integer buffers retain their exact bits.
+        auxiliary = []
+        for kind, rows in (("buffers", root._named_buffers_bound),
+                           ("constants", tuple((str(i), value) for i, value in enumerate(plan.inline_constants)))):
+            specs = []
+            for index, (name, value) in enumerate(rows):
+                storage = value._data if isinstance(value, Tensor) else value
+                dtype = value._dtype_desc.name if isinstance(value, Tensor) else np.dtype(storage.dtype).name
+                shape = value.shape if isinstance(value, Tensor) else tuple(storage.shape)
+                if np.dtype(storage.dtype).itemsize != 4:
+                    raise ValueError("fixed INM capture requires 32-bit buffer and constant storage")
+                specs.append(dict(name=name, shape=list(shape), dtype=dtype))
+                auxiliary.append((f"{kind}/{index}.f32", storage))
+            if specs:
+                record[kind] = specs
         gradients = [parameter.grad for _, parameter in root._named] if optimizer is not None else ()
         shared = {index for index, grad in enumerate(gradients)
                   if grad is not None and grad._shared_input and grad.device == "cpu"}
-        copied_bytes = sum(gradients[index]._data.nbytes for index in shared)
+        copied_bytes = (sum(gradients[index]._data.nbytes for index in shared)
+                        + sum(storage.nbytes for _, storage in auxiliary if storage.device == "cpu"))
         if work_owner is not None and copied_bytes:
             if copied_bytes > work_owner.budget.snapshot_bytes:
-                raise ValueError("model gradient capture exceeds the atomic snapshot_bytes limit")
+                raise ValueError("model tensor capture exceeds the atomic snapshot_bytes limit")
             if work_owner._capacity() + copied_bytes > work_owner.budget.capacity_bytes:
-                raise ValueError("model gradient snapshot exceeds numerical capacity")
+                raise ValueError("model tensor snapshot exceeds numerical capacity")
         if optimizer is not None:
             record["optimizer"] = optimizer._record()
             record["gradients"] = [grad is not None for grad in gradients]
@@ -102,6 +158,17 @@ def _snapshot(model, optimizer, *, plan=None, work_owner=None):
                 value = storage.view(readonly=True)
                 pinned.append(value)
                 values.append((f"parameters/{index}.f32", value))
+            for name, storage in auxiliary:
+                if storage.device != "cpu":
+                    value = storage.view(readonly=True)
+                elif work_owner is not None:
+                    from infernux.compute import _freeze_cpu_buffer
+
+                    value = _freeze_cpu_buffer(storage, work_owner._frame)
+                else:
+                    value = _copy_storage(storage, "cpu")
+                pinned.append(value)
+                values.append((name, value))
             for index, grad in enumerate(gradients):
                 if grad is None:
                     continue
@@ -150,7 +217,9 @@ def _save(model, optimizer, path, *, programs=None, program_files=(), plan=None)
                 if value.device == "gpu":
                     value = value.get_data()  # Existing explicit readback; cold, not a managed frame operation.
                     temporary.append(value)
-                sources.append((name, np.asarray(value.numpy(copy=False), dtype="<f4")))
+                array = value.numpy(copy=False)
+                # The archive's lane size is four bytes, including integer graph inputs.
+                sources.append((name, np.asarray(array, dtype=array.dtype.newbyteorder("<")).view(np.uint8)))
             # Borrow contiguous bytes; no full-model string or tensor temporary files.
             lib._Infernux._inxpack_write(sources, path, text_header=metadata)
         finally:
@@ -160,21 +229,22 @@ def _save(model, optimizer, path, *, programs=None, program_files=(), plan=None)
             values.clear()
 
 
-def bake(model, path, *, optimizer=None, objective="mse"):
-    """Cold-build a fixed CPU/Vulkan model and its declared program closure.
+def bake(model, path, *, optimizer=None, objective="mse", targets=None):
+    """Cold-build a fixed CPU/Vulkan/WebGPU model and its declared program closure.
 
     With its optimizer, include loss/backward/update and zero_grad(False) programs without
     executing training. This is a model asset, not optimizer/checkpoint state.
     Authored GPU models with a differentiable float32 input signature also
     collect the supported JVP programs for that fixed graph without executing it.
-    Programs for the model's device are stored with its portable definition.
+    Programs for the model's device are stored with its portable definition; pass
+    ``targets=('spirv', 'wgsl')`` on GPU to seal both Vulkan and WebGPU shaders.
     Loading matching code needs no source compiler. CPU code materializes in the common program cache.
     Player cook is a separate step; this explicit cold call is not frame work.
     """
-    return _bake(model, path, optimizer=optimizer, objective=objective)
+    return _bake(model, path, optimizer=optimizer, objective=objective, targets=targets)
 
 
-def _bake(model, path, *, optimizer=None, objective="mse", plan=None, output_index=None):
+def _bake(model, path, *, optimizer=None, objective="mse", plan=None, output_index=None, targets=None):
     from pathlib import Path
     from ._plan import _objective, _target_layout
     objective = _objective(objective)
@@ -189,8 +259,8 @@ def _bake(model, path, *, optimizer=None, objective="mse", plan=None, output_ind
             _, pinned, _, _ = _snapshot(model, optimizer, plan=plan)  # Also rejects an active managed writer.
             p.retire((value for _, value in pinned), flush=False)
             if optimizer is not None:
-                if plan.input_grad:
-                    raise ValueError("training bake requires a non-differentiable input signature")
+                if plan._result_spec(output_index).input_grad:
+                    raise ValueError("training bake requires a loss without input gradients")
                 # Cold shapes only; prepare performs no forward/backward/state update.
                 inputs = tuple(Tensor._from_buffer(_empty(spec.shape, plan.device, spec.dtype), spec.shape)
                                for spec in plan.inputs)
@@ -210,12 +280,17 @@ def _bake(model, path, *, optimizer=None, objective="mse", plan=None, output_ind
             if root._program_source is not None:
                 record, files = root._program_source.stage()
             elif plan.device == "gpu":
+                from ._gpu_ops import portable_kernel_scope
                 from ._gpu_programs import build
-                if plan._has_authored_slang:
-                    from ._jvp import _prepare_tangents
-                    programs = (*programs, *_prepare_tangents(plan))
-                plan._gpu_entries(programs, reverse_programs=plan._gpu_reverse_programs)
-                record, files = build(programs)
+
+                with portable_kernel_scope(True):
+                    accel_programs = plan._collect_gpu_accelerated_programs(include_backward=optimizer is not None)
+                    programs = tuple(dict.fromkeys((*programs, *accel_programs)))
+                    if plan._has_authored_slang:
+                        from ._jvp import _prepare_tangents
+                        programs = (*programs, *_prepare_tangents(plan))
+                    plan._gpu_entries(programs, reverse_programs=plan._gpu_reverse_programs)
+                    record, files = build(programs, targets=targets)
             else:
                 from infernux._compiler.cpu_native import build
                 record, files = build(programs, directory)
@@ -238,7 +313,9 @@ def export(model, path, *, finish_within_frames=None, finish_within_ms=None, bud
     """Export the prepared fixed graph and current weights.
 
     The file contains one capture mode/signature. It retains registered unused
-    parameters and shared slots, but not gradients or optimizer state. A
+    parameters and shared slots, captured buffers and tensor constants, but not
+    gradients or optimizer state. Use ``save_neural_asset`` for named tensor
+    state without a prepared executable graph. A
     budget, host-frame window or millisecond target selects managed snapshot/IO; otherwise
     this call blocks. An ``Assets/...`` destination is relative to the active
     authoring project. The Editor's asset path becomes readable through its
@@ -264,6 +341,8 @@ def save_checkpoint(model, optimizer, path, *, finish_within_frames=None, finish
 
 
 def _definition(record):
+    from ._plan import _map_result
+
     parameters = tuple(_ParameterSpec(row["name"], tuple(row["shape"]), row["requires_grad"])
                        for row in record["parameters"])
     layers = []
@@ -273,16 +352,34 @@ def _definition(record):
             fields["options"] = p.scalar_slang_definition(*fields["options"])
         layers.append(_Layer(**fields))
     inputs = tuple(_InputSpec(tuple(row["shape"]), row["requires_grad"], row["dtype"]) for row in record["inputs"])
-    result = record.get("result")
+    result = _map_result(record.get("result"), lambda value: value)
     return _Definition(inputs, record["training"], parameters, tuple(layers),
-                       tuple(result) if isinstance(result, list) else result)
+                       result)
 
 
 def _read_facts(record, kind):
     """One metadata/graph contract for cold and managed input drivers."""
-    if record["kind"] != kind or record["dtype"] != "float32-le":
+    if record.get("format") == "inm3":
+        raise ValueError("this INM contains named tensor state, not an executable fixed graph; use load_neural_asset or load_neural_checkpoint with an authored Module")
+    if record.get("kind") != kind or record.get("dtype") != "float32-le":
         raise ValueError("model file kind or float32 encoding differs from the requested load")
     definition = _definition(record["definition"])
+    from .dtypes import resolve_dtype
+    for category in ("buffers", "constants"):
+        rows = record.get(category, ())
+        names = set()
+        for row in rows:
+            shape = row["shape"]
+            dtype = resolve_dtype(row["dtype"])
+            if (not isinstance(row["name"], str) or row["name"] in names
+                    or any(type(dim) is not int or dim <= 0 for dim in shape)
+                    or dtype.bits != 32):
+                raise ValueError("invalid fixed graph buffer or constant specification")
+            names.add(row["name"])
+    for layer in definition.layers:
+        category = {"buffer": "buffers", "inline_constant": "constants"}.get(layer.kind)
+        if category is not None and not 0 <= layer.options[0] < len(record.get(category, ())):
+            raise ValueError("fixed graph is missing its captured buffers or constants")
     if kind == "checkpoint" and "programs" in record:
         raise ValueError("checkpoint files contain state; built programs belong to a model asset")
     flags = tuple(record["gradients"]) if kind == "checkpoint" else (False,) * len(definition.parameters)
@@ -294,9 +391,9 @@ def _read_facts(record, kind):
                 or isinstance(facts["lr"], bool) or not isinstance(facts["lr"], (int, float))
                 or not np.isfinite(facts["lr"]) or not 0 <= facts["lr"] <= np.finfo(np.float32).max):
             raise ValueError("checkpoint optimizer state is invalid")
-        if facts["kind"] not in ("sgd", "adam"):
+        if facts["kind"] not in ("sgd", "adam", "adamw"):
             raise ValueError("unknown checkpoint optimizer")
-        if facts["kind"] == "adam" and (len(facts["steps"]) != len(definition.parameters)
+        if facts["kind"] in ("adam", "adamw") and (len(facts["steps"]) != len(definition.parameters)
                 or any(type(step) is not int or step < 0 for step in facts["steps"])):
             raise ValueError("Adam counters must match the model parameter table")
     return definition, flags
@@ -312,14 +409,18 @@ def _checkpoint_programs(programs, device):
     return programs._frozen_definition, source
 
 
-def _model_entries(definition, flags, optimizer=None):
+def _model_entries(definition, flags, optimizer=None, record=None):
     entries = tuple((f"{kind}/{index}.f32", index, kind, spec.shape)
                  for index, spec in enumerate(definition.parameters)
                  for kind in (("parameters", "gradients") if flags[index] else ("parameters",)))
-    if optimizer is not None and optimizer["kind"] == "adam":
+    if optimizer is not None and optimizer["kind"] in ("adam", "adamw"):
         entries += tuple((f"optimizer/{index}/{name}.f32", index, name, spec.shape)
                          for index, (spec, step) in enumerate(zip(definition.parameters, optimizer["steps"]))
                          if step for name in ("first", "second"))
+    if record is not None:
+        entries += tuple((f"{kind}/{index}.f32", index, kind, tuple(row["shape"]))
+                         for kind in ("buffers", "constants")
+                         for index, row in enumerate(record.get(kind, ())))
     return entries
 
 
@@ -331,9 +432,25 @@ def _check_entries(manifest, entries, program_files=()):
 
 
 def _loaded_result(definition, values, device, record, source):
+    from .dtypes import resolve_dtype
     parameters = [values[index, "parameters"] for index in range(len(definition.parameters))]
     gradients = [values.get((index, "gradients")) for index in range(len(parameters))]
-    model = _FixedModule(definition, parameters, gradients, device)
+    buffers, constants, temporary = [], [], []
+    try:
+        for category in ("buffers", "constants"):
+            for index, row in enumerate(record.get(category, ())):
+                value = values[index, category]
+                dtype = resolve_dtype(row["dtype"])
+                if category == "buffers":
+                    buffers.append((row["name"], value, tuple(row["shape"]), dtype))
+                else:
+                    if value.device != device:
+                        value = _copy_storage(value, device)
+                        temporary.append(value)
+                    constants.append(value.view(readonly=True))
+        model = _FixedModule(definition, parameters, gradients, device, buffers=buffers, constants=constants)
+    finally:
+        p.retire(temporary, flush=False)
     model._program_source = source
     if record["kind"] == "model":
         return model
@@ -341,7 +458,8 @@ def _loaded_result(definition, values, device, record, source):
     if facts["kind"] == "sgd":
         optimizer = SGD(model.parameters(), lr=facts["lr"])
     else:
-        optimizer = Adam(model.parameters(), lr=facts["lr"], betas=facts["betas"],
+        optimizer_type = AdamW if facts["kind"] == "adamw" else Adam
+        optimizer = optimizer_type(model.parameters(), lr=facts["lr"], betas=facts["betas"],
                          eps=facts["eps"], weight_decay=facts["weight_decay"])
         state, temporary = [], []
         try:
@@ -421,7 +539,7 @@ def _read(path, device, kind, programs=None):
             source, sizes = select_source(record["programs"], device)
             owned_source = source
             program_files = sizes.items()
-        entries = _model_entries(definition, flags, record.get("optimizer"))
+        entries = _model_entries(definition, flags, record.get("optimizer"), record)
         _check_entries(manifest, entries, program_files)
         if owned_source is not None:
             load_programs(Path(os.fsdecode(path)).resolve().parent, owned_source, reader)
@@ -430,7 +548,8 @@ def _read(path, device, kind, programs=None):
             if kind != "checkpoint" or expected != definition:
                 raise ValueError("checkpoint programs require a built model with the same fixed definition")
         for name, index, kind, shape in entries:
-            storage = _empty(shape, "cpu")
+            dtype = record[kind][index]["dtype"] if kind in ("buffers", "constants") else "float32"
+            storage = _empty(shape, "cpu", dtype)
             buffers.append(storage)
             array = storage.numpy(copy=False)
             reader.read_into(name, array)
@@ -466,6 +585,9 @@ def _managed_load(path, device, kind, programs, window, budget, finish_within_ms
 
 def load(path, *, device="cpu", finish_within_frames=None, finish_within_ms=None, budget=None):
     """Load a fixed graph/weights without importing its author class.
+
+    Files written by ``save_neural_asset`` contain named tensor state and need
+    an authored Module through ``load_neural_asset`` instead.
 
     A baked file with programs for the requested device and target uses them on
     the ordinary Plan. If its catalogue identifies a different device, CPU

@@ -311,6 +311,20 @@ class InxSkinnedMesh
     [[nodiscard]] size_t GetRuntimeMemoryBytes() const noexcept;
 
   private:
+    struct BoundsBone
+    {
+        uint32_t index = 0;
+        glm::dvec4 minimum{0.0};
+        glm::dvec4 maximum{0.0};
+    };
+    struct BoundsSlice
+    {
+        int32_t nodeGroup = -1, submeshIndex = -1;
+        size_t paletteSize = 0;
+        std::vector<BoundsBone> bones;
+        std::vector<size_t> exceptionalVertices;
+    };
+
     struct PaletteCacheKey
     {
         std::string takeName;
@@ -368,6 +382,13 @@ class InxSkinnedMesh
     mutable std::unordered_map<PaletteCacheKey, std::shared_ptr<const EvaluatedSkinPose>, PaletteCacheKeyHash>
         m_gpuPaletteCache;
     mutable std::deque<PaletteCacheKey> m_gpuPaletteCacheOrder;
+    // Imported geometry is immutable between publication/invalidation boundaries.
+    // A copy or replacement of its storage also invalidates these derived slices.
+    mutable const Vertex *m_boundsVertices = nullptr;
+    mutable size_t m_boundsVertexCount = 0;
+    mutable const SubMesh *m_boundsSubmeshes = nullptr;
+    mutable size_t m_boundsSubmeshCount = 0;
+    mutable std::vector<BoundsSlice> m_boundsSlices;
 };
 
 } // namespace infernux

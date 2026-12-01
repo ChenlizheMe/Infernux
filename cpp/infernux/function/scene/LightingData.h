@@ -192,7 +192,7 @@ struct alignas(16) ShaderLightingUBO
     SpotLightData spotLights[MAX_SPOT_LIGHTS];
     AreaLightData areaLights[MAX_AREA_LIGHTS];
 
-    glm::uvec4 shadowViewHeader; ///< x = view count, y = atlas size, zw = generation
+    glm::uvec4 shadowViewHeader; ///< x = view count, y = atlas size, w = screen shadow light index + 1 or 0
     ShadowViewGpuData shadowViews[lighting::MaxShadowViews];
     glm::vec4 environmentPanorama{0.0f, 0.0f, 0.0f, -1.0f}; ///< RGB multiplier, turns or -1 when unbound
     glm::vec4 sunDirectionSize{0.0f, 1.0f, 0.0f, -1.0f};    ///< xyz toward the sun, angular radius or -1 without a Sun
@@ -383,7 +383,7 @@ class SceneLightCollector
      * stable practical cascades. Spot, point and area
      * lights contribute one or more local views to the same
      * atlas.
-     * Must be called AFTER CollectLights() and BEFORE BuildShaderLightingUBO().
+     * Call after CollectLights() and before BuildShaderLightingUBO().
      *
      * @param scene         Active scene context (nullptr clears shadow views)
      * @param cameraPos     Camera world position

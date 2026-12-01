@@ -1,6 +1,7 @@
 #include "JoltCpuQueries.h"
 
 #include <Jolt/Jolt.h>
+#include <Jolt/Geometry/ClosestPoint.h>
 #include <Jolt/Geometry/ConvexSupport.h>
 #include <Jolt/Geometry/GJKClosestPoint.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
@@ -13,6 +14,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
@@ -248,6 +250,76 @@ std::optional<glm::vec3> ClosestPointOnShape(const JPH::TransformedShape &shape,
         if (closedMesh && MeshContainsPoint(mesh, local / scale))
             return Vector(point);
         if (!mesh.GetClosestSurfacePoint(local, scale, nearest))
+            return std::nullopt;
+    } else if (shape.mShape->GetSubType() == JPH::EShapeSubType::HeightField) {
+        // Any projected surface point supplies an upper bound in scaled COM
+        // space. The native iterator can then prune blocks outside that radius.
+        // Clamp outside queries inside the outer cells, avoiding the exclusive
+        // upper grid edge in ProjectOntoSurface. A hole keeps the full fallback.
+        const auto &field = static_cast<const JPH::HeightFieldShape &>(*shape.mShape);
+        auto bounds = field.GetLocalBounds().Scaled(scale);
+        float bestDistanceSq = std::numeric_limits<float>::infinity();
+        bool found = false;
+        if (scale.GetX() != 0.0f && scale.GetZ() != 0.0f) {
+            const auto first = field.GetPosition(0, 0);
+            const auto last = field.GetPosition(field.GetSampleCount() - 1, field.GetSampleCount() - 1);
+            const auto clampInside = [&](float value, float a, float b) {
+                const float inset = 0.5f * std::abs(b - a) / static_cast<float>(field.GetSampleCount() - 1);
+                return std::clamp(value, std::min(a, b) + inset, std::max(a, b) - inset);
+            };
+            const JPH::Vec3 projected(clampInside(local.GetX() / scale.GetX(), first.GetX(), last.GetX()), 0.0f,
+                                      clampInside(local.GetZ() / scale.GetZ(), first.GetZ(), last.GetZ()));
+            JPH::Vec3 surface;
+            JPH::SubShapeID subshape;
+            if (field.ProjectOntoSurface(projected, surface, subshape)) {
+                nearest = surface * scale;
+                const auto delta = nearest - local;
+                bestDistanceSq = delta.LengthSq();
+                found = true;
+                double distanceSq = 0.0, magnitude = 0.0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double difference = double(nearest[axis]) - double(local[axis]);
+                    distanceSq += difference * difference;
+                    magnitude = std::max(
+                        magnitude, std::max(std::abs(double(nearest[axis])), std::abs(double(local[axis]))));
+                }
+                // Round the sphere and its box outward, including interpolation
+                // and scale rounding, so pruning cannot exclude a closer face.
+                const float infinity = std::numeric_limits<float>::infinity();
+                const float radius = std::nextafter(static_cast<float>(std::sqrt(distanceSq) +
+                    16.0 * std::numeric_limits<float>::epsilon() * magnitude), infinity);
+                if (std::isfinite(radius)) {
+                    JPH::Vec3 minimum, maximum;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        minimum.SetComponent(axis, std::nextafter(local[axis] - radius, -infinity));
+                        maximum.SetComponent(axis, std::nextafter(local[axis] + radius, infinity));
+                    }
+                    bounds = JPH::AABox(minimum, maximum);
+                }
+            }
+        }
+        JPH::Shape::GetTrianglesContext context;
+        field.GetTrianglesStart(context, bounds, JPH::Vec3::sZero(), JPH::Quat::sIdentity(), scale);
+        constexpr int batchSize = 64;
+        JPH::Float3 vertices[3 * batchSize];
+        for (int count; (count = shape.mShape->GetTrianglesNext(context, batchSize, vertices)) != 0;) {
+            for (int triangle = 0; triangle < count; ++triangle) {
+                const auto first = triangle * 3;
+                const JPH::Vec3 a(vertices[first]), b(vertices[first + 1]), c(vertices[first + 2]);
+                JPH::uint32 feature;
+                const auto delta = JPH::ClosestPoint::GetClosestPointOnTriangle(a - local, b - local, c - local,
+                                                                                feature);
+                const float distanceSq = delta.LengthSq();
+                if (!std::isfinite(distanceSq))
+                    throw std::runtime_error("Closest-point query exceeds native numerical range");
+                if (distanceSq < bestDistanceSq) {
+                    bestDistanceSq = distanceSq;
+                    nearest = local + delta;
+                    found = true;
+                }
+            }
+        }
+        if (!found)
             return std::nullopt;
     } else {
         return std::nullopt;

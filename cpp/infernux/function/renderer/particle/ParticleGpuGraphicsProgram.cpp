@@ -60,8 +60,8 @@ ParticleGpuGraphicsProgram::ParticleGpuGraphicsProgram(rhi::Device &device,
                                                        std::shared_ptr<const ShaderCompilation> geometry,
                                                        std::shared_ptr<const ShaderProgramArtifact> surface,
                                                        bool softParticles, rhi::CullMode cullMode)
-    : m_device(device), m_geometry(std::move(geometry)), m_surface(std::move(surface)),
-      m_softParticles(softParticles), m_cullMode(cullMode)
+    : m_device(device), m_geometry(std::move(geometry)), m_surface(std::move(surface)), m_softParticles(softParticles),
+      m_cullMode(cullMode)
 {
     const auto target = device.GetShaderSourceLanguage() == rhi::ShaderSourceLanguage::SpirV ? ShaderCodeTarget::SpirV
                                                                                              : ShaderCodeTarget::Wgsl;
@@ -104,12 +104,11 @@ bool ParticleGpuGraphicsProgram::PrepareLayouts()
         if (resource.set != 2 || resource.binding.binding == 0)
             continue;
         const std::array<uint32_t, 2> key{resource.set, resource.binding.binding};
-        const bool used = std::any_of(m_geometryTarget->entries.begin(), m_geometryTarget->entries.end(),
-                                      [&](const auto &entry) {
-                                          return entry.stage == rhi::ShaderStage::Vertex &&
-                                                 std::find(entry.bindings.begin(), entry.bindings.end(), key) !=
-                                                     entry.bindings.end();
-                                      });
+        const bool used =
+            std::any_of(m_geometryTarget->entries.begin(), m_geometryTarget->entries.end(), [&](const auto &entry) {
+                return entry.stage == rhi::ShaderStage::Vertex &&
+                       std::find(entry.bindings.begin(), entry.bindings.end(), key) != entry.bindings.end();
+            });
         if (used) {
             m_bufferSlots.push_back({resource.binding.binding, sources.at(resource.name)});
             geometryLayout.entries.at(geometryLayout.entryCount++) = resource.binding;
@@ -138,11 +137,9 @@ bool ParticleGpuGraphicsProgram::PrepareLayouts()
                 if (std::find_if(softLayout.entries.begin(), end,
                                  [&](const auto &value) { return value.binding == key[1]; }) != end)
                     continue;
-                const auto resource =
-                    std::find_if(m_surfaceTarget->resources.begin(), m_surfaceTarget->resources.end(),
-                                  [&](const auto &value) {
-                                      return value.set == key[0] && value.binding.binding == key[1];
-                                  });
+                const auto resource = std::find_if(
+                    m_surfaceTarget->resources.begin(), m_surfaceTarget->resources.end(),
+                    [&](const auto &value) { return value.set == key[0] && value.binding.binding == key[1]; });
                 if (resource == m_surfaceTarget->resources.end() ||
                     resource->binding.type != rhi::BindingType::SampledTexture || m_depthBindings[kind])
                     return false;
@@ -188,16 +185,15 @@ rhi::GraphicsPipelineHandle ParticleGpuGraphicsProgram::Get(const MaterialPassPi
                                                             rhi::BindingLayoutHandle perViewLayout,
                                                             uint8_t softDepthKind)
 {
-    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, nullptr);
+    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, false);
     return pipeline && Publish(*pipeline) ? pipeline->handle : rhi::GraphicsPipelineHandle{};
 }
 
 bool ParticleGpuGraphicsProgram::Prepare(const MaterialPassPipelineDescriptor &pass,
                                          const GpuBillboardMaterialState &materialState,
-                                         rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
-                                         const rhi::GraphicsPipelinePreparer &prepare)
+                                         rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind)
 {
-    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, &prepare);
+    auto *pipeline = Acquire(pass, materialState, perViewLayout, softDepthKind, true);
     return !pipeline || Publish(*pipeline);
 }
 
@@ -205,28 +201,29 @@ bool ParticleGpuGraphicsProgram::Publish(Pipeline &pipeline)
 {
     auto &preparation = pipeline.preparation;
     if (preparation.completion.IsValid() && !preparation.completion.IsComplete())
+        JobSystem::Get().WaitPassiveCompletion(preparation.completion);
+    if (preparation.wait && !preparation.IsReady())
+        preparation.wait();
+    if (!preparation.IsReady())
         return false;
     if (preparation.publish) {
-        auto publish = std::exchange(preparation.publish, {});
-        preparation.completion = {};
-        pipeline.handle = publish();
+        auto finished = std::exchange(preparation, {});
+        pipeline.handle = finished.publish();
     }
     if (!pipeline.handle.IsValid())
         throw std::runtime_error("Particle graphics pipeline creation failed");
     return true;
 }
 
-ParticleGpuGraphicsProgram::Pipeline *
-ParticleGpuGraphicsProgram::Acquire(const MaterialPassPipelineDescriptor &pass,
-                                    const GpuBillboardMaterialState &materialState,
-                                    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind,
-                                    const rhi::GraphicsPipelinePreparer *prepare)
+ParticleGpuGraphicsProgram::Pipeline *ParticleGpuGraphicsProgram::Acquire(
+    const MaterialPassPipelineDescriptor &pass, const GpuBillboardMaterialState &materialState,
+    rhi::BindingLayoutHandle perViewLayout, uint8_t softDepthKind, bool prepareAsync)
 {
     const auto state = PassState(pass.target, materialState);
     const auto signature = StateSignature(state);
     const auto existing = std::find_if(m_pipelines.begin(), m_pipelines.end(), [&](const auto &pipeline) {
-        return pipeline.pass == pass && pipeline.perViewLayout == perViewLayout &&
-               pipeline.state == signature && pipeline.softDepthKind == softDepthKind;
+        return pipeline.pass == pass && pipeline.perViewLayout == perViewLayout && pipeline.state == signature &&
+               pipeline.softDepthKind == softDepthKind;
     });
     if (existing != m_pipelines.end())
         return &*existing;
@@ -267,10 +264,10 @@ ParticleGpuGraphicsProgram::Acquire(const MaterialPassPipelineDescriptor &pass,
         descriptor.colorTargets[index].colorBlend.source =
             state.premultipliedAlpha ? rhi::BlendFactor::One : rhi::BlendFactor::SourceAlpha;
     }
-    auto &pipeline = m_pipelines.emplace_back(
-        Pipeline{pass, perViewLayout, signature, softDepthKind, std::move(program), {}, {}});
-    if (prepare)
-        pipeline.preparation = (*prepare)(descriptor);
+    auto &pipeline =
+        m_pipelines.emplace_back(Pipeline{pass, perViewLayout, signature, softDepthKind, std::move(program), {}, {}});
+    if (prepareAsync)
+        pipeline.preparation = m_device.PrepareGraphicsPipeline(descriptor);
     else
         pipeline.handle = m_device.CreateGraphicsPipeline(descriptor);
     return &pipeline;

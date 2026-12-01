@@ -527,8 +527,7 @@ def operation_spans(operations, entries, device, term_limit, *, frontier=None):
         node = indices.get(phase, 0)
         indices[phase] = node + 1
         if operation.copy:
-            # This copy is real GPU service, not a zero-cost graph edge. It
-            # needs transfer timing before the entire request can be planned.
+            # Account for GPU transfer time before planning the request.
             host = next(iter(entries.values())).host
             key = transfer_key(device, device, operation.params[0].dtype, host.identity)
             result.append(ServiceSpan(phase, node, key, operation.params[0].nbytes, copy=True,
@@ -537,21 +536,24 @@ def operation_spans(operations, entries, device, term_limit, *, frontier=None):
         program, params = operation.program, operation.params
         if entries:
             entry = entries[program, operation.reverse]
-            rows = params[entry.artifact.domain_parameter].element_count
+            is_native = entry.artifact.native_dispatch
+            rows = 1 if is_native else params[entry.artifact.domain_parameter].element_count
         else:
             entry = program
-            rows = params[program.domain_parameter].element_count
-        control = None if operation.reverse else inner_range(program)
+            is_native = getattr(program, "_work_layout", (0, None))[0] is None and hasattr(program, "_executables")
+            rows = 1 if is_native else params[program.domain_parameter].element_count
+        whole_op = operation.reverse or is_native
+        control = None if whole_op else inner_range(program)
         cursor = frontier[1] if frontier is not None and frontier[0] == phase else None
         at_frontier = cursor is not None and cursor.index == node
         current = at_frontier and cursor.carry
         unsplit = at_frontier and (cursor.completed_end or any(
             work.index == node and work.operation.program is program for work in frontier[2]))
         if control is None or not current and (control.count <= term_limit or unsplit):
-            result.append(ServiceSpan(phase, node, execution_key(entry, params), rows, operation.reverse,
+            result.append(ServiceSpan(phase, node, execution_key(entry, params), rows, whole_op,
                 argument_bytes=0 if not entries else int(entry.artifact.argument_layout['size']),
-                max_dispatch_rows=entry.max_dispatch_rows if entries else None,
-                dispatch_grain=entry.dispatch_grain if entries else 1))
+                max_dispatch_rows=(None if is_native else entry.max_dispatch_rows) if entries else None,
+                dispatch_grain=(1 if is_native else entry.dispatch_grain) if entries else 1))
             continue
         carry = tuple(_ValueLayout((rows,), device) for _ in range(2))
         pieces = _inner_pieces(control.count, term_limit,

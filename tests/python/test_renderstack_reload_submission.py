@@ -7,6 +7,28 @@ from infernux.lib import RenderPipelineCallback, Vector3
 from infernux.renderstack.render_stack import RenderStack
 
 
+def test_auxiliary_view_pipeline_reuses_its_graph_without_selecting_stack_state():
+    from types import SimpleNamespace
+    from infernux.renderstack.render_pipeline import RenderPipeline
+
+    calls = []
+    auxiliary = SimpleNamespace(render=lambda context, view: calls.append((context, view)))
+
+    class Pipeline(RenderPipeline):
+        def get_view_pipeline(self, view):
+            return auxiliary if view.render_to_texture else None
+
+    stack = RenderStack()
+    stack._pipeline = Pipeline()
+    context = object()
+    view = SimpleNamespace(render_to_texture=True)
+    stack.render(context, view)
+
+    assert calls == [(context, view)]
+    assert stack._active_graph_state is None
+    assert stack.pipeline.get_view_pipeline(SimpleNamespace(render_to_texture=False)) is None
+
+
 def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_path, engine):
     from infernux.engine.resources_manager import ResourcesManager
     from infernux.engine.project_context import get_project_root, set_project_root

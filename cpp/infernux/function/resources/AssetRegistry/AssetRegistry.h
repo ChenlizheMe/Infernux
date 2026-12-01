@@ -1,5 +1,6 @@
 #pragma once
 
+#include <core/handles/InxHandles.h>
 #include <core/threading/FrameWorkOwner.h>
 #include <core/threading/JobSystem.h>
 #include <core/types/InxFwdType.h>
@@ -116,26 +117,20 @@ class AssetLoadTicket final : public std::enable_shared_from_this<AssetLoadTicke
     bool m_rejected = false;
 };
 
-// =============================================================================
-// AssetRegistry — the single source of truth for loaded asset instances
-// =============================================================================
+
+struct PreparedMaterialLoad
+{
+    std::shared_ptr<InxMaterial> material;
+    uint64_t contentGeneration = 0;
+    uint64_t mutationGeneration = 0;
+};
 
 /**
- * @brief Unified asset registry — owns all loaded C++ asset instances.
+ * @brief Own loaded assets and their type-specific loaders.
  *
- * Design principles (Unity / UE5 alignment):
- *   1. **GUID-first** — all lookups and cache keys use GUIDs.
- *   2. **Single cache** — one map for all resource types (no per-type Manager singletons).
- *   3. **Loader plug-ins** — type-specific logic (deserialization, dependency scanning)
- *      is isolated in IAssetLoader implementations registered at startup.
- *   4. **Pointer stability** — Reload() updates the *existing* instance in-place
- *      so all shared_ptr holders (MeshRenderers, inspectors, Python wrappers)
- *      see changes without re-resolving.
- *   5. **Built-in assets** — engine-internal materials (grid, gizmo, error …)
- *      live in a separate map keyed by a stable name (no GUID required).
- *
- * Ownership: Infernux creates AssetDatabase and hands it to AssetRegistry
- * via Initialize(). AssetRegistry becomes the sole owner of the AssetDatabase.
+ * The registry uses GUIDs for project assets and names for built-in assets.
+ * Reload updates existing objects in place so their shared references stay valid.
+ * Initialize takes ownership of the AssetDatabase.
  */
 class AssetRegistry
 {
@@ -186,6 +181,12 @@ class AssetRegistry
 
     /// Load by path: path→GUID→LoadAsset.  Convenience for callers that only have a path.
     template <typename T> std::shared_ptr<T> LoadAssetByPath(const std::string &path, ResourceType type);
+
+    // ── Strong generational handle resolution (O(1) hot-loop lookup) ─────────
+
+    [[nodiscard]] AssetHandle32 ResolveAssetHandle(const std::string &guid);
+    [[nodiscard]] std::string GetGuidByHandle(AssetHandle32 handle) const;
+    template <typename T> [[nodiscard]] std::shared_ptr<T> GetAssetByHandle(AssetHandle32 handle) const;
 
     // ── Hot-reload / invalidation ────────────────────────────────────────────
 
@@ -238,6 +239,9 @@ class AssetRegistry
     /// publication. Eviction/relocation alone preserves content; invalidation,
     /// replacement and a different Registry world retire the captured inputs.
     [[nodiscard]] bool IsAssetLoadContentCurrent(const std::shared_ptr<AssetLoadTicket> &ticket) const;
+    /// Owner-only access to a completed, unpublished Material candidate. Both
+    /// content and mutation revisions must still match its load; never waits or publishes.
+    [[nodiscard]] PreparedMaterialLoad GetPreparedMaterial(const std::shared_ptr<AssetLoadTicket> &ticket) const;
     /// Commit a completed worker load on the owner thread.  The optional
     /// stale-if-unloaded mode permits cache residency changes for previews,
     /// but never a content change, invalidation, deletion or relocation.
@@ -411,11 +415,36 @@ class AssetRegistry
     size_t m_cpuBudgetBytes = 512ULL * 1024ULL * 1024ULL;
     uint64_t m_cpuEvictionCount = 0;
     uint64_t m_runtimeMeshSerial = 0;
+
+    struct HandleSlot
+    {
+        std::string guid;
+        AssetGuid128 guid128{};
+        uint8_t generation = 1;
+        bool alive = false;
+    };
+    std::vector<HandleSlot> m_handleSlots;
+    std::vector<uint32_t> m_freeHandleIndices;
+    std::unordered_map<std::string, AssetHandle32> m_guidToHandle;
+    void ReleaseAssetHandleForGuid(const std::string &guid) noexcept;
 };
 
 // =============================================================================
 // Template implementations (must be in header)
 // =============================================================================
+
+template <typename T> std::shared_ptr<T> AssetRegistry::GetAssetByHandle(AssetHandle32 handle) const
+{
+    if (!handle.IsValid())
+        return nullptr;
+    const uint32_t idx = handle.Index();
+    if (idx >= m_handleSlots.size())
+        return nullptr;
+    const auto &slot = m_handleSlots[idx];
+    if (!slot.alive || slot.generation != handle.Generation())
+        return nullptr;
+    return GetAsset<T>(slot.guid);
+}
 
 template <typename T> std::shared_ptr<T> AssetRegistry::GetAsset(const std::string &guid) const
 {

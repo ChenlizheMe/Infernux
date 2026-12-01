@@ -154,7 +154,8 @@ class RayMeshBuild
 class RayMeshPageBuild
 {
   public:
-    explicit RayMeshPageBuild(const std::vector<RayMesh> &meshes);
+    explicit RayMeshPageBuild(const std::vector<RayMesh> &meshes,
+                              std::vector<RayMeshPage> *wideParts = nullptr);
     ~RayMeshPageBuild();
     [[nodiscard]] bool Advance(uint32_t budget);
     [[nodiscard]] RayMeshPage Take();

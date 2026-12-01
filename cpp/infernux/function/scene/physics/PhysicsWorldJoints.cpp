@@ -1,6 +1,9 @@
+#include "../ArticulationBody.h"
+#include "../GameObject.h"
 #include "../HingeJoint.h"
 #include "../Rigidbody.h"
 #include "../RuntimeWorld.h"
+#include "../SceneManager.h"
 #include "JointSettings.h"
 #include "JoltCpuControl.h"
 #include "PhysicsDomain.h"
@@ -16,6 +19,14 @@
 
 namespace infernux
 {
+struct JointRouteLock
+{
+    static std::unique_lock<std::shared_mutex> LockWrite()
+    {
+        return std::unique_lock<std::shared_mutex>(PhysicsWorld::Instance().m_jointDomainsMutex);
+    }
+};
+
 namespace
 {
 using namespace physics::inxphygpu;
@@ -26,12 +37,16 @@ using CpuControl = JoltCpuControl;
 uint64_t StageCpuJoint(PhysicsDomain &domain, std::unordered_map<uint64_t, PhysicsDomain *> &routes,
                        PhysicsConstraintOwner &owner, Cpu::Binding binding, Cpu::Settings settings, bool collision)
 {
-    const auto id = PhysicsECSStore::Instance().AllocateJointIdentity();
-    if (!routes.emplace(id, &domain).second)
-        throw std::logic_error("CPU joint route already owns its public identity");
+    const auto id = domain.owner.stores.physics->AllocateJointIdentity();
+    {
+        auto lock = JointRouteLock::LockWrite();
+        if (!routes.emplace(id, &domain).second)
+            throw std::logic_error("CPU joint route already owns its public identity");
+    }
     try {
         domain.cpuControl->CreateJoint(id, owner, {std::move(binding), std::move(settings), collision});
     } catch (...) {
+        auto lock = JointRouteLock::LockWrite();
         routes.erase(id);
         throw;
     }
@@ -179,6 +194,7 @@ PhysicsWorld::JointBackend PhysicsWorld::PrepareJointEndpoints(PhysicsDomain &do
 
 PhysicsDomain &PhysicsWorld::RequireJointDomain(uint64_t id) const
 {
+    std::shared_lock lock(m_jointDomainsMutex);
     const auto found = m_jointDomains.find(id);
     if (found == m_jointDomains.end())
         throw std::invalid_argument("Physics joint identity is invalid or retired");
@@ -187,39 +203,169 @@ PhysicsDomain &PhysicsWorld::RequireJointDomain(uint64_t id) const
 
 PhysicsDomain *PhysicsWorld::FindCpuJointDomain(uint64_t id) const noexcept
 {
+    std::shared_lock lock(m_jointDomainsMutex);
     const auto found = m_jointDomains.find(id);
     return found != m_jointDomains.end() && !found->second->UsesGpu() ? found->second : nullptr;
 }
 
+PhysicsConstraintOwner *PhysicsDomain::FindJointOwner(uint64_t id) const noexcept
+{
+    if (UsesGpu()) {
+        const auto found = gpuJointAuthors.find(id);
+        return found == gpuJointAuthors.end() ? nullptr : found->second.owner;
+    }
+    return cpuControl ? cpuControl->FindJointOwner(id) : nullptr;
+}
+
+void PhysicsDomain::AcceptJointReaction(const PhysicsJointReaction &reaction)
+{
+    auto *constraint = FindJointOwner(reaction.jointId);
+    if (!constraint)
+        return;
+    auto &joint = constraint->OwningJoint();
+    if (joint.IsBroken())
+        return;
+    jointReactions.insert_or_assign(reaction.jointId, reaction);
+    if (reaction.breakSubstep == UINT32_MAX)
+        return;
+    joint.SetBroken(true);
+    const PhysicsTargetReference source(&joint);
+    for (const auto &component : joint.GetGameObject()->GetAllComponents()) {
+        if (component->WantsJointBreakCallbacks())
+            jointBreakDeliveries.push_back({source, PhysicsTargetReference(component.get())});
+    }
+}
+
+void PhysicsDomain::AcceptJointReactions(const std::vector<PhysicsJointReaction> &reactions)
+{
+    for (const auto &reaction : reactions)
+        AcceptJointReaction(reaction);
+}
+
+void PhysicsDomain::RestoreJointReactions(const std::vector<PhysicsJointReaction> &reactions)
+{
+    std::map<uint64_t, PhysicsJointReaction> restored;
+    for (const auto &reaction : reactions)
+        restored.emplace(reaction.jointId, reaction);
+    restoredJointPublication.reset();
+    jointBreakDeliveries.clear();
+    for (const auto &[id, reaction] : jointReactions) {
+        if (reaction.breakSubstep != UINT32_MAX && !restored.count(id))
+            if (auto *constraint = FindJointOwner(id))
+                constraint->OwningJoint().SetBroken(false);
+    }
+    for (const auto &reaction : reactions) {
+        auto &joint = FindJointOwner(reaction.jointId)->OwningJoint();
+        joint.SetBroken(reaction.breakSubstep != UINT32_MAX);
+    }
+    jointReactions = std::move(restored);
+}
+
+void PhysicsDomain::ConsumeRestoredJointReactions()
+{
+    if (!restoredJointPublication)
+        return;
+    PhysicsWorld::Instance().RequireOwnerThread();
+    const WorldExecutionScope scope(&owner);
+    // Keep the frozen baseline alive while RestoreJointReactions releases the
+    // pending receipt. A following solver result belongs to the new episode.
+    const auto publication = restoredJointPublication;
+    std::vector<PhysicsJointReaction> reactions;
+    if (const auto observed = publication->ObservedJointReactions(owner.id)) {
+        reactions.reserve(static_cast<size_t>(observed->second - observed->first));
+        for (auto *reaction = observed->first; reaction != observed->second; ++reaction)
+            if (FindJointOwner(reaction->jointId))
+                reactions.push_back(*reaction);
+    }
+    RestoreJointReactions(reactions);
+}
+
+void PhysicsDomain::DispatchJointBreaks()
+{
+    const auto &manager = SceneManager::Instance();
+    const auto state = manager.GetSimulationState();
+    while (owner.simulation.isPlaying && !jointBreakDeliveries.empty() && manager.GetSimulationState() == state) {
+        auto delivery = std::move(jointBreakDeliveries.front());
+        jointBreakDeliveries.pop_front();
+        auto *joint = static_cast<Joint *>(delivery.joint.GetComponent());
+        auto *receiver = delivery.receiver.GetComponent();
+        auto *object = receiver ? receiver->GetGameObject() : nullptr;
+        if (joint && object && !receiver->IsDestroyed() && !receiver->IsBeingDestroyed() &&
+            object->IsActiveInHierarchy() && object->GetScene() && object->GetScene()->GetRuntimeWorld() == &owner &&
+            !object->GetScene()->IsPendingDestroy(object))
+            receiver->OnJointBreak(*joint);
+    }
+}
+
+void PhysicsWorld::SetJointReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings)
+{
+    RequireOwnerThread();
+    auto &domain = RequireJointDomain(id);
+    if (!domain.UsesGpu()) {
+        domain.cpuControl->SetJointReactionSettings(id, settings);
+        return;
+    }
+    auto &joint = domain.gpuJointAuthors.at(id);
+    domain.gpuObservedJointCount += size_t(settings.Observed());
+    domain.gpuObservedJointCount -= size_t(joint.reactionSettings.Observed());
+    joint.reactionSettings = settings;
+    domain.gpuJointLayoutDirty = true;
+    domain.RequestInxPhyGpuAuthorPresentation();
+}
+
+const PhysicsJointReaction *PhysicsWorld::ReadJointReaction(uint64_t id) const
+{
+    if (!id)
+        return nullptr;
+    RequireOwnerThread();
+    auto &domain = RequireJointDomain(id);
+    domain.ConsumeRestoredJointReactions();
+    const auto found = domain.jointReactions.find(id);
+    return found == domain.jointReactions.end() ? nullptr : &found->second;
+}
+
 void PhysicsWorld::RetireCpuJointRoutes(const std::vector<uint64_t> &ids) noexcept
 {
+    if (ids.empty())
+        return;
+    std::unique_lock lock(m_jointDomainsMutex);
     for (const auto id : ids)
-        m_jointDomains.erase(id);
+        if (auto route = m_jointDomains.extract(id))
+            route.mapped()->jointReactions.erase(id);
 }
 
 void PhysicsWorld::RetireCpuJointRoutes(PhysicsDomain &domain) noexcept
 {
     if (domain.UsesGpu())
         return;
+    std::unique_lock lock(m_jointDomainsMutex);
     for (auto it = m_jointDomains.begin(); it != m_jointDomains.end();) {
         if (it->second == &domain)
             it = m_jointDomains.erase(it);
         else
             ++it;
     }
+    domain.jointReactions.clear();
+    domain.jointBreakDeliveries.clear();
 }
 
 uint64_t PhysicsWorld::StageGpuJoint(PhysicsDomain &domain, PhysicsConstraintOwner &owner,
                                      PhysicsSceneJointAuthor author)
 {
     ValidateJointVector(author.ownerLocalAnchor);
-    const auto id = PhysicsECSStore::Instance().AllocateJointIdentity();
+    const auto id = domain.owner.stores.physics->AllocateJointIdentity();
     author.owner = &owner;
-    m_jointDomains.emplace(id, &domain);
+    {
+        std::unique_lock lock(m_jointDomainsMutex);
+        m_jointDomains.emplace(id, &domain);
+    }
     try {
         domain.gpuJointAuthors.emplace(id, std::move(author));
     } catch (...) {
-        m_jointDomains.erase(id);
+        {
+            std::unique_lock lock(m_jointDomainsMutex);
+            m_jointDomains.erase(id);
+        }
         domain.gpuJointAuthors.erase(id);
         throw;
     }
@@ -232,7 +378,12 @@ void PhysicsDomain::RetireGpuJoint(uint64_t id) noexcept
 {
     auto retired = gpuJointAuthors.extract(id);
     if (retired) {
-        PhysicsWorld::Instance().m_jointDomains.erase(id);
+        gpuObservedJointCount -= size_t(retired.mapped().reactionSettings.Observed());
+        jointReactions.erase(id);
+        {
+            std::unique_lock lock(PhysicsWorld::Instance().m_jointDomainsMutex);
+            PhysicsWorld::Instance().m_jointDomains.erase(id);
+        }
         gpuJointLayoutDirty = true;
         RequestInxPhyGpuAuthorPresentation();
         retired.mapped().owner->OnPhysicsConstraintDestroyed();
@@ -246,6 +397,37 @@ void PhysicsDomain::MarkGpuJointEdit(uint64_t id, PhysicsSceneJointEdit edit)
         gpuJointEdits.push_back(id);
     mask |= static_cast<uint8_t>(edit);
     RequestInxPhyGpuAuthorPresentation();
+}
+
+void PhysicsWorld::StageArticulationEdit(ArticulationBody &body, bool topology)
+{
+    auto *object = body.GetGameObject();
+    auto *scene = object ? object->GetScene() : nullptr;
+    auto *world = scene ? scene->GetRuntimeWorld() : nullptr;
+    if (!world || !world->physics || !world->physics->UsesGpu())
+        return;
+
+    RequireOwnerThread();
+    auto &domain = *world->physics;
+    const auto id = body.GetBodyId();
+    const auto found = domain.bodyActors.find(id);
+    if (found == domain.bodyActors.end())
+        return;
+    auto &binding = found->second;
+    if (topology) {
+        auto &actor = world->stores.physics->GetActor(binding.actor);
+        StageActorModel(actor, actor);
+        return;
+    }
+
+    const auto type = body.GetJointType();
+    if (!body.FindParentArticulationBody() || type == ArticulationJointType::Fixed)
+        return;
+    const float target = type == ArticulationJointType::Revolute ? glm::radians(body.GetTargetPosition())
+                                                                 : body.GetTargetPosition();
+    domain.gpuArticulationDriveEdits.insert_or_assign(id, InxPhyGpuArticulationDrive{
+        body.GetStiffness(), body.GetDamping(), target});
+    domain.RequestInxPhyGpuAuthorPresentation();
 }
 
 void PhysicsDomain::SetGpuJointPose(uint64_t id, std::optional<glm::quat> relative)
@@ -269,7 +451,7 @@ void PhysicsDomain::SetGpuJointCollision(PhysicsSceneJointAuthor &joint, bool en
 std::vector<InxPhyGpuSceneJointUpdate> PhysicsDomain::CaptureGpuJointEdits() const
 {
     std::vector<InxPhyGpuSceneJointUpdate> edits;
-    edits.reserve(gpuJointEdits.size());
+    edits.reserve(gpuJointEdits.size() + gpuArticulationDriveEdits.size());
     for (const auto id : gpuJointEdits) {
         const auto found = gpuJointAuthors.find(id);
         if (found == gpuJointAuthors.end())
@@ -308,6 +490,10 @@ std::vector<InxPhyGpuSceneJointUpdate> PhysicsDomain::CaptureGpuJointEdits() con
         if (has(PhysicsSceneJointEdit::Pose))
             append(InxPhyGpuJointPoseTarget{joint.poseTarget});
     }
+    for (const auto &[id, drive] : gpuArticulationDriveEdits) {
+        if (bodyActors.count(id))
+            edits.push_back({owner.id, id, drive});
+    }
     return edits;
 }
 
@@ -317,6 +503,7 @@ void PhysicsDomain::AcceptGpuJointEdits() noexcept
         if (const auto found = gpuJointAuthors.find(id); found != gpuJointAuthors.end())
             found->second.pendingEdits = 0;
     gpuJointEdits.clear();
+    gpuArticulationDriveEdits.clear();
     gpuJointLayoutDirty = false;
 }
 
@@ -687,16 +874,12 @@ void PhysicsWorld::ReadJointMotion(PhysicsDomain &domain, const std::vector<uint
         throw std::invalid_argument("Joint motion requires output storage");
     if (ids.empty())
         return;
-    const auto &publication = ReadInxPhyGpuQueryPublication(domain);
-    const auto prepared = domain.nativeRuntime->PrepareJointMotion(publication, publication.WorldRow(domain.owner.id), ids, true, kind);
-    RunPreparedWork(domain, prepared.packet);
-    if (!prepared.packet)
-        throw std::runtime_error("GPU joint motion did not produce a result");
-    FrameWorkOwner::Scope materialize(*m_gpuWork);
-    const auto motion = prepared.ReadHostMotion();
+    for (const auto id : ids)
+        EnrollHotTrackedJoint(domain, id);
+
     const bool sixDOF = kind == InxPhyGpuSceneJointKind::SixDOF;
     const bool orientation = sixDOF || kind == InxPhyGpuSceneJointKind::SwingTwist;
-    for (const auto &row : motion) {
+    const auto writeRow = [&](const PhysicsGpuJointMotion &row) {
         if (sixDOF || !orientation) {
             const auto count = sixDOF ? 3 : 2;
             output = std::copy_n(row.coordinate.begin(), count, output);
@@ -705,6 +888,60 @@ void PhysicsWorld::ReadJointMotion(PhysicsDomain &domain, const std::vector<uint
             output = std::copy(row.orientation.begin() + 1, row.orientation.end(), output);
             *output++ = row.orientation.front();
         }
+    };
+
+    if (domain.owner.stores.physics->HasDirtyColliders(domain.owner) && !domain.stepPending &&
+        !IsFixedPublicationHeld(domain)) {
+        FlushAuthoring(domain);
+    }
+    const auto generation = domain.queryGeneration.load(std::memory_order_acquire);
+    const bool canUseCached = !(domain.stepPending && !domain.stepCompleted) &&
+                              (IsFixedPublicationHeld(domain) || !HasDomainControl(domain)) &&
+                              domain.nativeFixedPublication &&
+                              domain.nativeFixedPublication->WorldState(domain.owner.id).identity.simulationEpoch ==
+                                  domain.owner.simulation.simulationEpoch;
+    if (canUseCached) {
+        const auto observed = domain.nativeFixedPublication->ObservedJointMotion(domain.owner.id);
+        std::vector<PhysicsGpuJointMotion> resolved;
+        resolved.reserve(ids.size());
+        bool allFound = true;
+        for (const auto id : ids) {
+            const auto cached = domain.cachedJointMotion.find(id);
+            if (cached != domain.cachedJointMotion.end() && cached->second.generation == generation) {
+                resolved.push_back(cached->second.motion);
+                continue;
+            }
+            if (observed) {
+                const auto [begin, end] = *observed;
+                const auto found = std::lower_bound(
+                    begin, end, id, [](const auto &entry, uint64_t key) { return entry.jointId < key; });
+                if (found != end && found->jointId == id) {
+                    resolved.push_back(found->motion);
+                    continue;
+                }
+            }
+            allFound = false;
+            break;
+        }
+        if (allFound) {
+            for (const auto &row : resolved)
+                writeRow(row);
+            return;
+        }
+    }
+
+    const auto &publication = canUseCached ? InxPhyGpuQueryPublication(domain) : ReadInxPhyGpuQueryPublication(domain);
+    const auto prepared =
+        domain.nativeRuntime->PrepareJointMotion(publication, publication.WorldRow(domain.owner.id), ids, true, kind);
+    if (!prepared.packet)
+        throw std::runtime_error("GPU joint motion did not produce a result");
+    RunPreparedWork(domain, prepared.packet);
+    FrameWorkOwner::Scope materialize(*m_gpuWork);
+    const auto motion = prepared.ReadHostMotion();
+    const auto postGen = domain.queryGeneration.load(std::memory_order_acquire);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        domain.cachedJointMotion[ids[i]] = {postGen, motion[i]};
+        writeRow(motion[i]);
     }
 }
 
@@ -754,11 +991,21 @@ void PhysicsWorld::DestroyConstraint(uint64_t constraintId)
     RequireOwnerThread();
     if (auto *cpu = FindCpuJointDomain(constraintId)) {
         cpu->cpuControl->DestroyJoint(constraintId);
-        m_jointDomains.erase(constraintId);
+        cpu->jointReactions.erase(constraintId);
+        {
+            std::unique_lock lock(m_jointDomainsMutex);
+            m_jointDomains.erase(constraintId);
+        }
         return;
     }
-    if (const auto route = m_jointDomains.find(constraintId); route != m_jointDomains.end())
-        route->second->RetireGpuJoint(constraintId);
+    PhysicsDomain *gpuDomain = nullptr;
+    {
+        std::shared_lock lock(m_jointDomainsMutex);
+        if (const auto route = m_jointDomains.find(constraintId); route != m_jointDomains.end())
+            gpuDomain = route->second;
+    }
+    if (gpuDomain)
+        gpuDomain->RetireGpuJoint(constraintId);
 }
 
 float PhysicsWorld::GetHingeConstraintAngle(uint64_t constraintId) const

@@ -64,6 +64,7 @@ SemanticTypeDescriptor DescribeHingeJoint()
     add("joint_damping", "FLOAT", 0.0);
     add("friction_torque", "FLOAT", 0.0);
     add("armature", "FLOAT", 0.0);
+    Joint::DescribeReactionFields(type);
     return type;
 }
 } // namespace

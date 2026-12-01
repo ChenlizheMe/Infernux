@@ -17,9 +17,6 @@
 #include <function/resources/AssetDependencyGraph.h>
 #include <function/resources/AssetFormatRegistry.h>
 #include <platform/filesystem/AssetDocument.h>
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-#include <function/renderer/shader/ShaderProgram.h>
-#endif
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxResource/InxResourceMeta.h>
 #include <function/resources/ShaderAsset/ShaderAsset.h>
@@ -564,12 +561,58 @@ size_t InxMaterial::GetRuntimeMemoryBytes() const noexcept
     return bytes;
 }
 
+namespace
+{
+struct RuntimeMaterialTable
+{
+    std::mutex mutex;
+    std::unordered_map<std::string, std::weak_ptr<InxMaterial>> entries;
+};
+
+RuntimeMaterialTable &GetRuntimeMaterialTable()
+{
+    static RuntimeMaterialTable *table = new RuntimeMaterialTable();
+    return *table;
+}
+} // namespace
+
+void InxMaterial::RegisterRuntimeMaterial(const std::shared_ptr<InxMaterial> &material)
+{
+    if (!material || !material->m_guid.empty())
+        return;
+    if (material->m_version == 0)
+        ++material->m_version;
+    auto &table = GetRuntimeMaterialTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    table.entries[material->m_runtimeKey] = material;
+}
+
+std::shared_ptr<InxMaterial> InxMaterial::FindRuntimeMaterial(const std::string &runtimeKey)
+{
+    if (runtimeKey.empty())
+        return nullptr;
+    auto &table = GetRuntimeMaterialTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto it = table.entries.find(runtimeKey);
+    if (it == table.entries.end())
+        return nullptr;
+    auto locked = it->second.lock();
+    if (!locked)
+        table.entries.erase(it);
+    return locked;
+}
+
 InxMaterial::InxMaterial(const std::string &name) : m_name(name)
 {
 }
 
 InxMaterial::~InxMaterial()
 {
+    if (m_guid.empty()) {
+        auto &table = GetRuntimeMaterialTable();
+        std::lock_guard<std::mutex> lock(table.mutex);
+        table.entries.erase(m_runtimeKey);
+    }
     if (m_dependencyGraph) {
         m_dependencyGraph->ClearRuntimeDependenciesOf(GetTextureDependencyOwner());
         if (m_guid.empty())
@@ -666,14 +709,6 @@ InxMaterial &InxMaterial::operator=(const InxMaterial &other)
     m_textureAssetsPending = true;
     m_shaderPropertyOrder = other.m_shaderPropertyOrder;
 
-    // Reset runtime-only Vulkan state so this instance cannot retain stale handles.
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
-    ClearAllPassPipelines();
-    m_uboBuffer = VK_NULL_HANDLE;
-    m_uboAllocator = VK_NULL_HANDLE;
-    m_uboAllocation = VK_NULL_HANDLE;
-#endif
-    m_uboMappedData = nullptr;
     m_pipelineDirty = true;
     m_propertiesDirty = true;
     m_version = 0;
@@ -739,9 +774,9 @@ void InxMaterial::SetPropertyValue(const std::string &name, MaterialPropertyType
                                            : std::string{};
     m_properties[name] = MaterialProperty{name, type, std::move(value), hdr, range, textureDefault};
     m_propertiesDirty = true;
-    AdvanceAuthorVersion();
     if (replacesTexture)
         PublishDependencies();
+    AdvanceAuthorVersion();
 }
 
 const MaterialProperty &InxMaterial::RequireProperty(const std::string &name, MaterialPropertyType type) const
@@ -943,13 +978,16 @@ void InxMaterial::PublishTextureAssets(std::unordered_map<std::string, std::shar
 {
     for (const auto &name : m_runtimeTextureOverrides)
         textures[name] = m_renderTextures.at(name);
-    if (textures != m_renderTextures) {
+    const bool changed = (textures != m_renderTextures);
+    if (changed) {
         m_renderTextures = std::move(textures);
         MarkPropertiesDirty();
         ++m_version;
         ++m_derivedVersion;
     }
     m_textureAssetsPending = false;
+    if (changed)
+        NotifyPresentationContentChanged();
 }
 
 std::unordered_set<std::string> InxMaterial::ResolveRenderTextureAssets(
@@ -1525,6 +1563,91 @@ nlohmann::json InxMaterial::SerializeDocument() const
     return j;
 }
 
+nlohmann::json InxMaterial::SerializeAuthoringDocument() const
+{
+    if (m_previewOverlays.empty())
+        return SerializeDocument();
+    InxMaterial baseSnapshot;
+    const auto &base = m_previewOverlays.front();
+    baseSnapshot.m_name = base.name;
+    baseSnapshot.m_builtin = m_builtin;
+    baseSnapshot.m_vertexShader = base.vertexShader;
+    baseSnapshot.m_fragmentShader = base.fragmentShader;
+    baseSnapshot.m_passTag = base.passTag;
+    baseSnapshot.m_renderState = base.renderState;
+    baseSnapshot.m_renderStateOverrides = base.renderStateOverrides;
+    baseSnapshot.m_properties = base.properties;
+    baseSnapshot.m_textureSamplers = base.textureSamplers;
+    baseSnapshot.m_shaderPropertyOrder = base.shaderPropertyOrder;
+    return baseSnapshot.SerializeDocument();
+}
+
+void InxMaterial::BeginPreviewOverlay()
+{
+    if (m_isRenderPublication)
+        return;
+    PreviewOverlayFrame frame;
+    frame.name = m_name;
+    frame.vertexShader = m_vertexShader;
+    frame.fragmentShader = m_fragmentShader;
+    frame.passTag = m_passTag;
+    frame.renderState = m_renderState;
+    frame.renderStateOverrides = m_renderStateOverrides;
+    frame.properties = m_properties;
+    frame.textureSamplers = m_textureSamplers;
+    frame.shaderPropertyOrder = m_shaderPropertyOrder;
+    frame.version = m_version;
+    frame.derivedVersion = m_derivedVersion;
+    m_previewOverlays.push_back(std::move(frame));
+}
+
+void InxMaterial::EndPreviewOverlay(bool commit)
+{
+    if (m_previewOverlays.empty())
+        return;
+    PreviewOverlayFrame frame = std::move(m_previewOverlays.back());
+    m_previewOverlays.pop_back();
+    if (commit)
+        return;
+
+    const bool shaderSwitched = !ReferencesSameShader(m_vertexShader, frame.vertexShader) ||
+                                !ReferencesSameShader(m_fragmentShader, frame.fragmentShader);
+    if (shaderSwitched)
+        InvalidateShaderSelection();
+    m_name = std::move(frame.name);
+    m_vertexShader = std::move(frame.vertexShader);
+    m_fragmentShader = std::move(frame.fragmentShader);
+    m_passTag = std::move(frame.passTag);
+    m_renderState = frame.renderState;
+    m_renderStateOverrides = frame.renderStateOverrides;
+    m_properties = std::move(frame.properties);
+    m_textureSamplers = std::move(frame.textureSamplers);
+    m_shaderPropertyOrder = std::move(frame.shaderPropertyOrder);
+    m_textureAssetsPending = true;
+    for (auto it = m_renderTextures.begin(); it != m_renderTextures.end();) {
+        const auto property = m_properties.find(it->first);
+        if (!HasRuntimeTextureOverride(it->first) || property == m_properties.end() ||
+            property->second.type != MaterialPropertyType::Texture2D) {
+            m_runtimeTextureOverrides.erase(it->first);
+            it = m_renderTextures.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    m_pipelineDirty = true;
+    m_propertiesDirty = true;
+    AdvanceAuthorVersion();
+    NotifyRoutingChanged();
+    TrackRuntimeShaderReferences();
+    PublishDependencies();
+}
+
+void InxMaterial::ClearPreviewOverlays(bool commit)
+{
+    while (!m_previewOverlays.empty())
+        EndPreviewOverlay(commit);
+}
+
 std::string InxMaterial::Serialize() const
 {
     return SerializeDocument().dump(2);
@@ -1543,7 +1666,7 @@ bool InxMaterial::SaveToFile() const
         return false;
     }
     try {
-        const std::string jsonStr = Serialize() + '\n';
+        const std::string jsonStr = SerializeAuthoringDocument().dump(2) + '\n';
         DocumentStore::Instance().WriteAndWait(m_filePath, jsonStr);
         INXLOG_DEBUG("InxMaterial::SaveToFile: Saved material '", m_name, "' to '", m_filePath, "'");
         return true;
@@ -1562,7 +1685,7 @@ bool InxMaterial::SaveToFile(const std::string &path)
         return false;
     }
     try {
-        const std::string jsonStr = Serialize() + '\n';
+        const std::string jsonStr = SerializeAuthoringDocument().dump(2) + '\n';
         DocumentStore::Instance().WriteAndWait(path, jsonStr);
 
         // Update stored file path
@@ -1590,7 +1713,7 @@ ShaderAssetReference InxMaterial::ResolveShaderReference(ShaderAssetReference re
 {
     if (!reference.guid.empty() || !reference.pathHint.empty())
         return reference;
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     if (auto *database = AssetRegistry::Instance().GetAssetDatabase()) {
         const auto path = database->FindShaderPathById(reference.shaderId, stage);
         if (asset_formats::FindShaderSourceKind(path))
@@ -1604,7 +1727,7 @@ void InxMaterial::SetShader(const std::string &name)
 {
     auto fragment = ResolveShaderReference({"", name, ""}, "fragment");
     ShaderAssetReference vertex{"", fragment.guid.empty() ? name : infernux::kStandardVertexShaderId, ""};
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     if (!fragment.guid.empty()) {
         const auto metadata = AssetRegistry::Instance().GetAssetDatabase()->GetMetaByGuid(fragment.guid);
         if (metadata->GetDataAs<std::string>("shader_domain") != "mesh")
@@ -1668,7 +1791,7 @@ void InxMaterial::PrepareShaderDefaults()
 
 void InxMaterial::TrackRuntimeShaderReferences()
 {
-#if !defined(INFERNUX_DISABLE_VULKAN_MATERIAL_RUNTIME)
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     // Asset materials are already owned by the asset registry. This weak
     // enrollment covers runtime instances without extending their lifetime.
     if (m_guid.empty() && (!m_vertexShader.guid.empty() || !m_fragmentShader.guid.empty())) {
@@ -2298,7 +2421,7 @@ std::shared_ptr<InxMaterial> InxMaterial::Clone() const
     clone->m_textureAssetsPending = m_textureAssetsPending;
     clone->m_textureAssetRevision = m_textureAssetRevision;
 
-    // GPU-transient state is NOT copied — lazily recreated by the renderer.
+    // The renderer recreates GPU resources on demand for the copy.
     // m_passPipelines[] are already default-initialized (VK_NULL_HANDLE).
     // m_uboBuffer etc. are already default-initialized (VK_NULL_HANDLE).
     clone->m_pipelineDirty = true;

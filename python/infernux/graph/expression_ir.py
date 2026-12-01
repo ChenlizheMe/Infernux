@@ -308,7 +308,13 @@ class ExpressionCompiler:
                 immediates.append(("component", component))
             elif opcode == "sample_mesh":
                 immediates.append(("output", port_id))
-            if opcode == "constant":
+            if opcode == "reroute":
+                if len(operands) == 1 and operands[0].value_id:
+                    active.remove(key)
+                    values[key] = (operands[0].value_id, result_type)
+                    return values[key]
+                opcode = "constant"
+            elif opcode == "constant":
                 prop = definition.properties[0]
                 literal = node.properties.get(prop.id, prop.default)
                 operands = [ExpressionOperand(prop.value_type, literal=literal)]
@@ -451,6 +457,8 @@ class ExpressionCompiler:
                 raise TypeError(f"{type_id} requires matching vec3 inputs")
             return vector_type
         if type_id == "common.vector.normalize":
+            return inputs["value"]
+        if type_id == "common.reroute":
             return inputs["value"]
         if output.value_type is not None:
             return output.value_type

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +21,7 @@ class SceneCommitToken;
 class SceneManager;
 class RuntimeWorld;
 class InxMaterial;
+struct PreparedObjectGraphPhysics;
 
 enum class PhysicsBackend : uint8_t
 {
@@ -126,19 +128,31 @@ class Scene : public NativeLifetimeOwner
     void DestroyGameObject(GameObject *gameObject);
     [[nodiscard]] bool IsPendingDestroy(const GameObject *object) const;
 
-    /// @brief Clone a GameObject (deep copy). Unity: Object.Instantiate()
-    /// Creates a full copy including all children and components.
-    /// Python components are stored as pending for Python-side reconstruction.
-    /// @param source The GameObject to clone
-    /// @param parent Optional parent for the clone (nullptr = root level)
-    /// @param instantiateInWorldSpace Preserve the source root's world transform after parenting
-    /// @return The cloned GameObject, or nullptr on failure
-    GameObject *InstantiateGameObject(GameObject *source, InstantiationIds &ids, GameObject *parent = nullptr,
-                                      bool instantiateInWorldSpace = false);
+    struct ClonePlacement
+    {
+        std::optional<glm::vec3> worldPosition;
+        std::optional<glm::quat> worldRotation;
+        std::optional<glm::vec3> localScale;
+        std::optional<glm::vec3> worldScale;
+    };
+
+    /// Deep copy the source hierarchy. Python components are queued for reconstruction.
+    GameObject *InstantiateGameObject(GameObject *source, InstantiationIds &ids, GameObject *parent,
+                                      bool instantiateInWorldSpace, ClonePlacement placement);
+    std::vector<GameObject *> InstantiateGameObjects(GameObject &source, GameObject *parent,
+                                                     bool instantiateInWorldSpace,
+                                                     std::vector<ClonePlacement> placements,
+                                                     std::vector<InstantiationIds> *publishedIds = nullptr);
 
     /// @brief Instantiate directly from a parsed document. Fresh IDs are assigned.
     GameObject *InstantiateFromDocument(const nlohmann::json &document, InstantiationIds &ids,
                                         GameObject *parent = nullptr);
+
+    /// Internal ObjectGraph batch: prepare every root and reference before
+    /// publishing any hierarchy, then attach every root before lifecycle calls.
+    std::vector<GameObject *> InstantiateFromDocuments(const std::vector<nlohmann::json> &documents,
+                                                       const std::vector<GameObject *> &parents,
+                                                       std::vector<InstantiationIds> &ids);
 
     /// @brief Internal: Unregister object ID from lookup (called from GameObject dtor)
     void UnregisterGameObject(uint64_t id);
@@ -307,7 +321,10 @@ class Scene : public NativeLifetimeOwner
 
     void SetRuntimeLifecycleSchedulerEnabled(bool enabled) noexcept
     {
-        m_runtimeLifecycleSchedulerEnabled = enabled;
+        if (m_runtimeLifecycleSchedulerEnabled != enabled) {
+            m_runtimeLifecycleSchedulerEnabled = enabled;
+            m_lifecycleObjectCacheVersion = UINT64_MAX;
+        }
     }
 
     void SetPlaying(bool playing)
@@ -331,6 +348,7 @@ class Scene : public NativeLifetimeOwner
     }
 
     [[nodiscard]] const std::vector<ObjectHandle> &GetContactCallbackObjects();
+    [[nodiscard]] const std::vector<ObjectHandle> &GetFixedUpdateObjects();
 
     /// @brief Bump structure version (public so that external mutators can signal changes)
     void BumpStructureVersion()
@@ -461,6 +479,22 @@ class Scene : public NativeLifetimeOwner
 
     void RequireWritableWorld() const;
     void RetireRootObjects();
+    std::unique_ptr<GameObject> CloneObjectGraph(GameObject &source, InstantiationIds &ids);
+    std::vector<GameObject *> PublishObjectGraphs(std::vector<std::unique_ptr<GameObject>> &roots,
+                                                  const std::vector<GameObject *> &parents,
+                                                  InstantiationScope &publication,
+                                                  const std::vector<ClonePlacement> &placements = {});
+    [[nodiscard]] PreparedObjectGraphPhysics PrepareObjectGraphPhysics(
+        const std::vector<GameObject *> &roots, const std::vector<GameObject *> &parents,
+        const std::vector<GameObject *> &replaced = {}, const std::vector<ClonePlacement> &placements = {});
+    void AwakePreparedObject(GameObject *object, PreparedObjectGraphPhysics *prepared);
+    GameObject *BindPreparedHierarchy(GameObject *object, PreparedObjectGraphPhysics *prepared);
+    bool TryCommitGpuObjectReplacement(GameObject &original, std::unique_ptr<GameObject> &proposed,
+                                       const std::vector<GameObject *> &oldObjects,
+                                       const std::unordered_set<Component *> &oldComponents,
+                                       uint64_t rootTransformId, PreparedObjectGraphPhysics &prepared,
+                                       const std::function<void()> &assignComponentIds,
+                                       const std::function<void(bool)> &commit);
 
     const std::vector<Camera *> &GetCameraCandidates() const;
     template <typename Visitor> void ForEachActiveGameCamera(Camera *editorCam, const Visitor &visit) const;
@@ -495,6 +529,10 @@ class Scene : public NativeLifetimeOwner
     using ComponentPrototypeCache = std::unordered_map<size_t, std::vector<ComponentPrototype>>;
     std::unique_ptr<GameObject> BuildGameObjectFromJsonImpl(const nlohmann::json &objJson, bool preserveIds,
                                                             ComponentPrototypeCache *prototypeCache = nullptr);
+    std::unique_ptr<GameObject> BuildInstantiatedDocument(const nlohmann::json &document, InstantiationIds &ids,
+                                                          std::unordered_map<uint64_t, uint64_t> &componentIdRemap);
+    void RemapInstantiatedReferences(GameObject &root,
+                                      const std::unordered_map<uint64_t, uint64_t> &componentIdRemap);
 
     /// @brief Recursively register all objects in a subtree with Scene's lookup map.
     void RegisterObjectSubtree(GameObject *root);
@@ -596,6 +634,7 @@ class SceneCommitToken final
     [[nodiscard]] const std::unordered_map<uint64_t, uint64_t> &GetObjectIdRemap() const noexcept;
     [[nodiscard]] const std::unordered_map<uint64_t, uint64_t> &GetComponentIdRemap() const noexcept;
     bool Rollback();
+    [[nodiscard]] bool TryPreparePhysics();
     void Finalize();
 
   private:

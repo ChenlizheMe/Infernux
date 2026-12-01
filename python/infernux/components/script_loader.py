@@ -260,6 +260,7 @@ class ComponentBodyReloadTransaction:
         self._result: dict[type, tuple[str, ...]] = {}
         self._dispatch_publication = None
         self._cds_publication = None
+        self._epoch_tx = None
         self._registration_pending_snapshots = tuple(
             (
                 component_type,
@@ -299,6 +300,30 @@ class ComponentBodyReloadTransaction:
         # restore the component registry while a runtime frame is active.
         assert_runtime_dispatch_safe_point()
         try:
+            from infernux.engine.reload.epoch_transaction import EpochReloadTransaction
+
+            epoch_tx = EpochReloadTransaction()
+            for migration in self.schema_migrations:
+                renames = {
+                    field.source_name: field.target_name
+                    for field in migration.fields
+                    if field.source_name and field.source_name != field.target_name
+                }
+                epoch_tx.stage_field_renames(
+                    migration.target_type,
+                    renames,
+                    removed_fields=migration.removed_fields,
+                )
+            staged_sources = {
+                request.file_path: request.source
+                for request in self.requests
+                if request.file_path and request.source is not None
+            }
+            if staged_sources:
+                epoch_tx.stage_source_closure(staged_sources, {p: () for p in staged_sources})
+            epoch_tx.prepare()
+            self._epoch_tx = epoch_tx
+
             with self._candidate_import.serializable_type_scope():
                 _prepare_transaction_schema_state(self)
             self._result = _apply_component_body_patch_plans(self.plans)
@@ -310,6 +335,7 @@ class ComponentBodyReloadTransaction:
             if self._cds_publication is not None:
                 self._cds_publication.commit()
             _publish_transaction_instance_schemas(self)
+            self._epoch_tx.commit()
             if self.registry_entries:
                 from .registry import publish_component_script_types_batch
 
@@ -438,6 +464,8 @@ class ComponentBodyReloadTransaction:
             for component_type, snapshot in self._registration_pending_snapshots:
                 _restore_object_attributes(component_type, snapshot)
             _restore_transaction_instance_schemas(self)
+            if self._epoch_tx is not None:
+                self._epoch_tx.rollback()
             if self._cds_publication is not None:
                 self._cds_publication.rollback()
         finally:
@@ -1818,7 +1846,7 @@ def reload_component_bodies(
 # Script error tracking — allows the editor to know which scripts are broken
 # without crashing.  Components backed by broken scripts can still be
 # *attached* to GameObjects (they keep their serialized data), but Play
-# mode is blocked until every script compiles cleanly.
+# mode is blocked until every script compiles.
 # ---------------------------------------------------------------------------
 
 # Maps normalised absolute path → error message string
@@ -2175,9 +2203,9 @@ def load_component_class_from_file(file_path: str, type_name: str = "") -> Optio
             if component_class.__name__ == type_name:
                 return component_class
 
-    # A script asset is attached by file/GUID, not by a fragile class-name
-    # convention.  When the authored name differs (or the file declares more
-    # than one component), the first declaration is the stable editor target.
+    # A script asset is attached by file or GUID. When the authored name
+    # differs or the file declares more than one component, the first
+    # declaration is the stable editor target.
     return components[0]
 
 

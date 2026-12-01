@@ -71,12 +71,18 @@ def project_runtime_exists(project_dir: str | os.PathLike[str], version: str | P
     return os.path.lexists(project_runtime_directory(project_dir, version))
 
 
+def project_venv_executable(project_dir: str | os.PathLike[str]) -> str:
+    root = os.path.join(project_dir, ".venv")
+    return os.path.join(root, "Scripts", "python.exe") if sys.platform == "win32" else os.path.join(root, "bin", "python")
+
+
 __all__ = [
     "PROJECT_RUNTIME_SETTINGS",
     "project_runtime_directory",
     "project_runtime_executable",
     "project_runtime_exists",
     "project_runtime_settings_path",
+    "project_venv_executable",
     "read_project_python_version",
     "write_project_python_version",
 ]

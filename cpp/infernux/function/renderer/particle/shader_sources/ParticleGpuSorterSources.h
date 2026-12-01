@@ -230,8 +230,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
 
 inline std::string_view GpuParticleSortShaderSources::Scatter() noexcept
 {
-    static const std::string Source =
-        shader_sources::sort::BuildShader(std::string(SlangParticleRadixRank) + R"slang([shader("compute")] [numthreads(256, 1, 1)]
+    static const std::string Source = shader_sources::sort::BuildShader(
+        std::string(SlangParticleRadixRank) + R"slang([shader("compute")] [numthreads(256, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex) {
     uint source_index = dispatch_id.x;
     uint live_count = min(indirect_args[0].instance_count, pc.capacity);

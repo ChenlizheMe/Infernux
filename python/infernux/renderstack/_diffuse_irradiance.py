@@ -148,7 +148,6 @@ def provide_ambient_visibility(context, radius=0.5):
 def trace_diffuse(ctx, guides, divisor):
     graph = ctx.graph
     stem = f"{ctx.name}/diffuse"
-    previous_radiance, _ = graph._scene_radiance_history()
     geometry = ctx.geometry or guides.surface
     if ctx.reconstruct:
         screen_depth = geometry.sample("ray_diffuse_guide")
@@ -163,7 +162,6 @@ def trace_diffuse(ctx, guides, divisor):
     packet = graph.create_texture(f"{stem}/observation", format=Format.RGBA32_UINT,
                                   size_divisor=divisor, samples=1)
     records = guides.surface.sample("surface_records")
-    probes = update_probe_volume(ctx, records)
     history = None
     sh_divisor = effective_sh_divisor(getattr(ctx.quality, "name", ""))
     if ctx.reconstruct:
@@ -187,7 +185,7 @@ def trace_diffuse(ctx, guides, divisor):
         sample_params["sh_divisor"] = sh_divisor
     with graph.add_pass("Ray Diffuse Candidates") as p:
         bind_ray_world(p, ctx.world.materials)
-        p.set_textures({**receiver, "previous_radiance": previous_radiance, "reprojection": reprojection})
+        p.set_textures(receiver)
         for name, value in sample_params.items():
             p.set_param(name, value)
         for slot, state in enumerate(prepared.values()):
@@ -201,15 +199,12 @@ def trace_diffuse(ctx, guides, divisor):
         p.fullscreen_quad("infernux/internal/ray_diffuse_world_trace")
     with graph.add_pass("Ray Diffuse Irradiance") as p:
         bind_ray_world(p, ctx.world.materials)
-        p.set_textures({**receiver, **candidates})
+        p.set_textures({**candidates, "prepared_payload": prepared["prepared_payload"]})
         p.set_buffer("surface_records", records)
-        probes.bind(p)
-        for name, value in sample_params.items():
-            p.set_param(name, value)
+        p.set_param("temporal", ctx.reconstruct)
         p.write_color(packet)
         p.fullscreen_quad("infernux/internal/ray_diffuse_observation")
     observation = DiffuseObservation(ctx, guides, packet, reprojection, visibility, screen_depth)
-    observation.probes = probes
     observation.sh_history = history
     observation.sh_divisor = sh_divisor
     return observation
@@ -229,6 +224,7 @@ def reconstruct_diffuse(ctx, guides, observation):
         return RayTracingSignal(partial(_read_observations, ctx, guides, observation.witness, full_resolution=True))
 
     graph = ctx.graph
+    probes = update_probe_volume(ctx, guides.surface.sample("surface_records"))
     divisor = getattr(observation, "sh_divisor", _HALF_RESOLUTION)
     mobile = mobile_profile_active()
     stem = f"{ctx.name}/diffuse"
@@ -237,10 +233,6 @@ def reconstruct_diffuse(ctx, guides, observation):
     reprojection = _sh_textures(graph, f"{stem}/reprojected", divisor)
     reprojected_state = graph.create_texture(f"{stem}/reprojected/state", format=Format.RGBA16_SFLOAT,
                                              size_divisor=divisor, samples=1)
-    old_lag, lag = ctx.view.history("diffuse/lag", format=Format.RGBA16_SFLOAT, size_divisor=divisor,
-                                    respond_to_lighting=True)
-    old_previous, previous = ctx.view.history("diffuse/previous", format=Format.RGBA16_SFLOAT,
-                                              size_divisor=divisor, respond_to_lighting=True)
     filled = _sh_textures(graph, f"{stem}/filled", divisor)
     visibility = observation.visibility or guides.surface.sample("surface_frame")
     noise = graph.create_texture(f"{stem}/blue_noise", format=Format.UNDEFINED, size=(256, 256), samples=1)
@@ -261,14 +253,13 @@ def reconstruct_diffuse(ctx, guides, observation):
     with graph.add_pass("Ray Diffuse Reconstruction") as p:
         p.set_textures({**dict(zip(("fresh_red", "fresh_green", "fresh_blue"), fresh)),
                         **dict(zip(("old_red", "old_green", "old_blue"), old)),
-                        "old_lag": old_lag, "old_previous": old_previous,
                         "old_state": old_state, "primary": guides.primary,
                         "guide": observation.half_geometry,
                         "reprojection": observation.reprojection})
         if divisor != _HALF_RESOLUTION:
             p.set_param("sh_divisor", divisor)
-        observation.probes.bind(p)
-        _write_slots(p, (*reprojection, reprojected_state, lag, previous))
+        probes.bind(p)
+        _write_slots(p, (*reprojection, reprojected_state))
         p.fullscreen_quad("infernux/internal/ray_diffuse_history")
     with graph.add_pass("Ray Diffuse Fill Disocclusion") as p:
         p.set_textures({**_sh_inputs(reprojection), "state": reprojected_state, "old_state": old_state,
@@ -289,10 +280,6 @@ def reconstruct_diffuse(ctx, guides, observation):
             p.set_param("mobile_fast", True)
         _write_slots(p, filtered)
         p.fullscreen_quad("infernux/internal/ray_diffuse_blur")
-    graph._scene_radiance_feedback = ("infernux/internal/ray_feedback_radiance", {
-        "base_color": guides.surface.sample("base_color"), "frame": guides.surface.sample("surface_frame"),
-        "primary": guides.primary, "lag": lag, **_sh_inputs(filtered),
-    }, {"divisor": divisor})
     signal = RayTracingSignal(partial(_resolve, ctx, guides, filtered, state, divisor, observation.reprojection))
     signal._mobile_sh_bundle = (filtered, state, guides.primary, divisor)
     return signal

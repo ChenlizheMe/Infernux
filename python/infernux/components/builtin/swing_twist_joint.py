@@ -7,7 +7,8 @@ from ._joint_fields import joint_fields
 class SwingTwistJoint(BuiltinComponent):
     _cpp_type_name = "SwingTwistJoint"
     _component_category_ = "Physics"
-    anchor, connected_body, enable_collision = joint_fields("SwingTwistJoint")
+    (anchor, connected_body, enable_collision,
+     break_force, break_torque, report_reaction) = joint_fields("SwingTwistJoint")
     twist_axis = CppProperty.from_native("SwingTwistJoint", "twist_axis")
     plane_axis = CppProperty.from_native("SwingTwistJoint", "plane_axis")
     swing_type = CppProperty.from_native("SwingTwistJoint", "swing_type")

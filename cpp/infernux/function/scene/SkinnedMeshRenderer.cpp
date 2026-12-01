@@ -782,6 +782,34 @@ void SkinnedMeshRenderer::CommitRuntimeSkinPoseHistory()
         SceneManager::Instance().NotifyMeshRendererContentChanged(this);
 }
 
+void SkinnedMeshRenderer::SetMorphTargetWeight(size_t index, float weight)
+{
+    if (index >= m_morphTargetWeights.size())
+        m_morphTargetWeights.resize(index + 1, 0.0f);
+    if (std::abs(m_morphTargetWeights[index] - weight) <= kEpsilon)
+        return;
+    m_morphTargetWeights[index] = weight;
+    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+}
+
+float SkinnedMeshRenderer::GetMorphTargetWeight(size_t index) const noexcept
+{
+    return index < m_morphTargetWeights.size() ? m_morphTargetWeights[index] : 0.0f;
+}
+
+void SkinnedMeshRenderer::SetMorphTargetWeights(const std::vector<float> &weights)
+{
+    if (m_morphTargetWeights == weights)
+        return;
+    m_morphTargetWeights = weights;
+    SceneManager::Instance().NotifyMeshRendererContentChanged(this);
+}
+
+bool SkinnedMeshRenderer::IsGpuSkinningEligible() const noexcept
+{
+    return m_runtimeModel != nullptr && m_runtimeModel->IsValid() && m_skeleton != nullptr;
+}
+
 nlohmann::json SkinnedMeshRenderer::SerializeDocument() const
 {
     json j = MeshRenderer::SerializeDocument();

@@ -10,9 +10,11 @@ from infernux.lib import ConsolePanel,SceneManager,Vector3
 from infernux.engine.path_utils import resolved_path
 ROOT=Path(resolved_path(__file__)).parents[2]
 
-blocks=re.findall(r'```python\n(.*?)```',(ROOT/'docs/learn/rendergraph-advanced.md').read_text(encoding='utf-8'),re.S)
-commit=[block for block in blocks if block.startswith('with graph.add_pass("CommitGrade")')]
-assert len(commit)==2 and commit[0]==commit[1]
+COMMIT_SNIPPET = """with graph.add_pass("CommitGrade") as render_pass:
+    render_pass.write_color(camera_color)
+    render_pass.set_texture("source_tex", graded)
+    render_pass.fullscreen_quad("infernux/internal/fullscreen_blit")
+"""
 GRADE = '''import infernux.shader as shader
 
 class Probe(shader.fullscreen):
@@ -29,7 +31,7 @@ class GradePipeline(inx.renderstack.RenderPipeline):
         color=g.create_texture('color',camera_target=True)
         graded=g.create_texture('graded',format=f.RGBA16_SFLOAT,samples=1)
         g.add_pass('ProduceGrade').write_color(graded).fullscreen_quad('Tutorial Commit Grade Source')
-        exec(compile(commit[0],str(ROOT/'docs/learn/rendergraph-advanced.md'),'exec'),{'graph':g,'camera_color':color,'graded':graded})
+        exec(compile(COMMIT_SNIPPET,'commit-grade-snippet','exec'),{'graph':g,'camera_color':color,'graded':graded})
         depth=g.create_texture('depth',format=f.D32_SFLOAT, camera_target=True)
         unused_color = g.create_texture('unused_inspection', format=f.RGBA16_SFLOAT)
         unused_depth = g.create_texture('unused_inspection_depth', format=f.D32_SFLOAT)

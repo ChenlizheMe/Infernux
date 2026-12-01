@@ -762,7 +762,7 @@ class SceneViewOverlaysMixin:
         hovered = False
         ctx.push_style_var_vec2(ImGuiStyleVar.FramePadding, *pad)
         ctx.push_style_var_float(ImGuiStyleVar.FrameRounding, Theme.SCENE_OVERLAY_ROUNDING * dpi)
-        for i, (mode, label, btn_id, command_id) in enumerate(items):
+        for i, (mode, _label, btn_id, command_id) in enumerate(items):
             if i > 0:
                 ctx.same_line(0, gap)
             active = (self._gizmo_tool_mode == mode)
@@ -844,7 +844,7 @@ class SceneViewOverlaysMixin:
         endpoints.sort(key=lambda e: e[4], reverse=True)
 
         # Draw axis lines first (below circles), using the front-facing endpoint.
-        for axis_key, label, sx, sy, depth in sorted(axis_lines, key=lambda e: e[4], reverse=True):
+        for _axis_key, label, sx, sy, _depth in sorted(axis_lines, key=lambda e: e[4], reverse=True):
             clr = self._GIZMO_AXIS_COLORS[label]
             ex = cx + sx * axis_len
             ey = cy - sy * axis_len
@@ -855,7 +855,7 @@ class SceneViewOverlaysMixin:
         mouse_y = ctx.get_mouse_pos_y()
         clicked_axis = None
 
-        for axis_key, label, sx, sy, depth, front_facing in endpoints:
+        for axis_key, label, sx, sy, _depth, front_facing in endpoints:
             clr = self._GIZMO_AXIS_COLORS[label]
             ex = cx + sx * axis_len
             ey = cy - sy * axis_len

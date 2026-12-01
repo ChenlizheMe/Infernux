@@ -73,14 +73,14 @@ This is static GPU source. Use engine GPU declarations and supported ShaderLib i
 After importing the asset, create a material from an ordinary tool or component:
 
 ```python
-from infernux.core import Material, Shader
+import infernux as inx
 
 path = "Assets/Shaders/warm_surface.frag.py"
-report = Shader.check(path)
+report = inx.Shader.check(path)
 print(report["valid"], report["diagnostics"])
 
-material = Material.from_shader(path, "Warm material")
-smoothness_id = Shader.property_to_id("smoothness")
+material = inx.Material.from_shader(path, "Warm material")
+smoothness_id = inx.Shader.property_to_id("smoothness")
 material.set_float(smoothness_id, 0.7)
 ```
 
@@ -94,6 +94,6 @@ Set `hidden = True` on an author class to hide it from ordinary selection menus.
 
 <!-- USER CONTENT START --> see_also
 
-[Material](Material.md) · [Vertex stages](../../../../learn/vertex-stage.html) · [Fragments and materials](../../../../learn/fragment-materials.html)
+[Material](Material.md) · [RenderEffect](RenderEffect.md) · [RenderStack](RenderStack.md)
 
 <!-- USER CONTENT END -->

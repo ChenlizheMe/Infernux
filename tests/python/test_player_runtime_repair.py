@@ -372,6 +372,49 @@ def test_desktop_player_validator_reports_the_actual_incompatible_identity(tmp_p
         inspect_desktop_runtime(str(tmp_path))
 
 
+def test_desktop_runtime_staging_requires_the_shipped_slang_source_revision(tmp_path, monkeypatch):
+    import platform
+    import sys
+    from infernux.engine.player_package_native import write_pack
+    from infernux.engine.precompiled_player import stage_desktop_runtime
+    from infernux.plugins.platform_releases import PLAYER_SOURCE_REVISION
+    from infernux.version import ENGINE_RELEASE, ENGINE_VERSION
+
+    from infernux import resources
+
+    sdk = tmp_path / "sdk"
+    shaders = sdk / "shaders"
+    shaders.mkdir(parents=True)
+    shader_lib = shaders / "lighting.shaderlib.py"
+    shader_lib.write_bytes(b"return 1.0\n")
+    fragment = shaders / "resolve.frag.py"
+    fragment.write_bytes(b"return 1.0\n")
+    monkeypatch.setattr(resources, "_package_dir", str(sdk))
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    manifest = {"engine_version": ENGINE_VERSION, "engine_release": ENGINE_RELEASE,
+                "python_abi": f"cp{sys.version_info.major}{sys.version_info.minor}",
+                "platform": sys.platform, "machine": platform.machine(),
+                "engine_source_revision": PLAYER_SOURCE_REVISION}
+    (payload / "Player.inxmanifest").write_text(json.dumps(manifest), encoding="utf-8")
+    (payload / ("InfernuxPlayerHost.exe" if sys.platform == "win32" else "InfernuxPlayerHost")).touch()
+
+    stale = tmp_path / "stale.frag.py"
+    stale.write_bytes(b"return 2.0\n")  # Same byte length, different shader.
+    prefix = "infernux/resources/shaders/"
+    archive = payload / "Runtime.inxrt"
+    write_pack([(prefix + fragment.name, stale), (prefix + "obsolete.frag.py", stale)], archive)
+    staging = tmp_path / "staging"
+    with pytest.raises(RuntimeError, match=r"missing: lighting.shaderlib.py.*obsolete: obsolete.frag.py.*changed: resolve.frag.py"):
+        stage_desktop_runtime(str(payload), str(staging))
+    assert not list(staging.iterdir())
+
+    write_pack([(prefix + source.name, source) for source in (shader_lib, fragment)], archive)
+    staged = Path(stage_desktop_runtime(str(payload), str(staging)))
+    assert (staged / prefix / shader_lib.name).read_bytes() == shader_lib.read_bytes()
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_local_author_runtime_uses_the_install_requirement_parser(player_package, missing):
     from infernux.engine.game_builder import GameBuilder

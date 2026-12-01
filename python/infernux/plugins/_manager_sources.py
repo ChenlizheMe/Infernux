@@ -195,12 +195,25 @@ class _PackageSourceMixin:
                     "cache_location": cache.relative_path(actual_reference, version),
                 }
             )
+            planned_dependencies = self._plan_requirements(preview).references
+            raw_metadata_deps = preview.metadata.get("dependencies")
+            existing_deps = tuple(record.get("dependencies", ()) or ())
+            if planned_dependencies:
+                preserved_dependencies = (
+                    (*existing_deps, *planned_dependencies)
+                    if not release_tag
+                    else planned_dependencies
+                )
+            elif isinstance(raw_metadata_deps, (list, tuple)):
+                preserved_dependencies = tuple(raw_metadata_deps)
+            else:
+                preserved_dependencies = existing_deps
             self.registry.add_package(
                 actual_reference,
                 name=str(preview.metadata.get("name", record.get("name", ""))),
                 version=str(preview.metadata.get("version", "")),
                 engine=compatibility,
-                dependencies=(),
+                dependencies=preserved_dependencies,
                 intro=str(preview.metadata.get("intro", record.get("intro", ""))),
                 intros=preview.metadata.get("intros", record.get("intros", {})),
                 pages=preview.metadata.get("pages", record.get("pages", ())),
@@ -526,6 +539,8 @@ class _PackageSourceMixin:
                     )
                     command = [*command[:4], "--constraint", str(constraint), *command[4:]]
                 env = dict(os.environ)
+                for _borrowed in ("PYTHONHOME", "_MEIPASS", "_MEIPASS2", "PYINSTALLER_RESET_ENVIRONMENT"):
+                    env.pop(_borrowed, None)
                 shared = env.get("INFERNUX_SHARED_DATA_ROOT", "").strip()
                 cache_root = (
                     resolved_path(os.path.expandvars(os.path.expanduser(shared)))

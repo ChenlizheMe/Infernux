@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 using namespace infernux::rhi;
 
@@ -258,16 +259,20 @@ class TestQueue final : public ComputeQueue
     {
         return {}; // This test queue has no bounded submission pool.
     }
+    void FailPending()
+    {
+        CompleteThrough(submissions, false);
+    }
 
   private:
-    void CompleteThrough(uint64_t serial)
+    void CompleteThrough(uint64_t serial, bool success = true)
     {
         completed = (std::max)(completed, serial);
         while (!retained.empty() && retained.begin()->first <= completed) {
             auto owner = std::move(retained.begin()->second);
             retained.erase(retained.begin());
             if (owner.receipt)
-                owner.receipt->complete = true;
+                owner.receipt->Resolve(success);
         }
     }
 };
@@ -279,6 +284,52 @@ std::shared_ptr<ComputeReadback> SubmitReadback(const std::shared_ptr<ComputeBuf
     auto result = batch->Readback(0);
     (void)batch->Submit();
     return result;
+}
+
+void VerifyCompletionFailure()
+{
+    TestDevice device;
+    TestQueue queue;
+    auto services = std::make_shared<ComputeHostServices>();
+    services->alive = true;
+    ComputeHost host(device, queue, services);
+    auto buffer = std::make_shared<ComputeBuffer>(host, ComputeBufferDesc{4});
+    const auto submit = [&] {
+        auto batch = PrepareComputeBatch(host, {{buffer, 0, {0, 0, 0, 0}}}, {}, {{buffer, 0, 4}});
+        assert(!batch->Readback(0)->IsComplete());
+        (void)batch->Submit();
+        return std::pair(batch->GetCompletion(), batch->Readback(0));
+    };
+
+    auto [succeeded, successfulReadback] = submit();
+    succeeded.Wait();
+    queue.complete = false;
+    auto [failed, failedReadback] = submit();
+    assert(!failed.IsComplete() && !failed.HasRetired());
+    assert(!failedReadback->IsComplete());
+    queue.FailPending();
+
+    const auto verifyFailure = [](auto &&observe) {
+        try {
+            observe();
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            assert(std::string_view(error.what()) == "Compute submission failed");
+        }
+    };
+    assert(failed.HasRetired() && !failed.GetDeviceElapsedNanoseconds());
+    verifyFailure([&] { (void)failed.IsComplete(); });
+    verifyFailure([&] { (void)failedReadback->IsComplete(); });
+    std::array<uint8_t, 4> destination{1, 2, 3, 4};
+    const auto unmodified = destination;
+    verifyFailure([&] { failedReadback->ReadInto(destination.data(), destination.size()); });
+    assert(queue.GetStatistics().hostMapCount == 0 && destination == unmodified);
+    services->alive = false;
+    verifyFailure([&] { failed.Wait(); });
+    verifyFailure([&] { failedReadback->Wait(); });
+    assert(succeeded.HasRetired() && succeeded.IsComplete());
+    assert(successfulReadback->IsComplete());
+    succeeded.Wait();
 }
 
 bool VerifyDispatchLimits()
@@ -445,6 +496,7 @@ void VerifyIndirectLifetime()
 
 int main()
 {
+    VerifyCompletionFailure();
     if (!VerifyDispatchLimits())
         return 1;
     VerifyIndirectLifetime();

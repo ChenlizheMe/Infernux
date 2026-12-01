@@ -7,8 +7,8 @@ import os
 
 from infernux.engine.interaction import (
     AuthoringAssetSnapshot, AuthoringDocumentController, AuthoringMutationService,
-    DocumentCapability, DocumentKey, DocumentKind, DocumentRegistry,
-    document_content_token,
+    DocumentActionResult, DocumentActionStatus, DocumentCapability, DocumentKey,
+    DocumentKind, DocumentRegistry, document_content_token,
 )
 from infernux.engine.undo import UndoCommand
 from infernux.engine.i18n import t
@@ -37,6 +37,19 @@ def _backend_name(value):
     if value == PhysicsBackend.GPU:
         return "gpu"
     raise ValueError(f"Unknown Scene physics backend: {value}")
+
+
+def _read_scene_asset(path):
+    from infernux.core.document_store import read_document_text_snapshot
+    from infernux.engine.scene_authoring import decode_scene_document
+
+    source, file_state = read_document_text_snapshot(path)
+    if source is None:
+        raise FileNotFoundError(path)
+    data = json.loads(source.removeprefix("\ufeff"))
+    decode_scene_document(data)
+    _backend_name(data.get("physics_backend", "cpu"))
+    return data, file_state
 
 
 def _can_edit(document_id):
@@ -86,13 +99,18 @@ class _SceneAssetDraft:
         return True
 
     def open_document_resource_immediate(self, path):
-        with open(path, encoding="utf-8") as stream:
-            data = json.load(stream)
-        _backend_name(data.get("physics_backend", "cpu"))
+        from infernux.core.asset_load_reporting import clear_asset_load_error, report_asset_load_error
+
+        try:
+            data, file_state = _read_scene_asset(path)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            report_asset_load_error(path, str(error))
+            return DocumentActionResult(DocumentActionStatus.FAILED, str(error))
         self.path = path
         self.data = data
         self.saved = copy.deepcopy(data)
-        return True
+        clear_asset_load_error(path)
+        return DocumentActionResult(DocumentActionStatus.APPLIED, durable_file_state=file_state)
 
     def resource_moved(self, *, document_id, source_path, destination_path, guid):
         if document_id == self.document_id:
@@ -181,19 +199,17 @@ def load_scene_asset(path):
     key = DocumentKey.asset(DocumentKind.SCENE, guid)
     document = registry.get_by_key(key)
     if document is None:
-        with open(path, encoding="utf-8") as stream:
-            data = json.load(stream)
-        if not isinstance(data, dict):
-            raise ValueError("Scene source must contain an object")
-        _backend_name(data.get("physics_backend", "cpu"))
+        data, file_state = _read_scene_asset(path)
         model = _SceneAssetDraft(path, data)
         controller = AuthoringDocumentController(model)
-        document, _ = registry.open_or_create(
+        document, created = registry.open_or_create(
             key, os.path.splitext(os.path.basename(path))[0], resource_path=path,
             capabilities=DocumentCapability.SAVE | DocumentCapability.DISCARD,
             controller=controller,
         )
         controller.bind_resource_document(document.document_id)
+        if created and not document.is_dirty:
+            document.durable_file_state = file_state
     return document.document_id, {}
 
 

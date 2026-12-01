@@ -241,12 +241,24 @@ class GameObject : public NativeLifetimeOwner
             return const_cast<Transform *>(&m_transform);
         }
 
-        for (const auto &comp : m_components) {
-            if (T *casted = dynamic_cast<T *>(comp.get())) {
-                return casted;
+        const std::type_index key(typeid(T));
+        for (const auto &entry : m_exactComponentCache) {
+            if (entry.first == key) {
+                return static_cast<T *>(entry.second);
             }
         }
-        return nullptr;
+
+        T *found = nullptr;
+        for (const auto &comp : m_components) {
+            if (T *casted = dynamic_cast<T *>(comp.get())) {
+                found = casted;
+                break;
+            }
+        }
+        if (m_exactComponentCache.size() < 32) {
+            m_exactComponentCache.emplace_back(key, found);
+        }
+        return found;
     }
 
     /// @brief Get all components of type T
@@ -563,6 +575,7 @@ class GameObject : public NativeLifetimeOwner
     Transform m_transform;
     std::vector<std::unique_ptr<Component>> m_components;
     std::unordered_set<Component *> m_preparedPythonComponents;
+    mutable std::vector<std::pair<std::type_index, Component *>> m_exactComponentCache;
     mutable std::vector<Component *> m_executionOrderCache;
     mutable std::shared_ptr<const std::vector<ObjectHandle>> m_componentDispatchSnapshot;
     struct RuntimeDispatchState

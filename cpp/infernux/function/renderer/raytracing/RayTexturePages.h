@@ -30,15 +30,17 @@ struct RayTexturePageSource
     rhi::TextureDesc allocation;
     uint64_t contentGeneration = 0;
     RayTexturePageClass pageClass = RayTexturePageClass::Color;
+    std::shared_ptr<const rhi::TextureGpuViewSlot> residency;
 };
 
 /// Freeze a resident texture from a device that already exposes its allocation descriptor.
 template <class Device>
 [[nodiscard]] RayTexturePageSource
 CaptureRayTexturePageSource(const Device &device, std::shared_ptr<const rhi::TextureGpuView> view,
-                            uint64_t contentGeneration, RayTexturePageClass pageClass)
+                            uint64_t contentGeneration, RayTexturePageClass pageClass,
+                            std::shared_ptr<const rhi::TextureGpuViewSlot> residency = {})
 {
-    RayTexturePageSource source{std::move(view), {}, contentGeneration, pageClass};
+    RayTexturePageSource source{std::move(view), {}, contentGeneration, pageClass, std::move(residency)};
     if (source.view && !device.GetTextureDesc(source.view->GetTexture(), source.allocation))
         source.allocation = {};
     return source;

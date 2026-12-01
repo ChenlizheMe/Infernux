@@ -7,6 +7,7 @@
 #include <cmath>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -81,19 +82,30 @@ struct JoltCpuControl::State
     {
         std::vector<uint64_t> ids;
     };
+    struct JointReactionUpdate
+    {
+        uint64_t id;
+        PhysicsJointReactionSettings settings;
+    };
 
     using MotionResets = std::vector<JoltCpuScene::MotionReset>;
     struct Entry
     {
         uint32_t body;
         std::variant<Model, Add, Retire, Command, MotionResets, Move, JointCreate, JointUpdates, JointPoseDrives,
-                     JointRetire>
+                     JointRetire, JointReactionUpdate>
             data;
     };
     struct Fixed
     {
         std::vector<Entry> commands;
+        size_t creations = 0;
         bool applied = false;
+    };
+    struct PreparedCreations
+    {
+        JoltCpuScene::BodyDirectory records;
+        std::vector<JoltCpuScene::BodyAllocation> allocations;
     };
     struct Completion
     {
@@ -172,25 +184,28 @@ struct JoltCpuControl::State
         auto &binding = bindings.at(body);
         const bool initialize = author.rigidbody.IsValid() && binding.initialized != author.rigidbody;
         const bool replace = !model.create && scene.NeedsBodyReplacement(body, prepared);
-        if (model.create) {
-            scene.CreateBody(body, prepared);
-        } else {
-            if (model.resetMotion) {
-                CancelDrive(body, false);
-                scene.ResetBodyMotion(body);
-            }
-            const bool kinematic =
-                prepared.settings.mMotionType == JPH::EMotionType::Kinematic && !prepared.authoredDynamic;
-            const bool preserveStaticDrive =
-                prepared.settings.mMotionType == JPH::EMotionType::Static && HasTemporaryStaticDrive(body);
-            if (!kinematic && !preserveStaticDrive)
-                CarryAuthorPoseAndCancel(body);
-            else if (initialize)
-                CancelDrive(body, true);
+        if (!model.create) {
+            const auto settlePreviousMotion = [&] {
+                if (model.resetMotion) {
+                    CancelDrive(body, false);
+                    scene.ResetBodyMotion(body);
+                }
+                const bool kinematic =
+                    prepared.settings.mMotionType == JPH::EMotionType::Kinematic && !prepared.authoredDynamic;
+                const bool preserveStaticDrive =
+                    prepared.settings.mMotionType == JPH::EMotionType::Static && HasTemporaryStaticDrive(body);
+                if (!kinematic && !preserveStaticDrive)
+                    CarryAuthorPoseAndCancel(body);
+                else if (initialize)
+                    CancelDrive(body, true);
+            };
             if (replace) {
-                RetireBodyConstraints(body, retired);
-                scene.ReplaceBody(body, prepared);
+                scene.ReplaceBody(body, prepared, [&] {
+                    settlePreviousMotion();
+                    RetireBodyConstraints(body, retired);
+                });
             } else {
+                settlePreviousMotion();
                 scene.UpdateBody(body, prepared);
                 if (initialize && (author.linearVelocity || author.angularVelocity)) {
                     Velocity initial;
@@ -316,6 +331,7 @@ struct JoltCpuControl::State
     {
         const auto &joint = *create.value;
         scene.Constraints().Create(create.id, joint.binding, joint.settings, joint.enableCollision);
+        scene.Constraints().SetReactionSettings(create.id, joint.reactionSettings);
     }
 
     void Apply(uint32_t, const JointUpdates &update, const RetiredJoints &)
@@ -339,10 +355,49 @@ struct JoltCpuControl::State
             scene.Constraints().Retire(id);
     }
 
-    void Apply(const std::vector<Entry> &entries, const RetiredJoints &retired)
+    void Apply(uint32_t, const JointReactionUpdate &update, const RetiredJoints &)
     {
+        if (scene.Constraints().HasJoint(update.id))
+            scene.Constraints().SetReactionSettings(update.id, update.settings);
+    }
+
+    PreparedCreations PrepareCreations(const std::vector<Entry> &entries, size_t count)
+    {
+        PreparedCreations result;
+        if (count == 0)
+            return result;
+
+        // Add/Remove only changes broadphase residence. Only creation and
+        // retirement change availability of native body IDs in this prefix.
+        auto resident = scene.m_bodies.size();
+        auto peak = resident;
+        for (const auto &entry : entries) {
+            if (const auto *model = std::get_if<Model>(&entry.data); model && model->create)
+                peak = std::max(peak, ++resident);
+            else if (std::holds_alternative<Retire>(entry.data))
+                --resident;
+        }
+        scene.ReserveBodyDirectory(peak);
+        result.records.reserve(count);
+        result.allocations.reserve(count);
         for (const auto &entry : entries)
-            std::visit([&](const auto &value) { Apply(entry.body, value, retired); }, entry.data);
+            if (const auto *model = std::get_if<Model>(&entry.data); model && model->create)
+                result.allocations.push_back(scene.PrepareBodyCreation(entry.body, *model->prepared, result.records));
+        return result;
+    }
+
+    void Apply(const std::vector<Entry> &entries, PreparedCreations &creations, const RetiredJoints &retired)
+    {
+        size_t nextCreation = 0;
+        for (const auto &entry : entries)
+            std::visit([&](const auto &value) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Model>) {
+                    if (value.create)
+                        scene.InstallPreparedCreation(creations.records.extract(entry.body),
+                                                      creations.allocations[nextCreation++], *value.prepared);
+                }
+                Apply(entry.body, value, retired);
+            }, entry.data);
     }
 
     void StartDrives()
@@ -378,6 +433,7 @@ struct JoltCpuControl::State
     std::unordered_map<uint32_t, Binding> bindings;
     std::unordered_map<uint64_t, JointRecord> joints;
     std::vector<Entry> pending;
+    size_t pendingCreations = 0;
     std::optional<Fixed> fixed;
     std::map<uint32_t, Drive> drives;
     std::vector<std::pair<JPH::BodyID, JPH::AABox>> drivenBounds;
@@ -413,6 +469,7 @@ void JoltCpuControl::StageActor(uint32_t bodyId, PhysicsActorHandle actor, Prepa
     binding->second.staged = rigidbody;
     binding->second.kinematic = kinematic;
     binding->second.staticBody = staticBody;
+    state.pendingCreations += create;
 }
 
 bool JoltCpuControl::HasStagedRigidbody(uint32_t bodyId, PhysicsECSStore::RigidbodyHandle rigidbody) const
@@ -521,6 +578,21 @@ const JoltCpuControl::AuthoredJoint *JoltCpuControl::FindJoint(uint64_t id) cons
     return entry != joints.end() ? &entry->second.value : nullptr;
 }
 
+PhysicsConstraintOwner *JoltCpuControl::FindJointOwner(uint64_t id) const noexcept
+{
+    const auto entry = m_state->joints.find(id);
+    return entry != m_state->joints.end() ? entry->second.owner : nullptr;
+}
+
+void JoltCpuControl::SetJointReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings)
+{
+    JoltCpuConstraints::ValidateReactionSettings(settings);
+    auto &state = *m_state;
+    auto &joint = state.joints.at(id).value;
+    state.pending.push_back({UINT32_MAX, State::JointReactionUpdate{id, settings}});
+    joint.reactionSettings = settings;
+}
+
 void JoltCpuControl::UpdateJoints(std::vector<JointUpdate> updates)
 {
     if (updates.empty())
@@ -590,7 +662,7 @@ void JoltCpuControl::SealFixed()
     auto &state = *m_state;
     if (state.fixed)
         throw std::logic_error("CPU Fixed already owns an author prefix");
-    state.fixed.emplace(State::Fixed{std::exchange(state.pending, {})});
+    state.fixed.emplace(State::Fixed{std::exchange(state.pending, {}), std::exchange(state.pendingCreations, 0)});
 }
 
 bool JoltCpuControl::ApplyControl(const RetiredJoints &retired)
@@ -598,18 +670,22 @@ bool JoltCpuControl::ApplyControl(const RetiredJoints &retired)
     auto &state = *m_state;
     if (state.fixed)
         throw std::logic_error("CPU control crossed a retained Fixed prefix");
+    auto creations = state.PrepareCreations(state.pending, state.pendingCreations);
     const auto entries = std::exchange(state.pending, {});
-    state.Apply(entries, retired);
+    state.pendingCreations = 0;
+    state.Apply(entries, creations, retired);
     return !entries.empty();
 }
 
 void JoltCpuControl::ApplyFixed(const RetiredJoints &retired)
 {
     auto &state = *m_state;
-    if (!state.fixed || std::exchange(state.fixed->applied, true))
+    if (!state.fixed || state.fixed->applied)
         throw std::logic_error("CPU Fixed must consume its sealed author prefix once");
+    auto creations = state.PrepareCreations(state.fixed->commands, state.fixed->creations);
     const auto entries = std::move(state.fixed->commands);
-    state.Apply(entries, retired);
+    state.fixed->applied = true;
+    state.Apply(entries, creations, retired);
     state.StartDrives();
 }
 
@@ -636,6 +712,7 @@ void JoltCpuControl::Close() noexcept
     auto &state = *m_state;
     const std::unique_lock queryWrite(state.scene.QueryMutex());
     state.pending.clear();
+    state.pendingCreations = 0;
     state.fixed.reset();
     state.drives.clear();
     state.drivenBounds.clear();

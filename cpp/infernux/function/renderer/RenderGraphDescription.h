@@ -16,6 +16,7 @@
 #pragma once
 
 #include "GraphEvents.h"
+#include "RenderGraphIdentity.h"
 #include "rhi/RhiDescriptors.h"
 #include "shader/ShaderParameterValue.h"
 #include <core/math/Intervals.h>
@@ -105,7 +106,9 @@ enum class GraphBufferAccessType
     StorageWrite,
     IndirectRead,
     TransferRead,
-    TransferWrite
+    TransferWrite,
+    VertexRead,
+    IndexRead
 };
 
 enum class GraphTextureRole : uint8_t
@@ -118,13 +121,6 @@ enum class GraphTextureRole : uint8_t
     Camera,
     WorldRayColorPages,
     WorldRayDataPages,
-};
-
-enum class GraphTextureAttachment : uint8_t
-{
-    Color,
-    Depth,
-    Resolve
 };
 
 struct GraphCommandDesc
@@ -162,6 +158,8 @@ struct GraphCommandDesc
     std::string parameterBlock;
     std::vector<std::pair<std::string, ShaderParameterValue>> parameters;
     std::vector<std::pair<std::string, std::string>> inputBindings;
+    /// Storage texture bindings initialized throughout the dispatch extent.
+    std::vector<std::string> completeTextureWrites;
 
     std::string sourceResource;
     std::string destinationResource;
@@ -383,6 +381,7 @@ struct GraphPassDesc
     std::string resolveColor; ///< Optional 1x resolve target for color slot 0
     std::vector<GraphBufferAccessDesc> bufferAccesses;
     bool sideEffect = false;
+    bool asyncCompute = true; ///< Schedule compute passes onto the async Compute queue when eligible
     /// Private directional-cache batch: 0 ordinary, 1 any slice, 2 estimate slice only.
     std::vector<GraphEventDesc> events;
 
@@ -416,7 +415,7 @@ struct GraphPassDesc
  *
  * This structure is built by the Python RenderGraph API and sent to C++
  * via SceneRenderGraph::ApplyPythonGraph(). C++ uses it to configure
- * the SceneRenderGraph passes and underlying vk::RenderGraph.
+ * the SceneRenderGraph passes and underlying vk::VulkanGraphBindings.
  */
 struct RenderGraphDescription
 {
@@ -453,9 +452,9 @@ struct FullscreenParameters;
 struct ShaderResourceLayout;
 /// Bind fullscreen sources in the shader's declared input order on every backend.
 std::vector<std::string> ResolveGraphFullscreenSources(const RenderGraphDescription &graph, const GraphPassDesc &pass,
-                                                        const GraphCommandDesc &command,
-                                                        const std::vector<std::string> &inputNames,
-                                                        const FullscreenParameters &parameters);
+                                                       const GraphCommandDesc &command,
+                                                       const std::vector<std::string> &inputNames,
+                                                       const FullscreenParameters &parameters);
 
 struct FullscreenBufferRange
 {
@@ -473,21 +472,31 @@ struct FullscreenBufferLayout
                                                   const rhi::DeviceCaps &capabilities) const;
 };
 
-[[nodiscard]] FullscreenBufferLayout PrepareGraphFullscreenBuffer(
-    const RenderGraphDescription &graph, const GraphBufferDesc &buffer, const ShaderResourceLayout &resource,
-    const FullscreenParameters &parameters, uint32_t inputIndex);
+[[nodiscard]] FullscreenBufferLayout PrepareGraphFullscreenBuffer(const RenderGraphDescription &graph,
+                                                                  const GraphBufferDesc &buffer,
+                                                                  const ShaderResourceLayout &resource,
+                                                                  const FullscreenParameters &parameters,
+                                                                  uint32_t inputIndex);
 
 /// Capture author values at the view publication boundary.
+[[nodiscard]] bool IsLightingGraphTransition(const RenderGraphDescription &previous,
+                                             const RenderGraphDescription &next);
+
 std::shared_ptr<const RenderGraphDescription> AcquireRenderGraphPublication(
     const RenderGraphDescription &source,
+    const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram);
+[[nodiscard]] bool IsRenderGraphPublicationCurrent(
+    const RenderGraphDescription &published, uint64_t sourceRevision,
     const std::function<void(const std::shared_ptr<InxMaterial> &)> &prepareMaterial,
     const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram);
 
 /// Topology excludes source revisions and independently updated parameter values.
 bool RenderGraphTopologyEquals(const RenderGraphDescription &a, const RenderGraphDescription &b);
-RenderGraphDescription NormalizeRenderGraphForOutput(RenderGraphDescription desc, bool hasOutputTexture,
-    rhi::SampleCount actualSamples, rhi::PixelFormat colorFormat,
-    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram);
+RenderGraphDescription NormalizeRenderGraphForOutput(
+    RenderGraphDescription desc, bool hasOutputTexture, rhi::SampleCount actualSamples, rhi::PixelFormat colorFormat,
+    const std::function<std::shared_ptr<const FullscreenProgram>(const std::string &)> &acquireProgram,
+    bool forwardTemporalColor = false);
 /// Final description and current imported-resource checks before publication.
 using GraphBufferContents = std::unordered_map<std::string, intervals::Set>;
 bool RequiresGraphBufferOwners(const RenderGraphDescription &desc);
@@ -503,6 +512,19 @@ bool ReadsViewShadow(const GraphCommandDesc &command) noexcept;
 bool GraphFullscreenReplacesColor(const GraphCommandDesc *command) noexcept;
 /// One optional set-1 sun visibility input per authored pass, in declaration order.
 std::vector<std::string> ResolveGraphSunShadowMasks(const RenderGraphDescription &graph);
+struct GraphSunShadowElision
+{
+    size_t momentsPass;
+    size_t temporalPass;
+    std::string_view mask;
+    std::string_view historyKey;
+};
+/// Find the private Sun mask chain when no consumer observes its textures as data.
+std::optional<GraphSunShadowElision> ResolveNeutralSunShadowElision(const RenderGraphDescription &graph,
+                                                                  const std::vector<std::string> &sunMasks);
+[[nodiscard]] bool UsesImplicitCameraColor(const GraphPassDesc &pass) noexcept;
+[[nodiscard]] bool WritesCameraColor(const RenderGraphDescription &graph, const GraphPassDesc &pass);
+[[nodiscard]] bool GraphPassUsesForwardPlus(const GraphPassDesc &pass);
 bool GraphUsesForwardPlus(const RenderGraphDescription &graph);
 /// The reflected physical table layout is shared by every ray Lit consumer of a World.
 std::shared_ptr<const ShaderTargetCode> ResolveGraphRayLitProgram(const RenderGraphDescription &graph);

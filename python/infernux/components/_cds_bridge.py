@@ -39,37 +39,69 @@ _CDS_BOOL = 2
 _CDS_VEC2 = 3
 _CDS_VEC3 = 4
 _CDS_VEC4 = 5
+_CDS_FLOAT32 = 6
+_CDS_INT32 = 7
+_CDS_UINT32 = 8
+_CDS_UINT64 = 9
+_CDS_FLOAT16 = 10
+_CDS_BFLOAT16 = 11
+_CDS_INT16 = 12
+_CDS_UINT16 = 13
+_CDS_INT8 = 14
+_CDS_UINT8 = 15
+_CDS_MAT4 = 16
+
+_PRECISION_TO_CDS: Dict[str, int] = {
+    "float64": _CDS_FLOAT64,
+    "float32": _CDS_FLOAT32,
+    "float16": _CDS_FLOAT16,
+    "bfloat16": _CDS_BFLOAT16,
+    "int64": _CDS_INT64,
+    "int32": _CDS_INT32,
+    "uint32": _CDS_UINT32,
+    "uint64": _CDS_UINT64,
+    "int16": _CDS_INT16,
+    "uint16": _CDS_UINT16,
+    "int8": _CDS_INT8,
+    "uint8": _CDS_UINT8,
+}
 
 _FIELD_TYPE_TO_CDS: Dict[str, int] = {}  # populated lazily
 
 
 def _get_field_type_map() -> Dict[str, int]:
-    """Return FieldType.name → CDS type code mapping (lazy init)."""
+    """Return the default native storage code for each field type."""
     if not _FIELD_TYPE_TO_CDS:
         from .fields import FieldType as FT
         _FIELD_TYPE_TO_CDS.update({
-            FT.INT.name: _CDS_INT64,
-            FT.FLOAT.name: _CDS_FLOAT64,
+            FT.INT.name: _CDS_INT32,
+            FT.FLOAT.name: _CDS_FLOAT32,
             FT.BOOL.name: _CDS_BOOL,
             FT.VEC2.name: _CDS_VEC2,
             FT.VEC3.name: _CDS_VEC3,
             FT.VEC4.name: _CDS_VEC4,
+            FT.COLOR.name: _CDS_VEC4,
         })
     return _FIELD_TYPE_TO_CDS
 
 
-def is_cds_backed(field_type) -> bool:
-    """Return True if the given FieldType is stored in the C++ SoA store."""
+def is_cds_backed(field_or_meta) -> bool:
+    """Return True if the given FieldType or FieldMetadata is stored in the C++ SoA store."""
+    ft = getattr(field_or_meta, "field_type", field_or_meta)
     m = _get_field_type_map()
-    return field_type.name in m
+    return ft.name in m
 
 
-def cds_type_code(field_type) -> int:
-    """Return the C++ DataType code for a FieldType, or raise."""
+def cds_type_code(field_or_meta) -> int:
+    """Return the C++ DataType code for a FieldMetadata or FieldType, or raise."""
+    precision = getattr(field_or_meta, "precision", None)
+    if precision and precision in _PRECISION_TO_CDS:
+        return _PRECISION_TO_CDS[precision]
+    ft = getattr(field_or_meta, "field_type", field_or_meta)
     m = _get_field_type_map()
-    code = m.get(field_type.name)
+    code = m.get(ft.name)
     if code is None:
-        raise TypeError(f"FieldType.{field_type.name} is not CDS-backed")
+        raise TypeError(f"FieldType.{ft.name} is not CDS-backed")
     return code
 
 
@@ -187,11 +219,13 @@ def retire_runtime_realm(realm: str, component_types) -> None:
 
 
 def _class_key(cls) -> str:
-    layout = [
-        (name, metadata.field_type.name)
+    import zlib
+
+    layout = ",".join(
+        f"{name}:{metadata.field_type.name}:{getattr(metadata, 'precision', None) or ''}"
         for name, metadata in sorted(_numeric_fields(cls).items())
-    ]
-    revision = hashlib.sha256(repr(layout).encode("utf-8")).hexdigest()[:16]
+    )
+    revision = f"{zlib.crc32(layout.encode('utf-8')):08x}{len(layout):04x}"
     module_realm = cls.__module__.split('.', 1)[0]
     realm = module_realm + ':' if module_realm.startswith('_infernux_runtime_') else ''
     return f"{realm}{cls._get_type_guid()}@{revision}"
@@ -205,7 +239,7 @@ def _numeric_fields(cls) -> dict[str, object]:
     return {
         name: metadata
         for name, metadata in get_serialized_fields(cls).items()
-        if is_cds_backed(metadata.field_type)
+        if is_cds_backed(metadata)
         and not getattr(_descriptor(cls, name), '_native_field_storage', False)
     }
 
@@ -218,7 +252,7 @@ def prepare_numeric_descriptors(cls) -> None:
     """
     from .fields import SerializedFieldDescriptor
 
-    for name, metadata in _numeric_fields(cls).items():
+    for name, _metadata in _numeric_fields(cls).items():
         if name not in cls.__dict__:
             descriptor = _descriptor(cls, name)
             if isinstance(descriptor, SerializedFieldDescriptor):
@@ -325,7 +359,7 @@ class CDSSchemaPublication:
             )
             field_map: dict[str, tuple[int, int]] = {}
             for name, metadata in numeric_fields.items():
-                type_code = cds_type_code(metadata.field_type)
+                type_code = cds_type_code(metadata)
                 field_id = int(
                     self._lib._cds_schema_prepare_field(
                         transaction_id,
@@ -480,6 +514,7 @@ class CDSSchemaPublication:
                                 descriptor._cds_class_id,
                                 descriptor._cds_field_id,
                                 descriptor._cds_type_code,
+                                getattr(descriptor, "_cds_wrap", None),
                             ),
                         )
                     )
@@ -488,7 +523,9 @@ class CDSSchemaPublication:
                     descriptor._cds_type_code = type_code
                     descriptor._cds_native_get = self._lib._cds_get
                     descriptor._cds_native_set = self._lib._cds_set
-                    descriptor._cds_wrap = _cds_value_wrapper(self._lib, type_code)
+                    descriptor._cds_wrap = _cds_value_wrapper(
+                        self._lib, type_code, getattr(descriptor.metadata, "field_type", None)
+                    )
             for key in self._retired_keys:
                 _class_registry.pop(key, None)
             _invalidate_class_info_cache()
@@ -541,6 +578,7 @@ class CDSSchemaPublication:
                     descriptor._cds_class_id,
                     descriptor._cds_field_id,
                     descriptor._cds_type_code,
+                    descriptor._cds_wrap,
                 ) = previous
             for key, (present, value) in self._registry_before.items():
                 if present:
@@ -587,12 +625,14 @@ def register_class(cls) -> Optional[int]:
     return publish_class(cls)
 
 
-def _cds_value_wrapper(lib, type_code: int):
-    """Return the constructor that rebuilds one vector value, or None.
+def _cds_value_wrapper(lib, type_code: int, field_type=None):
+    """Return the constructor that rebuilds one vector/color value, or None.
 
     Stamped on the descriptor so the hot path never branches on the type code
     or re-resolves the native module.
     """
+    if field_type is not None and getattr(field_type, "name", None) == "COLOR":
+        return lambda raw: [float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])]
     if type_code == _CDS_VEC2:
         return lambda raw: lib.Vector2(raw[0], raw[1])
     if type_code == _CDS_VEC3:
@@ -609,7 +649,9 @@ def _stamp_descriptor(descriptor, lib, class_id: int, field_id: int, type_code: 
     descriptor._cds_type_code = type_code
     descriptor._cds_native_get = lib._cds_get
     descriptor._cds_native_set = lib._cds_set
-    descriptor._cds_wrap = _cds_value_wrapper(lib, type_code)
+    descriptor._cds_wrap = _cds_value_wrapper(
+        lib, type_code, getattr(descriptor.metadata, "field_type", None)
+    )
 
 
 def publish_class(cls) -> Optional[int]:
@@ -625,10 +667,14 @@ def publish_class(cls) -> Optional[int]:
         class_id, field_map = existing
     else:
         class_id = lib._cds_register_class(key)
+        reg_range = getattr(lib, "_cds_register_field_range", None)
         field_map = {}
         for fname, meta in numeric_fields.items():
-            tc = cds_type_code(meta.field_type)
+            tc = cds_type_code(meta)
             fid = lib._cds_register_field(class_id, fname, tc)
+            if reg_range is not None and getattr(meta, "range", None) is not None:
+                lo, hi = meta.range
+                reg_range(class_id, fid, float(lo), float(hi))
             field_map[fname] = (fid, tc)
         _class_registry[key] = (class_id, field_map)
 

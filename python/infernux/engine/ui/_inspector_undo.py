@@ -83,16 +83,28 @@ def _record_generic_component(comp, old_document: dict, new_document: dict):
         )
 
 
+def _is_light_cone_rejection(error: RuntimeError) -> bool:
+    # A multi-target transaction joins each rejected target's diagnostic.
+    return all(
+        message.startswith("component:") and message.endswith(":Light: Light spot cone angles are invalid")
+        for message in str(error).split("; ")
+    )
+
+
 def _record_builtin_property(comp, cpp_attr: str, old_value, new_value,
                              description: str):
     """Submit a native setter through the same SerializedProperty Core."""
     del old_value
-    _component_service().set_field(
-        comp,
-        cpp_attr,
-        new_value,
-        description=description,
-    )
+    try:
+        _component_service().set_field(
+            comp,
+            cpp_attr,
+            new_value,
+            description=description,
+        )
+    except RuntimeError as exc:
+        if not _is_light_cone_rejection(exc):
+            raise
 
 
 def _record_track_volume(comp, track_index: int, old_vol: float, new_vol: float):

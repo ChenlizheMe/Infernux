@@ -143,9 +143,11 @@ class GameViewPanel(EditorPanel):
         self._world_view = world_view
         self._captured_world_id = 0
         self._screen_consumers = {}
+        self._hidden_authoring_world = 0
         # Native GUI recording selects and pins the completed pixels for each draw.
         self._screen_extents: dict[int, tuple[int, int]] = {}
         self._hidden_screen_sample = None
+        self._single_screen_world = 0
         self._play_presentation_samples = None
         self._play_preparing = False
         self._play_ready_worlds = None
@@ -166,17 +168,30 @@ class GameViewPanel(EditorPanel):
     def _release_game_screens(self, *, keep_last_image=False) -> None:
         """Release this panel's presentation subscriptions and input routes."""
         world = self._world_view.world_id
+        keep_authoring_output = (
+            keep_last_image and self._engine and self._world_view.mode is PlayModeState.EDIT
+            and world in self._screen_consumers
+        )
         if not keep_last_image:
             self._hidden_screen_sample = None
-        elif self._engine and world in self._screen_consumers:
+            self._single_screen_world = 0
+        elif not keep_authoring_output and self._engine and world in self._screen_consumers:
             sample = self._engine._acquire_game_screen(world)
+            if sample is None:
+                sample = self._engine._game_screen_status(world).get('retained_presentation')
             if sample is not None:
                 self._hidden_screen_sample = sample
         if self._engine:
             self._statistics.release(self._engine)
-            for consumer, _config in self._screen_consumers.values():
+            for owner, (consumer, config) in tuple(self._screen_consumers.items()):
+                if keep_authoring_output and owner == world:
+                    if self._hidden_authoring_world != world:
+                        self._engine._request_game_screen(consumer, world, *config[:2],
+                                                          nearest=config[2], hidden=True)
+                    continue
                 self._engine._release_game_screen(consumer)
-        self._screen_consumers.clear()
+                del self._screen_consumers[owner]
+        self._hidden_authoring_world = world if keep_authoring_output else 0
         self._screen_extents.clear()
         if self._play_presentation_samples is not None:
             self._play_presentation_samples = ()  # Release images while retaining the preparation phase.
@@ -770,12 +785,33 @@ class GameViewPanel(EditorPanel):
 
     def _begin_play_presentation(self):
         ordinals = self._world_view.ordinals
-        samples = tuple(
-            (world, ordinals[world], sample) for world in self._screen_extents
-            if (self._world_view.layout != 0 or world == self._world_view.world_id)
-            and (sample := self._engine._acquire_game_screen(world)) is not None)
+        hidden_sample = self._hidden_screen_sample
+        if self._world_view.layout == 0:
+            worlds = (self._world_view.world_id,)
+        else:
+            worlds = dict.fromkeys((*self._screen_extents, *self._screen_consumers))
+            if hidden_sample is not None:
+                worlds.setdefault(hidden_sample.world_id)
+        samples = []
+        worlds_without_cameras = set()
+        for world in worlds:
+            if world not in ordinals:
+                continue
+            sample = self._engine._acquire_game_screen(world)
+            status = self._engine._game_screen_status(world)
+            if status['no_camera']:
+                worlds_without_cameras.add(world)
+                continue
+            sample = sample or status.get('retained_presentation')
+            if sample is None and hidden_sample is not None and hidden_sample.world_id == world:
+                sample = hidden_sample
+            if sample is not None:
+                samples.append((world, ordinals[world], sample))
         if samples or self._play_presentation_samples is None:
-            self._play_presentation_samples = samples
+            self._play_presentation_samples = tuple(samples)
+        elif worlds_without_cameras:
+            self._play_presentation_samples = tuple(
+                item for item in self._play_presentation_samples if item[0] not in worlds_without_cameras)
         self._hidden_screen_sample = None
         self._play_preparing = True
 
@@ -806,11 +842,34 @@ class GameViewPanel(EditorPanel):
     def _request_screen(self, world, width, height, requested):
         config = (int(width), int(height), self._render_output['filter'] == 'nearest')
         current = self._screen_consumers.get(world)
-        if current is None or current[1] != config:
+        if current is None or current[1] != config or self._hidden_authoring_world == world:
             consumer = f'{self.window_id}/world/{world}'
             self._engine._request_game_screen(consumer, world, config[0], config[1], nearest=config[2])
             self._screen_consumers[world] = (consumer, config)
+            self._hidden_authoring_world = 0
         requested.add(world)
+
+    def _release_screen(self, world):
+        consumer, _config = self._screen_consumers.pop(world)
+        self._engine._release_game_screen(consumer)
+        self._screen_extents.pop(world, None)
+
+    def _begin_single_world_handoff(self, world):
+        previous = self._single_screen_world
+        self._single_screen_world = world
+        if not world:
+            self._hidden_screen_sample = None
+        if previous == world or previous not in self._screen_consumers:
+            return
+        if world:
+            status = self._engine._game_screen_status(previous)
+            if not status['no_camera']:
+                sample = self._engine._acquire_game_screen(previous) or status.get('retained_presentation')
+                if sample is not None:
+                    self._hidden_screen_sample = sample
+        # Release before registering the frozen image so retiring the output
+        # cannot unregister the descriptor used by this GUI frame.
+        self._release_screen(previous)
 
     def _publish_game_routing(self, native, outputs, routes):
         routing = (
@@ -823,7 +882,7 @@ class GameViewPanel(EditorPanel):
             native._set_world_game_view(*routing)
             self._published_game_routing = routing
 
-    def _draw_play_presentation(self, ctx, samples, width, height, start_x, start_y):
+    def _draw_retained_presentation(self, ctx, samples, width, height, start_x, start_y):
         if width <= 0 or height <= 0:
             return
         cell_w, cell_h, gap, label, columns = self._viewport_cells(ctx, len(samples), width, height)
@@ -845,7 +904,8 @@ class GameViewPanel(EditorPanel):
         all_rows = world_rows
         ordinals = self._world_view.ordinals
         rows = tuple(row for row in all_rows if row[3] and row[1] in ('ready','preparing'))
-        if self._world_view.layout == 0:
+        single_world = self._world_view.layout == 0
+        if single_world:
             rows = tuple(row for row in rows if row[0] == self._world_view.world_id)
         requested = set()
         routes = {}
@@ -867,12 +927,18 @@ class GameViewPanel(EditorPanel):
                                                  and extent[0] > 0 and extent[1] > 0)
             start_x,start_y = ctx.get_cursor_pos_x(),ctx.get_cursor_pos_y()
             retained = self._play_presentation_samples
+            if retained is None:
+                if single_world:
+                    self._begin_single_world_handoff(rows[0][0] if rows else 0)
+                else:
+                    self._single_screen_world = 0
             if retained is not None:
                 # Request the new outputs even while old pixels are displayed. The
                 # first runtime image must not depend on dismissing this preview.
                 pending = self._play_preparing
                 ready_worlds = tuple(row[0] for row in rows)
                 worlds_without_cameras = set()
+                errors = []
                 self._play_ready_worlds = None
                 if rows and (avail_w <= 0 or avail_h <= 0):
                     pending = True
@@ -886,22 +952,27 @@ class GameViewPanel(EditorPanel):
                         if width <= 0 or height <= 0:
                             pending = True
                             continue
+                        self._request_screen(world, width, height, requested)
+                        sample = self._engine._acquire_game_screen(world)
                         status = self._engine._game_screen_status(world)
                         if status['no_camera']:
                             worlds_without_cameras.add(world)
                             continue
-                        self._request_screen(world, width, height, requested)
-                        if self._engine._acquire_game_screen(world) is None and not status['error']:
+                        if sample is None or sample.generation != status['generation']:
                             pending = True
+                            if status['error']:
+                                errors.append(status['error'])
                 if not pending:
                     self._play_ready_worlds = ready_worlds
                 retained = tuple(item for item in retained if item[0] not in worlds_without_cameras)
                 if ready_worlds and len(worlds_without_cameras) == len(ready_worlds):
                     ctx.label(t('game_view.no_camera'))
                 elif retained:
-                    self._draw_play_presentation(ctx, retained, avail_w, avail_h, start_x, start_y)
-                else:
+                    self._draw_retained_presentation(ctx, retained, avail_w, avail_h, start_x, start_y)
+                elif not errors:
                     ctx.label(t('game_view.waiting_image'))
+                for error in dict.fromkeys(errors):
+                    ctx.label(error)
                 rows = ()
             if not rows and retained is None:
                 ctx.label(t('game_view.no_worlds'))
@@ -914,30 +985,38 @@ class GameViewPanel(EditorPanel):
                     ctx.set_cursor_pos_x(x); ctx.set_cursor_pos_y(y)
                     if show_tile_labels:
                         ctx.label(f'World {ordinals[world]}  '+(state if state != 'ready' else ''))
-                    elif state != 'ready':
+                    elif state != 'ready' and not (single_world and self._hidden_screen_sample is not None):
                         ctx.label(state)
                     if error:
                         ctx.label(error)
+                    if state == 'preparing' and single_world and self._hidden_screen_sample is not None:
+                        previous = self._hidden_screen_sample
+                        self._draw_retained_presentation(
+                            ctx, ((previous.world_id, ordinals[world], previous),), avail_w, avail_h, start_x, start_y)
                     if state != 'ready' or cell_w <= 0 or image_h <= 0:
                         continue
                     width, height = extent
                     if width <= 0 or height <= 0:
                         continue
-                    status = self._engine._game_screen_status(world)
-                    previous = self._hidden_screen_sample
-                    same_world = previous is not None and previous.world_id == world
-                    if status['no_camera']:
-                        if same_world:
-                            self._hidden_screen_sample = None
-                        ctx.label(t('game_view.no_camera'))
-                        continue
                     if world not in requested:
                         self._request_screen(world, width, height, requested)
                     sample = self._engine._acquire_game_screen(world)
-                    showing_previous = same_world and sample is None and not status['error']
+                    status = self._engine._game_screen_status(world)
+                    hidden_sample = self._hidden_screen_sample
+                    can_use_hidden = hidden_sample is not None and (single_world or hidden_sample.world_id == world)
+                    if status['no_camera']:
+                        if can_use_hidden:
+                            self._hidden_screen_sample = None
+                        ctx.label(t('game_view.no_camera'))
+                        continue
+                    native_previous = status.get('retained_presentation')
+                    if sample is not None and sample.generation != status['generation']:
+                        native_previous, sample = sample, None
+                    previous = native_previous or (hidden_sample if can_use_hidden else None)
+                    showing_previous = previous is not None and sample is None
                     if showing_previous:
                         sample = previous
-                    elif same_world:
+                    elif can_use_hidden:
                         self._hidden_screen_sample = None
                     if sample is None:
                         message = status['error'] or status['wait_reason']
@@ -946,16 +1025,20 @@ class GameViewPanel(EditorPanel):
                         ctx.label(message)
                         continue
                     sample_width, sample_height = sample.width, sample.height
-                    if showing_previous:
+                    if showing_previous and native_previous is None:
                         texture = self._engine._game_screen_image(sample)
                     else:
-                        self._screen_extents[world] = (sample_width, sample_height)
+                        # The native binding swaps completed pixels even while this layout is cached.
                         texture = self._engine._game_screen_live_image(world)
+                        if not showing_previous:
+                            self._screen_extents[world] = (sample_width, sample_height)
                     draw_w,draw_h = self._fit_into_region(sample_width,sample_height,cell_w,image_h,
                         point_filter=self._render_output['filter'] == 'nearest')
                     image_x,image_y = x+(cell_w-draw_w)*.5,y+label_h+(image_h-draw_h)*.5
                     ctx.set_cursor_pos_x(image_x); ctx.set_cursor_pos_y(image_y)
                     ctx.image(texture,float(draw_w),float(draw_h),0.,0.,1.,1.)
+                    if status['error']:
+                        ctx.label(status['error'])
                     if showing_previous:
                         continue
                     ctx.set_cursor_pos_x(image_x); ctx.set_cursor_pos_y(image_y)
@@ -970,8 +1053,6 @@ class GameViewPanel(EditorPanel):
                         self._world_view.select(world)
                         self._captured_world_id = world
                         clicked = True
-                    if status['error']:
-                        ctx.label(status['error'])
             if self._statistics.visible:
                 world = self._world_view.world_id
                 right = min(stats_right, ctx.get_window_pos_x() + start_x + avail_w)
@@ -982,9 +1063,7 @@ class GameViewPanel(EditorPanel):
             ctx.end_child()
         for world in tuple(self._screen_consumers):
             if world not in requested:
-                consumer, _config = self._screen_consumers.pop(world)
-                self._engine._release_game_screen(consumer)
-                self._screen_extents.pop(world, None)
+                self._release_screen(world)
         self._last_screen_routes = routes
         if self._captured_world_id not in routes:
             self._captured_world_id = 0

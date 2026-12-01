@@ -1,11 +1,10 @@
-#include "InxRenderer.h"
 #include "GameScreenOutputs.h"
-#include "InxVkCoreModular.h"
+#include "InxRenderer.h"
 #include "MsaaPolicy.h"
 #include "SceneRenderGraph.h"
 #include "SceneRenderTarget.h"
 #include "gui/InxGUI.h"
-#include "vk/RhiVulkanTypes.h"
+#include "rhi/RhiBackendHost.h"
 #include <algorithm>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
@@ -46,8 +45,11 @@ void InxRenderer::RequestGameScreenOutput(const std::string &consumer, uint64_t 
     if (!screens.Request(consumer, worldId, config, kind))
         return;
     const auto desired = screens.Config(worldId);
-    if (!(previous == desired))
+    if (!(previous == desired)) {
         ResizeRelativeRenderTextures(worldId, desired.width, desired.height);
+        const WorldExecutionScope scope(world);
+        manager.RequestPausedAuthorPresentation();
+    }
     m_gameCameraCacheValid = false;
     RequestFullSpeedFrame();
 }
@@ -192,33 +194,58 @@ uint64_t InxRenderer::GetGameScreenTextureId(const std::shared_ptr<const GameScr
 
 uint64_t InxRenderer::GetGameScreenLiveTextureId(uint64_t worldId)
 {
-    const auto sample = AcquireGameScreenOutput(worldId);
-    if (!sample)
+    const auto completedSample = AcquireGameScreenOutput(worldId);
+    const auto output = m_gameScreenOutputs ? m_gameScreenOutputs->Find(worldId) : nullptr;
+    if (!output)
         return 0;
-    return m_gui->PublishLiveImageForImGui("GameScreenLive/" + std::to_string(worldId), sample->image->sampledColor,
-                                           [this, worldId]() -> InxGUI::FrameImage {
-                                               const auto output = GameScreens().Find(worldId);
-                                               if (!output || !GameScreens().Requested(worldId) || !output->front)
-                                                   return {};
-                                               const auto &completed = output->front;
-                                               const auto texture = GetGameScreenTextureId(completed);
-                                               output->guiRecordedSequence = completed->sequence;
-                                               ++output->guiRecordingCount;
-                                               return {texture, completed};
-                                           },
-                                           [this, worldId]() -> std::pair<uint64_t, uint64_t> {
-                                               const auto output = GameScreens().Find(worldId);
-                                               if (!output || !GameScreens().Requested(worldId) || !output->front)
-                                                   return {};
-                                               return {output->front->generation, output->front->sequence};
-                                           });
+    const auto &fallback = output->PresentationFallback();
+    const auto &seed = completedSample ? completedSample : (fallback ? fallback : output->lastAccepted);
+    if (!seed)
+        return 0;
+    return m_gui->PublishLiveImageForImGui(
+        "GameScreenLive/" + std::to_string(worldId), seed->image->sampledColor,
+        [this, worldId]() -> InxGUI::FrameImage {
+            const auto output = GameScreens().Find(worldId);
+            if (!output || !GameScreens().Requested(worldId))
+                return {};
+            if (const auto &previous = output->PresentationFallback())
+                return {GetGameScreenTextureId(previous), previous};
+            const auto &live = output->inFlight ? output->inFlight
+                                                : (output->lastAccepted ? output->lastAccepted : output->front);
+            if (!live)
+                return {};
+            const auto texture = GetGameScreenTextureId(live);
+            output->guiRecordedSequence = live->sequence;
+            ++output->guiRecordingCount;
+            if (texture)
+                m_recordedDesktopGameImages.push_back({worldId, live->outputId, live->sequence});
+            return {texture, live};
+        },
+        [this, worldId]() -> std::pair<uint64_t, uint64_t> {
+            const auto output = GameScreens().Find(worldId);
+            if (!output || !GameScreens().Requested(worldId))
+                return {};
+            if (const auto &previous = output->PresentationFallback())
+                return {previous->generation, previous->sequence};
+            if (output->inFlight)
+                return {output->inFlight->generation, output->inFlight->sequence};
+            if (output->admission && output->work)
+                return {output->admission->generation, output->nextSequence};
+            if (output->lastAccepted)
+                return {output->lastAccepted->generation, output->lastAccepted->sequence};
+            if (output->front)
+                return {output->front->generation, output->front->sequence};
+            return {};
+        });
 }
 
 bool InxRenderer::IsGamePresentationReady() const
 {
     const auto worldId = PrimaryScreenWorldId();
     const auto output = m_gameScreenOutputs ? m_gameScreenOutputs->Find(worldId) : nullptr;
-    const auto sample = output ? output->front : nullptr;
+    const auto sample =
+        output ? (output->inFlight ? output->inFlight : (output->lastAccepted ? output->lastAccepted : output->front))
+               : nullptr;
     const auto source = SceneRenderBridge::Instance().AcquirePreparedGameFrame();
     return sample && source && sample->generation == output->generation && sample->worldId == source->WorldId() &&
            sample->simulationEpoch == source->SimulationEpoch();
@@ -227,6 +254,11 @@ bool InxRenderer::IsGamePresentationReady() const
 uint64_t InxRenderer::GetGameTextureId()
 {
     return GetGameScreenTextureId(AcquireGameScreenOutput(PrimaryScreenWorldId()));
+}
+
+uint64_t InxRenderer::GetGameLiveTextureId()
+{
+    return GetGameScreenLiveTextureId(PrimaryScreenWorldId());
 }
 
 void InxRenderer::ResizeGameRenderTarget(uint32_t width, uint32_t height, rhi::FilterMode filter)

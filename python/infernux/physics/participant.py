@@ -1,7 +1,6 @@
 """Project-defined simulation stages and their bindings to native rigidbodies."""
 from __future__ import annotations
 
-from infernux.compute import Buffer, Work, buffer
 from infernux.lib import Physics as _NativePhysics
 
 __all__ = ['Participant', 'PhysicsBuildPlan']
@@ -39,9 +38,9 @@ class Participant:
     def capture_output(self, name, *, offset=0, count=None):
         """Observe a named state range at the current or earliest complete boundary.
 
-        A whole allocation shares the immutable published GPU value. A subrange
-        owns a compact copy. The identity's copy_submission is present only
-        when that copy ran.
+        A whole GPU allocation shares the immutable published value. A GPU
+        subrange or CPU output owns a compact snapshot of the requested values.
+        The identity's copy_submission identifies a submitted GPU copy.
         This does not integrate, apply pending controls, or wait synchronously.
         Transfer the returned ordinary BufferSource with compute.transfer for CPU use.
         """
@@ -83,14 +82,19 @@ class _ParticipantOutputLease:
         from infernux import compute
         self._capture = capture
         self.engine = weakref.ref(engine)
-        self.shape, self.dtype, self.device = tuple(capture.shape), capture.dtype, 'gpu'
+        self.shape, self.dtype, self.device = tuple(capture.shape), capture.dtype, capture.device
         self.storage_nbytes = capture.storage_byte_size
-        self.host_identity = int(compute._native_compute_host().identity)
+        self.host_identity = int(compute._native_compute_host().identity) if self.device == 'gpu' else 0
         self._transfer_key = ('participant-output', self.host_identity, *capture.token)
+        self._cpu_array = None
 
     @property
     def storage_claims(self):
-        from infernux.compute import _native_storage_blocks
+        from infernux.compute import _native_storage_blocks, _storage_blocks
+        if self.device == 'cpu':
+            if self.ready:
+                return _storage_blocks((self._cpu_view(),))
+            return {('future', *self._transfer_key): self.storage_nbytes}
         native = self._capture.value if self.ready else self._capture.storage_buffer
         if native is not None:
             return dict(_native_storage_blocks(self.host_identity, native))
@@ -121,7 +125,14 @@ class _ParticipantOutputLease:
         from infernux import compute
         if not self.ready:
             raise RuntimeError(self.error or 'participant output has not completed')
+        if self.device == 'cpu':
+            return compute.Buffer._take_cpu_array(self._cpu_view()).view(readonly=True)
         return compute.Buffer._from_native(self._capture.value, shape=self.shape)
+
+    def _cpu_view(self):
+        if self._cpu_array is None:
+            self._cpu_array = self._capture.cpu_array
+        return self._cpu_array
 
     def cancel(self):
         self._capture.cancel()
@@ -162,7 +173,10 @@ class PhysicsBuildPlan:
     def __init__(self, component):
         import weakref
         from infernux.engine.runtime_worlds import current_world_runtime
+        from infernux.lib import PhysicsBackend
         self._component = component
+        scene = component._get_bound_native_component().game_object.scene
+        self._device = 'gpu' if scene.physics_backend == PhysicsBackend.GPU else 'cpu'
         self._world = weakref.ref(current_world_runtime())
         self._participants = []
         self._step = self._indices = None
@@ -172,7 +186,9 @@ class PhysicsBuildPlan:
     def step(self):
         """f32[2]: actual substep dt, admitted fixed dt; bound at runtime."""
         if self._step is None:
-            self._step = buffer(shape=2, dtype=float, device='gpu')
+            from infernux.compute import buffer
+
+            self._step = buffer(shape=2, dtype=float, device=self._device)
         return self._step
 
     @property
@@ -182,9 +198,11 @@ class PhysicsBuildPlan:
         Stages are predict=0, prepare=1, exchange=2, accept=3, initialize=4.
         Initialize receives zero timing/iteration values and its declared count.
         """
-        import numpy as np
         if self._indices is None:
-            self._indices = buffer(shape=6, dtype=np.uint32, device='gpu')
+            import numpy as np
+            from infernux.compute import buffer
+
+            self._indices = buffer(shape=6, dtype=np.uint32, device=self._device)
         return self._indices
 
     def participant(self, *, initialize, predict=None, prepare=None, exchange=None, accept=None,
@@ -205,8 +223,8 @@ class PhysicsBuildPlan:
         The other declared stages and controls continue while Exchange is suspended.
 
         exchange_states maps Exchange input names to (participant, state_name).
-        The Work reads or updates that participant's initialized GPU storage
-        in this World, in the same solver iteration. One shared interaction
+        The Work reads or updates that participant's initialized storage
+        in this World on the same device and solver iteration. One shared interaction
         can apply both responses. Bind an existing participant and declare the
         interaction once. Exchange is suspended while either owner is inactive
         and retires with its source. Predict and Accept keep their normal timing.
@@ -216,6 +234,8 @@ class PhysicsBuildPlan:
         if type(count) is not int or not 0 <= count <= 0xffffffff:
             raise ValueError('participant count must be a uint32 batch domain')
         from infernux.components.builtin.rigidbody import Rigidbody
+        from infernux.compute import Buffer, Work
+
         rigidbodies = tuple(rigidbodies)
         if any(not isinstance(body, Rigidbody) for body in rigidbodies):
             raise TypeError('participant rigidbodies must contain Rigidbody components')
@@ -223,23 +243,32 @@ class PhysicsBuildPlan:
         recipes = {name: work for name, work in recipes.items() if work is not None}
         if not isinstance(initialize, Work) or any(not isinstance(work, Work) for work in recipes.values()):
             raise TypeError('participant stages must be public compute.Work values')
+        native_recipes = {name: work._require_open() for name, work in recipes.items()}
+        if any(work.device != self._device for work in recipes.values()):
+            raise ValueError('participant Work must match the owning Scene physics device')
         decoded, layouts = {}, {}
         for name, (prototype, value) in (controls or {}).items():
-            if not isinstance(prototype, Buffer) or prototype.device != 'gpu':
-                raise TypeError('participant control prototypes must be GPU Buffers')
+            if not isinstance(prototype, Buffer) or prototype.device != self._device:
+                raise TypeError('participant control prototypes must be Buffers on the Scene physics device')
             prototype._require_open()
-            if prototype.description.byte_offset or prototype.nbytes != prototype._native.byte_size:
+            if prototype.description.byte_offset or (self._device == 'gpu' and prototype.nbytes != prototype._native.byte_size):
                 raise ValueError('control prototype must describe its complete allocation')
-            decoded[name] = prototype._native, prototype._coerce_data(value).tobytes(order='C')
+            if self._device == 'cpu':
+                from infernux._compute_work import _cpu_work_tensor
+                native_prototype = _cpu_work_tensor(prototype)
+            else:
+                native_prototype = prototype._native
+            decoded[name] = native_prototype, prototype._coerce_data(value).tobytes(order='C')
             layouts[name] = prototype
         peers = {}
         for name, (peer, state) in (exchange_states or {}).items():
             if not isinstance(peer, Participant) or peer._native is None:
                 raise ValueError('exchange_states needs a live physics participant')
             peers[name] = peer._native, state
-        native = _NativePhysics._register_participant(
-            self._component._get_bound_native_component(),
-            {name: work._require_open() for name, work in recipes.items()}, decoded, count,
+        register = (_NativePhysics._register_cpu_participant if self._device == 'cpu'
+                    else _NativePhysics._register_participant)
+        native = register(
+            self._component._get_bound_native_component(), native_recipes, decoded, count,
             [body._require_cpp_component() for body in rigidbodies], peers)
         result = Participant(native, layouts)
         self._participants.append(result)

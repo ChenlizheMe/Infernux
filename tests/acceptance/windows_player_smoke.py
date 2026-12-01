@@ -23,11 +23,8 @@ if str(_SCRIPT_ROOT) not in sys.path:
 if "--installed" not in sys.argv and str(_PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(_PYTHON_ROOT))
 
-from infernux.engine.platform_player_bootstrap import (  # noqa: E402
-    read_player_build_manifest,
-)
-
 from linux_player_smoke import (  # noqa: E402
+    read_player_build_manifest,
     _installed_origins,
     _assert_component_probes,
     ControlClient,

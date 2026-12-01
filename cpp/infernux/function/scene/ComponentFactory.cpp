@@ -88,11 +88,16 @@ void ComponentFactory::RewriteDocumentComponentReferences(
         const auto field = document.find(name);
         if (field == document.end())
             continue; // Optional fields and single-property authoring documents.
-        if (field->is_array()) {
-            for (auto &value : *field)
-                value = rewrite(value);
-        } else
-            *field = rewrite(*field);
+        try {
+            if (field->is_array()) {
+                for (auto &value : *field)
+                    value = rewrite(value);
+            } else {
+                *field = rewrite(*field);
+            }
+        } catch (const std::invalid_argument &error) {
+            throw std::invalid_argument(name + ": " + error.what());
+        }
     }
 }
 

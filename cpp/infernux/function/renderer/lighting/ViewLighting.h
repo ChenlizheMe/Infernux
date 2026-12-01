@@ -34,6 +34,15 @@ class ViewLighting
     {
         return m_source.get();
     }
+    void Reset()
+    {
+        m_source.reset();
+        m_lights.Clear();
+        m_valid = false;
+        m_shadowResolution = 0;
+        m_visibleDepth = {};
+        ++m_revision;
+    }
 
   private:
     std::shared_ptr<const RenderLightingSource> m_source;

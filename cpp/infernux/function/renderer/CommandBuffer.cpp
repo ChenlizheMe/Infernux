@@ -149,7 +149,8 @@ std::shared_ptr<const RendererParameterBlock> DrawParameterBlock::Capture(const 
     if (m_properties.empty() && m_buffers.empty())
         return nullptr;
 
-    const auto validateBuffer = [&material](const std::string &name, const std::shared_ptr<rhi::ComputeBuffer> &buffer) {
+    const auto validateBuffer = [&material](const std::string &name,
+                                            const std::shared_ptr<rhi::ComputeBuffer> &buffer) {
         if (!buffer)
             throw std::invalid_argument("draw buffer '" + name + "' cannot be null");
         ValidateMaterialBufferBinding(material, name, *buffer);

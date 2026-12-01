@@ -16,7 +16,7 @@ from infernux.engine.path_utils import (
     same_path,
 )
 
-from .action_journal import ActionOrigin
+from .action_journal import ActionOrigin, action_origin_scope
 from .selection import SelectionService
 
 
@@ -612,11 +612,8 @@ class ProjectAssetCommandService:
             command.dispose()
             raise RuntimeError("Global editor history is unavailable")
         try:
-            accepted = manager.execute(
-                command,
-                origin=ActionOrigin(origin),
-                raise_errors=True,
-            )
+            with action_origin_scope(origin):
+                accepted = manager.execute(command, origin=origin, raise_errors=True)
         except Exception as error:
             raise RuntimeError(
                 f"Editor asset command was rejected: {command.description}: {error}"
@@ -634,10 +631,13 @@ class ProjectAssetCommandService:
         description: str,
     ) -> Any:
         from infernux.engine.undo import ProjectAssetCreateCommand
+        from infernux.engine.resources_manager import ResourcesManager
 
         self._require_configured()
+        directory = self._project_path(current_path, allow_root=True)
+        ResourcesManager.complete_refresh_before_asset_mutation(self._asset_database)
         return ProjectAssetCreateCommand(
-            self._project_path(current_path, allow_root=True),
+            directory,
             creator,
             project_root=self._project_root,
             backup_root=self._backup_root,

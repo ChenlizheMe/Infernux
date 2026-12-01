@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 namespace infernux
 {
@@ -453,6 +454,24 @@ template <class T> const T &As(const Native &constraint, SubType type)
         throw std::logic_error("CPU joint does not have the requested motion output");
     return static_cast<const T &>(constraint);
 }
+
+template <class F> void VisitReaction(Native &native, F &&visit)
+{
+    switch (native.GetSubType()) {
+    case SubType::Hinge: visit(static_cast<JPH::HingeConstraint &>(native)); break;
+    case SubType::Slider: visit(static_cast<JPH::SliderConstraint &>(native)); break;
+    case SubType::Fixed: visit(static_cast<JPH::FixedConstraint &>(native)); break;
+    case SubType::Distance: visit(static_cast<JPH::DistanceConstraint &>(native)); break;
+    case SubType::SwingTwist: visit(static_cast<JPH::SwingTwistConstraint &>(native)); break;
+    case SubType::SixDOF: visit(static_cast<JPH::SixDOFConstraint &>(native)); break;
+    default: throw std::logic_error("CPU joint has no reaction sampler");
+    }
+}
+
+double MagnitudeSquared(const glm::vec3 &value)
+{
+    return double(value.x) * value.x + double(value.y) * value.y + double(value.z) * value.z;
+}
 } // namespace
 
 void JoltCpuConstraints::ValidateAuthor(const Binding &binding, const Settings &settings)
@@ -657,6 +676,10 @@ void JoltCpuConstraints::Update(uint64_t id, const Settings &settings, bool enab
     }
     bool changed = false;
     try {
+        if (replacement.GetPtr())
+            VisitReaction(*replacement, [&](auto &native) {
+                native.SetReactionCaptureEnabled(!joint.broken && m_reactionSettings.count(id) != 0);
+            });
         changed = ChangeCollision(joint, enableCollision);
     } catch (...) {
         if (replacement.GetPtr())
@@ -697,6 +720,7 @@ bool JoltCpuConstraints::Retire(uint64_t id)
     EraseBodyIndex(joint.ownerBody, id);
     EraseBodyIndex(joint.connectedBody, id);
     m_joints.erase(found);
+    m_reactionSettings.erase(id);
     return true;
 }
 
@@ -716,16 +740,20 @@ void JoltCpuConstraints::OnBodyResidenceChanged(uint32_t bodyId)
 {
     const auto [begin, end] = m_byBody.equal_range(bodyId);
     for (auto it = begin; it != end; ++it) {
-        auto &joint = *m_joints.at(it->second).native.GetPtr();
-        joint.SetEnabled(EndpointsResident(joint));
+        auto &record = m_joints.at(it->second);
+        record.native->SetEnabled(!record.broken && EndpointsResident(*record.native));
     }
 }
 
 void JoltCpuConstraints::ResetBodyWarmStart(uint32_t bodyId)
 {
     const auto [begin, end] = m_byBody.equal_range(bodyId);
-    for (auto it = begin; it != end; ++it)
-        m_joints.at(it->second).native->ResetWarmStart();
+    for (auto it = begin; it != end; ++it) {
+        auto &constraint = *m_joints.at(it->second).native;
+        if (constraint.GetSubType() == SubType::Hinge)
+            static_cast<JPH::HingeConstraint &>(constraint).ResetRotorState();
+        constraint.ResetWarmStart();
+    }
 }
 
 bool JoltCpuConstraints::HasBodyConstraints(uint32_t bodyId) const
@@ -783,12 +811,11 @@ void JoltCpuConstraints::EraseBodyIndex(uint32_t bodyId, uint64_t id)
 
 bool JoltCpuConstraints::ChangeCollision(Record &joint, bool enabled)
 {
-    if (joint.collisionEnabled == enabled)
-        return false;
+    const bool suppress = !enabled && !joint.broken && joint.connectedBody != WorldBody;
     bool changed = false;
-    if (joint.connectedBody != WorldBody) {
+    if (suppress != joint.collisionSuppressed) {
         const auto key = PairKey(joint.ownerBody, joint.connectedBody);
-        if (enabled) {
+        if (!suppress) {
             const auto pair = m_suppressedPairs.find(key);
             if (--pair->second == 0) {
                 m_suppressedPairs.erase(pair);
@@ -801,7 +828,153 @@ bool JoltCpuConstraints::ChangeCollision(Record &joint, bool enabled)
         }
     }
     joint.collisionEnabled = enabled;
+    joint.collisionSuppressed = suppress;
     return changed;
+}
+
+void JoltCpuConstraints::ValidateReactionSettings(const PhysicsJointReactionSettings &settings)
+{
+    if (!std::isfinite(settings.breakForce) || settings.breakForce < 0.0f ||
+        !std::isfinite(settings.breakTorque) || settings.breakTorque < 0.0f)
+        throw std::invalid_argument("Joint reaction thresholds must be finite and nonnegative");
+}
+
+void JoltCpuConstraints::SetReactionSettings(uint64_t id, const PhysicsJointReactionSettings &settings)
+{
+    ValidateReactionSettings(settings);
+    auto &joint = m_joints.at(id);
+    if (settings.Observed()) {
+        const auto [entry, inserted] = m_reactionSettings.try_emplace(id, settings);
+        try {
+            VisitReaction(*joint.native, [&](auto &native) { native.SetReactionCaptureEnabled(!joint.broken); });
+        } catch (...) {
+            if (inserted)
+                m_reactionSettings.erase(entry);
+            throw;
+        }
+        entry->second = settings;
+        if (!joint.broken)
+            UpdateEndpoints(joint, false);
+    } else {
+        m_reactionSettings.erase(id);
+        VisitReaction(*joint.native, [](auto &native) { native.SetReactionCaptureEnabled(false); });
+    }
+}
+
+void JoltCpuConstraints::BeginReactionStep()
+{
+    m_reactionResults.clear();
+    m_reactionResults.reserve(m_reactionSettings.size());
+    for (const auto &[id, settings] : m_reactionSettings) {
+        (void)settings;
+        if (!m_joints.at(id).broken)
+            m_reactionResults.push_back(PhysicsJointReaction{id});
+    }
+    std::sort(m_reactionResults.begin(), m_reactionResults.end(),
+              [](const auto &a, const auto &b) { return a.jointId < b.jointId; });
+}
+
+void JoltCpuConstraints::CaptureReactionSubstep(float substepDt, uint32_t substep)
+{
+    if (!std::isfinite(substepDt) || substepDt <= 0.0f)
+        throw std::invalid_argument("Joint reaction sampling requires a positive substep duration");
+    for (size_t i = 0; i < m_reactionResults.size(); ++i) {
+        auto &result = m_reactionResults[i];
+        auto &joint = m_joints.at(result.jointId);
+        if (joint.broken)
+            continue;
+        bool fresh = false;
+        glm::vec3 force{0.0f}, torque{0.0f};
+        VisitReaction(*joint.native, [&](auto &native) {
+            JPH::Vec3 linear, angular;
+            if (!native.TakeReactionSample(linear, angular))
+                return;
+            fresh = true;
+            linear /= substepDt;
+            angular /= substepDt;
+            force = {linear.GetX(), linear.GetY(), linear.GetZ()};
+            torque = {angular.GetX(), angular.GetY(), angular.GetZ()};
+        });
+        // Consume even a disabled joint's pending sample, but never accept it.
+        if (!fresh || !joint.native->GetEnabled())
+            continue;
+        if (!std::isfinite(force.x) || !std::isfinite(force.y) || !std::isfinite(force.z) ||
+            !std::isfinite(torque.x) || !std::isfinite(torque.y) || !std::isfinite(torque.z))
+            throw std::runtime_error("CPU joint reaction is non-finite");
+        const double forceSquared = MagnitudeSquared(force), torqueSquared = MagnitudeSquared(torque);
+        if (forceSquared > MagnitudeSquared(result.force)) {
+            result.force = force;
+            result.forceSubstep = substep;
+        }
+        if (torqueSquared > MagnitudeSquared(result.torque)) {
+            result.torque = torque;
+            result.torqueSubstep = substep;
+        }
+        const auto &settings = m_reactionSettings.at(result.jointId);
+        if ((settings.breakForce > 0.0f && forceSquared > double(settings.breakForce) * settings.breakForce) ||
+            (settings.breakTorque > 0.0f && torqueSquared > double(settings.breakTorque) * settings.breakTorque)) {
+            result.breakSubstep = substep;
+            joint.broken = true;
+            joint.native->SetEnabled(false);
+            if (ChangeCollision(joint, joint.collisionEnabled)) {
+                // This barrier owns all simulation bodies. Acquiring their write locks would reenter Update.
+                auto &bodies = m_scene.System().GetBodyInterfaceNoLock();
+                for (const auto id : {joint.connectedBody, joint.ownerBody})
+                    if (id != WorldBody)
+                        bodies.InvalidateContactCache(m_scene.NativeBody(id));
+            }
+        }
+    }
+}
+
+void JoltCpuConstraints::DiscardReactionStep()
+{
+    for (const auto &[id, settings] : m_reactionSettings) {
+        (void)settings;
+        VisitReaction(*m_joints.at(id).native, [](auto &native) { native.DiscardReactionSample(); });
+    }
+    m_reactionResults.clear();
+}
+
+std::vector<PhysicsJointReaction> JoltCpuConstraints::TakeReactionResults()
+{
+    for (const auto &result : m_reactionResults)
+        if (result.breakSubstep != UINT32_MAX)
+            UpdateEndpoints(m_joints.at(result.jointId), false);
+    return std::exchange(m_reactionResults, {});
+}
+
+std::vector<uint64_t> JoltCpuConstraints::BrokenJoints() const
+{
+    std::vector<uint64_t> result;
+    for (const auto &[id, joint] : m_joints)
+        if (joint.broken)
+            result.push_back(id);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+void JoltCpuConstraints::RestoreBrokenJoints(const std::vector<uint64_t> &ids)
+{
+    std::unordered_map<uint64_t, bool> broken;
+    for (const auto id : ids)
+        if (!m_joints.count(id) || !broken.emplace(id, true).second)
+            throw std::invalid_argument("CPU joint break snapshot has invalid or duplicate identities");
+    std::unordered_map<uint64_t, size_t> suppressed;
+    for (const auto &[id, joint] : m_joints)
+        if (!joint.collisionEnabled && !broken.count(id) && joint.connectedBody != WorldBody)
+            ++suppressed[PairKey(joint.ownerBody, joint.connectedBody)];
+    for (auto &[id, joint] : m_joints) {
+        joint.broken = broken.count(id) != 0;
+        joint.collisionSuppressed = !joint.collisionEnabled && !joint.broken && joint.connectedBody != WorldBody;
+        if (joint.broken)
+            joint.native->SetEnabled(false);
+        VisitReaction(*joint.native, [&](auto &native) {
+            native.SetReactionCaptureEnabled(!joint.broken && m_reactionSettings.count(id) != 0);
+        });
+    }
+    m_suppressedPairs = std::move(suppressed);
+    m_reactionResults.clear();
 }
 
 bool JoltCpuConstraints::SuppressesCollision(uint32_t bodyA, uint32_t bodyB) const

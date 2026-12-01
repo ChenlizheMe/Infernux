@@ -1,7 +1,7 @@
 """
-Internal JIT bootstrap — DO NOT import directly.
+Internal JIT bootstrap for the public ``infernux.jit`` API.
 
-Use the public API instead::
+Example::
 
     import infernux as inx
 

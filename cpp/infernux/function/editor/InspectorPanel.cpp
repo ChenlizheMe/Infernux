@@ -68,12 +68,14 @@ const char *InspectorComponentDomain(const std::string &identity)
         {"RenderStack", "DOMAIN_POST_FX"},
         {"NeuralPolicy", "DOMAIN_NEURAL"},
         {"Rigidbody", "DOMAIN_PHYSICS"},
+        {"ArticulationBody", "DOMAIN_PHYSICS"},
         {"Collider", "DOMAIN_PHYSICS"},
         {"BoxCollider", "DOMAIN_PHYSICS"},
         {"SphereCollider", "DOMAIN_PHYSICS"},
         {"CapsuleCollider", "DOMAIN_PHYSICS"},
         {"CylinderCollider", "DOMAIN_PHYSICS"},
         {"MeshCollider", "DOMAIN_PHYSICS"},
+        {"HeightfieldCollider", "DOMAIN_PHYSICS"},
         {"HingeJoint", "DOMAIN_PHYSICS"},
         {"SliderJoint", "DOMAIN_PHYSICS"},
         {"FixedJoint", "DOMAIN_PHYSICS"},
@@ -365,7 +367,7 @@ void InspectorPanel::SetDetailFile(const std::string &filePath, const std::strin
     if (!filePath.empty()) {
         m_assetCategory = category;
         m_mode = category.empty() ? InspectorMode::Preview : InspectorMode::Asset;
-        // NOTE: unlike SetSelectedFile, does NOT clear object selection
+        // Preserve the current object selection when selecting a component.
     } else {
         m_assetCategory.clear();
         m_mode = InspectorMode::Object;
@@ -663,7 +665,7 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
         m_cachedComponentSchemaRevision = m_frameRevisions.schema;
     }
 
-    const auto &components = m_cachedComponents;
+    const auto components = m_cachedComponents;
 
 #if INFERNUX_FRAME_PROFILE
     auto t5 = clock::now();
@@ -752,8 +754,20 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
     auto t6 = clock::now();
 #endif
 
-    // Render each component
-    for (const auto &comp : components) {
+    // Render each component, re-verifying liveness if an earlier card mutated the object
+    bool verifyLiveComponents = false;
+    std::unordered_set<uint64_t> liveComponentIds;
+    for (size_t compIndex = 0; compIndex < components.size(); ++compIndex) {
+        const auto &comp = components[compIndex];
+        if (verifyLiveComponents && getComponentList) {
+            liveComponentIds.clear();
+            for (const auto &liveComp : getComponentList(objId))
+                liveComponentIds.insert(liveComp.componentId);
+            verifyLiveComponents = false;
+            if (liveComponentIds.find(comp.componentId) == liveComponentIds.end())
+                continue;
+        }
+
         ImGui::PushID(static_cast<int>(comp.componentId));
         auto componentIdGuard = MakeInspectorScopeExit([] { ImGui::PopID(); });
 
@@ -783,6 +797,8 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
                 if (renderComponentContextMenu) {
                     componentRemoved =
                         renderComponentContextMenu(ctx, objId, comp.typeName, comp.componentId, comp.isNative);
+                    if (compIndex + 1 < components.size())
+                        verifyLiveComponents = true;
                 }
                 ctx->EndPopup();
             }
@@ -790,10 +806,13 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
 
         if (!componentRemoved) {
             // Enabled toggle
-            if (header.enabled != comp.enabled)
+            if (header.enabled != comp.enabled) {
                 ExecuteEditorCommand(
                     "component.set_enabled",
                     MakeComponentEnabledCommandArgument(objId, comp.componentId, header.enabled, comp.isNative));
+                if (compIndex + 1 < components.size())
+                    verifyLiveComponents = true;
+            }
 
             // Component body
             if (header.open) {
@@ -815,9 +834,17 @@ void InspectorPanel::RenderSingleObject(InxGUIContext *ctx, uint64_t objId)
                         const float bodyHeight = ImGui::GetCursorPosY() - bodyStartY;
                         if (bodyHeight > 0.0f)
                             m_cachedComponentBodyHeights[comp.componentId] = bodyHeight;
+                        if (compIndex + 1 < components.size() &&
+                            (m_cachedComponentListObjId != objId ||
+                             m_cachedComponentTargetRevision != m_frameRevisions.target ||
+                             m_cachedComponentSchemaRevision != m_frameRevisions.schema)) {
+                            verifyLiveComponents = true;
+                        }
                     }
                 }
             }
+        } else if (compIndex + 1 < components.size()) {
+            verifyLiveComponents = true;
         }
         ImGui::Dummy(ImVec2(0.0f, EditorThemeRegistry::Float("INSPECTOR_SECTION_GAP") * dpi));
     }
@@ -1033,7 +1060,7 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
 #if INFERNUX_FRAME_PROFILE
         auto componentsStart = clock::now();
 #endif
-        const auto &commonComponents = GetCommonComponentsForMultiSelection(ids);
+        const auto commonComponents = GetCommonComponentsForMultiSelection(ids);
 #if INFERNUX_FRAME_PROFILE
         auto componentsEnd = clock::now();
         m_subGetComponents += std::chrono::duration<double, std::milli>(componentsEnd - componentsStart).count();
@@ -1042,8 +1069,23 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
 #if INFERNUX_FRAME_PROFILE
         auto componentBodiesStart = clock::now();
 #endif
-        for (const auto &entry : commonComponents) {
+        bool verifyLiveMultiComponents = false;
+        std::unordered_set<uint64_t> liveMultiComponentIds;
+        for (size_t compIndex = 0; compIndex < commonComponents.size(); ++compIndex) {
+            const auto &entry = commonComponents[compIndex];
             const auto &comp = entry.display;
+            if (verifyLiveMultiComponents && getComponentList && !ids.empty() && !entry.componentIds.empty()) {
+                bool allAlive = entry.componentIds.size() == ids.size();
+                for (size_t objIdx = 0; allAlive && objIdx < ids.size(); ++objIdx) {
+                    liveMultiComponentIds.clear();
+                    for (const auto &liveComp : getComponentList(ids[objIdx]))
+                        liveMultiComponentIds.insert(liveComp.componentId);
+                    if (liveMultiComponentIds.find(entry.componentIds[objIdx]) == liveMultiComponentIds.end())
+                        allAlive = false;
+                }
+                if (!allAlive)
+                    continue;
+            }
             InspectorComponentCard card(ctx, comp.typeName);
             ImGui::PushID(static_cast<int>(comp.componentId));
 
@@ -1063,9 +1105,12 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
             bool componentRemoved = false;
             const char *contextPopupId = comp.isScript ? "multi_py_comp_ctx" : "multi_comp_ctx";
             if (ctx->BeginPopup(contextPopupId)) {
-                if (renderComponentContextMenu)
+                if (renderComponentContextMenu) {
                     componentRemoved = renderComponentContextMenu(ctx, ids.front(), comp.typeName,
                                                                   entry.componentIds.front(), comp.isNative);
+                    if (compIndex + 1 < commonComponents.size())
+                        verifyLiveMultiComponents = true;
+                }
                 ctx->EndPopup();
             }
 
@@ -1074,6 +1119,8 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
                                      MakeComponentEnabledCommandArgument(ids, entry.componentIds,
                                                                          componentHeader.enabled, comp.isNative));
                 m_cachedMultiComponentsValid = false;
+                if (compIndex + 1 < commonComponents.size())
+                    verifyLiveMultiComponents = true;
             }
 
             if (!componentRemoved && componentHeader.open) {
@@ -1084,10 +1131,17 @@ void InspectorPanel::RenderMultiEdit(InxGUIContext *ctx, const std::vector<uint6
                     ImGui::PushStyleColor(ImGuiCol_Text, EditorThemeRegistry::Colors().at("ERROR_TEXT"));
                     ImGui::TextWrapped("%s", comp.brokenError.c_str());
                     ImGui::PopStyleColor();
-                } else if (renderMultiComponentBody)
+                } else if (renderMultiComponentBody) {
                     renderMultiComponentBody(ctx, ids, comp.typeName, entry.componentIds, comp.isNative);
-                else if (renderComponentBody)
+                    if (compIndex + 1 < commonComponents.size() && !m_cachedMultiComponentsValid)
+                        verifyLiveMultiComponents = true;
+                } else if (renderComponentBody) {
                     renderComponentBody(ctx, ids[0], comp.typeName, comp.componentId, comp.isNative);
+                    if (compIndex + 1 < commonComponents.size() && !m_cachedMultiComponentsValid)
+                        verifyLiveMultiComponents = true;
+                }
+            } else if (componentRemoved && compIndex + 1 < commonComponents.size()) {
+                verifyLiveMultiComponents = true;
             }
             ImGui::Dummy(ImVec2(0.0f, EditorThemeRegistry::Float("INSPECTOR_SECTION_GAP") * dpi));
 
@@ -1391,12 +1445,19 @@ void InspectorPanel::RenderTransform(InxGUIContext *ctx, uint64_t objId, bool hi
         const std::string &gestureId = positionChanged   ? positionGesture
                                        : rotationChanged ? rotationGesture
                                                          : scaleGesture;
-        const nlohmann::json payload{
-            {"object_ids", {objId}},
-            {"transforms",
-             {MakeTransformValue(pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], scl[0], scl[1], scl[2])}},
-            {"gesture_id", gestureId}};
-        ExecuteEditorCommand("scene.set_transforms", payload.dump(), "pointer");
+        if (setTransformsDirect) {
+            const std::vector<uint64_t> singleId{objId};
+            const std::vector<std::array<float, 9>> singleTransform{
+                {{pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], scl[0], scl[1], scl[2]}}};
+            setTransformsDirect(singleId, singleTransform, gestureId);
+        } else {
+            const nlohmann::json payload{
+                {"object_ids", {objId}},
+                {"transforms",
+                 {MakeTransformValue(pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], scl[0], scl[1], scl[2])}},
+                {"gesture_id", gestureId}};
+            ExecuteEditorCommand("scene.set_transforms", payload.dump(), "pointer");
+        }
     }
     FinishTransformGesture(0, positionLifecycle);
     FinishTransformGesture(1, rotationLifecycle);
@@ -1502,36 +1563,66 @@ void InspectorPanel::RenderMultiTransform(InxGUIContext *ctx, const std::vector<
         return;
     }
 
-    nlohmann::json transforms = nlohmann::json::array();
-    for (uint64_t id : ids) {
-        TransformData td = getTransformData(id);
-        if (axisChanged[0])
-            td.px = pos[0];
-        if (axisChanged[1])
-            td.py = pos[1];
-        if (axisChanged[2])
-            td.pz = pos[2];
-        if (axisChanged[3])
-            td.rx = rot[0];
-        if (axisChanged[4])
-            td.ry = rot[1];
-        if (axisChanged[5])
-            td.rz = rot[2];
-        if (axisChanged[6])
-            td.sx = scl[0];
-        if (axisChanged[7])
-            td.sy = scl[1];
-        if (axisChanged[8])
-            td.sz = scl[2];
-        transforms.push_back(MakeTransformValue(td.px, td.py, td.pz, td.rx, td.ry, td.rz, td.sx, td.sy, td.sz));
-    }
     size_t changedRow = 0;
     while (changedRow < 2 && !axisChanged[changedRow * 3] && !axisChanged[changedRow * 3 + 1] &&
            !axisChanged[changedRow * 3 + 2])
         ++changedRow;
-    const nlohmann::json payload{
-        {"object_ids", ids}, {"transforms", std::move(transforms)}, {"gesture_id", gestureIds[changedRow]}};
-    if (ExecuteEditorCommand("scene.set_transforms", payload.dump(), "pointer"))
+    bool applied = false;
+    if (setTransformsDirect) {
+        std::vector<std::array<float, 9>> packedTransforms;
+        packedTransforms.reserve(ids.size());
+        for (uint64_t id : ids) {
+            TransformData td = getTransformData(id);
+            if (axisChanged[0])
+                td.px = pos[0];
+            if (axisChanged[1])
+                td.py = pos[1];
+            if (axisChanged[2])
+                td.pz = pos[2];
+            if (axisChanged[3])
+                td.rx = rot[0];
+            if (axisChanged[4])
+                td.ry = rot[1];
+            if (axisChanged[5])
+                td.rz = rot[2];
+            if (axisChanged[6])
+                td.sx = scl[0];
+            if (axisChanged[7])
+                td.sy = scl[1];
+            if (axisChanged[8])
+                td.sz = scl[2];
+            packedTransforms.push_back({td.px, td.py, td.pz, td.rx, td.ry, td.rz, td.sx, td.sy, td.sz});
+        }
+        applied = setTransformsDirect(ids, packedTransforms, gestureIds[changedRow]);
+    } else {
+        nlohmann::json transforms = nlohmann::json::array();
+        for (uint64_t id : ids) {
+            TransformData td = getTransformData(id);
+            if (axisChanged[0])
+                td.px = pos[0];
+            if (axisChanged[1])
+                td.py = pos[1];
+            if (axisChanged[2])
+                td.pz = pos[2];
+            if (axisChanged[3])
+                td.rx = rot[0];
+            if (axisChanged[4])
+                td.ry = rot[1];
+            if (axisChanged[5])
+                td.rz = rot[2];
+            if (axisChanged[6])
+                td.sx = scl[0];
+            if (axisChanged[7])
+                td.sy = scl[1];
+            if (axisChanged[8])
+                td.sz = scl[2];
+            transforms.push_back(MakeTransformValue(td.px, td.py, td.pz, td.rx, td.ry, td.rz, td.sx, td.sy, td.sz));
+        }
+        const nlohmann::json payload{
+            {"object_ids", ids}, {"transforms", std::move(transforms)}, {"gesture_id", gestureIds[changedRow]}};
+        applied = ExecuteEditorCommand("scene.set_transforms", payload.dump(), "pointer");
+    }
+    if (applied)
         m_cachedMultiTransformValid = false;
     FinishTransformGesture(0, rowLifecycle[0]);
     FinishTransformGesture(1, rowLifecycle[1]);

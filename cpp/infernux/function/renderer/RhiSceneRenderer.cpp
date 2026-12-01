@@ -2,12 +2,12 @@
 
 #include "CameraRenderOutput.h"
 #include "MaterialSamplerState.h"
+#include "RenderGraphWork.h"
 #include "RenderSurfaceRecords.h"
 #include "RenderViewCapture.h"
 #include "RenderViewHistory.h"
 #include "RenderViewUniforms.h"
 #include "RenderWorld.h"
-#include "SceneShadowMeshDemand.h"
 #include "SceneSkyboxDraw.h"
 #include "TextureCompatibility.h"
 #include "TextureUploadBuilder.h"
@@ -198,14 +198,18 @@ void RhiSceneRenderer::StageFrame(const EngineGlobalsUBO &frame)
     auto &s = *m_impl;
     s.frameGlobals = frame;
     ++s.frameIndex;
-    const auto retireUnused = [&](auto &values) {
+    const auto retireUnused = [&](auto &values, uint64_t maxIdleFrames) {
         for (auto it = values.begin(); it != values.end();)
-            it = it->second.lastFrame + 1 < s.frameIndex ? values.erase(it) : std::next(it);
+            it = it->second.lastFrame + maxIdleFrames < s.frameIndex ? values.erase(it) : std::next(it);
     };
-    retireUnused(s.geometry);
-    retireUnused(s.ownedGeometry);
+    retireUnused(s.geometry, 1);
+    s.lastResolvedVertices = nullptr;
+    s.lastResolvedGeometry = nullptr;
+    retireUnused(s.ownedGeometry, 1);
     for (auto &[id, viewEntry] : s.views)
-        retireUnused(viewEntry.materials);
+        retireUnused(viewEntry.materials, 64);
+    for (auto it = s.materialPipelines.begin(); it != s.materialPipelines.end();)
+        it = it->second.use_count() == 1 ? s.materialPipelines.erase(it) : std::next(it);
     s.current = nullptr;
 }
 
@@ -284,6 +288,22 @@ bool RhiSceneRenderer::CaptureViews(RenderWorldPublication &publication, const R
     services.includeShadowCasters = m_impl->shadowsEnabled;
     services.prepareMaterial = [this](const auto &material) { PrepareMaterial(*material); };
     services.acquireProgram = [&programs](const auto &name) { return programs.AcquireProgram(name); };
+    const auto latestDisplay =
+        publication.world ? SceneRenderBridge::Instance().AcquireLatestDisplayPublication(publication.world->WorldId())
+                          : nullptr;
+    services.retainedPlan = [previous, latestDisplay](uint64_t cameraId) -> std::shared_ptr<const RenderViewPlan> {
+        if (previous) {
+            const auto found = previous->plans.find(cameraId);
+            if (found != previous->plans.end())
+                return found->second;
+        }
+        if (latestDisplay) {
+            const auto found = latestDisplay->plans.find(cameraId);
+            if (found != latestDisplay->plans.end())
+                return found->second;
+        }
+        return nullptr;
+    };
     return CaptureRenderWorldViews(publication, previous, pipeline, services);
 }
 
@@ -336,18 +356,21 @@ RhiSceneRenderer::CollectMaterialTextureReads(const RenderViewPlan &plan, const 
     return reads;
 }
 
-void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph)
+void RhiSceneRenderer::Impl::SelectView(const RenderViewPlan &plan, ViewResources &resources)
+{
+    frame = plan.world;
+    view = plan.view;
+    current = &resources;
+    width = view->pixelWidth;
+    height = view->pixelHeight;
+}
+
+bool RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph)
 {
     auto &s = *m_impl;
-    s.frame = plan.world;
-    s.view = plan.view;
-    const auto &view = *s.view;
-    s.current = &s.views[view.cameraId];
-    s.width = view.pixelWidth;
-    s.height = view.pixelHeight;
-    const uint32_t width = s.width;
-    const uint32_t height = s.height;
-    auto &resources = *s.current;
+    const auto &view = *plan.view;
+    auto &resources = s.views[view.cameraId];
+    s.SelectView(plan, resources);
     const auto &attachments = graph.GetViewAttachments();
     const bool newGraph = resources.graph != plan.graph;
     if (newGraph) {
@@ -362,16 +385,14 @@ void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
                 return command && UsesInstanceMotion(command->shaderTarget);
             });
     }
-    if (!resources.acceptedView || resources.acceptedView->pixelWidth != width ||
-        resources.acceptedView->pixelHeight != height || IsRenderViewCut(*resources.acceptedView, view)) {
+    if (!resources.acceptedView || resources.acceptedView->pixelWidth != s.width ||
+        resources.acceptedView->pixelHeight != s.height || IsRenderViewCut(*resources.acceptedView, view)) {
         resources.acceptedView.reset();
         resources.motion.Clear();
-        graph.InvalidateHistory();
         resources.temporalSample = 0;
     }
     if (resources.useMotion)
         resources.motion.BeginFrame();
-    s.depth = attachments.depth;
     s.shadowResolution = attachments.shadowResolution;
     resources.shadow = attachments.shadowAtlas;
     if (!resources.shadow) {
@@ -379,7 +400,7 @@ void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
             s.defaultShadow = s.CreateDepthAttachment(1, 1, 1, true);
         resources.shadow = s.defaultShadow;
     }
-    s.draws.clear();
+    resources.draws.clear();
     s.modelValues.clear();
     s.skinValues.clear();
     s.instanceValues.clear();
@@ -387,42 +408,71 @@ void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
     const auto &visible = plan.culling.visibleRenderers.DrawCalls();
     s.PrepareLighting(view, graph, {visible, plan.draws});
     const auto &shadowFrame = resources.viewLighting.Lights().GetShadowFrame();
-    const SceneShadowMeshDemand shadowDemand(shadowFrame);
+    const bool shadowViewsChanged = resources.shadowDemand.Prepare(shadowFrame);
     const bool useVisibility =
         std::any_of(graph.ExecutionOrder().begin(), graph.ExecutionOrder().end(), [&](const auto index) {
             const auto *command = graph.Description().passes[index].PrimaryCommand();
             return command && UsesUnorderedSceneMeshBatches(*command);
         });
+    const auto &worldDraws = plan.world->DrawCalls().drawCalls;
+    const std::array shadowWorldRevision{plan.world->WorldId(), plan.world->DrawPublicationRevision()};
+    const bool shadowWorldChanged = resources.shadowWorldRevision != shadowWorldRevision;
+    if (!shadowFrame.views.empty() && (shadowWorldChanged || shadowViewsChanged)) {
+        if (shadowWorldChanged) {
+            SceneShadowMeshDemand::PrepareGroups(worldDraws, resources.shadowWorldGroups);
+            resources.shadowWorldRevision = shadowWorldRevision;
+        }
+        resources.shadowDemand.BuildViewMasks(worldDraws, resources.shadowWorldGroups, resources.shadowWorldMasks);
+    }
+    const bool directWorldVisibleList = (&visible == &worldDraws);
     std::unordered_set<RenderDrawIdentity, RenderDrawIdentityHash> visibleDraws;
-    visibleDraws.reserve(visible.size());
-    for (const auto &draw : visible)
-        if (draw.frustumVisible)
-            visibleDraws.insert(draw.identity);
-    for (const auto &draw : plan.world->DrawCalls().drawCalls) {
+    if (!directWorldVisibleList) {
+        visibleDraws.reserve(visible.size());
+        for (const auto &draw : visible)
+            if (draw.frustumVisible)
+                visibleDraws.insert(draw.identity);
+    }
+    s.lastResolvedVertices = nullptr;
+    s.lastResolvedGeometry = nullptr;
+    for (size_t index = 0; index < worldDraws.size(); ++index) {
+        const auto &draw = worldDraws[index];
         if (!draw.material)
             continue;
         const bool gpuVisibility =
             useVisibility && !draw.skinBoneMatrices && IsSceneMeshVisibilityMaterial(*draw.material);
-        const bool cameraVisible = visibleDraws.find(draw.identity) != visibleDraws.end();
-        if (cameraVisible || shadowDemand.Includes(draw))
-            s.AddDraw(draw, false, cameraVisible, gpuVisibility);
+        const bool cameraVisible =
+            directWorldVisibleList ? draw.frustumVisible : (visibleDraws.find(draw.identity) != visibleDraws.end());
+        const auto shadowMask = shadowFrame.views.empty() ? uint64_t{0} : resources.shadowWorldMasks[index];
+        if (cameraVisible || shadowMask)
+            s.AddDraw(draw, false, cameraVisible, gpuVisibility, shadowMask);
     }
     for (const auto &draw : plan.draws)
-        s.AddDraw(draw, false, draw.frustumVisible);
+        s.AddDraw(draw, false, draw.frustumVisible, false, resources.shadowDemand.ViewMask(draw));
     if (s.skyEnabled && view.clearFlags == CameraClearFlags::Skybox && s.frame->Lighting()->skyboxMaterial) {
         auto sky = MakeSceneSkyboxDraw(s.frame->Lighting()->skyboxMaterial);
         sky.castsShadows = false;
-        s.AddDraw(sky, true);
+        s.AddDraw(sky, true, true, false, 0);
     }
-    s.PrepareVisibility(view);
+    bool ready = s.PrepareVisibility(view);
+    resources.usesGrid = GraphUsesForwardPlus(graph.Description());
+    if (resources.usesGrid && !resources.grid) {
+        if (!s.gridProgram) {
+            s.gridProgram = lighting::ForwardPlusLightGrid::CreateProgram(
+                *s.device, LoadBuiltinSceneProgram(BuiltinSceneProgram::ForwardPlusGrid));
+        }
+        ready &= lighting::ForwardPlusLightGrid::TryPublishProgram(*s.gridProgram);
+    }
+    ready &= s.PrepareDrawPasses(graph);
+    if (!ready)
+        return false;
     std::vector<const GraphCommandDesc *> directPasses;
     for (const auto index : graph.ExecutionOrder()) {
         const auto *command = graph.Description().passes[index].PrimaryCommand();
         if (command && command->type == GraphCommandType::DrawRenderers && !UsesUnorderedSceneMeshBatches(*command))
             directPasses.push_back(command);
     }
-    for (auto &draw : s.draws) {
-        if (!draw.gpuVisibility || (!shadowFrame.views.empty() && draw.source.castsShadows) ||
+    for (auto &draw : resources.draws) {
+        if (!draw.gpuVisibility || draw.shadowMask ||
             std::any_of(directPasses.begin(), directPasses.end(), [&](const auto *command) {
                 return SelectScenePassDraw(*command, draw.source, draw.sky).material != nullptr;
             })) {
@@ -438,6 +488,19 @@ void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
     s.Storage(s.current->skins, s.skinValues);
     s.Storage(s.current->bones, s.boneValues);
     s.Storage(s.current->instances, s.instanceValues);
+    return true;
+}
+
+void RhiSceneRenderer::BeginRecording(const RenderViewPlan &plan, RhiRenderGraph &graph)
+{
+    auto &s = *m_impl;
+    const auto &view = *plan.view;
+    auto &resources = s.views.at(view.cameraId);
+    s.SelectView(plan, resources);
+    if (!resources.acceptedView)
+        graph.InvalidateHistory();
+    const uint32_t width = s.width;
+    const uint32_t height = s.height;
     s.preparedJitter =
         plan.graph->temporalJitter ? RenderViewJitterNdc(resources.temporalSample, width, height) : glm::vec2(0.0f);
     s.preparedProjection = JitterRenderViewProjection(view.projection, s.preparedJitter);
@@ -464,12 +527,7 @@ void RhiSceneRenderer::Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph
     } else {
         resources.surfaceRecords.reset();
     }
-    s.current->usesGrid = GraphUsesForwardPlus(*plan.graph);
     if (s.current->usesGrid) {
-        if (!s.gridProgram) {
-            s.gridProgram = lighting::ForwardPlusLightGrid::CreateProgram(
-                *s.device, LoadBuiltinSceneProgram(BuiltinSceneProgram::ForwardPlusGrid));
-        }
         if (!s.current->grid) {
             s.current->grid = std::make_unique<lighting::ForwardPlusLightGrid>();
             if (!s.current->grid->Initialize(s.gridProgram, 1))
@@ -511,9 +569,6 @@ void RhiSceneRenderer::ReleaseView(uint64_t cameraId)
             s.current = nullptr;
             s.frame.reset();
             s.view.reset();
-            s.depth.reset();
-            s.draws.clear();
-            s.orderedDraws.clear();
         }
         s.device->Release(entry->second.particleDefaultGroup);
         s.device->Release(entry->second.particleMaskGroup);
@@ -575,6 +630,12 @@ FullscreenViewResources RhiSceneRenderer::FullscreenView() const noexcept
         surfaces ? rhi::BufferBinding{0, rhi::BindingType::StorageBuffer, surfaces->GetBuffer(), 0,
                                       surfaces->GetByteSize()}
                  : rhi::BufferBinding{}};
+}
+
+GraphWorkViewBuffers RhiSceneRenderer::CaptureGraphWorkViewBuffers() const noexcept
+{
+    const auto &view = *m_impl->current;
+    return {view.canonicalLights, view.surfaceRecords, view.canonicalDataBytes};
 }
 
 } // namespace infernux

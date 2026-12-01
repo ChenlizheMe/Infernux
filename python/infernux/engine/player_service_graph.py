@@ -548,7 +548,7 @@ class RuntimeProductManifest:
 class PlayerRuntimeAssetCatalog:
     """Immutable Player view of build-authored runtime asset identities.
 
-    Content paths come from the unpacked ``Content.inxpkg`` index. Identity
+    Content paths identify entries in the mounted ``Content.inxpkg``. Identity
     queries stay in memory; payload loaders report file availability.
     """
 
@@ -943,8 +943,19 @@ class PlayerRuntimeAssetCatalog:
         key = runtime_path.casefold()
         if not key.startswith("packages/"):
             return None
-        directory = allow_directory and key in self._package_directories
-        return self._package_directories[key] if directory else self._asset_paths.get(key)
+        from infernux.engine.platform_player_bootstrap import _materialize_project_files, mounted_project_vfs
+
+        directory = self._package_directories.get(key) if allow_directory else None
+        if directory is not None:
+            if mounted_project_vfs(directory) is not None:
+                files = dict.fromkeys(path for path in self._asset_paths.values()
+                                      if Path(path).is_relative_to(directory))
+                _materialize_project_files(files)
+            return directory
+        path = self._asset_paths.get(key)
+        if path is not None and mounted_project_vfs(path) is not None:
+            _materialize_project_files((path,))
+        return path
 
     def resolve_scene(self, scene_guid: str) -> Optional[str]:
         return self._scene_paths_by_guid.get(str(scene_guid))

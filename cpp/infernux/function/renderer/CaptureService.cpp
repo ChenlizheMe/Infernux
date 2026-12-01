@@ -1,6 +1,6 @@
 #include "CaptureService.h"
 
-#include "vk/VkResourceManager.h"
+#include "rhi/RhiReadback.h"
 #include <core/log/InxLog.h>
 #include <core/threading/FrameWorkOwner.h>
 #include <core/threading/JobSystem.h>
@@ -69,7 +69,7 @@ struct PngLayout
     }
 };
 
-PngLayout GetPngLayout(const vk::ImageReadbackTicket &image)
+PngLayout GetPngLayout(const rhi::TextureReadbackTicket &image)
 {
     const auto &type = image.GetElementType();
     if (image.GetChannelCount() != 4 || (type != "uint8" && type != "float16" && type != "float32"))
@@ -94,7 +94,7 @@ void WritePngInteger(char *destination, uint32_t value)
 class PngEncoder final
 {
   public:
-    PngEncoder(std::shared_ptr<vk::ImageReadbackTicket> source, const PngLayout &layout, bool linear,
+    PngEncoder(std::shared_ptr<rhi::TextureReadbackTicket> source, const PngLayout &layout, bool linear,
                std::shared_ptr<FrameCpuStorageClaim> storage)
         : m_source(std::move(source)), m_layout(layout), m_width(m_source->GetWidth()), m_height(m_source->GetHeight()),
           m_linear(linear), m_buffer{std::move(storage), {}, 0}
@@ -264,7 +264,7 @@ class PngEncoder final
         AppendInteger(static_cast<uint32_t>(crc32(0, start, static_cast<uInt>(4 + data.size()))));
     }
 
-    std::shared_ptr<vk::ImageReadbackTicket> m_source;
+    std::shared_ptr<rhi::TextureReadbackTicket> m_source;
     PngLayout m_layout;
     uint32_t m_width, m_height;
     bool m_linear;
@@ -288,7 +288,7 @@ struct CaptureService::Impl
     struct Record
     {
         CaptureSnapshot snapshot;
-        std::shared_ptr<vk::ImageReadbackTicket> readback;
+        std::shared_ptr<rhi::TextureReadbackTicket> readback;
         PngLayout layout;
         std::unique_ptr<PngEncoder> encoder;
         std::shared_ptr<DocumentWriteTicket> writeTicket;
@@ -555,7 +555,7 @@ uint64_t CaptureService::Request(CaptureSource source, const rhi::RenderViewCont
     return id;
 }
 
-bool CaptureService::AttachReadback(uint64_t captureId, std::shared_ptr<vk::ImageReadbackTicket> ticket,
+bool CaptureService::AttachReadback(uint64_t captureId, std::shared_ptr<rhi::TextureReadbackTicket> ticket,
                                     uint64_t engineFrame)
 {
     if (!ticket)
@@ -637,14 +637,14 @@ void CaptureService::Poll()
     for (auto &[id, record] : m_impl->records) {
         if (record.snapshot.status == CaptureStatus::PendingGpu && record.readback && record.readback->IsDone()) {
             const auto status = record.readback->GetStatus();
-            if (status == vk::ImageReadbackStatus::Completed) {
+            if (status == rhi::TextureReadbackStatus::Completed) {
                 try {
                     record.layout = GetPngLayout(*record.readback);
                     record.snapshot.status = CaptureStatus::PendingEncode;
                 } catch (const std::exception &error) {
                     Fail(id, error.what());
                 }
-            } else if (status == vk::ImageReadbackStatus::Cancelled) {
+            } else if (status == rhi::TextureReadbackStatus::Cancelled) {
                 record.snapshot.status = CaptureStatus::Cancelled;
                 record.readback.reset();
             } else {
@@ -675,7 +675,7 @@ void CaptureService::Poll()
             record.writeTicket.reset();
         }
     }
-    if (m_completion) {
+    if (const auto callback = m_completion) {
         std::vector<uint64_t> completed;
         for (auto &[id, record] : m_impl->records) {
             if (IsTerminal(record.snapshot.status) && !record.completionNotified) {
@@ -684,7 +684,7 @@ void CaptureService::Poll()
             }
         }
         for (auto id : completed)
-            m_completion(id);
+            callback(id);
     }
 }
 

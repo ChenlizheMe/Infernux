@@ -125,9 +125,11 @@ class ClosablePanel(InxGUIRenderable):
         if not identifier:
             raise ValueError("panel document_id must not be empty")
         registry = DocumentRegistry.instance()
-        registry.require(identifier)
-        previous_id = self._document_id
-        if previous_id and previous_id != identifier:
+        document = registry.require(identifier)
+        # An embedded page may keep its last document id while the host view
+        # closes or rebinds. Only the registry can identify the current binding.
+        previous = registry.document_for_view(self._window_id)
+        if previous is not None and previous is not document:
             if replace_existing and preserve_previous:
                 raise ValueError(
                     "replace_existing and preserve_previous are mutually exclusive"
@@ -139,7 +141,7 @@ class ClosablePanel(InxGUIRenderable):
             else:
                 registry.close_view(self._window_id)
             self._document_id = ""
-        if registry.document_for_view(self._window_id) is not registry.require(identifier):
+        if registry.document_for_view(self._window_id) is not document:
             registry.attach_view(identifier, self._window_id)
         self._document_id = identifier
         self._dormant_document_locator = None

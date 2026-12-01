@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -74,18 +75,60 @@ def new_project_target(parent: str, name: str) -> tuple[str, str]:
     return parent_path, target
 
 
+_IGNORED_INI_NAMES = frozenset({"desktop.ini", "imgui.ini", "gameview.ini"})
+
+
+def _has_explicit_project_section(raw_text: str) -> bool:
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped == "[Project]":
+            return True
+    return False
+
+
 def _read_project_name(project_path: str) -> str:
-    candidates = sorted(Path(project_path).glob("*.ini"))
-    for candidate in candidates:
-        parser = configparser.ConfigParser(interpolation=None)
+    project_json = Path(project_path) / "ProjectSettings" / "Project.json"
+    if project_json.is_file():
         try:
-            parser.read(candidate, encoding="utf-8")
+            payload = json.loads(project_json.read_text(encoding="utf-8-sig"))
+            if isinstance(payload, dict):
+                configured_name = str(payload.get("name", "")).strip()
+                if configured_name:
+                    return configured_name
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    folder_name = os.path.basename(project_path)
+    preferred = Path(project_path) / f"{folder_name}.ini"
+    all_inis = [
+        item
+        for item in sorted(Path(project_path).glob("*.ini"))
+        if item.name.casefold() not in _IGNORED_INI_NAMES
+    ]
+    ordered_candidates: list[Path] = []
+    if preferred.is_file() and preferred.name.casefold() not in _IGNORED_INI_NAMES:
+        ordered_candidates.append(preferred)
+    for item in all_inis:
+        if item not in ordered_candidates:
+            ordered_candidates.append(item)
+
+    for candidate in ordered_candidates:
+        try:
+            raw_text = candidate.read_text(encoding="utf-8-sig")
+            if not _has_explicit_project_section(raw_text):
+                continue
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read_string(raw_text)
+            if not parser.has_section("Project"):
+                continue
             value = parser.get("Project", "name", fallback="").strip()
             if value:
                 return value
-        except (OSError, configparser.Error):
+        except (OSError, UnicodeDecodeError, configparser.Error):
             continue
-    return os.path.basename(project_path)
+    return folder_name
 
 
 def _read_engine_version(project_path: str) -> str:

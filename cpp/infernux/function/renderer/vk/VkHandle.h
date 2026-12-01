@@ -1,15 +1,9 @@
 /**
  * @file VkHandle.h
- * @brief RAII wrappers for Vulkan handles
+ * @brief Move-only owners for Vulkan handles.
  *
- * Provides type-safe, RAII-managed wrappers for Vulkan handles.
- * These wrappers ensure proper cleanup of Vulkan resources when they go out of scope.
- *
- * Design principles:
- * - Zero overhead when optimized (inline destructor calls)
- * - Move-only semantics (no accidental copies)
- * - Explicit ownership transfer
- * - Compatible with standard containers
+ * These types release owned handles on destruction and support ownership
+ * transfer by moving them.
  */
 
 #pragma once

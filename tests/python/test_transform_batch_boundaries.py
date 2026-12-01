@@ -1,5 +1,6 @@
 """Native Transform batches reject invalid input before touching scene storage."""
 
+from contextlib import nullcontext
 from pathlib import Path
 import os
 import subprocess
@@ -10,6 +11,7 @@ import pytest
 
 from infernux import lib
 from infernux.batch import batch_read, batch_write, create_batch_handle
+from tests.python.test_integration_physics import _collider_authoring_project, _physics_play
 
 
 def targets_in(scene, mode):
@@ -230,12 +232,10 @@ def hierarchy_targets(scene):
 @pytest.mark.parametrize("during_frame", [False, True])
 @pytest.mark.parametrize("layout", ["extra_rows", "readonly_strided"])
 def test_hierarchy_world_batches_publish_final_values_and_keep_input_unchanged(
-    engine, scene, mode, prop, during_frame, layout,
+    scene, request, mode, prop, during_frame, layout,
 ):
     transforms = hierarchy_targets(scene)
     indices = [2, 0, 1, 0, 2]
-    targets = [transforms[index] for index in indices]
-    handle = targets if mode == "list" else create_batch_handle(targets, mode=mode)
     desired = np.asarray({
         "position": [[3, 8, -2], [-5, 7, 13], [19, -3, 11]],
         "rotation": [[0, 0.6, 0, 0.8], [0.6, 0, 0, 0.8], [0, 0, 0.6, 0.8]],
@@ -253,23 +253,33 @@ def test_hierarchy_world_batches_publish_final_values_and_keep_input_unchanged(
     original = values.copy()
     observed = []
 
-    def publish(_delta=0.0):
-        write_mask = batch_write(handle, values, prop)
-        observed.append((write_mask, batch_read(handle, prop)))
-
     if during_frame:
-        from infernux.runtime_services import register_update
+        play = request.getfixturevalue("_physics_play")
+        runtime = play.start()
 
-        manager = lib.SceneManager.instance()
-        registration = register_update(publish)
-        try:
-            manager.play()
-            engine.tick(0.0)
-        finally:
-            registration.close()
-            manager.stop()
-    else:
-        publish()
+    with play.scope() if during_frame else nullcontext():
+        if during_frame:
+            transforms = [runtime.find(name).transform
+                          for name in ("Batch parent", "Batch child", "Batch grandchild")]
+        targets = [transforms[index] for index in indices]
+        handle = targets if mode == "list" else create_batch_handle(targets, mode=mode)
+
+        def publish(_delta=0.0):
+            write_mask = batch_write(handle, values, prop)
+            observed.append((write_mask, batch_read(handle, prop)))
+
+        if during_frame:
+            from infernux.runtime_services import register_update
+
+            registration = register_update(publish)
+            try:
+                play.frames(1)
+            finally:
+                registration.close()
+        else:
+            publish()
+        np.testing.assert_allclose(batch_read(transforms, prop), desired, atol=1e-4)
+
     assert len(observed) == 1
     write_mask, immediate = observed[0]
     if mode == "compact":
@@ -277,7 +287,6 @@ def test_hierarchy_world_batches_publish_final_values_and_keep_input_unchanged(
         immediate, mask = immediate
         np.testing.assert_array_equal(mask, True)
     np.testing.assert_allclose(immediate, desired[indices], atol=1e-4)
-    np.testing.assert_allclose(batch_read(transforms, prop), desired, atol=1e-4)
     np.testing.assert_array_equal(values, original)
 
 

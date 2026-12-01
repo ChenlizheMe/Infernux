@@ -4,7 +4,8 @@ from time import perf_counter
 from infernux.engine.i18n import t
 from infernux.engine.play_mode import PlayModeState
 from .dpi import editor_dpi_scale
-from .theme import Theme, ImGuiCol, ImGuiStyleVar
+from .editor_modal import render_editor_activity_progress, render_editor_activity_status
+from .theme import Theme, ImGuiCol, ImGuiStyleVar, ImGuiWindowFlags
 
 
 def _format_view_rate(name, frames, elapsed):
@@ -23,12 +24,16 @@ class WorldViewState:
         self.mode = None
         self.layout = 0
         self.input_mode = 0
-        self.scene_fps_text = 'Scene FPS: --'
-        self._sample_key = self._sample_count = None
-        self._sample_time = 0.0
-        self._next_sample = 0.0
+        self.reset_scene_render_sample()
 
-    def prepare(self, manager, engine):
+    def reset_scene_render_sample(self):
+        self.scene_fps_text = 'Scene FPS: --'
+        self._sample_key = None
+        self._sample_count = self._last_scene_count = 0
+        self._sample_time = 0.0
+        self._last_scene_frame_time = 0.0
+
+    def prepare(self, manager):
         self.mode = manager.state
         if manager.is_edit_mode:
             from infernux.lib import SceneManager
@@ -45,21 +50,31 @@ class WorldViewState:
                         if display and state in ('ready', 'preparing'))
         if self.world_id not in visible:
             self.world_id = visible[0] if visible else 0
-        now = perf_counter()
+
+    def sample_scene_render(self, scene: int, now: float) -> bool:
+        """Sample the accepted Scene graph count and detect a continuous one-second gap."""
         key = (self.world_id, self.mode)
-        if now < self._next_sample and self._sample_key == key:
-            return
-        native = engine.get_native_engine()
-        graph = native.get_scene_render_graph()
-        scene = graph.execution_count if graph is not None else 0
-        if key == self._sample_key:
-            elapsed = now - self._sample_time
+        if key != self._sample_key or scene < self._last_scene_count:
+            self.reset_scene_render_sample()
+            self._sample_key = key
+            self._sample_count = self._last_scene_count = scene
+            self._sample_time = self._last_scene_frame_time = now
+            return False
+        stalled = now - self._last_scene_frame_time >= 1.0
+        if scene != self._last_scene_count:
+            if stalled:
+                self.scene_fps_text = 'Scene FPS: --'
+                self._sample_count, self._sample_time = scene, now
+            self._last_scene_count = scene
+            self._last_scene_frame_time = now
+            stalled = False
+        elapsed = now - self._sample_time
+        if elapsed >= 1.0:
             self.scene_fps_text = _format_view_rate('Scene', scene - self._sample_count, elapsed)
-        else:
-            self.scene_fps_text = 'Scene FPS: --'
-        self._sample_key = key
-        self._sample_count = scene
-        self._sample_time, self._next_sample = now, now + 1.0
+            self._sample_count, self._sample_time = scene, now
+        if stalled:
+            self.scene_fps_text = 'Scene FPS: 0'
+        return stalled
 
     def select(self, world_id):
         world_id = int(world_id)
@@ -82,6 +97,89 @@ class SceneViewWorldsMixin:
     @viewed_world_id.setter
     def viewed_world_id(self, world_id):
         self._world_view.select(world_id)
+
+    def _native_scene_engine(self):
+        engine = self._engine
+        if engine is None:
+            return None
+        get_native = getattr(engine, 'get_native_engine', None)
+        return get_native() if callable(get_native) else engine
+
+    def _query_scene_presentation(self):
+        engine = self._engine
+        if engine is None:
+            return (0, 0, False, 0)
+        native = self._native_scene_engine()
+        if native is not None and not getattr(native, 'has_renderer', True):
+            return (0, 0, False, 0)
+        present = getattr(engine, '_editor_scene_presentation', None)
+        if callable(present):
+            return present()
+        if native is not None:
+            native_present = getattr(native, '_editor_scene_presentation', None)
+            if callable(native_present):
+                return native_present()
+        return (0, 0, False, 0)
+
+    def _query_scene_view_error(self) -> str:
+        engine = self._engine
+        if engine is None:
+            return ''
+        native = self._native_scene_engine()
+        if native is not None and not getattr(native, 'has_renderer', True):
+            return ''
+        getter = getattr(engine, '_get_scene_view_error', None)
+        if callable(getter):
+            return str(getter() or '')
+        if native is not None:
+            native_getter = getattr(native, '_get_scene_view_error', None)
+            if callable(native_getter):
+                return str(native_getter() or '')
+        return ''
+
+    def _should_show_scene_render_progress(self, scene_interactive):
+        view = self._world_view
+        if not self._engine or not self._scene_viewport_presented or not view.world_id:
+            view.reset_scene_render_sample()
+            return False
+        native = self._native_scene_engine()
+        if native is None or not getattr(native, 'has_renderer', True):
+            view.reset_scene_render_sample()
+            return False
+        get_graph = getattr(native, 'get_scene_render_graph', None)
+        graph = get_graph() if callable(get_graph) else None
+        stalled = view.sample_scene_render(graph.execution_count if graph is not None else 0, perf_counter())
+        if not stalled or (view.mode is PlayModeState.PAUSED and scene_interactive):
+            return False
+        from infernux.engine.scene_manager import SceneFileManager
+
+        scene_files = SceneFileManager.instance()
+        load_failed = scene_files is not None and scene_files.last_scene_load['status'] == 'failed'
+        return not load_failed and not self._query_scene_view_error()
+
+    def _draw_scene_render_progress(self, ctx, x, y, width, height):
+        dpi = editor_dpi_scale(ctx)
+        card_width = min(360.0 * dpi, width - 24.0 * dpi)
+        card_height = 68.0 * dpi
+        if card_width < 140.0 * dpi or height < card_height:
+            return
+        old_x, old_y = ctx.get_cursor_pos_x(), ctx.get_cursor_pos_y()
+        ctx.set_cursor_pos_x(x + (width - card_width) * 0.5)
+        ctx.set_cursor_pos_y(y + (height - card_height) * 0.5)
+        ctx.push_style_color(ImGuiCol.ChildBg, *Theme.POPUP_BG)
+        visible = ctx.begin_child('##SceneRenderProgress', card_width, card_height, True,
+                                  ImGuiWindowFlags.NoInputs | ImGuiWindowFlags.NoScrollbar, True)
+        try:
+            if visible:
+                title = t('scene_view.preparing_render')
+                render_editor_activity_status(ctx, title)
+                render_editor_activity_progress(ctx, None, height=18.0)
+                ctx.record_semantic_item('progress', title, False, 'scene_view.render_progress')
+        finally:
+            ctx.end_child()
+            ctx.pop_style_color(1)
+            ctx.set_cursor_pos_x(old_x)
+            ctx.set_cursor_pos_y(old_y)
 
     def _draw_world_controls(self, ctx, vp, cursor_x, cursor_y, scene_height):
         dpi = editor_dpi_scale(ctx)

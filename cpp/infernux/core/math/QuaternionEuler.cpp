@@ -20,8 +20,7 @@ std::array<float, 4> FromEulerYXZ(float x, float y, float z)
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-std::array<float, 4>
-MultiplyPublic(const std::array<float, 4> &left, const std::array<float, 4> &right)
+std::array<float, 4> MultiplyPublic(const std::array<float, 4> &left, const std::array<float, 4> &right)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -36,8 +35,7 @@ MultiplyPublic(const std::array<float, 4> &left, const std::array<float, 4> &rig
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-std::array<float, 3>
-RotatePublic(const std::array<float, 4> &q, const std::array<float, 3> &point)
+std::array<float, 3> RotatePublic(const std::array<float, 4> &q, const std::array<float, 3> &point)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -56,8 +54,7 @@ RotatePublic(const std::array<float, 4> &q, const std::array<float, 3> &point)
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-std::array<float, 4>
-MultiplyTransform(const std::array<float, 4> &left, const std::array<float, 4> &right)
+std::array<float, 4> MultiplyTransform(const std::array<float, 4> &left, const std::array<float, 4> &right)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -71,8 +68,7 @@ MultiplyTransform(const std::array<float, 4> &left, const std::array<float, 4> &
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-std::array<float, 4>
-NormalizeTransform(float x, float y, float z, float w)
+std::array<float, 4> NormalizeTransform(float x, float y, float z, float w)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)

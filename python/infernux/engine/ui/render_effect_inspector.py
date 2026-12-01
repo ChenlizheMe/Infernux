@@ -101,7 +101,11 @@ def render_render_effect_feature(ctx, effect, *, widget_prefix: str = "effect") 
         render_object_field,
     )
 
-    feature = get_render_effect_feature(effect.feature_type)
+    try:
+        feature = get_render_effect_feature(effect.feature_type)
+    except ValueError as exc:
+        ctx.text_wrapped(str(exc))
+        return 0.0
     fields = get_serialized_fields(feature.effect_class)
     feature_label = t("render_effect.feature")
     labels = [feature_label] + [serialized_field_label(name, metadata) for name, metadata in fields.items() if not metadata.hidden]
@@ -199,11 +203,15 @@ def render_render_effect_parameters(
     """Render and edit parameters from the feature's serialized schema."""
     from infernux.renderstack.render_effect_compiler import get_render_effect_feature
 
-    feature = get_render_effect_feature(effect.feature_type)
+    try:
+        feature = get_render_effect_feature(effect.feature_type)
+        instance = _inspector_parameter_instance(effect, feature)
+    except (OSError, TypeError, ValueError) as exc:
+        ctx.text_wrapped(str(exc))
+        return False
     fields = get_serialized_fields(feature.effect_class)
     if not fields:
         return False
-    instance = _inspector_parameter_instance(effect, feature)
     labels = [serialized_field_label(name, metadata) for name, metadata in fields.items()]
     label_width = label_width or max_label_w(ctx, labels)
     changed = False

@@ -1,4 +1,7 @@
-import inx_ray_screen_trace;
+import inx_camera;
+import inx_frame;
+import inx_resource_types;
+import inx_ray_traversal;
 
 // The authored secondary-surface dispatch is declared by the including material module.
 // Matches RayMaterialParticipation in the material table producer.
@@ -351,109 +354,6 @@ InxRaySignal inx_ray_signal_output(float3 signal, uint2 witness)
     return {float4(signal, 1.0), witness};
 }
 
-// Camera-centered world probe volume. The probe of world cell c lives at texel
-// (c.x + c.y * size.x, c.z) modulo the grid in meta, which holds the window
-// generation floor(c / size) it was traced for and its age (negative: inside
-// geometry), and offset its position inside the cell, in cells (xyz). Irradiance and depth hold an 8x8 tile per probe texel: a 6x6
-// octahedral map inside a one-texel border that mirrors the map edges, so bilinear
-// sampling never leaves the tile. Irradiance texels hold irradiance / pi around
-// their direction; depth texels the mean and mean square hit distance.
-struct InxProbeVolume
-{
-    InxColor2D meta;
-    InxColor2D offset;
-    InxColor2D irradiance;
-    InxColor2D depth;
-    float4 grid; // minimum cell of the current window (xyz), cell size (w)
-    float4 size; // probe counts (xyz), w > 0 when the volume holds data
-};
-
-float2 inx_probe_octahedral(float3 direction)
-{
-    float3 d = direction / (abs(direction.x) + abs(direction.y) + abs(direction.z));
-    float2 p = d.xy;
-    if (d.z < 0.0)
-        p = (1.0 - abs(d.yx)) * select(p >= 0.0, float2(1.0), float2(-1.0));
-    return p * 0.5 + 0.5;
-}
-
-// Chebyshev bound on the probe seeing a point at this distance in this direction.
-float inx_probe_visibility(InxProbeVolume probes, float2 atlas_uv, float distance)
-{
-    float2 moments = probes.depth.texture.SampleLevel(probes.depth.sampler, atlas_uv, 0.0).xy;
-    if (distance <= moments.x)
-        return 1.0;
-    float variance = abs(moments.y - moments.x * moments.x) + 1.0e-4;
-    float excess = distance - moments.x;
-    float bound = variance / (variance + excess * excess);
-    return bound * bound * bound;
-}
-
-// Exact for cell coordinates far beyond any window; integer % is not floored.
-int3 inx_probe_generation(int3 cell, int3 size)
-{
-    return int3(floor((float3(cell) + 0.5) / float3(size)));
-}
-
-// Irradiance / pi at a surface, or -1 when no valid probe surrounds it.
-[noinline] float3 inx_probe_irradiance(InxProbeVolume probes, float3 position, float3 normal)
-{
-    if (!(probes.size.w > 0.0))
-        return float3(-1.0);
-    int3 size = int3(probes.size.xyz);
-    float cell_size = probes.grid.w;
-    float3 g = (position + normal * (0.05 * cell_size)) / cell_size - 0.5;
-    float3 base = floor(g);
-    float3 f = g - base;
-    int3 base_cell = int3(base);
-    int3 base_local = base_cell - int3(probes.grid.xyz);
-    if (any(base_local >= size) || any(base_local < int3(-1)))
-        return float3(-1.0);
-    // Each axis of the eight corners has only two possible generations.
-    int3 generation_lo = inx_probe_generation(base_cell, size);
-    int3 generation_hi = inx_probe_generation(base_cell + 1, size);
-    float2 atlas_extent = float2(probes.size.x * probes.size.y, probes.size.z) * 8.0;
-    float2 irradiance_offset = inx_probe_octahedral(normal) * 6.0;
-    float3 sum = float3(0.0);
-    float total = 0.0;
-    [unroll] for (uint i = 0u; i < 8u; ++i)
-    {
-        int3 offset = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
-        int3 cell = base_cell + offset;
-        int3 local = base_local + offset;
-        if (any(local < int3(0)) || any(local >= size))
-            continue;
-        int3 generation = select(offset != 0, generation_hi, generation_lo);
-        int3 wrapped = cell - generation * size;
-        int2 texel = int2(wrapped.x + wrapped.y * size.x, wrapped.z);
-        float4 meta = probes.meta.texture.Load(int3(texel, 0));
-        if (any(meta.xyz != float3(generation)) || !(meta.w > 0.0))
-            continue;
-        float3 trilinear = lerp(1.0 - f, f, float3(offset));
-        float3 probe = (float3(cell) + 0.5 + probes.offset.texture.Load(int3(texel, 0)).xyz) * cell_size;
-        float3 toward = normalize(probe - position);
-        // A probe behind the tangent plane cannot stand for light reaching the front:
-        // outdoor probes beside a thin wall are far brighter than the room behind it.
-        float facing = saturate(dot(toward, normal));
-        if (facing <= 0.0)
-            continue;
-        float3 from_probe = position + normal * (0.05 * cell_size) - probe;
-        float distance = length(from_probe);
-        float2 tile_start = float2(texel) * 8.0 + 1.0;
-        float2 depth_uv = (tile_start + inx_probe_octahedral(from_probe / max(distance, 1.0e-6)) * 6.0) / atlas_extent;
-        float visible = inx_probe_visibility(probes, depth_uv, distance);
-        float weight = facing * visible;
-        // Crush tiny weights so nearly invisible probes cannot tint the result.
-        if (weight < 0.2)
-            weight *= weight * weight * 25.0;
-        weight *= trilinear.x * trilinear.y * trilinear.z;
-        sum += weight * probes.irradiance.texture.SampleLevel(probes.irradiance.sampler,
-                                                              (tile_start + irradiance_offset) / atlas_extent, 0.0).rgb;
-        total += weight;
-    }
-    return total > 1.0e-3 ? sum / total : float3(-1.0);
-}
-
 public struct InxProbeHit
 {
     public uint4 witness;
@@ -475,8 +375,7 @@ public InxProbeHit inx_trace_probe(float3 origin, float3 direction)
 // The record retains the first hit's binary32 distance and barycentrics. Shading
 // uses the original direction and the hit triangle, so it needs no ray origin.
 public float4 inx_ray_probe_radiance(float3 direction, uint4 witness, uint distance_bits,
-                                    InxColor2D meta, InxColor2D offset, InxColor2D irradiance, InxColor2D depth,
-                                    float4 grid, float4 size, InxBuffer_uint4 records, uint seed)
+                                    InxBuffer_uint4 records, uint seed)
 {
     if (witness.z == ray_invalid_index)
         return float4(0.0);
@@ -486,7 +385,6 @@ public float4 inx_ray_probe_radiance(float3 direction, uint4 witness, uint dista
     uint surface_id = ray_instance(ray_instance_offset(page, witness.z)).surface_id;
     RayHit hit = {asfloat(distance_bits), asfloat(witness.xy), witness.z, witness.w, 0u, surface_id};
     TraceRay ray = {float3(0.0), 0.0, direction, 100000.0};
-    InxProbeVolume probes = {meta, offset, irradiance, depth, grid, size};
     uint4 header = inx_ray_material_header(hit.surface_id);
     if (!inx_ray_has_surface(header.x))
         return float4(0.0, 0.0, 0.0, hit.distance);
@@ -506,9 +404,6 @@ public float4 inx_ray_probe_radiance(float3 direction, uint4 witness, uint dista
         surface.smoothness = min(surface.smoothness, 0.2);
         radiance = surface.emission + inx_ray_direct_radiance<true>(page, attributes, surface,
             inx_buffer_load(records, hit.surface_id * 3u), records, -direction, seed);
-        float3 bounce = inx_probe_irradiance(probes, attributes.position_ws, normalize(attributes.normal_ws));
-        if (bounce.x >= 0.0)
-            radiance += surface.albedo * bounce;
     }
     float peak = max(radiance.r, max(radiance.g, radiance.b));
     return float4(radiance * min(1.0, 10.0 / max(peak, 1.0e-20)), hit.distance);
@@ -598,29 +493,8 @@ InxDiffuseIncident inx_diffuse_incident_light(float3 reflected, uint2 witness)
     return {reflected, float3(0.0), 0.0, witness, true};
 }
 
-InxDiffuseIncident inx_screen_diffuse_candidate(TraceRay ray, InxUInt2DGather depths,
-                                                float4 sample_grid, InxHistory2D history, InxUInt2D reprojection,
-                                                uint index, uint2 pixel, bool temporal, bool emitters,
-                                                out float world_minimum)
-{
-    world_minimum = ray.minimum;
-    if (temporal && history.valid)
-    {
-        float4x4 vp = mul(inx_view.projection, inx_view.view);
-        let screen = inx_march_diffuse_screen(ray, vp, depths, sample_grid, pixel, index);
-        if (screen.hit && !(emitters && screen.emitter))
-        {
-            let light = inx_reproject_diffuse_radiance(screen, reprojection, history);
-            if (light.radiance.a > 0.0)
-                return inx_diffuse_incident_light(light.radiance.rgb, light.witness);
-        }
-    }
-    return (InxDiffuseIncident)0;
-}
-
 InxDiffuseIncident inx_shade_diffuse_candidate(RayPage page, TraceRay ray, RayHit hit,
-                                                 InxBuffer_uint4 records, uint seed, InxProbeVolume probes,
-                                                 bool emitters)
+                                                InxBuffer_uint4 records, uint seed, bool emitters)
 {
     uint4 header = inx_ray_material_header(hit.surface_id);
     if (!inx_ray_has_surface(header.x))
@@ -641,10 +515,6 @@ InxDiffuseIncident inx_shade_diffuse_candidate(RayPage page, TraceRay ray, RayHi
         inx_buffer_load(records, hit.surface_id * 3u), records, -ray.direction, seed);
     if (emitters)
         radiance += inx_ray_emissive_direct(page, attributes, surface, -ray.direction, geometric, seed, ray.maximum);
-    // Off-screen hits gather further bounces from the world probe volume.
-    float3 bounce = inx_probe_irradiance(probes, attributes.position_ws, geometric);
-    if (bounce.x >= 0.0)
-        radiance += surface.albedo * bounce;
     return {radiance, surface.emission, emitter_pdf, witness, true};
 }
 
@@ -747,8 +617,8 @@ InxDiffuseStrategies inx_diffuse_strategies(float3 shading_normal, float4 guide,
     return strategies;
 }
 
-// The sign bit marks a world ray's nonnegative minimum before traversal and
-// its first-hit distance afterward. Completed radiance has a nonnegative count.
+// The sign bit marks a world ray and its first-hit distance after traversal.
+// Completed radiance has a nonnegative count.
 public static const uint inx_diffuse_world_hit = 0x80000000u;
 
 public struct InxDiffuseCandidate
@@ -763,9 +633,7 @@ InxDiffuseCandidate inx_finished_diffuse_candidate(InxRaySignal sample)
 }
 
 public InxDiffuseCandidate inx_ray_diffuse_sample(float3 position, float3 geometric_normal, float3 shading_normal,
-                                                uint2 cell, bool temporal, InxUInt2DGather screen_depth,
-                                                float4 sample_grid, InxHistory2D history, InxUInt2D reprojection,
-                                                float4 guide)
+                                                uint2 cell, bool temporal, float4 guide)
 {
     RayPage page = ray_page();
     if (page.status != ray_page_ready)
@@ -811,19 +679,8 @@ public InxDiffuseCandidate inx_ray_diffuse_sample(float3 position, float3 geomet
                                                                                                 sin(6.28318530718 * u.y)), u.x));
     if (dot(direction, geometric_normal) <= 0.0 || dot(direction, shading_normal) <= 0.0)
         return inx_finished_diffuse_candidate(blocked);
-    uint axis = inx_pack_ray_axis(direction);
-
-    // The camera far plane only limits the screen trace. Allow the world query
-    // to see lighting and occluders outside the raster frustum.
-    TraceRay ray = {origin, 0.0, direction, 100000.0};
-    float world_minimum;
-    let screen = inx_screen_diffuse_candidate(ray, screen_depth, sample_grid, history, reprojection,
-                                              frame, cell * 2u, temporal, emitters, world_minimum);
     float directional_pdf = strategies.directional_pdf(direction);
-    if (screen.valid)
-        return inx_finished_diffuse_candidate(inx_weight_diffuse_incident(screen, axis, directional_pdf, emitters,
-                                                                          strategies.emitter));
-    return {uint4(asuint(direction), asuint(world_minimum) | inx_diffuse_world_hit),
+    return {uint4(asuint(direction), inx_diffuse_world_hit),
             uint4(asuint(origin), asuint(directional_pdf))};
 }
 
@@ -833,7 +690,7 @@ public InxDiffuseCandidate inx_trace_diffuse_world(uint4 candidate, uint4 payloa
         return {candidate, payload};
 
     float3 direction = asfloat(candidate.xyz);
-    TraceRay ray = {asfloat(payload.xyz), asfloat(candidate.w & ~inx_diffuse_world_hit), direction, 100000.0};
+    TraceRay ray = {asfloat(payload.xyz), 0.0, direction, 100000.0};
     RayHit hit = inx_trace_lit_closest(ray_page(), ray, 0xffffffffu, 0.0);
     if (hit.triangle_index == ray_invalid_index)
     {
@@ -847,19 +704,14 @@ public InxDiffuseCandidate inx_trace_diffuse_world(uint4 candidate, uint4 payloa
             uint4(asuint(hit.barycentrics), hit.instance_index, hit.triangle_index)};
 }
 
-public InxRaySignal inx_ray_diffuse_sample(float3 position, float3 geometric_normal, float3 shading_normal,
-                                         uint2 cell, bool temporal, float4 guide, uint4 candidate, uint4 hit_record,
-                                         InxBuffer_uint4 records, InxColor2D probe_meta, InxColor2D probe_offset,
-                                         InxColor2D probe_irradiance, InxColor2D probe_depth, float4 probe_grid,
-                                         float4 probe_size)
+public InxRaySignal inx_ray_diffuse_sample(uint2 cell, bool temporal, uint4 candidate, uint4 hit_record, uint4 proposal,
+                                         InxBuffer_uint4 records)
 {
     RayPage page = ray_page();
     bool emitters = ray_has_emissive();
-    let strategies = inx_diffuse_strategies(shading_normal, guide, emitters);
     float3 direction = asfloat(candidate.xyz);
-    // The selected direction and hit retain their original binary32 bits.
-    // The origin is needed here only for the area-emitter sampling PDF.
-    float3 origin = emitters ? inx_ray_origin(position, geometric_normal) : float3(0.0);
+    // Use the origin and mixture PDF that generated this ray.
+    float3 origin = emitters ? asfloat(proposal.xyz) : float3(0.0);
     TraceRay ray = {origin, 0.0, direction, 100000.0};
     uint instance_index = hit_record.z;
     uint surface_id = ray_instance(ray_instance_offset(page, instance_index)).surface_id;
@@ -867,8 +719,7 @@ public InxRaySignal inx_ray_diffuse_sample(float3 position, float3 geometric_nor
                   0u, surface_id};
     uint frame = temporal ? inx_view_sample_index() : 0u;
     uint index = inx_diffuse_hilbert(cell) + 288u * (frame & 63u);
-    InxProbeVolume probes = {probe_meta, probe_offset, probe_irradiance, probe_depth, probe_grid, probe_size};
-    let incident = inx_shade_diffuse_candidate(page, ray, hit, records, inx_ray_sample_hash(index), probes, emitters);
-    return inx_weight_diffuse_incident(incident, inx_pack_ray_axis(direction), strategies.directional_pdf(direction),
-                                      emitters, strategies.emitter);
+    let incident = inx_shade_diffuse_candidate(page, ray, hit, records, inx_ray_sample_hash(index), emitters);
+    return inx_weight_diffuse_incident(incident, inx_pack_ray_axis(direction), asfloat(proposal.w),
+                                      emitters, emitters ? 0.25 : 0.0);
 }

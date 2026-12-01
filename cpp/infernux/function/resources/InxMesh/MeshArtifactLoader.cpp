@@ -12,8 +12,7 @@
 #include <platform/filesystem/InxPath.h>
 
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
-#include "ModelSourceIO.h"
-#include <assimp/Importer.hpp>
+#include "ModelImportBridge.h"
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -209,9 +208,10 @@ std::set<std::string> MeshLoader::ScanExternalTexturePaths(const std::string &fi
 
     // Model import is the authoring boundary where mutable paths may be
     // resolved to authoritative GUIDs.  Keep runtime loaders GUID-only.
-    Assimp::Importer importer;
-    const aiScene *scene = ReadModelSource(
-        importer, filePath, aiProcess_Triangulate | aiProcess_JoinIdenticalVertices | aiProcess_SortByPType);
+    ScopedModelImporter importer;
+    const auto &api = importer.Api();
+    const aiScene *scene = importer.ReadFile(
+        filePath, aiProcess_Triangulate | aiProcess_JoinIdenticalVertices | aiProcess_SortByPType);
     if (!scene || !scene->mMaterials)
         return paths;
 
@@ -225,10 +225,11 @@ std::set<std::string> MeshLoader::ScanExternalTexturePaths(const std::string &fi
         // that belongs to a composite model asset.
         for (unsigned int textureType = aiTextureType_NONE + 1; textureType <= aiTextureType_UNKNOWN; ++textureType) {
             const auto semantic = static_cast<aiTextureType>(textureType);
-            const unsigned int count = material->GetTextureCount(semantic);
+            const unsigned int count = api.getMaterialTextureCount(material, semantic);
             for (unsigned int textureIndex = 0; textureIndex < count; ++textureIndex) {
                 aiString texturePath;
-                if (material->GetTexture(semantic, textureIndex, &texturePath) != AI_SUCCESS)
+                if (api.getMaterialTexture(material, semantic, textureIndex, &texturePath, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr) != AI_SUCCESS)
                     continue;
                 const std::string authoredPath = texturePath.C_Str();
                 // Embedded blobs are part of the source container.  They do

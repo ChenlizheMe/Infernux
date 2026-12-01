@@ -14,6 +14,25 @@ class ComponentAdapter(PlayModeSerializationMixin):
 
         return self._guids.get(path_key(path)) or AssetManager._get_guid_from_path(path)
 
+    @staticmethod
+    def _scene_py_objects(scene):
+        getter = getattr(scene, "_get_py_component_objects", None)
+        if callable(getter):
+            return getter()
+        return scene.get_all_objects()
+
+    @staticmethod
+    def _is_object_scene_playing(obj) -> bool:
+        from infernux.lib import SceneManager
+
+        manager = SceneManager.instance()
+        scene = getattr(obj, "scene", None)
+        world_id = int(getattr(scene, "world_id", 0) or 0) if scene is not None else 0
+        if world_id and hasattr(manager, "get_world_simulation_state"):
+            state = manager.get_world_simulation_state(world_id)
+            return bool(getattr(state, "playing", False))
+        return bool(manager.is_playing())
+
     def retire(self, paths):
         from infernux.components.missing_script import MissingScript, create_missing_script_component
         from infernux.components.registry import component_types_for_script_path
@@ -26,7 +45,7 @@ class ComponentAdapter(PlayModeSerializationMixin):
         }
         retiring = []
         for scene in self._scenes():
-            for obj in scene.get_all_objects():
+            for obj in self._scene_py_objects(scene):
                 for component in tuple(obj.get_py_components()):
                     path = getattr(component, "_script_path", "")
                     if not path or path_key(path) not in keys or isinstance(component, MissingScript):
@@ -84,7 +103,7 @@ class ComponentAdapter(PlayModeSerializationMixin):
                 if guid:
                     by_guid[guid] = entry
         for scene in self._scenes():
-            for obj in scene.get_all_objects():
+            for obj in self._scene_py_objects(scene):
                 for missing in tuple(obj.get_py_components()):
                     if not isinstance(missing, MissingScript):
                         continue
@@ -131,31 +150,29 @@ class ComponentAdapter(PlayModeSerializationMixin):
         pass
 
     def after_deserialize(self, prepared, owner):
-        from infernux.execution import component_execution, execution_phase
+        from infernux.execution import execution_phase
 
         with owner.enter(), execution_phase():
             for _obj, _previous, instance, _state in prepared:
                 instance._call_on_after_deserialize()
 
     def awake(self, prepared, owner):
-        from infernux.lib import SceneManager
         from infernux.execution import component_execution, execution_phase
 
-        playing = SceneManager.instance().is_playing()
         with owner.enter(), execution_phase():
-            for _obj, _previous, instance, state in prepared:
+            for obj, _previous, instance, state in prepared:
+                playing = self._is_object_scene_playing(obj)
                 if state.get("awake_called") or (playing and instance.game_object.active_in_hierarchy):
                     with component_execution(instance):
                         instance.awake()
                     instance._awake_called = True
 
     def start(self, prepared, owner):
-        from infernux.lib import SceneManager
         from infernux.execution import component_execution, execution_phase
 
-        playing = SceneManager.instance().is_playing()
         with owner.enter(), execution_phase():
-            for _obj, _previous, instance, state in prepared:
+            for obj, _previous, instance, state in prepared:
+                playing = self._is_object_scene_playing(obj)
                 if state.get("has_started") or (playing and instance.game_object.active_in_hierarchy and state["enabled"]):
                     with component_execution(instance):
                         instance.start()
@@ -178,7 +195,7 @@ class ComponentAdapter(PlayModeSerializationMixin):
 
         keys = {path_key(path) for path in paths}
         for scene in self._scenes():
-            for obj in scene.get_all_objects():
+            for obj in self._scene_py_objects(scene):
                 for component in obj.get_py_components():
                     if path_key(getattr(component, "_script_path", "")) in keys:
                         component.__dict__.setdefault("_reload_enabled", component.enabled)

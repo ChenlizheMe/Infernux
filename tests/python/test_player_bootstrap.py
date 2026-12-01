@@ -366,7 +366,7 @@ def test_player_first_frame_prewarm_builds_target_before_composition(monkeypatch
 
     engine = types.SimpleNamespace(
         resize_game_render_target=resize,
-        get_game_texture_id=lambda: 17,
+        get_game_live_texture_id=lambda: 17,
         get_native_engine=lambda: native,
     )
     ctx = types.SimpleNamespace(
@@ -490,3 +490,82 @@ def test_player_init_engine_publishes_window_chrome_before_native_renderer():
     assert body.index("_INFERNUX_PLAYER_FULLSCREEN") < body.index("init_renderer")
     assert body.index("_INFERNUX_PLAYER_WINDOW_RESIZABLE") < body.index("init_renderer")
     assert body.index("_INFERNUX_PLAYER_WINDOW_TITLE") < body.index("init_renderer")
+
+
+def test_player_asset_readers_use_mounted_content_without_materializing(tmp_path: Path, monkeypatch) -> None:
+    from importlib.machinery import SourcelessFileLoader
+    import json
+    import py_compile
+
+    from infernux.core.asset_document import encode_asset_document, read_asset_document
+    from infernux.core.assets import AssetFile
+    from infernux.core.vfs import VfsRegistry, write_streaming_inxpack
+    from infernux.engine.platform_player_bootstrap import (
+        _materialize_project_files, project_file_exists, read_project_json,
+    )
+    from infernux.engine.project_context import set_runtime_content_roots, using_project_root
+    from infernux.engine.texture_task_bridge import texture_stamp
+
+    archive = tmp_path / "Content.inxpkg"
+    logical_root = tmp_path / "modules-generation"
+    text_path = logical_root / "Assets/readme.txt"
+    json_path = logical_root / "Library/Artifacts/example.json"
+    document_path = logical_root / "Library/Artifacts/example.inxdoc"
+    document = {"cooked": True, "values": [1, 2, 3]}
+    plugin_catalog = {
+        "$schema": "infernux.plugin_registry", "packages": [{"reference": "fixture/catalog"}],
+        "installed": [], "python_installs": [], "python_dependencies": [],
+    }
+    module_source = tmp_path / "module.py"
+    module_source.write_text("value = 42\n", encoding="utf-8")
+    module_bytecode = Path(py_compile.compile(str(module_source), doraise=True)).read_bytes()
+    write_streaming_inxpack(
+        [
+            ("Assets/readme.txt", b"archive text asset\n"),
+            ("Library/Artifacts/example.json", b'{"cooked":true,"values":[1,2,3]}'),
+            ("Library/Artifacts/example.inxdoc", encode_asset_document(document)),
+            ("ProjectSettings/InxPlugins.json", json.dumps(plugin_catalog).encode("utf-8")),
+            ("Assets/module.pyc", module_bytecode),
+        ],
+        archive,
+        page_align=True,
+        force_store=True,
+    )
+    registry = VfsRegistry.instance()
+    mount_id = "player-asset-readers-test"
+    registry.mount_inxpack(str(logical_root), archive, priority=100, mount_id=mount_id)
+    additional = tmp_path / "additional-content"
+    additional_mount = registry.mount_inxpack(str(additional), archive)
+    monkeypatch.setenv("_INFERNUX_PLAYER_VFS_PROJECT_ROOT", str(logical_root))
+    monkeypatch.setenv("_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256", "a" * 64)
+    try:
+        assert project_file_exists(text_path)
+        assert read_project_json(json_path) == document
+        # This invokes the native FileInput/CBOR path against the mounted file.
+        assert read_asset_document(str(document_path)) == document
+        monkeypatch.setattr(AssetFile, "_read_path", lambda self: str(text_path))
+        assert AssetFile("readme-guid").read_text() == "archive text asset\n"
+        from infernux.plugins.registry import PluginRegistry
+
+        assert PluginRegistry(str(logical_root)).load()["packages"] == plugin_catalog["packages"]
+        first_stamp = texture_stamp(str(text_path), "fixture")
+        assert first_stamp != 0
+        assert texture_stamp(str(logical_root / "Assets/missing.png")) == 0
+        monkeypatch.setenv("_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256", "b" * 64)
+        assert texture_stamp(str(text_path), "fixture") != first_stamp
+        assert not logical_root.exists()
+        with using_project_root(logical_root):
+            set_runtime_content_roots((str(logical_root), str(additional)))
+            try:
+                assert read_project_json(additional / "Library/Artifacts/example.json") == document
+                assert not additional.exists()
+                module = str(additional / "Assets/module.pyc")
+                _materialize_project_files((module,))
+                namespace = {}
+                exec(SourcelessFileLoader("module", module).get_code("module"), namespace)
+                assert namespace["value"] == 42
+            finally:
+                set_runtime_content_roots(())
+    finally:
+        registry.unmount(additional_mount)
+        registry.unmount(mount_id)

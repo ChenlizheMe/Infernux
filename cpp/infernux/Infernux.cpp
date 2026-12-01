@@ -9,6 +9,14 @@
  */
 
 #include "InfernuxPreviewInternal.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+#if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
+#include <SDL3/SDL.h>
+#endif
 #include <function/renderer/rhi/RhiComputeHost.h>
 #include <function/renderer/vk/VulkanBackendContext.h>
 #include <function/resources/AssetImporter/PluginPageTextureMetadata.h>
@@ -322,7 +330,7 @@ void Infernux::ReleaseRuntimeServices() noexcept
 void Infernux::RegisterAssetCallbacks()
 {
     RegisterPhysicMaterialAssetCallback();
-    // ── Register unified asset event callbacks ──────────────────
+    // Register asset event callbacks.
     auto &graph = AssetDependencyGraph::Instance();
 
     graph.RegisterCallback(ResourceType::RenderTexture, [this](const std::string &dependentGuid,
@@ -544,6 +552,7 @@ Infernux::~Infernux()
 
 void Infernux::Run()
 {
+    RequireOwnerThread();
     RequireFrameInactive();
     if (!CheckEngineValid("run") || !m_isInitialized) {
         throw std::logic_error("Cannot run an uninitialized engine");
@@ -614,6 +623,7 @@ void Infernux::Run()
 
 void Infernux::Tick(float deltaTime)
 {
+    RequireOwnerThread();
     RequireFrameInactive();
     if (!CheckEngineValid("tick") || !m_isInitialized) {
         throw std::logic_error("Cannot tick an uninitialized engine");
@@ -686,6 +696,7 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
     sceneManager.ContinueRuntimeFrames(m_frameWork, pacingDeadline, canWaitWithoutGraphics);
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });
+    m_lastLateWorkPending = pending;
     if (pending && m_renderer)
         m_renderer->RequestFullSpeedFrame();
     const double lateWorkMs =
@@ -779,17 +790,17 @@ FrameGpuAvailability Infernux::BackgroundGpuAvailability(bool foregroundReady)
         return foregroundReady ? FrameGpuAvailability::Ready : FrameGpuAvailability::ForegroundDeferred;
     // Queue admission only needs current compute completions. General resource
     // retirement belongs to the Host maintenance pass, not every chooser round.
-    m_gpuServices->Compute().Collect();
+    m_gpuServices->CollectFrameComputeCompletions();
     // A successful foreground submission owns the front of this opportunity.
     // Older in-flight frames are normal pipelining, not a requirement to drain
     // the entire graphics queue before admitting one bounded compute segment.
-    const auto pressure = m_gpuServices->Queues().GetFramePressure();
+    const auto pressure = m_gpuServices->GetFramePressure();
     if (pressure.recordingFrames)
         return FrameGpuAvailability::ForegroundRecording;
     if (!foregroundReady)
         return pressure.olderPendingFrames ? FrameGpuAvailability::ForegroundBacklog
                                            : FrameGpuAvailability::ForegroundDeferred;
-    if (m_gpuServices->Compute().GetPendingSubmissionCount())
+    if (m_gpuServices->GetPendingComputeSubmissionCount())
         return FrameGpuAvailability::BackgroundPending;
     return FrameGpuAvailability::Ready;
 }
@@ -847,9 +858,21 @@ std::shared_ptr<rhi::RenderTexture> Infernux::LoadRenderTexture(const std::strin
     return m_renderer->LoadRenderTexture(guid);
 }
 
+bool Infernux::HasActiveFrameDriver() const
+{
+    return m_runLoopActive.load(std::memory_order_acquire) || m_tickActive ||
+           (m_renderer && m_renderer->IsDrawingFrame());
+}
+
+void Infernux::RequireOwnerThread() const
+{
+    if (std::this_thread::get_id() != m_ownerThread)
+        throw std::logic_error("Engine operation requires its owner thread; dispatch it through the Host command queue");
+}
+
 void Infernux::RequireFrameInactive() const
 {
-    if (m_runLoopActive.load(std::memory_order_acquire) || m_tickActive || (m_renderer && m_renderer->IsDrawingFrame()))
+    if (HasActiveFrameDriver())
         throw std::logic_error("operation requires a stopped frame driver and no active frame callback");
 }
 
@@ -983,6 +1006,7 @@ void Infernux::Cleanup()
 void Infernux::InitRenderer(int width, int height, const std::string &projectPath,
                             const std::string &builtinResourcePath, std::function<void()> prepareSettings)
 {
+    RequireOwnerThread();
     if (m_runtimeMode != RuntimeMode::Graphical) {
         throw std::logic_error("init_renderer is unavailable in headless mode");
     }
@@ -996,6 +1020,12 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
     AcquireRuntimeServices();
     if (prepareSettings)
         prepareSettings();
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+    // The frame budget controls admission; memory is claimed only by accepted work.
+    const int systemMemoryMiB = SDL_GetSystemRAM();
+    if (systemMemoryMiB >= 8192)
+        m_frameWork.ConfigureCpuStorage(static_cast<uint64_t>(std::min(systemMemoryMiB / 8, 2048)) * 1024 * 1024);
+#endif
     StartRuntimeServices();
     CreateRenderer();
 
@@ -1056,18 +1086,14 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
         // so that Library/Resources assets (materials, etc.) get GUIDs.
         if (!builtinResourcePath.empty())
             registry.GetAssetDatabase()->AddReadOnlyScanRoot(builtinResourcePath);
-        // Package Runtime/Editor sources are first-class project assets. Their
-        // paths may move, while serialized references and Player staging are
-        // always resolved through the GUID catalog.
+        // Resolve packaged source references and Player staging through the GUID
+        // catalog so serialized references survive moves.
         registry.GetAssetDatabase()->AddScanRoot(JoinPath({projectPath, "Packages"}));
 
         const char *playerModeFlag = std::getenv("_INFERNUX_PLAYER_MODE");
         const bool playerMode = playerModeFlag != nullptr && playerModeFlag[0] == '1' && playerModeFlag[1] == '\0';
         const std::string runtimeAssetCatalog = JoinPath({projectPath, "Library", "RuntimeAssetRecords.json"});
-        std::error_code runtimeCatalogError;
-        const bool hasRuntimeCatalog =
-            std::filesystem::is_regular_file(ToFsPath(runtimeAssetCatalog), runtimeCatalogError) &&
-            !runtimeCatalogError;
+        const bool hasRuntimeCatalog = InputFileExists(ToFsPath(runtimeAssetCatalog));
         if (playerMode && hasRuntimeCatalog) {
             // A cooked Player already has an immutable catalog. Walking Assets
             // and the engine resource tree here re-imports every builtin
@@ -1075,17 +1101,17 @@ void Infernux::InitRenderer(int width, int height, const std::string &projectPat
             // Builtin and project shaders resolve on demand from their catalog entries.
             registry.GetAssetDatabase()->InstallRuntimeAssetCatalog(runtimeAssetCatalog, true);
         } else {
-            const bool restoredCachedCatalog = registry.GetAssetDatabase()->RestoreCachedCatalog();
-            if (restoredCachedCatalog) {
-                // The cached catalog is sufficient for scene/resource lookup.
-                // Validate source fingerprints and import changed files on the
-                // JobSystem after the editor becomes interactive.
-                registry.GetAssetDatabase()->BeginRefresh();
+            auto *database = registry.GetAssetDatabase();
+            if (!playerMode) {
+                const bool restoredCachedCatalog = database->RestoreCachedCatalog();
+                database->BeginEditorStartupRefresh();
+                if (!restoredCachedCatalog)
+                    database->CompletePendingRefresh();
             } else {
-                registry.GetAssetDatabase()->Refresh();
+                database->Refresh();
             }
             if (hasRuntimeCatalog)
-                registry.GetAssetDatabase()->InstallRuntimeAssetCatalog(runtimeAssetCatalog);
+                database->InstallRuntimeAssetCatalog(runtimeAssetCatalog);
         }
         startupPhase("asset_catalog", phaseBegin);
         if (!m_renderer->PumpStartupEvents())
@@ -1167,6 +1193,7 @@ void Infernux::InitializePhysics()
 void Infernux::InitHeadless(const std::string &projectPath, const std::string &builtinResourcePath,
                             std::function<void()> prepareSettings, bool gpu)
 {
+    RequireOwnerThread();
     if (m_runtimeMode != RuntimeMode::Headless) {
         throw std::logic_error("init_headless requires RuntimeMode::Headless");
     }
@@ -1191,9 +1218,10 @@ void Infernux::InitHeadless(const std::string &projectPath, const std::string &b
 #if INFERNUX_VULKAN_VALIDATION_LAYERS
         config.enableValidationLayers = true;
 #endif
-        m_gpuServices = std::make_unique<vk::VulkanBackendContext>();
-        if (!m_gpuServices->InitializeInstance(config) || !m_gpuServices->InitializeDevice(VK_NULL_HANDLE, 0))
+        auto gpuServices = std::make_unique<vk::VulkanBackendContext>();
+        if (!gpuServices->InitializeInstance(config) || !gpuServices->InitializeDevice(VK_NULL_HANDLE, 0))
             throw std::runtime_error("Failed to initialize headless Vulkan compute services");
+        m_gpuServices = std::move(gpuServices);
     }
 
 #if INFERNUX_FILE_LOGGING
@@ -1226,10 +1254,7 @@ void Infernux::InitHeadless(const std::string &projectPath, const std::string &b
         const char *playerModeFlag = std::getenv("_INFERNUX_PLAYER_MODE");
         const bool playerMode = playerModeFlag != nullptr && playerModeFlag[0] == '1' && playerModeFlag[1] == '\0';
         const std::string runtimeAssetCatalog = JoinPath({projectPath, "Library", "RuntimeAssetRecords.json"});
-        std::error_code runtimeCatalogError;
-        const bool hasRuntimeCatalog =
-            std::filesystem::is_regular_file(ToFsPath(runtimeAssetCatalog), runtimeCatalogError) &&
-            !runtimeCatalogError;
+        const bool hasRuntimeCatalog = InputFileExists(ToFsPath(runtimeAssetCatalog));
         if (playerMode && hasRuntimeCatalog) {
             registry.GetAssetDatabase()->InstallRuntimeAssetCatalog(runtimeAssetCatalog, true);
         } else {
@@ -1626,13 +1651,13 @@ void Infernux::LoadImGuiLayout()
         return;
     }
 
-    std::ifstream metadataStream(m_imguiLayoutMetadataPath, std::ios::binary);
-    if (!metadataStream.is_open())
+    std::string rawMetadata;
+    if (!ReadFileText(m_imguiLayoutMetadataPath, rawMetadata))
         throw std::runtime_error("Cannot read ImGui layout metadata");
 
     json metadata;
     try {
-        metadataStream >> metadata;
+        metadata = json::parse(rawMetadata);
     } catch (const json::exception &error) {
         INXLOG_WARN("Ignoring invalid ImGui layout metadata: ", error.what());
         return;
@@ -1662,19 +1687,13 @@ void Infernux::LoadImGuiLayout()
         return;
     }
 
-    // std::ifstream(std::filesystem::path) uses wchar_t on Windows,
-    // so paths with Chinese / non-ASCII characters are handled properly.
-    std::ifstream ifs(m_imguiIniPath, std::ios::binary | std::ios::ate);
-    if (!ifs.is_open())
+    std::string data;
+    if (!ReadFileText(m_imguiIniPath, data))
         throw std::runtime_error("Cannot read persisted ImGui layout");
-    auto size = ifs.tellg();
-    if (size <= 0) {
+    if (data.empty()) {
         INXLOG_WARN("Ignoring empty ImGui layout");
         return;
     }
-    ifs.seekg(0);
-    std::string data(static_cast<size_t>(size), '\0');
-    ifs.read(data.data(), size);
     ImGui::LoadIniSettingsFromMemory(data.c_str(), data.size());
 }
 

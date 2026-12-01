@@ -71,19 +71,9 @@ async function exists(relative) {
     return stat(path.join(docsRoot, relative)).then(() => true).catch(() => false);
 }
 
-const learningCourses = JSON.parse(
-    await readFile(path.join(docsRoot, "learn", "learning-courses.json"), "utf8")
-);
-const learningChapters = (await Promise.all(learningCourses.map(async (course) => JSON.parse(
-    await readFile(path.join(docsRoot, "learn", course.manifest), "utf8")
-)))).flat();
 const rootPages = [
     "index.html",
-    "tutorials.html",
     "start.html",
-    "learn.html",
-    ...learningCourses.map((course) => `learn/${course.slug}.html`),
-    ...learningChapters.map((chapter) => `learn/${chapter.slug}.html`),
     "roadmap.html",
     "changelog.html",
     ...(await readdir(path.join(docsRoot, "changelog"))).filter((name) => name.endsWith(".html")).map((name) => `changelog/${name}`),
@@ -94,7 +84,7 @@ const rootPages = [
 ];
 for (const page of rootPages) {
     const html = await readFile(path.join(docsRoot, page), "utf8");
-    if (!html.includes("tutorials.html")) fail(`${page}: missing the merged Tutorials route`);
+    if (!html.includes("start.html")) fail(`${page}: missing the Get started route`);
     if (/data-i18n=["']nav\.manual["']|>\s*(?:Manual|手册)\s*<\/a>/i.test(html)) fail(`${page}: obsolete Manual navigation is still present`);
     if (/wiki\/site\/(?:en|zh)\/(?:learn|manual|architecture)\//i.test(html)) fail(`${page}: links to a removed guide tree`);
     const ribbon = html.match(/<span class="mission-kicker" data-i18n="brand\.ribbonKicker">([^<]+)<\/span>/);
@@ -144,10 +134,6 @@ for (const language of ["en", "zh"]) {
     }
 }
 
-const tutorials = await readFile(path.join(docsRoot, "tutorials.html"), "utf8");
-for (const contract of ["data-tutorial-app", "data-tutorial-page=\"start\"", "data-tutorial-page=\"learn\"", "data-tutorial-panel=\"start\"", "data-tutorial-panel=\"learn\"", "js/tutorials.js?v=1"]) {
-    if (!tutorials.includes(contract)) fail(`tutorials.html: missing '${contract}'`);
-}
 const start = await readFile(path.join(docsRoot, "start.html"), "utf8");
 for (const contract of [
     "Edit this file directly",
@@ -160,40 +146,6 @@ for (const contract of [
 }
 if (/since|last_verified|始于|验证于|zh\/manual\//i.test(start)) fail("start.html: generated-document metadata or source paths leaked into the simple guide");
 
-const learn = await readFile(path.join(docsRoot, "learn.html"), "utf8");
-for (const contract of ["learn/gameplay.html", "learn/rendering.html", "learn-course-grid", "Build gameplay with Python", "编写自定义渲染"]) {
-    if (!learn.includes(contract)) fail(`learn.html: missing '${contract}'`);
-}
-for (const course of learningCourses) {
-    const coursePage = await readFile(path.join(docsRoot, "learn", `${course.slug}.html`), "utf8");
-    for (const contract of ["data-learn-search", "data-learn-tag", "data-learn-entry", course.title_en, course.title_zh, "js/learn.js?v=3"]) {
-        if (!coursePage.includes(contract)) fail(`learn/${course.slug}.html: missing '${contract}'`);
-    }
-}
-for (const chapter of learningChapters) {
-    const markdownPath = path.join(docsRoot, "learn", `${chapter.slug}.md`);
-    const htmlPath = path.join(docsRoot, "learn", `${chapter.slug}.html`);
-    const markdown = await readFile(markdownPath, "utf8");
-    const rendered = await readFile(htmlPath, "utf8");
-    if (!markdown.includes("<!-- language:zh -->") || !markdown.includes("<figure") || !markdown.includes("../assets/learn/")) {
-        fail(`learn/${chapter.slug}.md: bilingual content or reviewed figures are missing`);
-    }
-    if (markdown.includes("learn-figure-placeholder")) {
-        fail(`learn/${chapter.slug}.md: obsolete figure placeholder remains`);
-    }
-    if (/\.\.?\/[^)"'\s]+\.(?:png|jpe?g)(?:[?#][^)"'\s]*)?/i.test(markdown)) {
-        fail(`learn/${chapter.slug}.md: tutorial figures must use WebP only`);
-    }
-    for (const token of [chapter.title_en, chapter.title_zh, `${chapter.slug}.md`, "data-page-language=\"en\"", "data-page-language=\"zh\""]) {
-        if (!rendered.includes(token)) fail(`learn/${chapter.slug}.html: missing '${token}'`);
-    }
-}
-
-for (const asset of await readdir(path.join(docsRoot, "assets", "learn"))) {
-    if (/\.(?:png|jpe?g)$/i.test(asset)) {
-        fail(`assets/learn/${asset}: tutorial raster assets must use WebP only`);
-    }
-}
 
 const download = await readFile(path.join(docsRoot, "download.html"), "utf8");
 for (const contract of ["InfernuxHub", "<details class=\"advanced-download\">", "data-version-select", "data-hub-link=\"windows-x64\"", "data-hub-link=\"linux-x64\"", ".whl", currentVersion, "0.3.4", "0.2.9", "0.2.1", "js/download.js?v=6"]) {
@@ -257,6 +209,14 @@ for (const obsolete of [
     path.join("js", "wiki.js"),
     path.join("js", "docs-health.js"),
     path.join("js", "pwa-install.js"),
+    "tutorials.html",
+    "learn.html",
+    "learn",
+    path.join("assets", "learn"),
+    path.join("js", "tutorials.js"),
+    path.join("js", "learn.js"),
+    path.join("css", "tutorials.css"),
+    path.join("css", "learn.css"),
 ]) {
     if (await exists(obsolete)) fail(`${obsolete}: obsolete generated-guide artifact still exists`);
 }

@@ -9,9 +9,7 @@ class RayDiffuseCandidates(shader.fullscreen):
     shader_id = "infernux/internal/ray_diffuse_candidates"
     hidden = True
     primary = shader.input("primary", shader.UInt2D)
-    screen_depth = shader.input("screen_depth", shader._UInt2DGather)
-    previous_radiance = shader.input("previous_radiance", shader.History2D, domain="scene_linear_hdr")
-    reprojection = shader.input("reprojection", shader.UInt2D)
+    screen_depth = shader.input("screen_depth", shader.UInt2D)
     old_red = shader.input("old_red", shader.Color2D)
     old_green = shader.input("old_green", shader.Color2D)
     old_blue = shader.input("old_blue", shader.Color2D)
@@ -34,15 +32,10 @@ class RayDiffuseCandidates(shader.fullscreen):
         # The exact triangle traversal needs the point on the phase-selected raster surface.
         uv = (shader.vec2(site) + 0.5) / shader.vec2(full)
         position = world_position(uv, shader.as_float(receiver.y), camera)
-        # Each half-resolution texel represents one of the four full-resolution sample centers.
-        scale = 0.25 * shader.vec2(full)
-        phase = shader.vec2(site & 1)
-        sample_grid = shader.vec4(scale, scale + 0.25 - 0.5 * phase)
         guide = shader.vec4(0.0)
         if self.guided:
             guide = diffuse_guide(site, self.sh_divisor, self.old_red, self.old_green, self.old_blue)
         candidate = shader.ray._diffuse_candidates(
-            position, geometric_normal, shading_normal, shader.uvec2(cell), self.temporal,
-            self.screen_depth, sample_grid, self.previous_radiance, self.reprojection, guide
+            position, geometric_normal, shading_normal, shader.uvec2(cell), self.temporal, guide
         )
         return candidate.ray, candidate.hit

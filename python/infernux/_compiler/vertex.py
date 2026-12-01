@@ -88,5 +88,6 @@ def read_vertex(path, graph, owner, location, *, source=None):
         if not isinstance(parameter, ShaderParameter):
             author.error(author.field_nodes[name], "Vertex values are material properties", code="author.parameter")
         author.fields[name] = replace(parameter, stages=("vertex",))
+    ParameterAuthor.validate_parameter_ui(author)
     return VertexDefinition(declaration.name, str(path), source, author, tuple(methods), dependencies,
                             read_shader_info(source, str(path)))

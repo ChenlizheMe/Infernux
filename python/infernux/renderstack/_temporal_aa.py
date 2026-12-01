@@ -9,11 +9,7 @@ TAA_FEEDBACK = 0.875
 
 
 def add_temporal_aa(graph, result, *, feedback: float = TAA_FEEDBACK) -> None:
-    """Resolve the jittered HDR color against its history, in place.
-
-    With global illumination the resolved history is the scene radiance that
-    the next frame's screen rays reuse.
-    """
+    """Resolve the jittered HDR color against its history, in place."""
     from infernux.rendergraph.graph import Format
 
     graph.set_temporal_jitter()

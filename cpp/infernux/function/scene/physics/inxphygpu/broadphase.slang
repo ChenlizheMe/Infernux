@@ -15,8 +15,8 @@ static const uint FilterAabb = 4;
 static const uint FilterObb = 8;
 static const uint FilterParent = 16;
 static const uint SweepTileSize = 64;
-// Favor a golden-angle horizontal sweep direction with a slight vertical tilt so
-// ground-spread piles, floors, and vertical stacks all disperse cleanly in 1D.
+// Use a golden-angle sweep axis with a vertical tilt to separate bodies
+// that overlap on a horizontal projection.
 static const float3 SweepAxis = normalize(float3(0.86162916, 0.06850035, 0.50289226));
 
 struct SortKey
@@ -44,6 +44,7 @@ struct SortKey
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint> tileTotals;
 [[vk::binding(14, 0)]] StructuredBuffer<GeomModel> geoms;
 [[vk::binding(15, 0)]] StructuredBuffer<Pose> bodyPose;
+[[vk::binding(16, 0)]] StructuredBuffer<uint4> sceneJointState;
 
 groupshared float projectedLowers[SweepTileSize];
 groupshared uint rangeSums[2][SweepTileSize];
@@ -301,11 +302,15 @@ bool boundsOverlap(ProjectedBound a, ProjectedBound b, CollisionPairRule rule, u
     return true;
 }
 
-bool makeCandidate(uint first, uint second, ProjectedBound one, ProjectedBound two, uint filters,
-                   out uint4 candidate)
+bool makeCandidate<let TrackJoints : bool>(uint world, uint first, uint second, ProjectedBound one,
+                                          ProjectedBound two, uint filters, out uint4 candidate)
 {
-    const CollisionPairRule rule =
-        collisionRule(first, second, one.geometry, two.geometry, (filters & FilterParent) != 0, pairRules);
+    CollisionPairRule rule;
+    if (TrackJoints)
+        rule = collisionRuleWithJointState(world, model[0].layout.x, first, second, one.geometry, two.geometry,
+                                           (filters & FilterParent) != 0, pairRules, sceneJointState);
+    else
+        rule = collisionRule(first, second, one.geometry, two.geometry, (filters & FilterParent) != 0, pairRules);
     candidate = uint4(0);
     if ((rule.pair < -1 && rule.sensor < 0) ||
         (!rule.distanceSensor && !boundsOverlap(one, two, rule, filters)))
@@ -315,9 +320,7 @@ bool makeCandidate(uint first, uint second, ProjectedBound one, ProjectedBound t
     return true;
 }
 
-[shader("compute")]
-[numthreads(SweepTileSize, 1, 1)]
-void collide_candidate_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+void collideCandidateTile<let TrackJoints : bool>(uint3 group, uint lane)
 {
     const ModelDimensions size = model[0];
     const uint count = size.layout.x;
@@ -353,7 +356,8 @@ void collide_candidate_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             const uint first = ordered ? lane : other;
             const uint second = ordered ? other : lane;
             uint4 candidate;
-            if (!makeCandidate(first, second, tileBounds[first], tileBounds[second], settings.z, candidate))
+            if (!makeCandidate<TrackJoints>(world, first, second, tileBounds[first], tileBounds[second],
+                                            settings.z, candidate))
                 continue;
             const uint destination = tileCandidateCount.add(1);
             if (destination < settings.y)
@@ -365,9 +369,7 @@ void collide_candidate_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         collisionCount[world].store(tileCandidateCount.load());
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
+void emitSweepPairs<let TrackJoints : bool>(uint3 id)
 {
     const uint4 settings = sweepSettings[0];
     const uint count = model[0].layout.x;
@@ -376,8 +378,11 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
     const uint tiles = (count - 1) / SweepTileSize + 1;
     const uint tileBase = world * tiles;
     const uint workCount = tilePrefix[tileBase + tiles - 1];
-    if (id.x >= settings.w)
-        return;
+    const uint workers = max(1u, settings.w);
+    const uint span = (workCount + workers - 1u) / workers;
+    const uint workBegin = id.x * span;
+    const uint workEnd = id.x < workers ? min(workBegin + span, workCount) : workBegin;
+
     uint cachedTile = NoIndex;
     uint cachedTileStart = 0;
     uint cachedTileEnd = 0;
@@ -386,52 +391,101 @@ void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
     uint cachedUpper = 0;
     uint cachedFirst = 0;
     ProjectedBound cachedFirstBound;
-    for (uint work = id.x; work < workCount; work += settings.w)
+    for (uint step = 0u; step < span; ++step)
     {
-        if (cachedTile == NoIndex || work >= cachedTileEnd)
+        const uint work = workBegin + step;
+        bool valid = false;
+        uint4 candidate = uint4(0);
+        if (work < workEnd)
         {
-            uint firstTile = cachedTile == NoIndex ? 0 : cachedTile + 1;
-            uint lastTile = tiles;
-            while (firstTile < lastTile)
+            if (cachedTile == NoIndex || work >= cachedTileEnd)
             {
-                const uint split = (firstTile + lastTile) / 2;
-                if (tilePrefix[tileBase + split] > work)
-                    lastTile = split;
-                else
-                    firstTile = split + 1;
+                uint firstTile = cachedTile == NoIndex ? 0 : cachedTile + 1;
+                uint lastTile = tiles;
+                while (firstTile < lastTile)
+                {
+                    const uint split = (firstTile + lastTile) / 2;
+                    if (tilePrefix[tileBase + split] > work)
+                        lastTile = split;
+                    else
+                        firstTile = split + 1;
+                }
+                cachedTile = firstTile;
+                cachedTileStart = firstTile == 0 ? 0 : tilePrefix[tileBase + firstTile - 1];
+                cachedTileEnd = tilePrefix[tileBase + firstTile];
+                cachedLo = NoIndex;
             }
-            cachedTile = firstTile;
-            cachedTileStart = firstTile == 0 ? 0 : tilePrefix[tileBase + firstTile - 1];
-            cachedTileEnd = tilePrefix[tileBase + firstTile];
-            cachedLo = NoIndex;
+            const uint tileWork = work - cachedTileStart;
+            if (cachedLo == NoIndex || tileWork >= cachedUpper)
+            {
+                const uint tileIndexBase = cachedTile * SweepTileSize;
+                uint lo = cachedLo == NoIndex ? tileIndexBase : cachedLo + 1;
+                uint hi = min(tileIndexBase + SweepTileSize, count);
+                while (lo < hi)
+                {
+                    const uint split = (lo + hi) / 2;
+                    if (scanInput[base + split] > tileWork)
+                        hi = split;
+                    else
+                        lo = split + 1;
+                }
+                cachedLo = lo;
+                cachedPrevious = lo == tileIndexBase ? 0 : scanInput[base + lo - 1];
+                cachedUpper = scanInput[base + lo];
+                cachedFirst = sortInput[base + lo].geometry;
+                cachedFirstBound = worldBounds[base + cachedFirst];
+            }
+            const uint second = sortInput[base + cachedLo + tileWork - cachedPrevious + 1].geometry;
+            valid = makeCandidate<TrackJoints>(world, cachedFirst, second, cachedFirstBound,
+                                               worldBounds[base + second], settings.z, candidate);
         }
-        const uint tileWork = work - cachedTileStart;
-        if (cachedLo == NoIndex || tileWork >= cachedUpper)
+#ifndef INX_SHADER_TARGET_WGSL
+        const uint warpTotal = WaveActiveCountBits(valid);
+        if (warpTotal != 0u)
         {
-            const uint tileIndexBase = cachedTile * SweepTileSize;
-            uint lo = cachedLo == NoIndex ? tileIndexBase : cachedLo + 1;
-            uint hi = min(tileIndexBase + SweepTileSize, count);
-            while (lo < hi)
-            {
-                const uint split = (lo + hi) / 2;
-                if (scanInput[base + split] > tileWork)
-                    hi = split;
-                else
-                    lo = split + 1;
-            }
-            cachedLo = lo;
-            cachedPrevious = lo == tileIndexBase ? 0 : scanInput[base + lo - 1];
-            cachedUpper = scanInput[base + lo];
-            cachedFirst = sortInput[base + lo].geometry;
-            cachedFirstBound = worldBounds[base + cachedFirst];
+            const uint warpRank = WavePrefixCountBits(valid);
+            uint warpBase = 0u;
+            if (WaveIsFirstLane())
+                warpBase = collisionCount[world].add(warpTotal);
+            warpBase = WaveReadLaneFirst(warpBase);
+            if (valid && (warpBase + warpRank) < settings.y)
+                collisionPair[world * settings.y + warpBase + warpRank] = candidate;
         }
-        const uint second = sortInput[base + cachedLo + tileWork - cachedPrevious + 1].geometry;
-        uint4 candidate;
-        if (!makeCandidate(cachedFirst, second, cachedFirstBound, worldBounds[base + second],
-                           settings.z, candidate))
-            continue;
-        const uint destination = collisionCount[world].add(1);
-        if (destination < settings.y)
-            collisionPair[world * settings.y + destination] = candidate;
+#else
+        if (valid)
+        {
+            const uint destination = collisionCount[world].add(1);
+            if (destination < settings.y)
+                collisionPair[world * settings.y + destination] = candidate;
+        }
+#endif
     }
+}
+
+[shader("compute")]
+[numthreads(SweepTileSize, 1, 1)]
+void collide_candidate_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    collideCandidateTile<false>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(SweepTileSize, 1, 1)]
+void collide_candidate_tile_with_joint_state(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    collideCandidateTile<true>(group, lane);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sap_emit_pairs(uint3 id : SV_DispatchThreadID)
+{
+    emitSweepPairs<false>(id);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void sap_emit_pairs_with_joint_state(uint3 id : SV_DispatchThreadID)
+{
+    emitSweepPairs<true>(id);
 }

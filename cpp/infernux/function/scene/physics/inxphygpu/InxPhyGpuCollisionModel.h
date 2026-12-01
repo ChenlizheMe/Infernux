@@ -85,6 +85,8 @@ struct InxPhyGpuCollisionPair
     std::optional<InxPhyGpuContactMaterial> material; // An explicit physical pair overrides the default filter.
     int32_t sensor = -1;
     bool suppressContact = false;
+    // Independent conditional exclusions. Any intact owner suppresses contact.
+    std::vector<uint32_t> suppressionJoints;
 };
 
 struct InxPhyGpuLocalBound
@@ -116,11 +118,13 @@ struct InxPhyGpuCollisionModel
     bool heightfields = false;
     bool triangleMeshes = false;
     bool hasCandidatePairs = true;
+    bool hasJointSuppression = false;
 };
 
 /// Build rows in the same geometry order as model.geometries. Pair overrides can arrive in any order.
 [[nodiscard]] InxPhyGpuCollisionModel
 BuildInxPhyGpuCollisionModel(const InxPhyGpuModel &model, const std::vector<InxPhyGpuCollisionGeometry> &geometries,
-                             std::vector<InxPhyGpuCollisionPair> pairs, bool filterConnectedBodies = true);
+                             std::vector<InxPhyGpuCollisionPair> pairs, bool filterConnectedBodies = true,
+                             uint32_t jointStateCount = 0);
 
 } // namespace infernux::physics::inxphygpu

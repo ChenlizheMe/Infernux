@@ -190,6 +190,42 @@ def test_project_settings_document_is_shared_by_all_settings_views(tmp_path):
         DocumentRegistry._instance = previous_registry
 
 
+def test_reopened_project_settings_keeps_the_host_document_bound(tmp_path):
+    from infernux.engine.ui.closable_panel import ClosablePanel
+    from infernux.engine.ui.tag_layer_settings import PhysicsLayerMatrixPanel, TagLayerSettingsPanel
+
+    registry = DocumentRegistry.instance()
+    tags = _TagManager()
+    physics = _PhysicsModule()
+    owner = ClosablePanel("Project Settings", "project_settings")
+    pages = (PhysicsLayerMatrixPanel(), TagLayerSettingsPanel())
+    for page in pages:
+        page.set_panel_identity("project_settings", owner.window_id)
+        page.set_project_path(str(tmp_path))
+        page._mgr = tags
+
+    def bind_host():
+        controller = ensure_project_settings_document(
+            str(tmp_path), view_id=owner.window_id, tag_layer_manager=tags, physics_module=physics,
+        )
+        owner.bind_document(controller.document_id)
+        return controller
+
+    initial = bind_host()
+    for page in pages:
+        page.on_enable()
+        page.on_disable()
+    owner.unbind_document()
+    assert registry.get(initial.document_id) is None
+
+    reopened = bind_host()
+    assert reopened.document_id != initial.document_id
+    for page in pages:
+        page.on_enable()
+        assert page.document_id == reopened.document_id
+    assert registry.document_for_view(owner.window_id).controller is reopened
+
+
 def test_project_settings_edit_undo_and_redo_restore_runtime_sections(tmp_path):
     previous_registry = DocumentRegistry._instance
     previous_manager = UndoManager._instance

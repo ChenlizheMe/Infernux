@@ -26,6 +26,9 @@ void RegisterAssetDatabaseBindings(pybind11::module_ &module);
 void RegisterAssetRegistryBindings(pybind11::module_ &module);
 void RegisterRhiBindings(pybind11::module_ &module);
 void RegisterShaderCompilerBindings(pybind11::module_ &module);
+#ifndef __EMSCRIPTEN__
+void RegisterWebStartupGraphicsCook(pybind11::module_ &module);
+#endif
 void RegisterRenderGraphDescriptionBindings(pybind11::module_ &module);
 void RegisterRenderGraphBindings(pybind11::module_ &module);
 void RegisterRenderPipelineBindings(pybind11::module_ &module);

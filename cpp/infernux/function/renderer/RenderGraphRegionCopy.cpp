@@ -28,22 +28,6 @@ void RenderGraphRegionCopier::PrepareRegionCopy(const Texture &source, const Tex
                                        *m_device, LoadBuiltinTextureRegionProgram(format, samples), format, samples));
 }
 
-void RenderGraphRegionCopier::PrepareViewportCopies(
-    const rhi::CameraViewportTarget &viewport,
-    const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget, const Texture &finalColor)
-{
-    const auto &output = viewport.Output();
-    if (!output)
-        return;
-    PrepareRegionCopy(finalColor, output->color, rhi::SampleCount::One);
-    if (!viewport.IsPartial())
-        return;
-    if (output->multisampleColor)
-        PrepareRegionCopy(cameraTarget->multisampleColor, output->multisampleColor, output->description.samples);
-    if (output->depth)
-        PrepareRegionCopy(cameraTarget->depth, output->depth, output->description.samples);
-}
-
 void RenderGraphRegionCopier::CopyRegion(const rhi::CommandEncoder &encoder, const Texture &source,
                                          const Texture &destination, const rhi::TextureCopyRegion &region,
                                          rhi::SampleCount samples)
@@ -76,68 +60,6 @@ void RenderGraphRegionCopier::CopyRegion(const rhi::CommandEncoder &encoder, con
         renderer->Record(commands, source, static_cast<int32_t>(region.sourceX), static_cast<int32_t>(region.sourceY),
                          static_cast<int32_t>(region.destinationX), static_cast<int32_t>(region.destinationY));
     });
-}
-
-void RenderGraphRegionCopier::CopyRegion(const rhi::CommandEncoder &encoder, const Texture &source,
-                                         const Texture &destination, uint32_t sourceX, uint32_t sourceY,
-                                         uint32_t destinationX, uint32_t destinationY, uint32_t copyWidth,
-                                         uint32_t copyHeight, rhi::SampleCount samples)
-{
-    rhi::TextureCopyRegion region{rhi::TextureBufferCopyRegion::AspectFor(destination->GetFormat()),
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  copyWidth,
-                                  copyHeight};
-    region.sourceX = sourceX;
-    region.sourceY = sourceY;
-    region.destinationX = destinationX;
-    region.destinationY = destinationY;
-    CopyRegion(encoder, source, destination, region, samples);
-}
-
-void RenderGraphRegionCopier::RestoreViewport(const rhi::CommandEncoder &encoder,
-                                              const rhi::CameraViewportTarget &viewport,
-                                              const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget,
-                                              const std::optional<GraphPassDesc> &cameraClear, uint32_t width,
-                                              uint32_t height)
-{
-    if (!viewport.IsPartial())
-        return;
-    const auto &destination = *cameraTarget;
-    const auto &source = *viewport.Output();
-    if (!cameraClear || !cameraClear->clearColor) {
-        CopyRegion(encoder, Texture(viewport.Output(), &source.ColorAttachment()),
-                   Texture(cameraTarget, &destination.ColorAttachment()), viewport.X(), viewport.Y(), 0, 0, width,
-                   height, destination.description.samples);
-    }
-    if ((!cameraClear || !cameraClear->clearDepth) && destination.depth) {
-        CopyRegion(encoder, source.depth, destination.depth, viewport.X(), viewport.Y(), 0, 0, width, height,
-                   destination.description.samples);
-    }
-}
-
-void RenderGraphRegionCopier::PublishOutput(const rhi::CommandEncoder &encoder,
-                                            const rhi::CameraViewportTarget &viewport,
-                                            const std::shared_ptr<const rhi::RenderTextureGeneration> &cameraTarget,
-                                            const Texture &finalColor, uint32_t width, uint32_t height)
-{
-    const auto &output = viewport.Output();
-    if (!output)
-        return;
-    CopyRegion(encoder, finalColor, output->color, 0, 0, viewport.X(), viewport.Y(), width, height,
-               rhi::SampleCount::One);
-    if (!viewport.IsPartial())
-        return;
-    if (output->multisampleColor) {
-        CopyRegion(encoder, cameraTarget->multisampleColor, output->multisampleColor, 0, 0, viewport.X(), viewport.Y(),
-                   width, height, output->description.samples);
-    }
-    if (output->depth) {
-        CopyRegion(encoder, cameraTarget->depth, output->depth, 0, 0, viewport.X(), viewport.Y(), width, height,
-                   output->description.samples);
-    }
 }
 
 } // namespace infernux

@@ -43,7 +43,7 @@ _RUNTIME_PRUNE_FILE_SUFFIXES = (".pyc", ".pyo")
 #   llvmlite/numba nor Nuitka (it only *optionally* copies PDBs next to DLLs)
 #   need them.
 # - ``.chm``: compiled HTML help (PyWin32.chm), documentation only.
-# Deliberately NOT pruned: ``.pyi`` stubs (Nuitka reads stubs next to
+# Keep ``.pyi`` stubs (Nuitka reads stubs next to
 # extension modules to discover their implicit imports), C sources/headers and
 # ``libs/*.lib`` (Nuitka and pip compile against them), ``ensurepip`` (pip
 # repair fallback), ``venv`` and ``tkinter``/``tcl`` (user project code may

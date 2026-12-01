@@ -1,11 +1,13 @@
+#include "PreparedVulkanGraphFixture.h"
 #include "SlangShaderFixture.h"
 #include <SDL3/SDL.h>
 #include <function/renderer/CommandBuffer.h>
-#include <function/renderer/MaterialDescriptor.h>
-#include <function/renderer/VulkanFrameSubmission.h>
+#include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/vk/runtime/MaterialDescriptor.h>
+#include <function/renderer/vk/runtime/VulkanFrameSubmission.h>
 #include <function/renderer/rhi/RhiComputeBuffer.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
-#include <function/renderer/vk/RenderGraph.h>
+#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanComputeQueue.h>
 #include <function/renderer/vk/VulkanQueueManager.h>
@@ -31,6 +33,27 @@ enum class ResourceKind
     Depth,
     Buffer
 };
+
+static rhi::ComposedSubmissionRange AppendTestGraph(vk::VulkanFrameSubmission &submission, RhiRenderGraph &graph,
+                                                   vk::VulkanGraphBindings &bindings,
+                                                   const std::vector<uint32_t> &dependencies = {})
+{
+    return submission.AppendGraphBatches(
+        graph.SubmissionPlan(), dependencies,
+        [&](uint32_t batch) { return graph.PreviousFrameWaits(batch); },
+        [&](uint32_t batch, rhi::CommandRecordingHandle command) {
+            vk::GraphRecording recording(bindings, command, batch == 0);
+            return graph.RecordPreparedBatch(batch, recording);
+        });
+}
+
+static bool RecordTestRelease(RhiRenderGraph &graph, vk::VulkanGraphBindings &bindings, rhi::QueueRole queue,
+                              VkCommandBuffer command)
+{
+    vk::GraphRecording recording(bindings, {command});
+    return graph.RecordExternalReleases(recording.Encoder(), queue,
+                                        [&](uint32_t id) { return recording.ResolveResource(id); });
+}
 
 static const ShaderEntryPointCode &Entry(const ShaderTargetCode &target, rhi::ShaderStage stage)
 {
@@ -116,10 +139,14 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     rhi::ComputeHost computeHost(device, computeQueue);
     auto parameters = std::make_shared<rhi::ComputeBuffer>(
         computeHost, rhi::ComputeBufferDesc{2, rhi::ComputeScalarType::Float32, 4});
+    auto secondary = std::make_shared<rhi::ComputeBuffer>(
+        computeHost, rhi::ComputeBufferDesc{2, rhi::ComputeScalarType::Float32, 4});
     const std::array<float, 8> authored = {
         1.0f, 0.0f, 0.0f, 1.0f, 32.0f / 255.0f, 128.0f / 255.0f, 224.0f / 255.0f, 1.0f,
     };
     parameters->SetData(0, authored.data(), sizeof(authored));
+    secondary->SetData(0, authored.data(), sizeof(authored));
+    computeQueue.Wait(secondary->GetLastWriteSubmission());
     computeQueue.Wait(parameters->GetLastWriteSubmission());
     const auto hostRoundTrip = parameters->GetData(0, sizeof(authored));
     assert(hostRoundTrip.size() == sizeof(authored));
@@ -166,6 +193,9 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     groupDesc.buffers[0] = {0, rhi::BindingType::StorageBuffer, parameters->GetBuffer(), 0, parameters->GetByteSize()};
     groupDesc.bufferCount = 1;
     const auto group = device.CreateBindGroup(groupDesc);
+    groupDesc.buffers[0].buffer = secondary->GetBuffer();
+    const auto secondaryGroup = device.CreateBindGroup(groupDesc);
+    assert(secondaryGroup.IsValid());
     const auto computeShader = device.CreateShaderModule(
         {rhi::ShaderSourceLanguage::SpirV, computeEntry.code.data(), computeEntry.code.size()});
     auto program = std::make_shared<ShaderProgram>();
@@ -198,7 +228,6 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     // path. The graphics pipeline's independent RHI layout is Vulkan-compatible
     // with this reflected layout, so the draw below consumes the exact
     // descriptor publication used by material/per-draw renderer parameters.
-    material->SetPassShaderProgram(ShaderCompileTarget::Forward, program);
     vk::VkDescriptorManager descriptorAllocator(context.GetDevice(), context.GetDeviceId());
     MaterialDescriptorManager descriptors;
     rhi::SubmissionSerial rendererRetirementSerial = 40;
@@ -230,7 +259,6 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     semanticMetadata.materialLayoutOwner = program;
     assert(semanticProgram->Create(context.GetDevice(), vertexEntry.code, fragmentEntry.code, semanticKey,
                                    semanticMetadata));
-    material->SetPassShaderProgram(ShaderCompileTarget::GBuffer, semanticProgram);
     MaterialDescriptorSet *forwardBase = descriptors.GetOrCreateDescriptorSet(*material, *program);
     auto emptyPublication = std::make_shared<RendererParameterBlock>();
     assert(descriptors.GetOrCreateRendererDescriptorSet(*material, *semanticProgram, emptyPublication) == forwardBase);
@@ -245,23 +273,34 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     const auto readback = device.CreateBuffer(readbackDesc);
     assert(readback.IsValid());
 
-    vk::RenderGraph graph;
+    RhiRenderGraph viewGraph;
+    infernux::test::PreparedVulkanGraph graph(viewGraph);
     graph.Initialize(&context, nullptr, &queues);
     vk::ResourceHandle residentParameters;
     vk::ResourceHandle color;
-    graph.AddComputePass("Write inx.buffer", [&](vk::PassBuilder &builder) {
-        residentParameters = builder.ImportBuffer("parameters", parameters->GetBuffer(), parameters->GetByteSize());
-        graph.SetResourceInitialState(residentParameters, rhi::TextureLayout::Undefined,
-                                      rhi::Access::ShaderRead | rhi::Access::ShaderWrite,
-                                      rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
-        residentParameters = builder.WriteStorageBuffer(residentParameters);
-        return [&](vk::RenderContext &commands) {
-            auto &encoder = commands.GetComputeCommandEncoder();
-            encoder.BindPipeline(computePipeline);
-            encoder.BindGroup(computePipeline, 0, group);
-            encoder.Dispatch(1, 1, 1);
-        };
-    });
+    const std::array buffers{secondary.get(), parameters.get()};
+    const std::array groups{secondaryGroup, group};
+    for (size_t index = 0; index < buffers.size(); ++index) {
+        const char *name = index == 0 ? "Write secondary buffer" : "Write inx.buffer";
+        const auto pass = graph.AddComputeWorkPass(name, [&](vk::PassBuilder &builder) {
+            const auto &buffer = *buffers[index];
+            const auto imported = builder.ImportBuffer(name, buffer.GetBuffer(), buffer.GetByteSize());
+            graph.SetResourceInitialState(imported, rhi::TextureLayout::Undefined,
+                                          rhi::Access::ShaderRead | rhi::Access::ShaderWrite,
+                                          rhi::PipelineStage::ComputeShader, rhi::QueueRole::Compute);
+            builder.ReadStorageBuffer(imported, rhi::PipelineStage::ComputeShader);
+            const auto written = builder.WriteStorageBuffer(imported);
+            if (index == 1)
+                residentParameters = written;
+            return [&, index](rhi::ComputePassContext &commands) {
+                auto &encoder = commands.GetComputeCommandEncoder();
+                encoder.BindPipeline(computePipeline);
+                encoder.BindGroup(computePipeline, 0, groups[index]);
+                encoder.Dispatch(1, 1, 1);
+            };
+        });
+        viewGraph.PreparedProgram().Pass(pass.id).computeScope = 0;
+    }
     graph.AddPass("Consume set0 storage buffer", [&](vk::PassBuilder &builder) {
         builder.ReadStorageBuffer(residentParameters, rhi::PipelineStage::FragmentShader);
         color = builder.CreateTexture("RendererParameterPixel", 1, 1, VK_FORMAT_R8G8B8A8_UNORM);
@@ -325,14 +364,15 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     assert(graph.GetImportedBufferAccessStages(readback, rhi::QueueRole::Graphics) == rhi::PipelineStage::Transfer);
     assert(graph.GetImportedBufferAccessStages(readback, rhi::QueueRole::Transfer) == rhi::PipelineStage::None);
 
-    const auto &graphPlan = graph.GetSubmissionPlan();
+    const auto &graphPlan = graph.CompiledGraph().SubmissionPlan();
     assert(graphPlan.batches.size() >= 2);
     assert(graphPlan.batches.front().queue == rhi::QueueRole::Compute);
+    assert(graphPlan.batches.front().workItems.size() == 1);
     assert(graphPlan.batches.back().queue == rhi::QueueRole::Graphics);
     // inx.buffer is created for concurrent graphics/compute/transfer access:
     // lane changes require a timeline dependency and memory barrier, but must
     // not emit illegal exclusive-family ownership transfers.
-    assert(graph.GetQueueOwnershipTransfers().empty());
+    assert(graph.CompiledGraph().QueueOwnershipTransfers().empty());
     const auto computeLane = queues.GetSnapshot(rhi::QueueRole::Compute).nativeLane;
     const auto graphicsLane = queues.GetSnapshot(rhi::QueueRole::Graphics).nativeLane;
     if (computeLane != graphicsLane) {
@@ -349,7 +389,7 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
 
     vk::VulkanFrameSubmission submission;
     submission.Reset();
-    assert(!submission.AppendRenderGraph(graph).Empty());
+    assert(!AppendTestGraph(submission, viewGraph, graph).Empty());
     rhi::SubmissionPlan plan;
     std::string error;
     assert(submission.Build(plan, error));
@@ -369,6 +409,9 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     std::array<float, 8> computed{};
     std::memcpy(computed.data(), computedRoundTrip.data(), computedRoundTrip.size());
     assert(std::equal(computed.begin(), computed.begin() + 4, authored.begin() + 4));
+    const auto secondaryBytes = secondary->GetData(0, sizeof(authored) / 2);
+    assert(secondaryBytes.size() == sizeof(authored) / 2);
+    assert(std::memcmp(secondaryBytes.data(), authored.data() + 4, secondaryBytes.size()) == 0);
     std::array<uint8_t, 4> pixel{};
     assert(device.ReadBuffer(readback, 0, pixel.data(), pixel.size()));
     if (pixel != std::array<uint8_t, 4>{32, 128, 224, 255}) {
@@ -377,6 +420,7 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
                   << static_cast<unsigned>(pixel[3]) << '\n';
     }
     assert((pixel == std::array<uint8_t, 4>{32, 128, 224, 255}));
+    std::cout << "Fused compute scope verified: two dispatches write distinct buffers, second output reaches raster\n";
 
     // Renderer parameter publications are immutable submission owners. A
     // texture hot-reload/delete follows this same publication boundary: the
@@ -409,6 +453,7 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     device.Release(computePipeline);
     device.Release(computeShader);
     device.Release(group);
+    device.Release(secondaryGroup);
     device.Release(computeLayout);
     descriptors.Shutdown();
     descriptorAllocator.Destroy();
@@ -416,6 +461,7 @@ static void CheckRendererParameterBuffer(vk::VkDeviceContext &context, vk::Vulka
     semanticProgram.reset();
     program.reset();
     parameters.reset();
+    secondary.reset();
     computeQueue.Destroy();
 }
 
@@ -445,7 +491,8 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
         assert(upload.IsValid());
     }
     {
-        vk::RenderGraph graph;
+        RhiRenderGraph viewGraph;
+        infernux::test::PreparedVulkanGraph graph(viewGraph);
         graph.Initialize(&context, nullptr, &queues);
         auto image = kind == ResourceKind::Buffer
                          ? graph.RegisterTransientBuffer("ReplayBuffer", desc.byteSize,
@@ -577,8 +624,8 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
             group = device.CreateBindGroup(groupDesc);
             assert(group.IsValid());
         }
-        assert(graph.GetSubmissionPlan().batches.front().queue == producer);
-        assert(graph.GetSubmissionPlan().batches.back().queue == consumer);
+        assert(graph.CompiledGraph().SubmissionPlan().batches.front().queue == producer);
+        assert(graph.CompiledGraph().SubmissionPlan().batches.back().queue == consumer);
         const bool crossLane = queues.GetSnapshot(producer).nativeLane != queues.GetSnapshot(consumer).nativeLane;
         assert(!graph.HasExternalQueueOwnershipReleases(consumer));
         for (; frame < 6; ++frame) {
@@ -588,7 +635,7 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
                 assert(device.WriteBuffer(upload, 0, source.data(), sizeof(source)));
             }
             if (frame == 2) {
-                vk::RenderGraph moved(std::move(graph));
+                infernux::test::PreparedVulkanGraph moved(std::move(graph));
                 assert(!graph.HasExternalQueueOwnershipReleases(consumer));
                 assert(moved.HasExternalQueueOwnershipReleases(consumer) == crossLane);
                 graph = std::move(moved);
@@ -600,7 +647,7 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
             if (pendingRelease != (crossLane && frame != 0))
                 std::cerr << "Release mismatch kind=" << static_cast<int>(kind)
                           << " producer=" << static_cast<int>(producer) << " consumer=" << static_cast<int>(consumer)
-                          << " frame=" << frame << " transfers=" << graph.GetQueueOwnershipTransfers().size()
+                          << " frame=" << frame << " transfers=" << graph.CompiledGraph().QueueOwnershipTransfers().size()
                           << " pending=" << pendingRelease << std::endl;
             assert(pendingRelease == (crossLane && frame != 0));
             vk::VulkanFrameSubmission submission;
@@ -612,11 +659,11 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
                         context.GetDeviceId(), role, rhi::SubmissionDomain::Frame, rhi::InvalidRenderViewId,
                         rhi::PipelineStage::AllCommands, {},
                         [&, role](VkCommandBuffer commands) {
-                            return graph.RecordExternalQueueOwnershipReleases(role, commands);
+                            return RecordTestRelease(viewGraph, graph, role, commands);
                         },
                         "ReplayRelease"));
             }
-            assert(!submission.AppendRenderGraph(graph, releases).Empty());
+            assert(!AppendTestGraph(submission, viewGraph, graph, releases).Empty());
             rhi::SubmissionPlan plan;
             std::string error;
             assert(submission.Build(plan, error));
@@ -667,7 +714,7 @@ static void CheckReplay(vk::VkDeviceContext &context, vk::VulkanQueueManager &qu
         device.Release(upload);
 }
 
-static void ReplayAliasGraph(vk::RenderGraph &graph, vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
+static void ReplayAliasGraph(RhiRenderGraph &viewGraph, vk::VulkanGraphBindings &graph, vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
                              vk::VulkanSubmissionExecutor &executor, VkFence fence, uint32_t slot)
 {
     vk::VulkanFrameSubmission submission;
@@ -677,9 +724,9 @@ static void ReplayAliasGraph(vk::RenderGraph &graph, vk::VkDeviceContext &contex
         if (graph.HasExternalQueueOwnershipReleases(role))
             releases.push_back(submission.AddWork(context.GetDeviceId(), role, rhi::SubmissionDomain::Frame,
                 rhi::InvalidRenderViewId, rhi::PipelineStage::AllCommands, {},
-                [&, role](VkCommandBuffer commands) { return graph.RecordExternalQueueOwnershipReleases(role, commands); },
+                [&, role](VkCommandBuffer commands) { return RecordTestRelease(viewGraph, graph, role, commands); },
                 "AliasReplayRelease"));
-    assert(!submission.AppendRenderGraph(graph, releases).Empty());
+    assert(!AppendTestGraph(submission, viewGraph, graph, releases).Empty());
     rhi::SubmissionPlan plan;
     std::string error;
     assert(submission.Build(plan, error));
@@ -693,6 +740,117 @@ static void ReplayAliasGraph(vk::RenderGraph &graph, vk::VkDeviceContext &contex
     assert(vkWaitForFences(context.GetDevice(), 1, &fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS);
     executor.CompleteFrame(slot);
     queues.CompleteCompletionEpoch(sync.completionEpoch);
+}
+
+static void CheckImportedBufferRebinding(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues)
+{
+    auto &device = context.GetRhiDevice();
+    const auto firstBuffer = device.CreateBuffer({16, rhi::BufferUsageFlags::Storage});
+    const auto secondBuffer = device.CreateBuffer({16, rhi::BufferUsageFlags::Storage});
+    assert(firstBuffer.IsValid() && secondBuffer.IsValid());
+    {
+        RhiRenderGraph program;
+        infernux::test::PreparedVulkanGraph graph(program);
+        graph.Initialize(&context, nullptr, &queues);
+        const auto first = graph.ImportBuffer("First", firstBuffer, 16);
+        const auto firstAlias = device.RegisterBuffer(firstBuffer);
+        assert(firstAlias.IsValid());
+        assert(graph.ImportBuffer("Same native allocation", firstAlias, 16) == first);
+        device.Release(firstAlias);
+        const auto second = graph.ImportBuffer("Second", secondBuffer, 16);
+        assert(first.IsValid() && second.IsValid() && first.id != second.id);
+        graph.AddComputePass("Read imports", [&](vk::PassBuilder &builder) {
+            builder.ReadStorageBuffer(first, rhi::PipelineStage::ComputeShader);
+            builder.ReadStorageBuffer(second, rhi::PipelineStage::ComputeShader);
+            builder.SetSideEffect();
+            return vk::PassExecuteCallback{};
+        });
+        assert(graph.Compile());
+
+        const auto resolves = [&](vk::ResourceHandle id, rhi::BufferHandle source) {
+            return device.Resolve(graph.ResolveRhiBuffer(id)) == device.Resolve(source);
+        };
+        const auto keepWriter = rhi::QueueRole::Count;
+        assert(!graph.RebindImportedBuffers({{first, secondBuffer, keepWriter, false},
+                                             {second, firstBuffer, keepWriter, false}}));
+        assert(resolves(first, firstBuffer) && resolves(second, secondBuffer));
+        assert(graph.RebindImportedBuffers({{first, secondBuffer, keepWriter, false},
+                                            {first, secondBuffer, keepWriter, false},
+                                            {second, firstBuffer, keepWriter, false}}));
+        assert(resolves(first, secondBuffer) && resolves(second, firstBuffer));
+        assert(!graph.RebindImportedBuffers({{first, firstBuffer, keepWriter, false},
+                                             {first, firstBuffer, keepWriter, false}}));
+        assert(resolves(first, secondBuffer) && resolves(second, firstBuffer));
+    }
+    device.Release(firstBuffer);
+    device.Release(secondBuffer);
+    std::cout << "Imported buffer bindings verified: physical alias, two-slot swap, atomic merge/split rejection\n";
+}
+
+static void CheckTransientImageHandoff(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues)
+{
+    RhiRenderGraph firstProgram, nextProgram, changedProgram, computeProgram;
+    infernux::test::PreparedVulkanGraph first(firstProgram);
+    infernux::test::PreparedVulkanGraph next(nextProgram);
+    infernux::test::PreparedVulkanGraph changed(changedProgram);
+    infernux::test::PreparedVulkanGraph compute(computeProgram);
+    for (auto *graph : {&first, &next, &changed, &compute})
+        graph->Initialize(&context, nullptr, &queues);
+
+    const auto compile = [](infernux::test::PreparedVulkanGraph &graph, bool copySource, bool computeRead = false) {
+        vk::ResourceHandle color;
+        graph.AddPass("Clear", [&](vk::PassBuilder &builder) {
+            color = builder.WriteColor(builder.CreateTexture("ReusableColor", 8, 8, VK_FORMAT_R8G8B8A8_UNORM));
+            builder.SetClearColor(0.f, 0.f, 0.f, 1.f);
+            builder.SetRenderArea(8, 8);
+            return vk::PassExecuteCallback{};
+        });
+        if (copySource) {
+            graph.AddTransferPass("Read for copy", [&](vk::PassBuilder &builder) {
+                builder.SetQueueRole(rhi::QueueRole::Graphics);
+                builder.TransferRead(color);
+                builder.SetSideEffect();
+                return vk::PassExecuteCallback{};
+            });
+        }
+        if (computeRead) {
+            graph.AddComputePass("Read on compute", [&](vk::PassBuilder &builder) {
+                builder.Read(color, rhi::PipelineStage::ComputeShader);
+                builder.SetSideEffect();
+                return vk::PassExecuteCallback{};
+            });
+        }
+        graph.SetOutput(color);
+        assert(graph.Compile());
+        return color;
+    };
+
+    auto &device = context.GetRhiDevice();
+    const auto firstColor = compile(first, false);
+    const auto oldHandle = first.ResolveRhiTexture(firstColor);
+    const auto image = device.Resolve(oldHandle);
+    const auto publication = first.AcquireSampledTransientTexture(firstColor);
+    assert(image && publication && publication->view.IsValid());
+
+    next.TakeReusableImagesFrom(first);
+    const auto nextColor = compile(next, false);
+    assert(!device.Resolve(oldHandle));
+    assert(device.Resolve(next.ResolveRhiTexture(nextColor)) == image);
+    assert(next.AcquireSampledTransientTexture(nextColor) == publication);
+
+    changed.TakeReusableImagesFrom(next);
+    const auto changedColor = compile(changed, true);
+    const auto changedImage = device.Resolve(changed.ResolveRhiTexture(changedColor));
+    const auto changedPublication = changed.AcquireSampledTransientTexture(changedColor);
+    assert(changedImage && changedImage != image);
+    assert(rhi::HasTextureUsage(changedPublication->usage, rhi::TextureUsageFlags::TransferSource));
+    compute.TakeReusableImagesFrom(changed);
+    const auto computeColor = compile(compute, true, true);
+    const auto computeImage = device.Resolve(compute.ResolveRhiTexture(computeColor));
+    assert(computeImage && computeImage != changedImage);
+    assert(device.Resolve(changedPublication->view) != VK_NULL_HANDLE);
+    std::cout << "Transient image handoff verified: compatible reuse, expired handles, changed usage and lane"
+              << std::endl;
 }
 
 static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
@@ -709,7 +867,8 @@ static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQue
     assert(readback.IsValid());
     std::shared_ptr<const vk::SampledTransientTexture> sampled;
     {
-        vk::RenderGraph graph;
+        RhiRenderGraph viewGraph;
+        infernux::test::PreparedVulkanGraph graph(viewGraph);
         graph.Initialize(&context, nullptr, &queues);
         const bool multisampled = samples != VK_SAMPLE_COUNT_1_BIT;
         auto resolved = multisampled ? graph.RegisterTransientTexture("AliasResolve", 8, 8, VK_FORMAT_R8G8B8A8_UNORM)
@@ -770,7 +929,7 @@ static void CheckTransientImageAlias(vk::VkDeviceContext &context, vk::VulkanQue
             }
         }
         for (int frame = 0; frame < 3; ++frame) {
-            ReplayAliasGraph(graph, context, queues, executor, fence, frame % 2);
+            ReplayAliasGraph(viewGraph, graph, context, queues, executor, fence, frame % 2);
             std::array<uint8_t, 8> pixels{};
             assert(device.ReadBuffer(readback, 0, pixels.data(), pixels.size()));
             assert((pixels == std::array<uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
@@ -802,7 +961,8 @@ static void CheckTransientBufferAlias(vk::VkDeviceContext &context, vk::VulkanQu
         device.CreateBuffer({bytes, BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback})};
     assert(readbacks[0].IsValid() && readbacks[1].IsValid());
     {
-        vk::RenderGraph graph;
+        RhiRenderGraph viewGraph;
+        infernux::test::PreparedVulkanGraph graph(viewGraph);
         graph.Initialize(&context, nullptr, &queues);
         const std::array<uint32_t, 2> values{0xacc0cafe, 0x01234567};
         std::array<vk::ResourceHandle, 2> scratch;
@@ -849,27 +1009,138 @@ static void CheckTransientBufferAlias(vk::VkDeviceContext &context, vk::VulkanQu
                                           queues.GetSnapshot(rhi::QueueRole::Transfer).nativeLane;
         assert(graph.GetTransientAllocationCount() == (share ? 1 : 2));
         assert((graph.ResolveBuffer(scratch[0]) == graph.ResolveBuffer(scratch[1])) == share);
+        const auto &program = viewGraph.PreparedProgram();
+        for (const auto logical : scratch) {
+            const auto *owner = program.FindTransientBuffer(program.TransientOwner(logical.id));
+            assert(owner && device.Resolve(owner->GetBuffer()) == graph.ResolveBuffer(logical));
+        }
         for (int frame = 0; frame < 3; ++frame) {
             const bool crossLane = queues.GetSnapshot(rhi::QueueRole::Graphics).nativeLane !=
                                    queues.GetSnapshot(rhi::QueueRole::Transfer).nativeLane;
             assert(graph.HasExternalQueueOwnershipReleases(rhi::QueueRole::Graphics) ==
                    (ordered && crossLane && frame > 0));
-            ReplayAliasGraph(graph, context, queues, executor, fence, frame % 2);
+            ReplayAliasGraph(viewGraph, graph, context, queues, executor, fence, frame % 2);
             for (size_t index = 0; index < readbacks.size(); ++index) {
                 std::array<uint32_t, bytes / sizeof(uint32_t)> data{};
                 assert(device.ReadBuffer(readbacks[index], 0, data.data(), sizeof(data)));
                 assert(std::all_of(data.begin(), data.end(), [&](uint32_t value) { return value == values[index]; }));
             }
         }
+        const std::array bindings{graph.ResolveRhiBuffer(scratch[0]), graph.ResolveRhiBuffer(scratch[1])};
+        graph.Reset();
+        assert(program.TransientBuffers().empty());
+        for (const auto binding : bindings)
+            assert(device.Resolve(binding) == VK_NULL_HANDLE);
+        for (const auto readback : readbacks)
+            assert(device.Resolve(readback) != VK_NULL_HANDLE);
     }
     for (const auto readback : readbacks)
         device.Release(readback);
     std::cout << "Transient buffer replay passed with " << (ordered ? "ordered" : "independent") << " queue lifetimes\n";
 }
 
+static void CheckHostPublishedInput(vk::VkDeviceContext &context, vk::VulkanQueueManager &queues,
+                                    vk::VulkanSubmissionExecutor &executor, VkFence fence)
+{
+    auto &device = context.GetRhiDevice();
+    constexpr uint64_t bytes = sizeof(uint32_t);
+    using rhi::BufferUsageFlags;
+    const rhi::BufferDesc uploadDesc{bytes, BufferUsageFlags::TransferSource, rhi::BufferMemory::Upload};
+    const auto first = device.CreateBuffer(uploadDesc);
+    const auto second = device.CreateBuffer(uploadDesc);
+    const auto readback = device.CreateBuffer({bytes, BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback});
+    assert(first.IsValid() && second.IsValid() && readback.IsValid());
+    {
+        RhiRenderGraph viewGraph;
+        infernux::test::PreparedVulkanGraph graph(viewGraph);
+        graph.Initialize(&context, nullptr, &queues);
+        const auto input = graph.ImportBuffer("CPU publication", first, bytes);
+        graph.SetResourceInitialState(input, rhi::TextureLayout::Undefined, rhi::Access::HostWrite,
+                                      rhi::PipelineStage::Host);
+        graph.AddTransferPass("Read CPU publication", [&](vk::PassBuilder &builder) {
+            builder.SetQueueRole(rhi::QueueRole::Compute);
+            builder.TransferRead(input);
+            const auto output = builder.TransferWrite(builder.ImportBuffer("Readback", readback, bytes));
+            builder.SetSideEffect();
+            return [&, output](vk::RenderContext &commands) {
+                const auto commandBuffer = commands.GetCommandBuffer();
+                const auto target = commands.GetBuffer(output);
+                const VkBufferCopy copy{0, 0, bytes};
+                vkCmdCopyBuffer(commandBuffer, commands.GetBuffer(input), target, 1, &copy);
+                VkBufferMemoryBarrier hostRead{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                hostRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                hostRead.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                hostRead.srcQueueFamilyIndex = hostRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                hostRead.buffer = target;
+                hostRead.size = bytes;
+                vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                     0, nullptr, 1, &hostRead, 0, nullptr);
+            };
+        });
+        assert(graph.Compile());
+        assert(graph.CompiledGraph().QueueOwnershipTransfers().empty());
+        for (uint32_t frame = 0; frame < 3; ++frame) {
+            const auto source = frame == 0 ? first : second;
+            const uint32_t expected = 0xacc07000u + frame;
+            assert(device.WriteBuffer(source, 0, &expected, bytes));
+            if (frame == 1)
+                assert(graph.RebindImportedBuffers({{input, source, rhi::QueueRole::Count, false}}));
+            ReplayAliasGraph(viewGraph, graph, context, queues, executor, fence, frame % 2);
+            uint32_t result = 0;
+            assert(device.ReadBuffer(readback, 0, &result, bytes) && result == expected);
+        }
+    }
+    device.Release(readback);
+    device.Release(second);
+    device.Release(first);
+    std::cout << "CPU buffer publication verified on Compute before and after allocation replacement\n";
+}
+
+static void VerifyConcurrentImportedImageReplayWait()
+{
+    using rhi::Access;
+    using rhi::PipelineStage;
+    using rhi::QueueRole;
+    using rhi::TextureLayout;
+    const auto graphics = static_cast<size_t>(QueueRole::Graphics);
+    const auto compute = static_cast<size_t>(QueueRole::Compute);
+    GraphQueueTopology topology{};
+    topology[graphics] = {0, 0};
+    topology[compute] = {1, 1};
+    const std::vector<GraphQueueResource> resources = {
+        {"history", {TextureLayout::ShaderReadOnly, Access::ShaderRead, PipelineStage::FragmentShader,
+                     UINT32_MAX, QueueRole::Graphics, 0, 0}, true, true}};
+    std::vector<GraphQueuePass> passes = {
+        {0, "unrelated", QueueRole::Graphics, {}},
+        {1, "initialize history", QueueRole::Graphics,
+         {{0, TextureLayout::TransferDestination, Access::TransferWrite, PipelineStage::Transfer, true}}},
+        {2, "read history", QueueRole::Compute,
+         {{0, TextureLayout::ShaderReadOnly, Access::ShaderRead, PipelineStage::ComputeShader}}}};
+    rhi::SubmissionPlan source;
+    for (const auto &pass : passes) {
+        auto &batch = source.batches.emplace_back();
+        batch.index = pass.id;
+        batch.queue = pass.queue;
+        batch.workItems = {pass.id};
+    }
+    const auto compile = [&](PipelineStage expected) {
+        GraphQueueOwnershipPlan ownership;
+        std::string error;
+        auto plan = source;
+        assert(CompileGraphQueueOwnership(passes, resources, topology, plan, ownership, error));
+        const std::vector<PipelineStage> waits{PipelineStage::None, expected, PipelineStage::None};
+        assert(ownership.externalImageReplayWaits == waits);
+        assert(plan.batches[2].waitsFor.size() == 1 && plan.batches[2].waitsFor[0].sourceBatch == 1);
+    };
+    compile(PipelineStage::AllCommands);
+    passes[1].accesses[0] = {0, TextureLayout::ShaderReadOnly, Access::ShaderRead, PipelineStage::FragmentShader};
+    compile(PipelineStage::None);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    VerifyConcurrentImportedImageReplayWait();
     const auto code = infernux::test::FixtureSpirv(argv[1]);
     const auto rendererParameterCompute =
         CompileSlangNativeModule({"renderer_parameter_write", "RendererParameterBuffer.compute.slang", R"(
@@ -925,6 +1196,9 @@ float4 parameter_color() : SV_Target0 { return parameters[0]; }
     VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
     assert(vkCreateFence(context.GetDevice(), &info, nullptr, &fence) == VK_SUCCESS);
+    CheckHostPublishedInput(context, queues, executor, fence);
+    CheckImportedBufferRebinding(context, queues);
+    CheckTransientImageHandoff(context, queues);
     CheckTransientImageAlias(context, queues, executor, fence, VK_SAMPLE_COUNT_1_BIT);
     if (device.GetCapabilities().CheckSampleCount(rhi::PixelFormat::RGBA8UNorm, rhi::SampleCount::Four).IsSupported()) {
         CheckTransientImageAlias(context, queues, executor, fence, VK_SAMPLE_COUNT_4_BIT);

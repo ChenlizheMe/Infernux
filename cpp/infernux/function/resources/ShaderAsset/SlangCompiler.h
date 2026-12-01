@@ -54,9 +54,11 @@ enum class ShaderAuthorPhase
 /// Project source identities captured by the exact author/cooker owner.
 using ShaderAuthorSurfaceSources = std::vector<std::pair<std::string, std::string>>;
 using ShaderAuthorSurfaceReader = std::function<const ShaderAuthorSurfaceSources &()>;
+using ShaderAuthorIdResolver = std::function<std::string(const std::string &, const std::string &)>;
 using ShaderAuthorFrontend =
     std::function<ShaderAuthorSource(const ShaderSourceModule &, const ShaderTextReader &, ShaderAuthorPhase,
-                                     const ShaderSourceModule &, const ShaderAuthorSurfaceReader &)>;
+                                     const ShaderSourceModule &, const ShaderAuthorSurfaceReader &,
+                                     const ShaderAuthorIdResolver &)>;
 
 /// The process owns one compiler and its loaded standard library. Each
 /// accepted source revision gets a separate module session, so editing a
@@ -69,7 +71,7 @@ class SlangCompiler
     [[nodiscard]] INFERNUX_SHADER_COMPILER_API ShaderAuthorSource
     PrepareAuthorSource(const ShaderSourceModule &source, const ShaderTextReader &reader,
                         ShaderAuthorPhase phase = ShaderAuthorPhase::Program, const ShaderSourceModule &vertex = {},
-                        const ShaderAuthorSurfaceReader &raySurfaces = {});
+                        const ShaderAuthorSurfaceReader &raySurfaces = {}, const ShaderAuthorIdResolver &resolveId = {});
     /// Compile a frozen author snapshot for the targets its consumer will use.
     [[nodiscard]] INFERNUX_SHADER_COMPILER_API ShaderCompilation
     CompileAuthorProgram(const ShaderAuthorSource &source, const std::vector<ShaderCodeTarget> &targets);
@@ -93,8 +95,8 @@ class SlangCompiler
                                                            bool precise = false,
                                                            const std::vector<ShaderAuthorRange> &sourceRanges = {});
 
-    /// Select one entry in a project compute module. The most recent exact
-    /// source/target snapshot retains its parsed modules for sibling entries.
+    /// Select one entry in a project compute module. Recent exact source and
+    /// target snapshots share their parsed modules across program selections.
     INFERNUX_SHADER_COMPILER_API ShaderCompilation
     CompileComputeEntry(const ShaderSourceModule &source, const std::vector<ShaderSourceModule> &libraries,
                         const std::vector<ShaderCodeTarget> &targets, const std::string &entryPoint, bool precise,

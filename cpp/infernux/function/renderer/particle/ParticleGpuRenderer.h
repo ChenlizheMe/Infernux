@@ -60,8 +60,7 @@ class ParticleGpuRenderer final : public ParticleGpuOutputRenderer
     [[nodiscard]] const std::vector<GpuParticleStaticBuffer> &StaticVertexStorageBuffers() const noexcept override;
 
     [[nodiscard]] bool PrepareDrawPipeline(const MaterialPassPipelineDescriptor &pass,
-                                           rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth,
-                                           const rhi::GraphicsPipelinePreparer &prepare) override;
+                                           rhi::BindingLayoutHandle perViewLayout, bool sceneDepthIsDepth) override;
     [[nodiscard]] bool RecordDraw(const rhi::GraphicsCommandEncoder &encoder,
                                   const MaterialPassPipelineDescriptor &pass, rhi::BufferHandle indirectArguments,
                                   const GpuParticleViewConstants &view, const ShaderViewBindings &perView,

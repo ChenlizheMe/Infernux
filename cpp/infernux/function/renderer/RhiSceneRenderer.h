@@ -8,6 +8,7 @@
 #include "rhi/RhiCommand.h"
 #include "rhi/RhiDescriptors.h"
 #include "rhi/RhiDevice.h"
+#include "rhi/RhiPipelinePreparation.h"
 #include "rhi/RhiRenderTexture.h"
 #include "rhi/RhiUpload.h"
 #include "shader/ShaderViewBindings.h"
@@ -26,7 +27,14 @@ namespace infernux
 
 class Camera;
 class RhiRenderGraph;
+class SceneMeshVisibilityFrame;
+struct GraphWorkViewBuffers;
 struct RenderWorldPublication;
+
+namespace lighting
+{
+struct ForwardPlusGraphWork;
+}
 
 /// Asset-streaming hooks injected by the platform host into `RhiSceneRenderer`.
 struct RhiSceneTextureCallbacks
@@ -79,21 +87,26 @@ class RhiSceneRenderer final
     [[nodiscard]] std::vector<MaterialTextureRead>
     CollectMaterialTextureReads(const RenderViewPlan &plan, const RenderGraphDescription &graph) const;
 
-    void Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph);
+    /// Prepare the selected draws before the view dependency schedule is built.
+    [[nodiscard]] bool Prepare(const RenderViewPlan &plan, RhiRenderGraph &graph);
+    /// Bind the view chosen by the schedule and prepare its accepted frame uniforms.
+    void BeginRecording(const RenderViewPlan &plan, RhiRenderGraph &graph);
     void AcceptView();
     void ReleaseView(uint64_t cameraId);
 
     [[nodiscard]] bool HasPreviousViewSample() const noexcept;
     [[nodiscard]] std::shared_ptr<GraphEventViewSample> CaptureViewSample() const;
 
-    void RecordPreparation(const rhi::CommandEncoder &encoder);
+    [[nodiscard]] const SceneMeshVisibilityFrame *VisibilityWork() const noexcept;
+    [[nodiscard]] lighting::ForwardPlusGraphWork ForwardPlusWork() const;
     void Record(const rhi::GraphicsCommandEncoder &commands, const GraphCommandDesc &command,
-                const MaterialPassPipelineDescriptor &pipeline, const rhi::TextureResource *sunShadowMask);
+                const rhi::TextureResource *sunShadowMask);
 
     [[nodiscard]] const RenderViewData &View() const noexcept;
     [[nodiscard]] rhi::BindingLayoutHandle ViewLayout() const noexcept;
     [[nodiscard]] ShaderViewBindings ParticleView(const rhi::TextureResource *sunShadowMask);
     [[nodiscard]] FullscreenViewResources FullscreenView() const noexcept;
+    [[nodiscard]] GraphWorkViewBuffers CaptureGraphWorkViewBuffers() const noexcept;
 
     void SetSkyEnabledForDiagnostics(bool enabled) noexcept;
     void SetShadowsEnabledForDiagnostics(bool enabled) noexcept;

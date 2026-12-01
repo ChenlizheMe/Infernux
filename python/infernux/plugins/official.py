@@ -332,11 +332,13 @@ def install_bundled_packages(
     *,
     resources_root: str | None = None,
     manager: PluginManager | None = None,
+    publish_installed_candidates: bool = True,
 ) -> tuple[PluginState, ...]:
     """Install missing defaults without changing an existing project's pins.
 
     Direct ``*.inxpkg`` children are mandatory in this wheel. Existing external
     installations remain user-owned; built-ins retain their published origins.
+    Editor startup skips existing installations before publishing wheel candidates.
     """
 
     project = resolved_path(project_root)
@@ -389,6 +391,11 @@ def install_bundled_packages(
         raise ValueError("Built-in package manager belongs to another project")
 
     try:
+        if not publish_installed_candidates:
+            previews = [
+                (package_path, preview) for package_path, preview in previews
+                if manager.registry.installed_record(str(preview.metadata["reference"])) is None
+            ]
         # Publish the complete local set before installation so one built-in
         # package can resolve another regardless of filename ordering.
         for package_path, preview in previews:
@@ -427,14 +434,11 @@ def install_bundled_packages(
                 source=source,
             )
         installed: list[PluginState] = []
-        for package_path, preview in previews:
+        for _package_path, preview in previews:
             reference = str(preview.metadata["reference"])
-            current = manager.registry.installed_record(reference)
-            if current is None:
+            # A dependency installed above already owns its selection.
+            if manager.registry.installed_record(reference) is None:
                 installed.append(manager.install_reference(reference))
-                continue
-            # Opening or cloning a project reproduces its installed selection.
-            # Local edits and a newer wheel are handled by an explicit update.
         return tuple(installed)
     finally:
         if owned_manager:

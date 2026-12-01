@@ -48,8 +48,24 @@ void sortIslandIndices(uint first, uint end)
 struct IslandPrefix
 {
     uint3 spans; // Constraint rows, free body blocks, transpose entries.
-    uint2 jobs;  // Tiny islands and cooperative islands.
+    uint3 jobs;  // Packed 1-body islands, small BodySram islands, and large 256-lane cooperative islands.
 };
+
+uint sceneIslandKind(uint members, uint rowsInIsland, uint colsInIsland)
+{
+    if (packIsland(members, rowsInIsland))
+        return 0u;
+    const bool coulomb = (settings[1].w & CoulombFriction) != 0u;
+    if (coulomb && members <= BodySramMaxBlocks && rowsInIsland <= BodySramMaxRows &&
+        colsInIsland <= BodySramMaxRefs * SceneBlockDofs && (colsInIsland % SceneBlockDofs) == 0u)
+        return 1u;
+    return 2u;
+}
+
+uint3 islandJobVector(uint kind)
+{
+    return uint3(uint(kind == 0u), uint(kind == 1u), uint(kind == 2u));
+}
 
 groupshared IslandPrefix islandPrefixScan[2][CgWidth];
 
@@ -135,21 +151,22 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
     }
     GroupMemoryBarrierWithGroupSync();
 
-    IslandPrefix runningPrefix = {uint3(rowList, blockList, 0u), uint2(0u)};
+    IslandPrefix runningPrefix = {uint3(rowList, blockList, 0u), uint3(0u)};
     for (uint baseRoot = 0u; baseRoot < blocks; baseRoot += CgWidth)
     {
         const uint root = baseRoot + lane;
-        IslandPrefix item = {uint3(0u), uint2(0u)};
+        IslandPrefix item = {uint3(0u), uint3(0u)};
         uint rowsInIsland = 0u;
         uint memberCount = 0u;
+        uint kind = 0u;
         if (root < blocks)
         {
             rowsInIsland = localIslandCounters[root].exchange(0u);
             memberCount = localIslandCounters[2u * blocks + root].load();
             const uint colsInIsland = localIslandCounters[blocks + root].load();
-            const bool packed = packIsland(memberCount, rowsInIsland);
+            kind = sceneIslandKind(memberCount, rowsInIsland, colsInIsland);
             item = {uint3(rowsInIsland, memberCount, colsInIsland),
-                    uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed))};
+                    rowsInIsland != 0u ? islandJobVector(kind) : uint3(0u)};
         }
         IslandPrefix chunkTotal;
         const IslandPrefix inclusive = scanIslandPrefix(lane, item, chunkTotal);
@@ -161,7 +178,7 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
             localIslandPlan[record + 1u] = rowsInIsland;
             localIslandPlan[record + 2u] = excl.spans.y;
             localIslandPlan[record + 3u] = memberCount;
-            localIslandPlan[record + 4u] = packIsland(memberCount, rowsInIsland) ? excl.jobs.x : excl.jobs.y;
+            localIslandPlan[record + 4u] = (kind << 30u) | excl.jobs[kind];
             if (rowsInIsland != 0u)
             {
                 const uint output = base + record;
@@ -177,9 +194,9 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
 
     if (lane == 0u)
     {
-        const uint2 jobs = runningPrefix.jobs;
-        remainingIslands[world].store(jobs.x + jobs.y);
-        for (uint kind = 0u; kind < 2u; ++kind)
+        const uint3 jobs = runningPrefix.jobs;
+        remainingIslands[world].store(jobs.x + jobs.y + jobs.z);
+        for (uint kind = 0u; kind < 3u; ++kind)
         {
             const uint firstJob = jobs[kind] != 0u ? remainingIslands[worldCount + kind].add(jobs[kind]) : 0u;
             localIslandCounters[2u * blocks + kind].store(firstJob);
@@ -196,7 +213,9 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
 
     const uint queueBase = islandWorldBase(worldCount, blocks);
     const uint queueCapacity = worldCount * blocks;
-    const uint2 firstJob = uint2(localIslandCounters[2u * blocks].load(), localIslandCounters[2u * blocks + 1u].load());
+    const uint3 firstJob = uint3(localIslandCounters[2u * blocks].load(),
+                                 localIslandCounters[2u * blocks + 1u].load(),
+                                 localIslandCounters[2u * blocks + 2u].load());
     for (uint root = lane; root < blocks; root += CgWidth)
     {
         const uint record = IslandWords * root;
@@ -204,11 +223,11 @@ void plan_scene_contact_islands(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         if (rowsInIsland != 0u)
         {
             const uint job = world * blocks + root;
-            const uint localOrd = localIslandPlan[record + 4u];
-            if (packIsland(localIslandPlan[record + 3u], rowsInIsland))
-                islandWork[queueBase + firstJob.x + localOrd] = job;
-            else
-                islandWork[queueBase + queueCapacity - 1u - (firstJob.y + localOrd)] = job;
+            const uint packedJob = localIslandPlan[record + 4u];
+            const uint kind = packedJob >> 30u;
+            const uint qIdx = firstJob[kind] + (packedJob & 0x3fffffffu);
+            const uint slot = kind == 0u ? qIdx : (kind == 1u ? queueCapacity - 1u - qIdx : queueCapacity + qIdx);
+            islandWork[queueBase + slot] = job;
         }
     }
 
@@ -266,8 +285,8 @@ LargeIslandLayout largeIslandLayout(uint world)
 {
     const uint blocks = cgOptions[3].x;
     const uint plan = islandPlanBase(blocks) + cgOptions[3].w * world;
-    return {blocks, islandWorldBase(world, blocks), plan, plan + IslandWords * blocks,
-            plan + (IslandWords + 1u) * blocks, settings[1].z + 2u + 3u * world * blocks};
+    return {blocks, islandWorldBase(world, blocks), plan, plan + IslandPrefixWords * blocks,
+            plan + (IslandPrefixWords + 1u) * blocks, settings[1].z + 3u + 3u * world * blocks};
 }
 
 uint largeIslandConstraintCount(uint world)
@@ -291,12 +310,13 @@ void storeIslandPrefix(uint target, IslandPrefix value)
     islandWork[target + 2u] = value.spans.z;
     islandWork[target + 3u] = value.jobs.x;
     islandWork[target + 4u] = value.jobs.y;
+    islandWork[target + 5u] = value.jobs.z;
 }
 
 IslandPrefix loadIslandPrefix(uint target)
 {
     return {uint3(islandWork[target], islandWork[target + 1u], islandWork[target + 2u]),
-            uint2(islandWork[target + 3u], islandWork[target + 4u])};
+            uint3(islandWork[target + 3u], islandWork[target + 4u], islandWork[target + 5u])};
 }
 
 [shader("compute")]
@@ -337,7 +357,18 @@ void count_large_scene_island_members(uint3 id : SV_DispatchThreadID)
     if (id.x < layout.blocks)
     {
         const uint root = islandWork[layout.roots + id.x];
-        remainingIslands[layout.counts + 2u * layout.blocks + root].add(1u);
+#ifndef INX_SHADER_TARGET_WGSL
+        if (WaveActiveAllEqual(root))
+        {
+            const uint blockAdd = WaveActiveCountBits(true);
+            if (WaveIsFirstLane())
+                remainingIslands[layout.counts + 2u * layout.blocks + root].add(blockAdd);
+        }
+        else
+#endif
+        {
+            remainingIslands[layout.counts + 2u * layout.blocks + root].add(1u);
+        }
     }
     const uint4 limits = settings[0];
     for (uint row = id.x; row < count; row += islandTileCount(layout.blocks) * CgWidth)
@@ -345,8 +376,23 @@ void count_large_scene_island_members(uint3 id : SV_DispatchThreadID)
         const uint4 entry = rows[world * limits.z + row].layout;
         const uint dof = columns[world * limits.w + entry.x].dof;
         const uint root = islandWork[layout.roots + dof / SceneBlockDofs];
-        remainingIslands[layout.counts + root].add(1u);
-        remainingIslands[layout.counts + layout.blocks + root].add(entry.y);
+#ifndef INX_SHADER_TARGET_WGSL
+        if (WaveActiveAllEqual(root))
+        {
+            const uint rowAdd = WaveActiveCountBits(true);
+            const uint colAdd = WaveActiveSum(entry.y);
+            if (WaveIsFirstLane())
+            {
+                remainingIslands[layout.counts + root].add(rowAdd);
+                remainingIslands[layout.counts + layout.blocks + root].add(colAdd);
+            }
+        }
+        else
+#endif
+        {
+            remainingIslands[layout.counts + root].add(1u);
+            remainingIslands[layout.counts + layout.blocks + root].add(entry.y);
+        }
     }
 }
 
@@ -363,16 +409,16 @@ void scan_large_scene_island_tiles(uint3 group : SV_GroupID, uint lane : SV_Grou
         return;
     const LargeIslandLayout layout = largeIslandLayout(world);
     const uint root = group.x * CgWidth + lane;
-    IslandPrefix value = {uint3(0u), uint2(0u)};
+    IslandPrefix value = {uint3(0u), uint3(0u)};
     if (root < layout.blocks)
     {
         const uint rowsInIsland = remainingIslands[layout.counts + root].exchange(0u);
         const uint columnsInIsland = remainingIslands[layout.counts + layout.blocks + root].load();
         const uint members = remainingIslands[layout.counts + 2u * layout.blocks + root].exchange(0u);
-        const bool packed = packIsland(members, rowsInIsland);
+        const uint kind = sceneIslandKind(members, rowsInIsland, columnsInIsland);
         const bool superIsl = members > SuperIslandMaxLocalBlocks;
         value = {uint3(rowsInIsland, members, columnsInIsland),
-                 uint2(uint(rowsInIsland != 0u && packed), uint(rowsInIsland != 0u && !packed && !superIsl))};
+                 (rowsInIsland != 0u && !superIsl) ? islandJobVector(kind) : uint3(0u)};
         const uint output = layout.base + IslandWords * root;
         islandWork[output + 1u] = rowsInIsland;
         islandWork[output + 3u] = members;
@@ -380,7 +426,7 @@ void scan_large_scene_island_tiles(uint3 group : SV_GroupID, uint lane : SV_Grou
     IslandPrefix total;
     const IslandPrefix end = scanIslandPrefix(lane, value, total);
     if (root < layout.blocks)
-        storeIslandPrefix(layout.plan + IslandWords * root, subtractIslandPrefix(end, value));
+        storeIslandPrefix(layout.plan + IslandPrefixWords * root, subtractIslandPrefix(end, value));
     if (lane == 0u)
         storeIslandPrefix(layout.tiles + IslandPrefixWords * group.x, total);
 }
@@ -397,12 +443,12 @@ void allocate_large_scene_island_ranges(uint3 group : SV_GroupID, uint lane : SV
         return;
     const LargeIslandLayout layout = largeIslandLayout(world);
     const uint tiles = islandTileCount(layout.blocks);
-    IslandPrefix prefix = {uint3(0u), uint2(0u)};
+    IslandPrefix prefix = {uint3(0u), uint3(0u)};
     for (uint first = 0u; first < tiles; first += CgWidth)
     {
         const uint tile = first + lane;
         const uint address = layout.tiles + IslandPrefixWords * tile;
-        IslandPrefix value = {uint3(0u), uint2(0u)};
+        IslandPrefix value = {uint3(0u), uint3(0u)};
         if (tile < tiles)
             value = loadIslandPrefix(address);
         IslandPrefix total;
@@ -413,8 +459,8 @@ void allocate_large_scene_island_ranges(uint3 group : SV_GroupID, uint lane : SV
     }
     if (lane == 0u)
     {
-        remainingIslands[world].store(prefix.jobs.x + prefix.jobs.y);
-        for (uint kind = 0u; kind < 2u; ++kind)
+        remainingIslands[world].store(prefix.jobs.x + prefix.jobs.y + prefix.jobs.z);
+        for (uint kind = 0u; kind < 3u; ++kind)
         {
             const uint jobs = prefix.jobs[kind];
             if (jobs == 0u)
@@ -430,7 +476,7 @@ void allocate_large_scene_island_ranges(uint3 group : SV_GroupID, uint lane : SV
 
 IslandPrefix largeIslandOffset(LargeIslandLayout layout, uint root)
 {
-    return addIslandPrefix(loadIslandPrefix(layout.plan + IslandWords * root),
+    return addIslandPrefix(loadIslandPrefix(layout.plan + IslandPrefixWords * root),
                            loadIslandPrefix(layout.tiles + IslandPrefixWords * (root / CgWidth)));
 }
 
@@ -476,10 +522,12 @@ void scatterLargeSceneIslands<let HasSuper : bool>(uint3 id)
                 {
                     const uint worlds = settings[1].z;
                     const uint queue = islandWorldBase(worlds, layout.blocks);
-                    const uint kind = packIsland(memberCount, rowsInIsland) ? 0u : 1u;
+                    const uint queueCapacity = worlds * layout.blocks;
+                    const uint columnsInIsland = remainingIslands[layout.counts + layout.blocks + id.x].load();
+                    const uint kind = sceneIslandKind(memberCount, rowsInIsland, columnsInIsland);
                     const uint first = islandWork[layout.tiles + IslandPrefixWords * islandTileCount(layout.blocks) + kind];
                     const uint job = first + offset.jobs[kind];
-                    const uint slot = kind == 0u ? job : worlds * layout.blocks - 1u - job;
+                    const uint slot = kind == 0u ? job : (kind == 1u ? queueCapacity - 1u - job : queueCapacity + job);
                     islandWork[queue + slot] = world * layout.blocks + id.x;
                 }
             }
@@ -502,7 +550,22 @@ void scatterLargeSceneIslands<let HasSuper : bool>(uint3 id)
     for (uint row = id.x; row < count; row += islandTileCount(layout.blocks) * CgWidth)
     {
         const uint root = largeIslandRowRoot(layout.roots, world * limits.z, world * limits.w, row);
-        const uint slot = remainingIslands[layout.counts + root].add(1u);
+        uint slot;
+#ifndef INX_SHADER_TARGET_WGSL
+        if (WaveActiveAllEqual(root))
+        {
+            const uint rank = WavePrefixCountBits(true);
+            const uint total = WaveActiveCountBits(true);
+            uint baseSlot = 0u;
+            if (WaveIsFirstLane())
+                baseSlot = remainingIslands[layout.counts + root].add(total);
+            slot = WaveReadLaneFirst(baseSlot) + rank;
+        }
+        else
+#endif
+        {
+            slot = remainingIslands[layout.counts + root].add(1u);
+        }
         islandWork[rowList + largeIslandOffset(layout, root).spans.x + slot] = row;
     }
 }
@@ -548,7 +611,8 @@ void sortIslandCooperatively(uint first, uint count, uint scratch, uint lane, ui
             }
         for (uint i = lane; i < min(tileWidth, count - start); i += width)
             islandWork[first + start + i] = islandSortTile[i];
-        syncConstraintRayStorage();
+        if (count > tileWidth)
+            syncConstraintRayStorage();
     }
 
     // Each row and body index appears once. Its rank in the paired run

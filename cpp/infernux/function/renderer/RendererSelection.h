@@ -61,9 +61,8 @@ class RendererSelection
     [[nodiscard]] std::shared_ptr<RendererSelection> CaptureRenderPublication() const
     {
         auto material = m_material->CaptureRenderPublication();
-        if (auto previous = m_publication.lock();
-            previous && previous->m_revision == m_revision && previous->Material() == material &&
-            BufferAllocationsMatch(*previous))
+        if (auto previous = m_publication.lock(); previous && previous->m_revision == m_revision &&
+                                                  previous->Material() == material && BufferAllocationsMatch(*previous))
             return previous;
 
         auto result = std::make_shared<RendererSelection>(std::move(material));

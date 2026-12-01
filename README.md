@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://infernux-engine.com/">Website</a> ·
   <a href="https://infernux-engine.com/download.html">Download</a> ·
-  <a href="https://infernux-engine.com/tutorials.html">Tutorials</a> ·
+  <a href="https://infernux-engine.com/start.html">Get started</a> ·
   <a href="https://infernux-engine.com/wiki/site/en/api/index.html">API</a> ·
   <a href="https://infernux-engine.com/roadmap.html">Roadmap</a> ·
   <a href="https://infernux-engine.discourse.group/">Community</a> ·
@@ -49,14 +49,14 @@ class Spin(inx.InxComponent):
 <sub>An ordinary Python class. `speed` appears in the Inspector and can be tuned while the game runs.</sub>
 
 > [!WARNING]
-> Infernux is **alpha software** under active development. APIs still change between releases, and the neural-network features below are roadmap items rather than shipped features. It is ready for experiments, tools and small games, not yet for a production schedule.
+> Infernux is **alpha software** under active development. APIs still change between releases, and while native CPU/Vulkan neural execution and parallel multi-world stepping have landed, full replay tooling and cross-target Player inference remain roadmap items. It is ready for experiments, tools and small games, not yet for a production schedule.
 
 ## Highlights
 
 - **Python first.** Components with Inspector fields, coroutines and prefabs. Project scripts and plugins hot-reload transactionally, including the behaviour of instances that already exist.
 - **A renderer you can author.** Describe a RenderStack in Python and the native RenderGraph runs it: Forward, Forward+ and Deferred paths, PBR, shadows, post-processing, GPU particle graphs, skinned animation, screen and world-space UI.
 - **A complete game loop.** Multi-scene editing, FBX and Blender import with live source sync, Jolt rigid bodies and scene queries, audio, animation state machines and Timeline.
-- **Compute in the game.** Batch NumPy access to world data, CPU/GPU JIT and Taichi integration for numerical gameplay. This is the data path models will use.
+- **Compute in the game.** Batch NumPy access to world data, CPU/GPU JIT kernels, and native CPU/Vulkan neural execution for numerical gameplay. This is the data path models use.
 - **An editor you can extend.** Dockable panels and menus written in Python. InxPackage plugins carry components, tools, assets and platform exporters. An optional MCP plugin lets agents drive the editor through the same command and undo paths you use.
 - **Built to be inspected.** Assets keep a GUID identity from import to cooked Player. Players load a packed asset index, never your project folder.
 
@@ -73,7 +73,7 @@ Requirements and known limits per platform are in [SUPPORT.md](SUPPORT.md#platfo
 
 ## Get started
 
-**Use the engine.** Install [InfernuxHub](https://infernux-engine.com/download.html), pick an engine version and create a project. The Hub manages Python environments and Android tools for you; no native compiler is needed. Then follow the [five-step start](https://infernux-engine.com/start.html) to a component spinning a cube, and continue with the [courses](https://infernux-engine.com/learn.html).
+**Use the engine.** Install [InfernuxHub](https://infernux-engine.com/download.html), pick an engine version and create a project. The Hub manages Python environments and Android tools for you; no native compiler is needed. Then follow the [five-step start](https://infernux-engine.com/start.html) to a component spinning a cube, and browse the [API reference](https://infernux-engine.com/wiki/site/en/api/index.html).
 
 **Build from source.** Windows needs a Visual Studio installation with the
 Desktop C++ workload, CMake 3.25+, the Vulkan SDK and Python 3.13. The Windows
@@ -102,9 +102,9 @@ On Linux, run `scripts/setup/install_linux_dependencies.sh` and `bash scripts/se
 | Stage | Status | What it unlocks |
 | --- | --- | --- |
 | Python authoring, batch world APIs, CPU/GPU compute | ✅ Available | Models and gameplay share one data path into the world |
-| Deterministic stepping, snapshots and replay | 🔜 Planned | Reproducible runs for debugging and learning |
-| Batched worlds and a tensor data plane | 🔜 Planned | Many environments stepping side by side, zero-glue data exchange |
-| Portable inference in the Player | 🔜 Planned | Trained models ship inside the game on every target |
+| Seeded fixed-step determinism, snapshots and replay | 🟡 In progress | Seeded fixed-step and reset determinism ship today; full replay runner is planned |
+| Parallel multi-world stepping and articulated robot batches | ✅ Available | Concurrent CPU worlds and zero-glue rigid/hinge/contact batch exchange |
+| Native CPU/Vulkan neural execution and portable Player inference | 🟡 In progress | Native CPU/Vulkan training and inference ship today; cross-target Player deployment is planned |
 
 Ten interactive maps chart every system on the [roadmap](https://infernux-engine.com/roadmap.html). Release notes live in [UpdateLog.md](UpdateLog.md).
 
@@ -112,12 +112,12 @@ Ten interactive maps chart every system on the [roadmap](https://infernux-engine
 
 - 💬 Questions, demos and ideas: [community forum](https://infernux-engine.discourse.group/)
 - 🐛 Reproducible bugs: [GitHub issues](https://github.com/ChenlizheMe/Infernux/issues)
-- 🧩 Plugins: [authoring guide](https://infernux-engine.com/wiki/site/en/plugin-package-content.html) and [template](https://github.com/InfernuxEngine/infernux_plugin_template)
+- 🧩 Plugins: [plugin template](https://github.com/InfernuxEngine/infernux_plugin_template)
 - 🛠️ Contributing: start with [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 
-Infernux is released under the [MIT license](LICENSE): free to use, no royalties. Third-party notices are indexed in [licenses](licenses/README.md). Windows builds are signed free of charge by [SignPath.io](https://signpath.io/) with a certificate from the [SignPath Foundation](https://signpath.org/) ([policy](licenses/signing/CODE_SIGNING_POLICY.md)).
+Infernux is released under the [MIT license](LICENSE): free to use, no royalties. Third-party notices are indexed in [licenses](licenses/README.md). Windows code signing is provided free of charge by [SignPath.io](https://signpath.io/) with a certificate from the [SignPath Foundation](https://signpath.org/) once SignPath approval completes ([policy](licenses/signing/CODE_SIGNING_POLICY.md) — current builds are unsigned).
 
 <details>
 <summary>Citing Infernux</summary>

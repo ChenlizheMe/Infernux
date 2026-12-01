@@ -339,9 +339,19 @@ class AnimStateMachineRef(AssetRefBase):
 
 
 class ParticleGraphRef(AssetRefBase):
-    """Reference to a compiled ParticleGraph or ParticleScript asset. GUID only."""
+    """GUID reference to ParticleGraph or ParticleScript.
+
+    Player resolves the cooked ParticleArtifact; Editor resolves its authoring
+    ParticleGraphAsset without compiling or loading the runtime product.
+    """
 
     def _do_resolve(self):
+        from infernux.application import Application
+
+        if Application.is_player():
+            from infernux.core.assets import AssetManager
+
+            return AssetManager.load_by_guid(self._guid)
         db = _get_asset_database()
         path = db.get_path_from_guid(self._guid) if db else ""
         if not path:

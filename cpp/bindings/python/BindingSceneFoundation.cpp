@@ -2,6 +2,7 @@
 #include "ComponentBindingRegistry.h"
 #include "JsonPyBridge.h"
 #include "MatrixPyBridge.h"
+#include "function/scene/ArticulationBody.h"
 #include "function/scene/BoxCollider.h"
 #include "function/scene/Camera.h"
 #include "function/scene/CapsuleCollider.h"
@@ -34,6 +35,7 @@ void BindUITransformDependencies(py::module_ &m)
     py::class_<UIHierarchyDependencies>(m, "_UIHierarchyDependencies")
         .def(py::init<GameObject *>(), py::arg("root"))
         .def("poll", &UIHierarchyDependencies::Poll)
+        .def("rect_input_revision", &UIHierarchyDependencies::RectInputRevision)
         .def_property_readonly("topology_revision", &UIHierarchyDependencies::GetTopologyRevision)
         .def_property_readonly("policy_changes", &UIHierarchyDependencies::GetPolicyChanges);
     py::class_<UITransformDependencies>(m, "_UITransformDependencies")
@@ -138,6 +140,15 @@ void BindComponent(py::module_ &m)
             },
             py::arg("document"), "Validate a complete candidate document without modifying the component")
         .def(
+            "validate_property",
+            [](const Component &component, const std::string &serializedName, const PythonDocument &encodedValue) {
+                auto document = component.SerializeDocument();
+                document[serializedName] = encodedValue.value;
+                ComponentFactory::ValidateDocument(component.GetTypeName(), document);
+            },
+            py::arg("serialized_name"), py::arg("encoded_value"),
+            "Validate a single candidate property against the native component document in C++ without Python JSON roundtrip")
+        .def(
             "deserialize_document",
             [](Component &component, const PythonDocument &document) {
                 return component.DeserializeDocument(document.value);
@@ -168,22 +179,23 @@ void BindTransform(py::module_ &m)
         .def_property_readonly("_rect_layout", [](Transform *owner) { return RectTransformLayout(owner); })
         .def_property_readonly("_has_rect_layout",
                                [](Transform *owner) {
-                                   return TransformECSStore::Instance().GetRectLayout(owner->GetECSHandle()) != nullptr;
+                                   return owner->Store().GetRectLayout(owner->GetECSHandle()) != nullptr;
                                })
         .def("_capture_rect_state",
              [](Transform *owner) -> std::optional<ui::RectTransformState> {
-                 const auto *state = TransformECSStore::Instance().GetRectLayout(owner->GetECSHandle());
+                 const auto *state = owner->Store().GetRectLayout(owner->GetECSHandle());
                  return state ? std::optional<ui::RectTransformState>(*state) : std::nullopt;
              })
         .def("_restore_rect_state",
              [](Transform *owner, const std::optional<ui::RectTransformState> &state) {
-                 auto &store = TransformECSStore::Instance();
-                 store.MarkRectLayoutInputChanged();
+                 auto &store = owner->Store();
+                 const auto handle = owner->GetECSHandle();
                  if (state) {
-                     store.EnableRectLayout(owner->GetECSHandle()) = *state;
+                     store.EnableRectLayout(handle) = *state;
+                     store.MarkRectLayoutInputChanged(handle);
                      RectTransformLayout::RefreshSubtree(owner, false);
                  } else {
-                     store.DisableRectLayout(owner->GetECSHandle());
+                     store.DisableRectLayout(handle);
                      for (size_t index = 0; index < owner->GetChildCount(); ++index)
                          RectTransformLayout::RefreshSubtree(owner->GetChild(index), false);
                  }
@@ -425,6 +437,9 @@ void RegisterSceneComponentCasters()
     });
     registry.Register("MeshCollider", [](Component *c) -> py::object {
         return py::cast(dynamic_cast<MeshCollider *>(c), py::return_value_policy::reference);
+    });
+    registry.Register("ArticulationBody", [](Component *c) -> py::object {
+        return py::cast(dynamic_cast<ArticulationBody *>(c), py::return_value_policy::reference);
     });
     registry.Register("Rigidbody", [](Component *c) -> py::object {
         return py::cast(dynamic_cast<Rigidbody *>(c), py::return_value_policy::reference);

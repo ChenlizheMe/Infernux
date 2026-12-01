@@ -329,7 +329,7 @@ class SerializableObject:
         fields_document: Dict[str, Any] = {}
         fields = get_serialized_fields(self.__class__)
         from .fields import get_raw_field_value
-        for name, meta in fields.items():
+        for name, _meta in fields.items():
             value = get_raw_field_value(self, name)
             fields_document[name] = _serialize_so_value(
                 value, f"{get_serializable_type_id(self)}.{name}"

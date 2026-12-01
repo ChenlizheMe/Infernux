@@ -9,7 +9,6 @@ import json
 import math
 from typing import Any, Mapping
 import uuid
-from pathlib import Path
 
 from infernux.graph.document import (
     GraphDocument,
@@ -716,7 +715,30 @@ def optional_particle_attributes() -> tuple[ParticleAttribute, ...]:
             TypeRef(ValueType.U32),
             0,
         ),
+        ParticleAttribute(
+            "builtin.custom0",
+            "custom0",
+            TypeRef(ValueType.VEC4),
+            [0.0, 0.0, 0.0, 0.0],
+        ),
+        ParticleAttribute(
+            "builtin.custom1",
+            "custom1",
+            TypeRef(ValueType.VEC4),
+            [0.0, 0.0, 0.0, 0.0],
+        ),
     )
+
+
+def particle_named_attribute_id(name: str) -> str:
+    """Return the stable emitter-scoped Blackboard slot id for a named attribute."""
+    cleaned = "".join(
+        ch if (ch.isalnum() or ch == "_") else "_"
+        for ch in str(name or "").strip()
+    ).strip("_")
+    if not cleaned:
+        cleaned = "custom_attr"
+    return f"blackboard.{cleaned}"
 
 
 def particle_attribute_capture_id(stage: str, node_uid: str) -> str:
@@ -755,6 +777,57 @@ def particle_attribute_zero(value_type: TypeRef):
             f"particle capture cannot store {kind.value!r}"
         )
     return [0.0] * width
+
+
+def particle_named_blackboard_attributes(emitter) -> tuple[ParticleAttribute, ...]:
+    """Derive shared multi-read/multi-write emitter Blackboard attributes from Set Attribute nodes."""
+    entries: list[ParticleAttribute] = []
+    known: dict[str, ParticleAttribute] = {}
+    documents = [
+        (stage, getattr(emitter, stage))
+        for stage in (
+            "init", "update", "collision_enter", "collision_stay",
+            "collision_exit", "rendering",
+        )
+    ]
+    documents.extend(
+        (f"event.{flow.stable_id}", flow.graph) for flow in emitter.event_flows
+    )
+    for stage, document in documents:
+        if document is None:
+            continue
+        for node in document.nodes:
+            if node.type_id != "particle.attribute.set_named":
+                continue
+            try:
+                value_type = TypeRef(
+                    ValueType(str(node.properties.get("value_type", "f32"))),
+                    CoordinateSpace(str(node.properties.get("value_space", "none"))),
+                )
+                name = str(node.properties.get("name", "custom_attr")).strip()
+                if not name:
+                    raise ValueError("name must not be empty")
+                stable_id = particle_named_attribute_id(name)
+                attribute = ParticleAttribute(
+                    stable_id,
+                    name,
+                    value_type,
+                    particle_attribute_zero(value_type),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ParticleGraphSchemaError(
+                    f"invalid Set Attribute node {node.uid!r} in {stage}: {exc}"
+                ) from exc
+            existing = known.get(attribute.stable_id)
+            if existing is not None and existing.value_type != attribute.value_type:
+                raise ParticleGraphSchemaError(
+                    f"named attribute {name!r} ({attribute.stable_id}) has conflicting types "
+                    f"{existing.value_type} vs {attribute.value_type}"
+                )
+            if existing is None:
+                known[attribute.stable_id] = attribute
+                entries.append(attribute)
+    return tuple(entries)
 
 
 def particle_cache_attributes(emitter) -> tuple[ParticleAttribute, ...]:
@@ -815,6 +888,7 @@ def captured_particle_attributes(emitter) -> tuple[ParticleAttribute, ...]:
         for attribute in (
             *emitter.attributes,
             *optional_particle_attributes(),
+            *particle_named_blackboard_attributes(emitter),
             *particle_cache_attributes(emitter),
         )
     }
@@ -884,6 +958,12 @@ def particle_attribute_catalog(emitter) -> tuple[ParticleAttribute, ...]:
     attributes.extend(
         attribute
         for attribute in optional_particle_attributes()
+        if attribute.stable_id not in known
+    )
+    known.update(attribute.stable_id for attribute in attributes)
+    attributes.extend(
+        attribute
+        for attribute in particle_named_blackboard_attributes(emitter)
         if attribute.stable_id not in known
     )
     known.update(attribute.stable_id for attribute in attributes)
@@ -1002,12 +1082,17 @@ class ParticleEmitterAsset:
             "collision_stay": self.collision_stay,
             "collision_exit": self.collision_exit,
         }
+        from .data_interface import ExternalTensorInterface
+
         attributes = tuple(self.attributes)
         data_interfaces = tuple(self.data_interfaces)
         event_flows = tuple(self.event_flows)
         if not all(isinstance(value, ParticleAttribute) for value in attributes):
             raise ParticleGraphSchemaError("particle emitter attributes are invalid")
-        if not all(isinstance(value, (VectorField, SdfVolume)) for value in data_interfaces):
+        if not all(
+            isinstance(value, (VectorField, SdfVolume, ExternalTensorInterface))
+            for value in data_interfaces
+        ):
             raise ParticleGraphSchemaError("particle emitter data interfaces are invalid")
         if not all(isinstance(value, ParticleEventFlow) for value in event_flows):
             raise ParticleGraphSchemaError("particle emitter event flows are invalid")
@@ -1373,7 +1458,9 @@ class ParticleGraphAsset:
 
     @classmethod
     def load(cls, path: str) -> "ParticleGraphAsset":
-        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        from infernux.engine.platform_player_bootstrap import read_project_bytes
+
+        return cls.from_json(read_project_bytes(path))
 
 
 def _validate_stage_root(stage: str, document: GraphDocument) -> None:
@@ -1446,5 +1533,7 @@ __all__ = [
     "particle_attribute_catalog",
     "particle_attribute_zero",
     "particle_cache_attributes",
+    "particle_named_attribute_id",
+    "particle_named_blackboard_attributes",
     "standard_particle_attributes",
 ]

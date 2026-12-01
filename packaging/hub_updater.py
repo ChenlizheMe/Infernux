@@ -17,7 +17,9 @@ from typing import Callable
 
 from packaging.version import Version
 
+from deelevate import is_process_elevated, launch_deelevated
 from hub_utils import get_app_dir, is_frozen
+from installer_safety import read_install_marker
 from hub_release import (
     MANIFEST_SCHEMA,
     PRODUCT_NAME,
@@ -444,8 +446,28 @@ def _launch_elevated_powershell(
     arguments: list[str],
     working_directory: Path,
 ) -> None:
-    """Launch the staged replacement step with the installer's privileges."""
+    """Launch the staged replacement step at Medium IL for per-user installs or elevated for machine-wide."""
     import ctypes
+
+    install_marker = read_install_marker(get_app_dir()) or {}
+    if install_marker.get("scope") == "user":
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script),
+                *arguments,
+            ],
+            cwd=str(working_directory),
+            creationflags=0x08000000,
+            close_fds=True,
+        )
+        return
 
     parameters = subprocess.list2cmdline(
         [
@@ -455,10 +477,8 @@ def _launch_elevated_powershell(
             *arguments,
         ]
     )
-    # The installer defaults to Program Files.  A normally launched Hub can
-    # download and verify an update there, but it cannot replace its installed
-    # files without a UAC grant.  SW_HIDE suppresses the console window; the
-    # updater script presents its own progress window.
+    # Machine-wide Program Files installations require UAC elevation to replace
+    # application files; the restarted Hub is de-elevated back to Medium IL.
     result = ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas",
@@ -557,7 +577,75 @@ try {
     $status.Text = "Update complete. Restarting..."
     [Windows.Forms.Application]::DoEvents()
     Start-Sleep -Milliseconds 500
-    Start-Process -FilePath (Join-Path $InstallDir "Infernux Hub.exe") -WorkingDirectory $InstallDir
+    $hubExe = Join-Path $InstallDir "Infernux Hub.exe"
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        Start-Process -FilePath $hubExe -WorkingDirectory $InstallDir
+    } else {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class InfernuxDeelevate {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFOW {
+        public int cb;
+        public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess, hThread;
+        public uint dwProcessId, dwThreadId;
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr proc, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool DuplicateTokenEx(IntPtr existing, uint access, IntPtr attrs, int impLevel, int tokenType, out IntPtr dup);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string appName, string cmdLine, uint flags, IntPtr env, string cwd, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
+
+    public static bool LaunchMediumIL(string exePath, string workDir) {
+        IntPtr hwnd = GetShellWindow();
+        if (hwnd == IntPtr.Zero) return false;
+        uint shellPid;
+        GetWindowThreadProcessId(hwnd, out shellPid);
+        if (shellPid == 0) return false;
+        IntPtr hShell = OpenProcess(0x1000, false, shellPid);
+        if (hShell == IntPtr.Zero) return false;
+        try {
+            IntPtr hTok;
+            if (!OpenProcessToken(hShell, 0x0002 | 0x0008, out hTok)) return false;
+            try {
+                IntPtr hDup;
+                if (!DuplicateTokenEx(hTok, 0x018B, IntPtr.Zero, 2, 1, out hDup)) return false;
+                try {
+                    STARTUPINFOW si = new STARTUPINFOW();
+                    si.cb = Marshal.SizeOf(si);
+                    PROCESS_INFORMATION pi;
+                    string cmd = "\"" + exePath + "\"";
+                    if (!CreateProcessWithTokenW(hDup, 0, exePath, cmd, 0x00000600, IntPtr.Zero, workDir, ref si, out pi)) return false;
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return true;
+                } finally { CloseHandle(hDup); }
+            } finally { CloseHandle(hTok); }
+        } finally { CloseHandle(hShell); }
+    }
+}
+"@
+        if (-not [InfernuxDeelevate]::LaunchMediumIL($hubExe, $InstallDir)) {
+            $desktop = (New-Object -ComObject Shell.Application).Windows().FindWindowSW(0, 0, 8, [ref]0, 1)
+            if ($null -ne $desktop) {
+                $desktop.Document.Application.ShellExecute($hubExe, "", $InstallDir, "open", 1)
+            } else {
+                Start-Process -FilePath $hubExe -WorkingDirectory $InstallDir
+            }
+        }
+    }
 } catch {
     foreach ($relative in $applied) {
         $live = Join-Path $InstallDir $relative
@@ -584,6 +672,8 @@ __all__ = [
     "HubUpdateStatus",
     "check_for_update",
     "current_hub_version",
+    "is_process_elevated",
+    "launch_deelevated",
     "launch_external_updater",
     "stage_update",
 ]

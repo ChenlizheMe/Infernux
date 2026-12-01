@@ -1,4 +1,4 @@
-// Single source of truth for editor theme values shared with Python.
+// Default editor theme tokens shared with Python.
 // Generated once from theme.py during the style-SSOT migration, then
 // reconciled against EditorTheme.h (C++ panel values win on conflicts).
 // Edit THIS file to restyle the editor; theme.py only mirrors it.

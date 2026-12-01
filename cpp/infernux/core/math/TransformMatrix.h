@@ -12,8 +12,7 @@ using Point = std::array<float, 3>;
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline float
-Dot3(const Point &a, const Point &b)
+inline float Dot3(const Point &a, const Point &b)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -27,8 +26,7 @@ __attribute__((optimize("fp-contract=off")))
 #endif
 // A Transform's inverse is built from its authored TRS, including collapsed
 // axes. A generic inverse of its singular 4x4 matrix cannot retain those axes.
-inline Matrix
-InverseTRS(const Point &position, const std::array<float, 4> &rotation, const Point &scale)
+inline Matrix InverseTRS(const Point &position, const std::array<float, 4> &rotation, const Point &scale)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -62,8 +60,7 @@ InverseTRS(const Point &position, const std::array<float, 4> &rotation, const Po
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
-inline Matrix
-ComposeAffine(const float *leftMatrix, const float *rightMatrix)
+inline Matrix ComposeAffine(const float *leftMatrix, const float *rightMatrix)
 {
 #if defined(__clang__)
 #pragma clang fp contract(off)

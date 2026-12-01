@@ -142,6 +142,46 @@ def test_rapid_edits_undo_redo_use_one_owned_write_chain(settings_editor):
     assert not document.is_dirty
 
 
+def test_editor_vsync_applies_live_and_is_saved_separately_from_player(settings_editor, engine, monkeypatch):
+    from types import SimpleNamespace
+
+    from infernux.application import Application
+    from infernux.engine.engine import Engine
+    from infernux.engine.play_mode import PlayModeState
+
+    controller, document, root, manager = settings_editor
+    host = Engine.__new__(Engine)
+    host._engine = engine
+    host._requested_present_mode = None
+    host._editor_present_mode_before_play = None
+    monkeypatch.setattr(Application, "is_editor", lambda: True)
+    monkeypatch.setattr(Application, "_current_engine", lambda: host)
+    previous_mode, previous_count = engine.get_present_mode(), engine.get_v_sync_count()
+    player_pacing = controller.section("build")["frame_pacing"]
+    try:
+        host._set_editor_vsync(False)
+        host._preserve_editor_present_mode(SimpleNamespace(new_state=PlayModeState.ENTERING))
+        _edit(controller, "build", "editor_vsync", True)
+        assert engine.get_v_sync_count() == 1
+        _settle(controller)
+        assert json.loads((root / "BuildSettings.json").read_text())["editor_vsync"] is True
+        assert not document.is_dirty
+
+        engine.set_v_sync_count(0)
+        host._preserve_editor_present_mode(SimpleNamespace(new_state=PlayModeState.EDIT))
+        assert engine.get_v_sync_count() == 1
+
+        manager.undo()
+        _settle(controller)
+        assert engine.get_v_sync_count() == 0
+        persisted = json.loads((root / "BuildSettings.json").read_text())
+        assert persisted["editor_vsync"] is False
+        assert persisted["frame_pacing"] == player_pacing
+    finally:
+        engine.set_present_mode(previous_mode)
+        engine.set_v_sync_count(previous_count)
+
+
 def test_partial_submission_tracks_the_successful_section(settings_editor):
     from infernux.core.document_store import submit_document_text
 

@@ -227,6 +227,7 @@ class NodeGraphView:
         self.domain_header_nodes: set[str] = set()
         self.runtime_nodes: dict[str, float] = {}
         self.node_subtitles: dict[str, str] = {}
+        self.error_nodes: dict[str, str] = {}
         # Hosts set this to a stable editor-specific namespace (for example
         # ``animfsm.graph``). It keeps generic canvas semantics unambiguous
         # when several graph editors are open in one Editor session.
@@ -256,20 +257,32 @@ class NodeGraphView:
         self._link_drag_press_x: float = 0.0
         self._link_drag_press_y: float = 0.0
 
-        # Node drag
+        # Node drag (supports synchronized multi-node dragging)
         self._dragging_node: bool = False
         self._drag_node_id: str = ""
+        self._drag_node_ids: List[str] = []
+
+        # Box marquee selection
+        self._box_selecting: bool = False
+        self._box_select_start_x: float = 0.0
+        self._box_select_start_y: float = 0.0
+        self._box_select_end_x: float = 0.0
+        self._box_select_end_y: float = 0.0
+        self._box_select_additive: bool = False
+        self._box_select_initial: Tuple[str, ...] = ()
 
         # Canvas panning
         self._panning: bool = False
         self._pan_gesture_before: Optional[Tuple[float, float, float]] = None
         self._zoom_gesture_before: Optional[Tuple[float, float, float]] = None
 
-        # Canvas origin (screen coords)
+        # Canvas origin (screen coords) & last observed cursor
         self._origin_x: float = 0.0
         self._origin_y: float = 0.0
         self._canvas_w: float = 0.0
         self._canvas_h: float = 0.0
+        self._last_mouse_x: float = 0.0
+        self._last_mouse_y: float = 0.0
 
         # Cached layouts
         self._layouts: Dict[str, _NodeLayout] = {}
@@ -346,6 +359,7 @@ class NodeGraphView:
         # canvas context actions and a connection dropped onto empty space.
         self._node_create_request: Optional[dict] = None
         self._node_create_search = SearchQueryModel()
+        self._node_create_selected_idx: int = 0
         self._node_create_focus: bool = False
         self._open_node_create_popup_next_frame: bool = False
         self._inline_control_hovered: bool = False
@@ -373,6 +387,9 @@ class NodeGraphView:
         self._link_drag_uid = ""
         self._dragging_node = False
         self._drag_node_id = ""
+        self._drag_node_ids = []
+        self._box_selecting = False
+        self._box_select_initial = ()
         self._panning = False
         self._pan_gesture_before = None
         self._zoom_gesture_before = None
@@ -385,6 +402,7 @@ class NodeGraphView:
         self._header_color_popup_changed = False
         self._node_create_request = None
         self._node_create_search.clear()
+        self._node_create_selected_idx = 0
         self._node_create_focus = False
         self._open_node_create_popup_next_frame = False
         self._inline_control_hovered = False
@@ -411,6 +429,7 @@ class NodeGraphView:
             return False
         self._dragging_node = False
         self._drag_node_id = ""
+        self._drag_node_ids = []
         return True
 
     def bind_graph(
@@ -1161,13 +1180,41 @@ class NodeGraphView:
             ctx.draw_rect(sx, sy, sx + w, sy + h, *color, 1.5 * z, 0.0)
             ctx.draw_line(sx, sy + hdr_h, sx + w * progress, sy + hdr_h, *color, 2.0 * z)
 
-        # Border — instant hover/selection feedback (no per-frame easing; cheap).
-        if is_selected:
+        # Draw the border without animation for hover, selection, and errors.
+        error_msg = self.error_nodes.get(layout.node.uid, "")
+        mx = ctx.get_mouse_pos_x()
+        my = ctx.get_mouse_pos_y()
+        hovered = (sx <= mx <= sx + w) and (sy <= my <= sy + h)
+        if error_msg:
+            ctx.draw_rect(
+                sx - 1.5 * z,
+                sy - 1.5 * z,
+                sx + w + 1.5 * z,
+                sy + h + 1.5 * z,
+                0.92,
+                0.22,
+                0.22,
+                0.35,
+                3.5 * z,
+                rounding,
+            )
+            ctx.draw_rect(
+                sx,
+                sy,
+                sx + w,
+                sy + h,
+                0.95,
+                0.26,
+                0.26,
+                1.0,
+                (3.0 if is_selected else 2.4) * z,
+                rounding,
+            )
+            if hovered and callable(getattr(ctx, "set_tooltip", None)):
+                ctx.set_tooltip(error_msg)
+        elif is_selected:
             ctx.draw_rect(sx, sy, sx + w, sy + h, *Theme.APPLY_BUTTON, 2.5 * z, rounding)
         else:
-            mx = ctx.get_mouse_pos_x()
-            my = ctx.get_mouse_pos_y()
-            hovered = (sx <= mx <= sx + w) and (sy <= my <= sy + h)
             if hovered:
                 base = Theme.ROLE_BORDER
                 acc = Theme.APPLY_BUTTON
@@ -1239,6 +1286,19 @@ class NodeGraphView:
         if self.on_node_data_changed is not None:
             self.on_node_data_changed(node.uid, field_id, copy.deepcopy(previous), copy.deepcopy(value))
 
+    def _draw_box_selection(self, ctx) -> None:
+        if not self._box_selecting:
+            return
+        x0 = min(self._box_select_start_x, self._box_select_end_x)
+        y0 = min(self._box_select_start_y, self._box_select_end_y)
+        x1 = max(self._box_select_start_x, self._box_select_end_x)
+        y1 = max(self._box_select_start_y, self._box_select_end_y)
+        if (x1 - x0) + (y1 - y0) < 4.0:
+            return
+        acc = Theme.APPLY_BUTTON
+        ctx.draw_filled_rect(x0, y0, x1, y1, acc[0], acc[1], acc[2], 0.14, 0.0)
+        ctx.draw_rect(x0, y0, x1, y1, acc[0], acc[1], acc[2], 0.85, 1.2, 0.0)
+
     def _draw_inline_fields(self, ctx) -> None:
         if self.graph is None:
             return
@@ -1303,6 +1363,7 @@ class NodeGraphView:
             # a submitted item after a cursor restore that can touch the child
             # boundary; otherwise EndChild reports a recoverable layout error.
             ctx.dummy(0.0, 0.0)
+        self._draw_box_selection(ctx)
 
     def _note_inline_control_state(self, ctx) -> None:
         """Record hover/active state of the widget just submitted.
@@ -1316,6 +1377,98 @@ class NodeGraphView:
             self._inline_control_hovered = True
         elif ctx.is_item_hovered():
             self._inline_control_hovered = True
+
+    @staticmethod
+    def _draw_inline_curve_preview(ctx, x0: float, y0: float, w: float, h: float, value, z: float) -> None:
+        """Draw a small preview of the curve on the node canvas."""
+        ctx.draw_filled_rect(x0, y0, x0 + w, y0 + h, *Theme.FRAME_BG, 2.0 * z)
+        raw_keys = value.get("keys", ()) if isinstance(value, dict) else ()
+        pts = []
+        for item in raw_keys:
+            if isinstance(item, dict):
+                t_val = float(item.get("time", 0.0))
+                v_val = float(item.get("value", 0.0))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                t_val = float(item[0])
+                v_val = float(item[1])
+            else:
+                continue
+            pts.append((t_val, v_val))
+        pad = 2.0 * z
+        inner_w = max(1.0, w - 2.0 * pad)
+        inner_h = max(1.0, h - 2.0 * pad)
+        if len(pts) == 1:
+            cy = y0 + pad + inner_h * (1.0 - max(0.0, min(1.0, pts[0][1])))
+            ctx.draw_line(x0 + pad, cy, x0 + pad + inner_w, cy, *Theme.APPLY_BUTTON, 1.4 * z)
+        elif len(pts) >= 2:
+            t_min = pts[0][0]
+            t_span = max(1e-5, pts[-1][0] - t_min)
+            v_min = min(0.0, min(p[1] for p in pts))
+            v_max = max(1.0, max(p[1] for p in pts))
+            v_span = max(1e-5, v_max - v_min)
+            for idx in range(len(pts) - 1):
+                sx0 = x0 + pad + inner_w * max(0.0, min(1.0, (pts[idx][0] - t_min) / t_span))
+                sy0 = y0 + pad + inner_h * (1.0 - max(0.0, min(1.0, (pts[idx][1] - v_min) / v_span)))
+                sx1 = x0 + pad + inner_w * max(0.0, min(1.0, (pts[idx + 1][0] - t_min) / t_span))
+                sy1 = y0 + pad + inner_h * (1.0 - max(0.0, min(1.0, (pts[idx + 1][1] - v_min) / v_span)))
+                ctx.draw_line(sx0, sy0, sx1, sy1, *Theme.APPLY_BUTTON, 1.4 * z)
+        ctx.draw_rect(x0, y0, x0 + w, y0 + h, *Theme.BORDER, 1.0 * z, 2.0 * z)
+
+    @staticmethod
+    def _draw_inline_gradient_preview(ctx, x0: float, y0: float, w: float, h: float, value, z: float) -> None:
+        """Draw a color ramp preview of the gradient on the node canvas."""
+        ctx.draw_filled_rect(x0, y0, x0 + w, y0 + h, *Theme.FRAME_BG, 2.0 * z)
+        raw_keys = value.get("keys", ()) if isinstance(value, dict) else ()
+        stops = []
+        for item in raw_keys:
+            if isinstance(item, dict):
+                t_val = float(item.get("time", 0.0))
+                col = item.get("color", (1.0, 1.0, 1.0, 1.0))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                t_val = float(item[0])
+                col = item[1]
+            else:
+                continue
+            if isinstance(col, (list, tuple)) and len(col) >= 3:
+                rgba = (
+                    max(0.0, min(1.0, float(col[0]))),
+                    max(0.0, min(1.0, float(col[1]))),
+                    max(0.0, min(1.0, float(col[2]))),
+                    max(0.0, min(1.0, float(col[3]) if len(col) >= 4 else 1.0)),
+                )
+                stops.append((max(0.0, min(1.0, t_val)), rgba))
+        if len(stops) == 1:
+            ctx.draw_filled_rect(x0, y0, x0 + w, y0 + h, *stops[0][1], 2.0 * z)
+        elif len(stops) >= 2:
+            slices = 12
+            slice_w = w / slices
+            for s_idx in range(slices):
+                u = (s_idx + 0.5) / slices
+                rgba = stops[-1][1]
+                if u <= stops[0][0]:
+                    rgba = stops[0][1]
+                else:
+                    for k_idx in range(len(stops) - 1):
+                        t0, c0 = stops[k_idx]
+                        t1, c1 = stops[k_idx + 1]
+                        if u <= t1:
+                            f = (u - t0) / max(1e-5, t1 - t0)
+                            rgba = (
+                                c0[0] + (c1[0] - c0[0]) * f,
+                                c0[1] + (c1[1] - c0[1]) * f,
+                                c0[2] + (c1[2] - c0[2]) * f,
+                                c0[3] + (c1[3] - c0[3]) * f,
+                            )
+                            break
+                ctx.draw_filled_rect(
+                    x0 + s_idx * slice_w,
+                    y0,
+                    x0 + (s_idx + 1) * slice_w,
+                    y0 + h,
+                    *rgba,
+                    0.0,
+                )
+        ctx.draw_rect(x0, y0, x0 + w, y0 + h, *Theme.BORDER, 1.0 * z, 2.0 * z)
 
     def _draw_inline_field(
         self, ctx, layout: _NodeLayout, field_def, row_y: float, *, detached: bool = False
@@ -1563,6 +1716,32 @@ class NodeGraphView:
                 if ref_changed is not None:
                     new_value = ref_changed
                 value_shape_matches = True
+            elif data_type == "curve":
+                preview_h = (_NODE_PIN_ROW_H - _PIN_VALUE_BOX_INSET) * self.zoom
+                self._draw_inline_curve_preview(
+                    ctx,
+                    self._origin_x + field_x,
+                    row_y - preview_h * 0.5,
+                    field_w,
+                    preview_h,
+                    value,
+                    z,
+                )
+                ctx.dummy(field_w, preview_h)
+                value_shape_matches = False
+            elif data_type == "gradient":
+                preview_h = (_NODE_PIN_ROW_H - _PIN_VALUE_BOX_INSET) * self.zoom
+                self._draw_inline_gradient_preview(
+                    ctx,
+                    self._origin_x + field_x,
+                    row_y - preview_h * 0.5,
+                    field_w,
+                    preview_h,
+                    value,
+                    z,
+                )
+                ctx.dummy(field_w, preview_h)
+                value_shape_matches = False
             else:
                 return
             self._note_inline_control_state(ctx)
@@ -1793,9 +1972,40 @@ class NodeGraphView:
 
     # ── Link drawing ──────────────────────────────────────────────────
 
+    def _draw_swimlanes(self, ctx) -> None:
+        swimlane_fn = getattr(self.graph, "stage_swimlanes", None)
+        if not callable(swimlane_fn):
+            return
+        z = self.zoom
+        hug_pad = self._stable_pin_hug_pad()
+        for lane in swimlane_fn():
+            sx0, sy0 = self.graph_to_screen(float(lane["x_min"]), float(lane["y_min"]))
+            sx1, sy1 = self.graph_to_screen(float(lane["x_max"]), float(lane["y_max"]))
+            sx1 += hug_pad
+            col = lane["color"]
+            ctx.draw_filled_rect(sx0, sy0, sx1, sy1, col[0], col[1], col[2], 0.08, 4.0 * z)
+            ctx.draw_rect(sx0, sy0, sx1, sy1, col[0], col[1], col[2], 0.28, 1.0 * z, 4.0 * z)
+            hdr_h = 20.0 * z
+            ctx.draw_text_aligned(
+                sx0 + 10.0 * z,
+                sy0 + 2.0 * z,
+                sx1 - 10.0 * z,
+                sy0 + hdr_h,
+                str(lane["title"]).upper(),
+                col[0] + (1.0 - col[0]) * 0.45,
+                col[1] + (1.0 - col[1]) * 0.45,
+                col[2] + (1.0 - col[2]) * 0.45,
+                0.75,
+                0.0,
+                0.5,
+                self._zoom_font(_SUBTITLE_FONT),
+                True,
+            )
+
     def _draw_links(self, ctx) -> None:
         if self.graph is None:
             return
+        self._draw_swimlanes(ctx)
 
         # Pre-compute hovered link
         mx = ctx.get_mouse_pos_x()
@@ -2119,23 +2329,92 @@ class NodeGraphView:
 
     # ── Interaction ───────────────────────────────────────────────────
 
+    def _nodes_in_screen_rect(
+        self, x0: float, y0: float, x1: float, y1: float
+    ) -> Tuple[str, ...]:
+        rx0, rx1 = (x0, x1) if x0 <= x1 else (x1, x0)
+        ry0, ry1 = (y0, y1) if y0 <= y1 else (y1, y0)
+        hits: List[str] = []
+        for uid, layout in self._layouts.items():
+            if (
+                layout.sx + layout.w >= rx0
+                and layout.sx <= rx1
+                and layout.sy + layout.h >= ry0
+                and layout.sy <= ry1
+            ):
+                hits.append(uid)
+        return tuple(hits)
+
     def _handle_interaction(self, ctx, canvas_hovered, canvas_w, canvas_h):
+        from infernux.engine.ui.imgui_keys import KEY_LEFT_SHIFT, KEY_RIGHT_SHIFT
+
         mx = ctx.get_mouse_pos_x()
         my = ctx.get_mouse_pos_y()
+        self._last_mouse_x = float(mx)
+        self._last_mouse_y = float(my)
 
-        # Space: open the node-create palette at the canvas centre (Unity
-        # Shader Graph style). Only while hovering the canvas and not editing
-        # an inline value so the palette search box keeps Space.
+        # Space: open the node-create palette at the mouse cursor when inside
+        # the canvas (falling back to canvas centre). Only while hovering the
+        # canvas and not editing an inline value so the search box keeps Space.
         if (
             canvas_hovered
             and not self._inline_control_active
             and ctx.is_key_pressed(KEY_SPACE)
         ):
             if self.graph is not None and self._node_create_request is None:
-                cx = self._origin_x + canvas_w * 0.5
-                cy = self._origin_y + canvas_h * 0.5
-                gx, gy = self.screen_to_graph(cx, cy)
+                if (
+                    self._origin_x <= mx <= self._origin_x + canvas_w
+                    and self._origin_y <= my <= self._origin_y + canvas_h
+                ):
+                    sx, sy = mx, my
+                else:
+                    sx = self._origin_x + canvas_w * 0.5
+                    sy = self._origin_y + canvas_h * 0.5
+                gx, gy = self.screen_to_graph(sx, sy)
                 self._request_node_creation(gx, gy)
+            return
+
+        # Marquee box selection on empty canvas drag
+        if self._box_selecting:
+            self._box_select_end_x = float(mx)
+            self._box_select_end_y = float(my)
+            drag_dist = abs(mx - self._box_select_start_x) + abs(
+                my - self._box_select_start_y
+            )
+            if ctx.is_mouse_button_down(0):
+                if drag_dist >= 4.0:
+                    hits = self._nodes_in_screen_rect(
+                        self._box_select_start_x,
+                        self._box_select_start_y,
+                        mx,
+                        my,
+                    )
+                    target_sel = (
+                        tuple(dict.fromkeys((*self._box_select_initial, *hits)))
+                        if self._box_select_additive
+                        else hits
+                    )
+                    self.request_selection(target_sel, "", record_history=False)
+                    if self.on_node_selected:
+                        self.on_node_selected(target_sel[-1] if target_sel else "")
+                return
+            self._box_selecting = False
+            if drag_dist >= 4.0:
+                hits = self._nodes_in_screen_rect(
+                    self._box_select_start_x,
+                    self._box_select_start_y,
+                    mx,
+                    my,
+                )
+                target_sel = (
+                    tuple(dict.fromkeys((*self._box_select_initial, *hits)))
+                    if self._box_select_additive
+                    else hits
+                )
+                self.request_selection(target_sel, "", record_history=True)
+                if self.on_node_selected:
+                    self.on_node_selected(target_sel[-1] if target_sel else "")
+            self._box_select_initial = ()
             return
 
         # Pin dragging
@@ -2166,7 +2445,7 @@ class NodeGraphView:
                 return
             return
 
-        # Node dragging (divide delta by zoom)
+        # Node dragging (synchronized across all selected nodes, divide delta by zoom)
         if self._dragging_node:
             if self.on_node_drag_start is None or self.on_node_drag_end is None:
                 self.cancel_node_drag()
@@ -2174,14 +2453,18 @@ class NodeGraphView:
             if ctx.is_mouse_button_down(0):
                 dx = ctx.get_mouse_drag_delta_x(0)
                 dy = ctx.get_mouse_drag_delta_y(0)
-                node = self.graph.find_node(self._drag_node_id) if self.graph else None
-                if node:
-                    node.pos_x += dx / self.zoom
-                    node.pos_y += dy / self.zoom
+                move_ids = self._drag_node_ids or [self._drag_node_id]
+                if self.graph:
+                    for uid in move_ids:
+                        node = self.graph.find_node(uid)
+                        if node is not None:
+                            node.pos_x += dx / self.zoom
+                            node.pos_y += dy / self.zoom
                 ctx.reset_mouse_drag_delta(0)
             else:
                 ended_id = self._drag_node_id
                 self._dragging_node = False
+                self._drag_node_ids = []
                 if self.on_node_drag_end:
                     self.on_node_drag_end(ended_id)
             return
@@ -2289,19 +2572,27 @@ class NodeGraphView:
             # Nodes
             hit_uid = self._hit_test_node(mx, my)
             if hit_uid:
-                self._notify_before_selection_change()
                 additive = (
                     ctx.is_key_down(KEY_LEFT_CTRL)
                     or ctx.is_key_down(KEY_RIGHT_CTRL)
                 )
-                selected = self._selection_after_node_click(
-                    self.selected_nodes,
-                    hit_uid,
-                    additive=additive,
+                preserve_multi = (
+                    not additive
+                    and hit_uid in self.selected_nodes
+                    and len(self.selected_nodes) > 1
                 )
-                self.request_selection(selected, "")
-                if self.on_node_selected:
-                    self.on_node_selected(selected[-1] if selected else "")
+                if preserve_multi:
+                    selected = tuple(self.selected_nodes)
+                else:
+                    self._notify_before_selection_change()
+                    selected = self._selection_after_node_click(
+                        self.selected_nodes,
+                        hit_uid,
+                        additive=additive,
+                    )
+                    self.request_selection(selected, "")
+                    if self.on_node_selected:
+                        self.on_node_selected(selected[-1] if selected else "")
                 if hit_uid not in selected:
                     return
                 consumed = False
@@ -2314,6 +2605,15 @@ class NodeGraphView:
                 ):
                     self._dragging_node = True
                     self._drag_node_id = hit_uid
+                    self._drag_node_ids = (
+                        [
+                            uid
+                            for uid in selected
+                            if self.graph.find_node(uid) is not None
+                        ]
+                        if self.graph
+                        else [hit_uid]
+                    )
                     self.on_node_drag_start(hit_uid)
                 return
 
@@ -2335,11 +2635,25 @@ class NodeGraphView:
                             self._arm_link_reconnect(link, mx, my)
                 return
 
-            # Empty space — deselect
-            self._notify_before_selection_change()
-            self.request_selection((), "")
-            if self.on_node_selected:
-                self.on_node_selected("")
+            # Empty space — arm marquee box selection (and immediately deselect if non-additive)
+            additive_box = bool(
+                ctx.is_key_down(KEY_LEFT_CTRL)
+                or ctx.is_key_down(KEY_RIGHT_CTRL)
+                or ctx.is_key_down(KEY_LEFT_SHIFT)
+                or ctx.is_key_down(KEY_RIGHT_SHIFT)
+            )
+            self._box_selecting = True
+            self._box_select_start_x = float(mx)
+            self._box_select_start_y = float(my)
+            self._box_select_end_x = float(mx)
+            self._box_select_end_y = float(my)
+            self._box_select_additive = additive_box
+            self._box_select_initial = tuple(self.selected_nodes)
+            if not additive_box:
+                self._notify_before_selection_change()
+                self.request_selection((), "")
+                if self.on_node_selected:
+                    self.on_node_selected("")
 
     # ── Hit testing ───────────────────────────────────────────────────
 
@@ -2548,6 +2862,7 @@ class NodeGraphView:
         if self.on_node_creation_requested is not None:
             self.on_node_creation_requested(dict(self._node_create_request))
         self._node_create_search.clear()
+        self._node_create_selected_idx = 0
         self._node_create_focus = True
         self._open_node_create_popup_next_frame = True
 
@@ -2695,6 +3010,13 @@ class NodeGraphView:
         }
 
     def _draw_node_create_popup(self, ctx) -> None:
+        from infernux.engine.ui.imgui_keys import (
+            KEY_DOWN_ARROW,
+            KEY_ENTER,
+            KEY_UP_ARROW,
+        )
+        from infernux.particle.nodes import node_search_aliases
+
         popup_id = "##shared_node_create_palette"
         if self._open_node_create_popup_next_frame:
             ctx.open_popup(popup_id)
@@ -2707,22 +3029,50 @@ class NodeGraphView:
             if self._node_create_focus:
                 ctx.set_keyboard_focus_here()
                 self._node_create_focus = False
+            prev_query = self._node_create_search.query
             search_text = ctx.input_text_with_hint(
                 "##node_create_search",
                 t("node_graph.search_nodes"),
-                self._node_create_search.query,
+                prev_query,
                 160,
             )
             self._node_create_search.set_query(search_text)
+            if search_text != prev_query:
+                self._node_create_selected_idx = 0
             grouped: Dict[str, List[NodeCreationEntry]] = {}
             for entry in self._creation_entries(request):
+                aliases = str(node_search_aliases(entry.type_id))
                 haystack = (
-                    f"{entry.label} {entry.key} {entry.type_id} {entry.category}"
+                    f"{entry.label} {entry.key} {entry.type_id} {entry.category} {aliases}"
                     .casefold()
                 )
                 if not self._node_create_search.matches_normalized(haystack):
                     continue
                 grouped.setdefault(entry.category or "NODE", []).append(entry)
+            ordered_enabled: List[NodeCreationEntry] = []
+            for category in sorted(grouped):
+                for entry in sorted(
+                    grouped[category], key=lambda item: item.label.casefold()
+                ):
+                    if entry.enabled:
+                        ordered_enabled.append(entry)
+            highlighted: Optional[NodeCreationEntry] = None
+            if ordered_enabled:
+                self._node_create_selected_idx = max(
+                    0, min(self._node_create_selected_idx, len(ordered_enabled) - 1)
+                )
+                if ctx.is_key_pressed(KEY_DOWN_ARROW):
+                    self._node_create_selected_idx = (
+                        self._node_create_selected_idx + 1
+                    ) % len(ordered_enabled)
+                elif ctx.is_key_pressed(KEY_UP_ARROW):
+                    self._node_create_selected_idx = (
+                        self._node_create_selected_idx - 1
+                    ) % len(ordered_enabled)
+                highlighted = ordered_enabled[self._node_create_selected_idx]
+                if ctx.is_key_pressed(KEY_ENTER):
+                    selected = highlighted
+                    ctx.close_current_popup()
             # Fixed-height scrollable result list so a large node catalog never
             # blows up the palette beyond the viewport.
             list_h = 260.0 * max(1.0, self.zoom)
@@ -2735,7 +3085,9 @@ class NodeGraphView:
                         ):
                             if not entry.enabled:
                                 ctx.begin_disabled(True)
-                            entry_selected = ctx.selectable(entry.label, False)
+                            entry_selected = ctx.selectable(
+                                entry.label, entry == highlighted
+                            )
                             self._record_semantic_item(
                                 ctx,
                                 "selectable",

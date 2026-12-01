@@ -34,9 +34,9 @@ class AsyncTransferContext
                                                 rhi::QueueRole submissionRole, bool publishInFlight = true);
 
     /**
-     * @brief Tear down all pooled fences / command buffers.
+     * @brief Tear down pooled fences and command buffers.
      *
-     * Must be called BEFORE the owning device is destroyed. Idempotent.
+     * Call before destroying the device. Repeated calls are safe.
      */
     INFERNUX_VULKAN_BACKEND_API void Destroy() noexcept;
 

@@ -13,6 +13,41 @@
 namespace infernux::rhi
 {
 
+/// Render graph attachments span the complete image, including array layers.
+[[nodiscard]] inline TextureViewDesc WholeTexture2DView(const TextureDesc &desc, TextureAspect aspect) noexcept
+{
+    TextureViewDesc view;
+    view.dimension = desc.depthOrLayers == 1 ? TextureViewDimension::Texture2D : TextureViewDimension::Texture2DArray;
+    view.format = desc.format;
+    view.aspect = aspect;
+    view.mipCount = desc.mipLevels;
+    view.layerCount = desc.depthOrLayers;
+    return view;
+}
+
+template <typename CreateImage>
+[[nodiscard]] TextureAllocation CreateTextureWithView(Device &device, const TextureDesc &desc, TextureViewDesc &view,
+                                                       const CreateImage &createImage)
+{
+    view.texture = createImage(desc);
+    if (!view.texture.IsValid())
+        return {};
+    const auto handle = device.CreateTextureView(view);
+    if (!handle.IsValid()) {
+        device.Release(view.texture);
+        view.texture = {};
+        return {};
+    }
+    return {view.texture, handle};
+}
+
+/// Only complete single-mip, single-layer 2D images enter the graph alias planner.
+[[nodiscard]] inline std::array<uint64_t, 5> Texture2DAliasClass(const TextureDesc &desc) noexcept
+{
+    return {static_cast<uint64_t>(desc.format), desc.width, desc.height, static_cast<uint64_t>(desc.samples),
+            static_cast<uint64_t>(desc.usage)};
+}
+
 class TextureResource final
 {
   public:
@@ -23,6 +58,29 @@ class TextureResource final
           m_format(format), m_viewDesc(viewDesc), m_residentBytes(residentBytes)
     {
         m_viewDesc.texture = texture;
+    }
+
+    /// Adopt a graph attachment whose backend owns the submission retirement policy.
+    template <typename Retire>
+    [[nodiscard]] static std::shared_ptr<TextureResource>
+    AdoptAttachment(Device &device, TextureAllocation allocation, uint64_t residentBytes,
+                    TextureViewDesc viewDesc, Retire retire)
+    {
+        auto release = [retire](TextureResource *resource) {
+            const std::unique_ptr<TextureResource> owned(resource);
+            resource->m_device = nullptr;
+            const TextureAllocation storage{resource->m_texture, resource->m_view};
+            if (const auto &lifetime = resource->m_lifetime) {
+                std::shared_lock lock(lifetime->gate);
+                if (lifetime->alive.load(std::memory_order_acquire))
+                    retire(storage);
+            } else {
+                retire(storage);
+            }
+        };
+        auto *resource = new TextureResource(device, allocation.texture, allocation.view, {}, residentBytes,
+                                             viewDesc.format, viewDesc);
+        return {resource, std::move(release)};
     }
 
     ~TextureResource()

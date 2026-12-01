@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ParticleGpuDrawRegistry.h"
+#include "ParticleViewGraph.h"
 
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/rhi/RhiCommand.h>
@@ -9,9 +9,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace infernux
 {
+class RhiRenderGraph;
 struct RenderViewData;
 }
 
@@ -33,7 +35,10 @@ class RhiParticleViewExecutor final
     RhiParticleViewExecutor(const RhiParticleViewExecutor &) = delete;
     RhiParticleViewExecutor &operator=(const RhiParticleViewExecutor &) = delete;
 
-    void RecordPreparation(const rhi::CommandEncoder &encoder, const RenderViewData &view);
+    [[nodiscard]] bool PreparePipelines(const RhiRenderGraph &graph, const RenderViewData &view,
+                                        rhi::BindingLayoutHandle viewLayout);
+    [[nodiscard]] std::shared_ptr<const ParticleViewGraphEmitters> PrepareGraphWork();
+    [[nodiscard]] std::optional<ParticleViewFrame> GraphFrame(const RenderViewData &view) const;
 
     [[nodiscard]] bool RecordDraw(const rhi::GraphicsCommandEncoder &encoder, const RenderViewData &view,
                                   const ShaderViewBindings &bindings, const MaterialPassPipelineDescriptor &target,

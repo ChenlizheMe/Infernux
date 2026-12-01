@@ -1599,16 +1599,9 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     def poll_deferred_load(self):
         """Execute a pending deferred scene load/new/prefab-exit.
 
-        Called by the engine's post-draw maintenance, including frames with
-        no presentation. The one-frame delay
-        between _begin_deferred_open/new and this method gives the
-        current frame's GPU submission a chance to complete before
-        _prepare_native_scene_swap() calls WaitForGpuIdle(), which
-        performs a full vkDeviceWaitIdle + FlushDeletionQueue.
-
-        The old scene's texture naturally remains in the render target
-        until the new scene's first Execute() overwrites it, so no
-        placeholder or extra-frame delay is needed.
+        Called at the post-draw owner safe point, including frames without
+        presentation. Submitted views retain their resources until their GPU
+        receipts complete.
         """
         if self._deferred_unload_world_id is not None:
             if self._scene_transaction is not None or self._additive_scene_transaction is not None:
@@ -1822,7 +1815,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
     # ------------------------------------------------------------------
 
     def _prepare_native_scene_swap(self):
-        """Clear native editor state and drain GPU work before scene replacement."""
+        """Release the active world's view bindings before replacing its objects."""
         if not self._engine:
             return
 
@@ -1843,12 +1836,10 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         except Exception as exc:
             Debug.log_warning(f"Failed to clear gizmo icons: {exc}")
 
-        try:
-            self._engine.wait_for_gpu_idle()
-        except Exception as exc:
-            Debug.log_warning(f"Failed to drain GPU before scene switch: {exc}")
+        if self._engine.has_renderer:
+            self._engine._retire_active_scene_views()
 
-    def _create_open_scene_transaction(self, path: str):
+    def _create_open_scene_transaction(self, path: str, *, publish_disk_scripts=True):
         """Build a path-backed transaction without mutating the live scene."""
         if not path or not os.path.isfile(path):
             self._scene_load_failed(path, f"Scene file not found: {path}")
@@ -1887,6 +1878,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             native_engine=self._native_engine_for_close(),
             clear_registries=True,
             before_commit=before_commit,
+            publish_disk_scripts=publish_disk_scripts,
             prepare_content=lambda: self._prepare_open_scene_content(scene, path),
         )
 
@@ -1974,7 +1966,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             self.sync_all_prefab_instances(scene)
             reconciled = synchronize_scene_model_instances(scene, mark_dirty=False)
             if not runtime_load and self._engine is not None and self._engine.has_renderer:
-                self._engine._prepare_scene_render_assets()
+                self._engine._prepare_scene_render_assets(wait_for_mesh_uploads=False)
                 from infernux.components.particle_system import ParticleSystem
                 from infernux.engine.runtime_screen_ui import _prepare_authoring_screen_materials
 
@@ -2152,14 +2144,15 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             record_navigation=False,
             preserve_document=True,
             file_state=transaction.file_state,
-            document_reconciliation_count=transaction.document_reconciliation_count,
             content_prepared=True,
-            content_reconciliation_count=transaction.content_reconciliation_count,
         ):
             return DocumentActionResult(DocumentActionStatus.FAILED, message=self._last_scene_load["error"])
         return DocumentActionResult(
             DocumentActionStatus.APPLIED,
             durable_file_state=transaction.file_state,
+            content_reconciled=bool(
+                transaction.document_reconciliation_count or transaction.content_reconciliation_count
+            ),
         )
 
     def request_external_reload(self, *, document_id: str, resource_path: str, automatic: bool = False):
@@ -2241,6 +2234,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
         )
         message = ""
         file_state = None
+        content_reconciled = False
         try:
             result = self.reload_from_resource(
                 document_id=document_id,
@@ -2251,6 +2245,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             if isinstance(result, DocumentActionResult):
                 success = result.accepted
                 file_state = result.durable_file_state
+                content_reconciled = result.content_reconciled
             if not success:
                 message = (self._last_scene_load["error"]
                            or "the current scene could not be replaced from disk")
@@ -2263,6 +2258,7 @@ class SceneFileManager(ScenePrefabMixin, SceneSaveMixin):
             success=success,
             message=message,
             durable_file_state=file_state,
+            content_reconciled=content_reconciled,
         )
         return 1
 

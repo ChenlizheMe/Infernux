@@ -163,18 +163,9 @@ inline constexpr std::array<TextureFormatInfo, 16> kTextureFormats{{
 }
 
 /**
- * @brief Lightweight C++ asset representing a texture's import settings.
+ * @brief Store texture identity and import settings from the asset metadata.
  *
- * InxTexture does NOT hold GPU resources (VkImage, VkImageView, etc.).
- * Those remain owned by the renderer's GPU texture cache (InxVkCoreModular).
- *
- * InxTexture is managed by AssetRegistry and provides:
- *   - Cached import settings from the .meta file (sRGB, mipmaps, texture_type)
- *   - GUID / file-path identity
- *   - In-place reload so all holders see updated metadata
- *
- * This decouples metadata reading from the per-frame render path,
- * avoiding repeated .meta file I/O in ResolveTextureForMaterial().
+ * Reload updates the metadata in place. The renderer manages GPU textures.
  */
 class InxTexture
 {

@@ -1,6 +1,6 @@
 // Material publications must survive both delayed recording and queued frames.
 #include <SDL3/SDL.h>
-#include <function/renderer/MaterialDescriptor.h>
+#include <function/renderer/vk/runtime/MaterialDescriptor.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VkPipelineHelpers.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>

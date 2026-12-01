@@ -133,7 +133,7 @@ class DirectResourceReferences
             return;
         }
         if (type == "BoxCollider" || type == "SphereCollider" || type == "CapsuleCollider" ||
-            type == "CylinderCollider" || type == "MeshCollider") {
+            type == "CylinderCollider" || type == "MeshCollider" || type == "HeightfieldCollider") {
             const std::string guid = data.at("physic_material_guid").get<std::string>();
             if (!guid.empty())
                 RequireAsset(guid, ResourceType::PhysicMaterial, path + ".physic_material_guid");

@@ -57,6 +57,7 @@ def test_game_view_reuses_screen_request_and_republishes_changed_pointer_geometr
     panel = SimpleNamespace(
         window_id="game_view",
         _screen_consumers={},
+        _hidden_authoring_world=0,
         _render_output={"filter": "linear"},
         _engine=SimpleNamespace(
             _request_game_screen=lambda consumer, world, width, height, *, nearest:

@@ -8,7 +8,7 @@ from PySide6.QtCore import QThread, Signal, Slot, QObject, QTimer, Qt
 from model.project_model import ProjectModel
 from hub_utils import HubLaunchContext, is_project_open, write_project_lock, remove_project_lock
 from project_paths import ProjectPathError
-from project_python_runtime import project_runtime_executable, project_runtime_exists
+from project_python_runtime import project_runtime_executable, project_runtime_exists, project_venv_executable
 from i18n import tr
 from view import dialogs
 from view.forge import toast
@@ -96,7 +96,7 @@ class CustomProgressDialog(QDialog):
         if index <= self._current:
             return
         self._current = index
-        for position, (led, text, state) in enumerate(self._steps):
+        for position, (led, _text, state) in enumerate(self._steps):
             if position < index:
                 led.set_kind("ok")
                 state.setText(tr("DONE"))
@@ -183,6 +183,7 @@ class LaunchPreparationWorker(QObject):
         self.lock_token = uuid.uuid4().hex
         self.editor_runtime = None
         self.uses_project_runtime = False
+        self.reuses_project_venv = False
 
     def run(self):
         reserved = False
@@ -203,6 +204,17 @@ class LaunchPreparationWorker(QObject):
             # runtime preparation as well as the subsequent editor launch.
             write_project_lock(project_path, os.getpid(), self.lock_token, "editor", "preparing")
             reserved = True
+
+            if os.path.lexists(os.path.join(project_path, ".venv")):
+                python_exe = project_venv_executable(project_path)
+                if not os.path.isfile(python_exe):
+                    raise RuntimeError(tr("Restore the project's Python executable at {path} before launching.",
+                                          path=python_exe))
+                self.reuses_project_venv = True
+                self.uses_project_runtime = self.launch_context.uses_installed_versions
+                self.progress.emit("Using project virtual environment...", 9)
+                self.finished.emit(python_exe)
+                return
 
             self.progress.emit("Checking engine version...", 4)
             python_version = ProjectModel.get_project_python_version(project_path)
@@ -241,15 +253,10 @@ class LaunchPreparationWorker(QObject):
                 python_exe = project_runtime_executable(project_path, python_version)
                 self.uses_project_runtime = True
             else:
-                # A source-launched Hub is a development/test frontend for the
-                # Python environment that started it.  Infernux is therefore
-                # already supplied by that environment; consulting the Hub
-                # install catalog or trying to locate/install a wheel would
-                # incorrectly turn this path back into the packaged-Hub flow.
                 self.progress.emit("Using current development environment...", 7)
+                python_exe = sys.executable
                 self.progress.emit("Updating editor integration...", 9)
                 self.model._create_vscode_workspace(project_path)
-                python_exe = sys.executable
 
             if self.uses_project_runtime and sys.platform == "win32":
                 from python_execution import editor_python_runtime, python_executable_path, requires_short_windows_host
@@ -362,9 +369,20 @@ class ControlPaneViewModel(QObject):
                     "INFERNUX_NATIVE_MODULE_DIR": None,
                     "INFERNUX_GPU_JIT_VENDOR_DIR": None,
                 } if project_runtime else None
+                if worker.reuses_project_venv:
+                    scripts = os.path.dirname(python_exe)
+                    runtime_env = {
+                        **(runtime_env or {}),
+                        "PYTHONHOME": None,
+                        "VIRTUAL_ENV": os.path.dirname(scripts),
+                        "PATH": scripts + os.pathsep + os.environ.get("PATH", ""),
+                    }
                 splash.launch(
                     python_exe,
-                    editor_launch_script(installed=project_runtime),
+                    editor_launch_script(
+                        installed=project_runtime,
+                        prepare_dependencies=not worker.reuses_project_venv,
+                    ),
                     project_path,
                     detached=self.launch_context.uses_installed_versions,
                     extra_env=runtime_env,

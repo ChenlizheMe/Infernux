@@ -9,6 +9,37 @@ from dataclasses import dataclass
 from .shader_library import ShaderEmitter
 from .shader_types import BUFFER_ELEMENTS, BUFFER_TYPES, RESOURCE_TYPES
 
+_UI_KEYWORDS = {
+    "section", "tooltip", "slider", "step", "choices", "inline",
+    "st", "indent", "visible_if", "enabled_if", "hidden",
+}
+_INLINE_HOST_KINDS = {"texture_2d", "bool"}
+_INLINE_TARGET_KINDS = {"float", "int", "uint", "bool", "color"}
+_SCALAR_CONDITION_TYPES = (bool, int, float, str)
+
+
+def _normalize_condition_spec(spec):
+    if isinstance(spec, (tuple, list)) and len(spec) == 2:
+        expected = spec[1]
+        if isinstance(expected, list):
+            expected = tuple(expected)
+        return (spec[0], expected)
+    return spec
+
+
+def _is_valid_condition_spec(spec) -> bool:
+    if isinstance(spec, str):
+        return bool(spec.removeprefix("!"))
+    if isinstance(spec, tuple) and len(spec) == 2:
+        field_name, expected = spec
+        if not isinstance(field_name, str) or not field_name or field_name.startswith("!"):
+            return False
+        if isinstance(expected, tuple):
+            return bool(expected) and all(isinstance(item, _SCALAR_CONDITION_TYPES) for item in expected)
+        return isinstance(expected, _SCALAR_CONDITION_TYPES)
+    return False
+
+
 @dataclass(frozen=True)
 class ShaderParameter:
     name: str
@@ -19,6 +50,17 @@ class ShaderParameter:
     hdr: bool = False
     internal: bool = False
     stages: tuple[str, ...] = ("fragment",)
+    section: str | None = None
+    tooltip: str | None = None
+    slider: bool = True
+    step: float | None = None
+    choices: tuple[str, ...] | None = None
+    inline: str | None = None
+    st: bool = False
+    indent: int = 0
+    visible_if: str | tuple[str, object] | None = None
+    enabled_if: str | tuple[str, object] | None = None
+    hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,11 +189,29 @@ class ParameterAuthor(ShaderEmitter):
         values = {keyword.arg: self.literal(keyword.value) for keyword in call.keywords}
         if call.args:
             self.error(call, "Declare the parameter's default with default=...")
-        unknown = values.keys() - {"default", "label", "range", "hdr"}
+        unknown = values.keys() - ({"default", "label", "range", "hdr"} | _UI_KEYWORDS)
         if unknown:
             self.error(call, "Unknown shader parameter metadata: " + ", ".join(sorted(unknown)))
-        value = ShaderParameter(name, kind, values.get("default", _DEFAULTS[kind]), values.get("label", name),
-                                values.get("range"), values.get("hdr", False))
+        choices = values.get("choices")
+        if choices is not None and isinstance(choices, list):
+            choices = tuple(choices)
+        visible_if = _normalize_condition_spec(values.get("visible_if"))
+        enabled_if = _normalize_condition_spec(values.get("enabled_if"))
+        value = ShaderParameter(
+            name, kind, values.get("default", _DEFAULTS[kind]), values.get("label", name),
+            values.get("range"), values.get("hdr", False),
+            section=values.get("section"),
+            tooltip=values.get("tooltip"),
+            slider=values.get("slider", True),
+            step=values.get("step"),
+            choices=choices,
+            inline=values.get("inline"),
+            st=values.get("st", False),
+            indent=values.get("indent", 0),
+            visible_if=visible_if,
+            enabled_if=enabled_if,
+            hidden=values.get("hidden", False),
+        )
         self.validate_default(value, call)
         self.fields[name] = value
         self.types["self." + name] = (RESOURCE_TYPES["Color2D"] if kind == "texture_2d" else
@@ -192,6 +252,58 @@ class ParameterAuthor(ShaderEmitter):
                 type(bound) is int and minimum <= bound <= maximum for bound in field.range
             ):
                 self.error(node, "Integer slider bounds must be integers within the declared type", code="author.parameter")
+        if field.section is not None and not isinstance(field.section, str):
+            self.error(node, "Parameter section must be a string", code="author.parameter")
+        if field.tooltip is not None and not isinstance(field.tooltip, str):
+            self.error(node, "Parameter tooltip must be a string", code="author.parameter")
+        if type(field.slider) is not bool:
+            self.error(node, "Parameter slider must be a boolean", code="author.parameter")
+        if type(field.hidden) is not bool:
+            self.error(node, "Parameter hidden flag must be a boolean", code="author.parameter")
+        if type(field.indent) is not int or not (0 <= field.indent <= 4):
+            self.error(node, "Parameter indent must be an integer between 0 and 4", code="author.parameter")
+        if field.step is not None and (not numeric(field.step) or not math.isfinite(field.step) or field.step <= 0):
+            self.error(node, "Parameter step must be a positive finite number", code="author.parameter")
+        if field.st and kind != "vec4":
+            self.error(node, "Tiling/offset st=True requires a vec4 parameter", code="author.parameter")
+        if field.choices is not None:
+            if kind not in {"int", "uint"}:
+                self.error(node, "Parameter choices require an int or uint parameter", code="author.parameter")
+            if not isinstance(field.choices, tuple) or not field.choices or not all(isinstance(c, str) for c in field.choices):
+                self.error(node, "Parameter choices must be a non-empty sequence of strings", code="author.parameter")
+        if field.inline is not None:
+            if kind not in _INLINE_HOST_KINDS:
+                self.error(node, "Parameter inline=... requires a texture_2d or bool host parameter", code="author.parameter")
+            if not isinstance(field.inline, str) or not field.inline:
+                self.error(node, "Parameter inline=... must name a companion parameter", code="author.parameter")
+        for attr in ("visible_if", "enabled_if"):
+            cond = getattr(field, attr)
+            if cond is not None and not _is_valid_condition_spec(cond):
+                self.error(node, f"Parameter {attr} must be 'field', '!field', or ('field', expected)", code="author.parameter")
+
+    @staticmethod
+    def validate_parameter_ui(author):
+        """Validate cross-parameter UI references without affecting GPU codegen."""
+        fields = {name: field for name, field in author.fields.items() if isinstance(field, ShaderParameter)}
+        inline_targets: set[str] = set()
+        for name, field in fields.items():
+            node = author.field_nodes.get(name)
+            if field.inline is not None:
+                target = fields.get(field.inline)
+                if target is None or field.inline == name:
+                    author.error(node, f"Parameter {name!r} inline target {field.inline!r} is not declared", code="author.parameter")
+                if target.kind not in _INLINE_TARGET_KINDS:
+                    author.error(node, f"Parameter {field.inline!r} of kind {target.kind!r} cannot be rendered inline", code="author.parameter")
+                if field.inline in inline_targets:
+                    author.error(node, f"Parameter {field.inline!r} is inlined by multiple host fields", code="author.parameter")
+                inline_targets.add(field.inline)
+            for attr in ("visible_if", "enabled_if"):
+                cond = getattr(field, attr)
+                if cond is None:
+                    continue
+                target_name = (cond[0] if isinstance(cond, tuple) else cond.removeprefix("!"))
+                if target_name not in fields or target_name == name:
+                    author.error(node, f"Parameter {name!r} {attr} target {target_name!r} is not declared", code="author.parameter")
 
     def visit_Attribute(self, node):
         if isinstance(node.value, ast.Name) and node.value.id == "self":

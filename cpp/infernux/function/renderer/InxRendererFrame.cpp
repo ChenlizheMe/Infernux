@@ -1,5 +1,10 @@
-#include "InxRenderer.h"
 #include "CaptureService.h"
+#include "InxRenderer.h"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include "gui/PreviewImage.h"
 #include <core/math/DepthConvention.h>
 #include <core/types/ShaderBuildStatistics.h>
@@ -10,7 +15,6 @@
 #include "EditorTools.h"
 #include "GameScreenOutputs.h"
 #include "GizmosDrawCallBuffer.h"
-#include "InxVkCoreModular.h"
 #include "MsaaPolicy.h"
 #include "OutlineRenderer.h"
 #include "ScenePickingService.h"
@@ -21,7 +25,6 @@
 #include "gui/InxGUIContext.h"
 #include "gui/InxGUISemantics.h"
 #include "gui/InxScreenUIRenderer.h"
-#include "gui/UIMaterialTextureResolver.h"
 #include "particle/ParticleGpuBounds.h"
 #include "particle/ParticleGpuCollisionScene.h"
 #include "particle/ParticleGpuCuller.h"
@@ -31,12 +34,10 @@
 #include "particle/ParticleGpuSorter.h"
 #include "particle/ParticleGpuSystemManager.h"
 #include "particle/ParticleSceneSources.h"
+#include "rhi/RhiBackendHost.h"
 #include "rhi/RhiComputeBuffer.h"
 #include "rhi/RhiComputeHost.h"
 #include "rhi/RhiRenderTexture.h"
-#include "vk/RenderGraph.h"
-#include "vk/RhiVulkanTypes.h"
-#include "vk/VkHandle.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <charconv>
@@ -223,12 +224,12 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     m_frameDetailTiming = {};
 #endif
 
-    // NOTE: do NOT reset m_lastGameRenderMs here — Python panels read it
-    // during BuildFrame() which runs BEFORE the game camera render pass.
-    // The value from the previous frame is the correct one for display.
+    // Keep the previous Game render time for Python panels.
+    // They read it during BuildFrame(), before the Game camera pass.
 
     // Window events
     const auto inputStart = samplePerformanceFrame ? FrameClock::now() : FrameClock::time_point{};
+    m_view->SetRuntimePlayActive(SceneManager::Instance().IsPlaying());
     m_view->ProcessEvent(pace, samplePerformanceFrame || INFERNUX_FRAME_PROFILE);
     if (samplePerformanceFrame) {
         performanceSample.inputMs = std::chrono::duration<double, std::milli>(FrameClock::now() - inputStart).count();
@@ -247,8 +248,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Surface capabilities may leave the extent to the application (Wayland,
     // Retina). Publish the current pixel extent, never the requested initial
     // window size, before surface/swapchain recreation consumes it.
-    m_vkCore->SetWindowSize(static_cast<uint32_t>(m_view->m_framebufferWidth),
-                            static_cast<uint32_t>(m_view->m_framebufferHeight));
+    m_vkCore->SetWindowSize(static_cast<uint32_t>(m_view->GetFramebufferWidth()),
+                            static_cast<uint32_t>(m_view->GetFramebufferHeight()));
     const uint64_t syntheticSequence = m_view->GetLastProcessedSyntheticInputSequence();
     if (syntheticSequence != 0 && syntheticSequence != m_lastSemanticSyntheticInputSequence) {
         m_lastSemanticSyntheticInputSequence = syntheticSequence;
@@ -328,14 +329,28 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 
     if (!pace)
         m_vkCore->WaitForPresentation();
-    const auto acknowledgeDesktopPresentation = [this](const auto &receipt) {
+    static const bool auditPresent = SDL_getenv("INFERNUX_PRESENT_AUDIT") != nullptr;
+    const auto acknowledgeDesktopPresentation = [this](uint64_t revision, uint64_t acceptedNs) {
+        m_gui->AcknowledgePresentation(revision);
+        for (const auto &image : m_recordedDesktopGameImages) {
+            GameScreens().AcknowledgePresentation(image.worldId, image.outputId, image.sequence, acceptedNs);
+            if (auditPresent)
+                SDL_Log("INFERNUX_PRESENT_GAME accepted_ns=%llu world=%llu output=%llu completed_sequence=%llu",
+                        static_cast<unsigned long long>(acceptedNs), static_cast<unsigned long long>(image.worldId),
+                        static_cast<unsigned long long>(image.outputId), static_cast<unsigned long long>(image.sequence));
+        }
+        m_recordedDesktopGameImages.clear();
+    };
+    const auto acknowledgeQueuedPresentation = [&](const auto &receipt) {
         if (receipt.acceptedNs && m_pendingDesktopPresentationRevision)
-            m_gui->AcknowledgePresentation(m_pendingDesktopPresentationRevision);
-        if (!m_vkCore->HasQueuedPresentation())
+            acknowledgeDesktopPresentation(m_pendingDesktopPresentationRevision, receipt.acceptedNs);
+        if (!m_vkCore->HasQueuedPresentation()) {
             m_pendingDesktopPresentationRevision = 0;
+            m_recordedDesktopGameImages.clear();
+        }
     };
     auto presentation = m_vkCore->PollQueuedPresentation();
-    acknowledgeDesktopPresentation(presentation);
+    acknowledgeQueuedPresentation(presentation);
     if (m_vkCore->ConsumeFirstVisiblePresentation())
         m_view->RevealAfterFirstPresentation();
     if (m_vkCore->ConsumePresentationSurfaceLost())
@@ -343,16 +358,14 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 
     if (m_view->NeedsSurfaceRecreation() && !m_view->IsApplicationInBackground() &&
         !m_vkCore->HasQueuedPresentation()) {
-        const bool recreated =
-            m_vkCore && m_vkCore->RecreatePresentationSurface([this](VkInstance instance, VkSurfaceKHR *surface) {
-                return m_view->TryCreateSurface(instance, surface);
-            });
+        const bool recreated = m_vkCore && m_vkCore->RecreateWindowPresentationSurface(*m_view);
         if (recreated)
             m_view->AcknowledgeSurfaceRecreation();
     }
 
     auto &sceneManager = SceneManager::Instance();
     const bool windowSuspended = m_view->IsMinimized();
+    m_nextPacedPresentDeadline = {};
     const bool presentationPending = m_vkCore->HasQueuedPresentation();
     const bool displayAvailable = !windowSuspended && !presentationPending;
     // A semantic capture or synthetic input can need a GUI build even while
@@ -394,6 +407,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             const WorldExecutionScope previousView(bridge.GetEditorViewedWorld());
             const uint64_t next = m_editorViewWorldProvider(prepare);
             if (next != previous) {
+                if (!prepare)
+                    m_gui->RequestFrame();
                 m_sceneRenderedWorldId = 0;
                 if (m_scenePickingService)
                     m_scenePickingService->CancelPending("The viewed World changed");
@@ -447,6 +462,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             scenes.FinishRuntimeRenderOpportunity(acceptsNextFrame);
         }
     } renderOpportunity{sceneManager, acceptsNextGameFrame};
+    if (m_renderPipeline && m_gameScreenOutputs && sceneManager.IsRuntimeWorldManagementActive())
+        m_gameScreenOutputs->RequestPausedPublications(sceneManager);
     sceneManager.ServiceRuntimeFrames(*m_frameWorkOwner, m_deltaTime, explicitDelta, gamePacing, true);
     if (finishStoppedFrame())
         return {};
@@ -464,9 +481,20 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Logic and input have had their turn. If the next graphics slot is still
     // occupied, wait briefly for a reusable graphics slot instead of spinning
     // the Host or waiting on a physics submission. Explicit Tick only polls.
-    constexpr uint64_t graphicsSlotWaitNs = 500'000;
+    constexpr uint64_t pacedGraphicsSlotWaitNs = 500'000;
+    constexpr uint64_t uncappedGraphicsSlotWaitNs = 5'000'000;
+    constexpr uint64_t emptyAuthoringSlotWaitNs = 25'000'000;
+    const bool emptyAuthoringWorld =
+        sceneManager.GetSceneCount() == 0 && !sceneManager.IsRuntimeWorldManagementActive();
+    if (!emptyAuthoringWorld)
+        m_pendingEmptyWorldDrain = true;
+    const uint64_t slotWaitNs =
+        (explicitDelta || windowSuspended)
+            ? 0
+            : (emptyAuthoringWorld ? emptyAuthoringSlotWaitNs
+                                   : (pace ? pacedGraphicsSlotWaitNs : uncappedGraphicsSlotWaitNs));
     if (!slotReady)
-        slotReady = prepareGpuFrame(!guiScheduled, pace && !windowSuspended ? graphicsSlotWaitNs : 0);
+        slotReady = prepareGpuFrame(true, slotWaitNs);
     // Calls after view selection belong to the next opportunity. A skipped
     // opportunity leaves the camera's resident texture available as-is.
     frameScope.CloseCameraRequests();
@@ -476,6 +504,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             performanceSample.sceneMs = m_sceneUpdateMs;
             performanceSample.guiMs = m_guiBuildMs;
         }
+        if (m_vkCore)
+            m_vkCore->CollectRetiredGpuResources();
         sceneManager.FinishStepPresentation(false);
         runDeferredTasks();
         RequestFullSpeedFrame();
@@ -491,7 +521,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // while this opportunity serviced input, Fixed and Update.
     if (presentationPending) {
         const auto ready = m_vkCore->PollQueuedPresentation();
-        acknowledgeDesktopPresentation(ready);
+        acknowledgeQueuedPresentation(ready);
         if (ready.acceptedNs)
             presentation = ready;
     }
@@ -505,8 +535,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     if (syncedPlayer && (syncInterval > 1 || !m_vkCore->HasDisplayCompletionFeedback()))
         screenPeriod = m_view->GetDisplayRefreshPeriod() * (std::max)(1, syncInterval);
     if (pacePlayer && gameFrameRate > 0 && (!syncedPlayer || syncInterval == 0)) {
-        const auto capPeriod = std::chrono::duration_cast<FrameClock::duration>(
-            std::chrono::duration<double>(1.0 / gameFrameRate));
+        const auto capPeriod =
+            std::chrono::duration_cast<FrameClock::duration>(std::chrono::duration<double>(1.0 / gameFrameRate));
         screenPeriod = (std::max)(screenPeriod, capPeriod);
     }
     const auto screenTime = screenPeriod != FrameClock::duration{} ? FrameClock::now() : FrameClock::time_point{};
@@ -515,8 +545,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool needsWindowCapture = HasPendingCapture(CaptureSource::Editor);
     const bool stepping = sceneManager.HasPendingRuntimeSteps();
     const bool screenDue = screenTime >= m_nextPlayerScreenFrame || stepping || needsWindowCapture;
-    const bool allowPresentation = !windowSuspended && screenDue && !m_vkCore->HasQueuedPresentation() &&
-                                   m_vkCore->RefreshPresentationSize();
+    const bool allowPresentation =
+        !windowSuspended && screenDue && !m_vkCore->HasQueuedPresentation() && m_vkCore->RefreshPresentationSize();
     const auto surfaceRevision = m_vkCore->GetPresentationViewContext().revision;
     if (surfaceRevision != m_desktopSurfaceRevision) {
         m_desktopSurfaceRevision = surfaceRevision;
@@ -526,9 +556,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // ShouldRenderGameCamera while the standalone window waits for the display.
     const bool gatePlayerScreen = syncedPlayer || screenPeriod != FrameClock::duration{};
     const bool allowViewportViews = (gatePlayerScreen ? allowPresentation : !windowSuspended) || stepping;
-    const bool allowGameViews = allowViewportViews ||
-                                (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
-                                 sceneManager.IsPlaying() && !sceneManager.IsPaused());
+    const bool allowGameViews = allowViewportViews || (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
+                                                       sceneManager.IsPlaying() && !sceneManager.IsPaused());
     const bool sceneViewActive =
         (((allowViewportViews && m_sceneViewVisible) || HasPendingCapture(CaptureSource::Scene) ||
           (m_scenePickingService && m_scenePickingService->HasPendingRecord())) &&
@@ -558,7 +587,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         previousEditorFrame->WorldId() == editorWorld->id &&
         previousEditorFrame->SimulationEpoch() == editorWorld->simulation.simulationEpoch &&
         !m_consumedSceneFrame.Matches(previousEditorFrame->WorldId(), previousEditorFrame->SimulationEpoch(),
-                                     previousEditorFrame->CompletedWorldFrame());
+                                      previousEditorFrame->CompletedWorldFrame());
     bridge.PrepareFrame(sceneViewActive, reuseEditorPublication);
     SyncPrimaryScreenRequest();
     const bool gameViewActive = HasActiveGameViews(allowGameViews);
@@ -704,15 +733,14 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                 if (!view->renderToTexture) {
                     const auto publication = m_gamePublications.find(view->worldId);
                     if (!GameScreens().Prepare(view->worldId, frame,
-                                               publication == m_gamePublications.end() ? nullptr : publication->second))
+                                               publication == m_gamePublications.end() ? nullptr : publication->second,
+                                               HasPendingGameLightingTransition(view->cameraId)))
                         continue;
                 }
                 auto *graph = EnsureGameRenderGraph(view);
                 if (!graph)
                     continue;
-                graph->SetBillboardViewMatrix(view->view);
-                ScriptableRenderContext context(m_vkCore.get(), graph, m_viewRequestSerial, content, *plan);
-                context.ExecutePlan(plan);
+                SubmitGameViewPlan(*graph, *view, content, plan);
             }
             if (authorScreenSelections && authorScreenSelections == authorSkippedScreenSelections)
                 (void)GameScreens().ValidateColorContract(sceneManager.AuthoringWorld().id, {}, false);
@@ -773,7 +801,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // EnsureGraphBuilt prepares the current shadow-caster demand as well as
     // visible geometry. Sweep only after that demand has marked its inputs;
     // otherwise moving a camera retires meshes its new shadow views still use.
-    if (sceneViewActive || gameViewActive)
+    if (sceneViewActive || gameViewActive || !m_objectBindingViews.empty())
         CleanupDrawCallBuffers(retainedScreenViews);
     const bool pendingStepView = sceneManager.HasPendingRuntimeSteps() &&
                                  std::any_of(m_scheduledViews.begin(), m_scheduledViews.end(), [](const auto &view) {
@@ -821,23 +849,33 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
     const auto desktopRevision = m_gui->RefreshPresentationRevision();
     const bool presentDesktop = allowPresentation && (needsWindowCapture || m_gui->NeedsPresentation());
-    using WindowOutput = InxVkCoreModular::WindowOutput;
-    const auto windowOutput = !presentDesktop     ? WindowOutput::Disabled
+    using WindowOutput = rhi::PresentationWindowOutput;
+    const auto windowOutput = !presentDesktop      ? WindowOutput::Disabled
                               : needsWindowCapture ? WindowOutput::DisplayAndCapture
                                                    : WindowOutput::Display;
+    // The swapchain paces editor composition. Waiting for each scanout here
+    // leaves no next image queued and can miss the following refresh.
+    const auto schedule = !pace || explicitDelta ? rhi::PresentationSchedule::Inline
+                        : syncedPlayer           ? rhi::PresentationSchedule::DisplayPaced
+                                                 : rhi::PresentationSchedule::Queued;
     const auto drawStart =
         samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto previousCompletionEpoch = m_vkCore->GetLastSubmittedCompletionEpoch();
-    const auto submittedPresentation =
-        m_vkCore->DrawFrame(windowOutput, samplePerformanceFrame ? &performanceSample.drawPhases : nullptr,
-                            pace && !explicitDelta);
+    const auto windowFlags = auditPresent && presentDesktop ? SDL_GetWindowFlags(m_view->GetNativeWindow()) : 0;
+    const auto submittedPresentation = m_vkCore->DrawFrame(
+        windowOutput, samplePerformanceFrame ? &performanceSample.drawPhases : nullptr, schedule);
     if (submittedPresentation.acceptedNs)
         presentation = submittedPresentation;
     const bool desktopSubmitted =
         presentDesktop && (submittedPresentation.acceptedNs || m_vkCore->HasQueuedPresentation());
     if (desktopSubmitted) {
+        if (auditPresent)
+            SDL_Log("INFERNUX_PRESENT_WINDOW epoch=%llu hidden=%d occluded=%d minimized=%d focused=%d",
+                    static_cast<unsigned long long>(m_vkCore->GetLastSubmittedCompletionEpoch()),
+                    (windowFlags & SDL_WINDOW_HIDDEN) != 0, (windowFlags & SDL_WINDOW_OCCLUDED) != 0,
+                    (windowFlags & SDL_WINDOW_MINIMIZED) != 0, (windowFlags & SDL_WINDOW_INPUT_FOCUS) != 0);
         if (submittedPresentation.acceptedNs)
-            m_gui->AcknowledgePresentation(desktopRevision);
+            acknowledgeDesktopPresentation(desktopRevision, submittedPresentation.acceptedNs);
         else
             m_pendingDesktopPresentationRevision = desktopRevision;
     }
@@ -881,9 +919,27 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Compute game-only frame cost: sum of game phases, excluding editor UI.
     m_gameOnlyFrameMs = m_sceneUpdateMs + m_prepareFrameMs + m_lastGameRenderMs;
 
+    if (m_vkCore) {
+        m_vkCore->CollectRetiredGpuResources();
+        const auto materialResidency = m_vkCore->Residency().GetMaterialGpuResidency();
+        const size_t pendingRetired = m_vkCore->GetRetirementQueue().PendingCount();
+        const bool isEmptyAuthoring =
+            sceneManager.GetSceneCount() == 0 && !sceneManager.IsRuntimeWorldManagementActive();
+        const bool emptyAuthoringTransition =
+            isEmptyAuthoring &&
+            (m_pendingEmptyWorldDrain || pendingRetired > 0 || materialResidency.retiredDescriptorSetCount > 0);
+        const bool uncappedRetirementBacklog =
+            !pace && !explicitDelta && (pendingRetired > 16 || materialResidency.retiredDescriptorSetCount > 16);
+        if (emptyAuthoringTransition || uncappedRetirementBacklog) {
+            m_vkCore->DrainRetiredGpuResources(explicitDelta ? 0 : 25'000'000);
+            if (isEmptyAuthoring)
+                m_pendingEmptyWorldDrain = false;
+        }
+    }
+
     // ========================================================================
     // Post-draw callback: scene loading / deferred tasks that must run
-    // AFTER GPU submission.  The Python callback pumps OS events itself
+    // after GPU submission. The Python callback pumps OS events
     // (via engine.pump_events()) when performing heavy scene loads, so
     // we no longer sandwich every frame with SDL_PumpEvents here.
     // ========================================================================
@@ -898,7 +954,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     }
 
     // ========================================================================
-    // Unified Frame Profiler output. Require enough samples, then throttle by
+    // Emit frame statistics after enough samples, then throttle by
     // wall time so an uncapped Debug Player cannot flood the engine log.
     // ========================================================================
 #if INFERNUX_FRAME_PROFILE
@@ -1072,135 +1128,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
                     << "ms upload=" << (_detailAccum.lightingUploadMs / kWindow) << "ms";
             }
 
-            // DrawFrame sub-timing breakdown
             if (m_vkCore) {
-                double drawSub[infernux::InxVkCoreModular::kDrawSubSlots];
-                int drawN = m_vkCore->GetDrawSubTimings(drawSub);
-                if (drawN > 0) {
-                    double n = static_cast<double>(drawN);
-                    const auto rgProfile = infernux::vk::RenderGraph::GetExecuteProfileSnapshot();
-                    const auto topPassProfiles = infernux::vk::RenderGraph::GetTopCallbackProfiles(6);
-                    const auto &gpuTimestamps = m_vkCore->GetLatestGpuTimestampFrame();
-                    uint64_t filteredCalls = 0, filteredEligible = 0, filteredIssued = 0, filteredActualDraws = 0;
-                    uint64_t shadowCalls = 0, shadowEligible = 0, shadowIssued = 0, shadowActualDraws = 0;
-                    m_vkCore->GetDrawSubCounters(filteredCalls, filteredEligible, filteredIssued, filteredActualDraws,
-                                                 shadowCalls, shadowEligible, shadowIssued, shadowActualDraws);
-                    oss << "\n  DrawFrame: Acquire=" << (drawSub[0] / n) << "ms RecordAndSubmit=" << (drawSub[1] / n)
-                        << "ms Publish=" << (drawSub[2] / n) << "ms Present=" << (drawSub[3] / n) << "ms"
-                        << " GPUFrameWait=" << (drawSub[4] / n) << "ms"
-                        << "\n    Filtered: total=" << (drawSub[5] / n) << "ms" << " filter=" << (drawSub[6] / n)
-                        << "ms" << " sort=" << (drawSub[7] / n) << "ms" << " draw=" << (drawSub[8] / n) << "ms"
-                        << " calls/frame=" << (static_cast<double>(filteredCalls) / n) << " eligible/call="
-                        << (filteredCalls ? static_cast<double>(filteredEligible) / static_cast<double>(filteredCalls)
-                                          : 0.0)
-                        << " issued/call="
-                        << (filteredCalls ? static_cast<double>(filteredIssued) / static_cast<double>(filteredCalls)
-                                          : 0.0)
-                        << " vkDraws/frame=" << (static_cast<double>(filteredActualDraws) / n)
-                        << "\n    Shadow: total=" << (drawSub[9] / n) << "ms" << " filter=" << (drawSub[10] / n) << "ms"
-                        << " sort=" << (drawSub[12] / n) << "ms" << " cull=" << (drawSub[13] / n) << "ms"
-                        << " upload=" << (drawSub[14] / n) << "ms" << " batch=" << (drawSub[15] / n) << "ms"
-                        << " calls/frame=" << (static_cast<double>(shadowCalls) / n) << " eligible/call="
-                        << (shadowCalls ? static_cast<double>(shadowEligible) / static_cast<double>(shadowCalls) : 0.0)
-                        << " issued/call="
-                        << (shadowCalls ? static_cast<double>(shadowIssued) / static_cast<double>(shadowCalls) : 0.0)
-                        << " vkDraws/frame=" << (static_cast<double>(shadowActualDraws) / n)
-                        << "\n    RenderGraph: barrier="
-                        << (rgProfile.executeCalls ? rgProfile.barrierMs / static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << "ms begin="
-                        << (rgProfile.executeCalls ? rgProfile.beginPassMs / static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << "ms callback="
-                        << (rgProfile.executeCalls ? rgProfile.callbackMs / static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << "ms end="
-                        << (rgProfile.executeCalls ? rgProfile.endPassMs / static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << "ms passes/exec="
-                        << (rgProfile.executeCalls
-                                ? static_cast<double>(rgProfile.passCount) / static_cast<double>(rgProfile.executeCalls)
-                                : 0.0)
-                        << " gfx/exec="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.graphicsPassCount) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << " barrierCalls/exec="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.barrierCallCount) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << " rhiPipeline/exec="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBinds) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << " skipped="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiPipelineBindSkips) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << " rhiGroups/exec="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiGroupBinds) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0)
-                        << " skipped="
-                        << (rgProfile.executeCalls ? static_cast<double>(rgProfile.rhiGroupBindSkips) /
-                                                         static_cast<double>(rgProfile.executeCalls)
-                                                   : 0.0);
-
-                    if (gpuTimestamps.available) {
-                        oss << "\n    GPU#" << gpuTimestamps.serial << ':';
-                        for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i) {
-                            const auto &sample = gpuTimestamps.samples[i];
-                            oss << ' ' << sample.Name() << '=' << sample.milliseconds << "ms";
-                        }
-                    }
-
-                    const auto gizmoPass = infernux::vk::RenderGraph::GetCallbackProfile("_ComponentGizmos");
-                    if (gizmoPass.calls != 0) {
-                        oss << "\n    ComponentGizmos: callback=" << (gizmoPass.totalMs / gizmoPass.calls)
-                            << "ms/call calls=" << gizmoPass.calls;
-                        double gpuGizmoMs = 0.0;
-                        uint32_t gpuGizmoRegions = 0;
-                        for (uint32_t i = 0; i < gpuTimestamps.sampleCount; ++i) {
-                            if (gpuTimestamps.samples[i].Name() == "_ComponentGizmos") {
-                                gpuGizmoMs += gpuTimestamps.samples[i].milliseconds;
-                                ++gpuGizmoRegions;
-                            }
-                        }
-                        if (gpuGizmoRegions != 0)
-                            oss << " gpu#" << gpuTimestamps.serial << '=' << gpuGizmoMs
-                                << "ms regions=" << gpuGizmoRegions;
-                    }
-
-                    if (!topPassProfiles.empty()) {
-                        oss << "\n    CallbackTop:";
-                        for (const auto &entry : topPassProfiles) {
-                            oss << ' ' << entry.name << '=' << (drawN ? entry.totalMs / n : 0.0) << "ms" << '('
-                                << entry.calls << ')';
-                        }
-                    }
-
-                    for (const auto &entry : infernux::vk::RenderGraph::GetViewPassProfiles()) {
-                        oss << "\n    ViewPass V" << entry.view << "/P" << entry.pass << ' ' << entry.name
-                            << ": record=" << entry.recordMs / n << "ms barrier=" << entry.barrierMs / n
-                            << "ms callback=" << entry.callbackMs / n << "ms calls=" << entry.calls
-                            << " gpuRegions=" << entry.gpuRegions << " gpuNotSampled=" << entry.gpuNotSampled;
-                        if (entry.gpuSamples)
-                            oss << " gpu=" << entry.gpuMs / static_cast<double>(entry.gpuSamples)
-                                << "ms/sample gpuSamples=" << entry.gpuSamples;
-                    }
-
-                    const auto particlePassProfiles = infernux::vk::RenderGraph::GetParticlePassProfiles(32);
-                    if (!particlePassProfiles.empty()) {
-                        oss << "\n    ParticleGPU:";
-                        for (const auto &entry : particlePassProfiles) {
-                            oss << ' ' << entry.name << "{passes=" << entry.passCalls
-                                << ",dispatch=" << entry.dispatchCalls << ",direct=" << entry.directDispatchCalls
-                                << ",indirect=" << entry.indirectDispatchCalls << ",workgroups=" << entry.workgroups
-                                << ",inputs=" << entry.inputCount << ",barrierPhases=" << entry.barrierPhases
-                                << ",draws=" << entry.drawCalls << ",indirectDraws=" << entry.indirectDrawCalls << '}';
-                        }
-                    }
-                }
+                m_vkCore->AppendBackendFrameProfileSummary(oss);
             }
 
             oss << "\n  Pacing: target=" << (_pacingAccum.targetFps / kWindow)
@@ -1313,9 +1242,8 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             _pacingAccum = {};
             _detailAccum = {};
             if (m_vkCore) {
-                m_vkCore->ResetDrawSubTimings();
+                m_vkCore->ResetBackendFrameProfileSummary();
             }
-            infernux::vk::RenderGraph::ResetExecuteProfileSnapshot();
             SceneRenderBridge::Instance().ResetProfileSnapshot();
             ScriptableRenderContext::ResetProfileSnapshot();
             _fpCounter = 0;

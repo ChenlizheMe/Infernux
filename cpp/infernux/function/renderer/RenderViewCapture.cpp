@@ -49,7 +49,7 @@ bool CaptureRenderWorldViews(RenderWorldPublication &publication, const RenderWo
                 publication.preparedUI.insert_or_assign(view.cameraId, plan->ui);
             return false;
         }
-        if (plan->state == RenderViewPlanState::Submitted && !plan->ui)
+        if (plan->state == RenderViewPlanState::Submitted && !plan->HasCompletedScreenUI())
             return false;
         publication.plans.emplace(view.cameraId, plan);
     }

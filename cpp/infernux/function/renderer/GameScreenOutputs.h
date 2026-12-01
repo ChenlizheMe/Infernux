@@ -2,22 +2,20 @@
 
 // Internal owner implementation for the renderer and its frame submission.
 #include "GameScreenOutput.h"
-#include "InxVkCoreModular.h"
 #include "RenderWorld.h"
 #include "SceneMeshStatistics.h"
 #include "SceneRenderTarget.h"
-#include "VulkanFrameSubmission.h"
 #include "core/threading/FrameWorkOwner.h"
 #include "function/scene/SceneManager.h"
 #include "function/scene/SceneRenderBridge.h"
 #include "gui/InxGUI.h"
+#include "rhi/RhiBackendHost.h"
 #include "rhi/RhiRenderTexture.h"
-#include "vk/RenderGraph.h"
-#include "vk/RhiVulkanTypes.h"
-#include "vk/VulkanQueueManager.h"
 #include <algorithm>
+#include <array>
 #include <core/log/InxLog.h>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -59,6 +57,7 @@ class GameScreenOutputs final
         rhi::SampleCount samples = rhi::SampleCount::One;
         bool retired = false;
         uint64_t guiRecordedSequence = 0, guiRecordingCount = 0;
+        uint64_t presentedSequence = 0, presentedCount = 0, presentedNs = 0;
         uint64_t slotStalls = 0;
         GameScreenColorContract colorContract;
         OwnedDiagnostic colorDiagnostic;
@@ -67,6 +66,8 @@ class GameScreenOutputs final
         bool workWithheld = false;
         bool waitingForPublication = false;
         bool forceSample = false, requiredBufferWork = false;
+        std::optional<bool> hasScreenCamera;
+        uint64_t activeAuthoringSceneId = 0;
         bool statisticsRequested = false;
         uint64_t statisticsAcceptedGeneration = 0;
         GameScreenStatisticsSample statistics;
@@ -75,7 +76,16 @@ class GameScreenOutputs final
         std::vector<std::shared_ptr<Slot>> slots;
         std::shared_ptr<Slot> work;
         std::shared_ptr<const GameScreenAdmission> admission;
-        std::shared_ptr<const GameScreenSample> front, lastAccepted;
+        std::shared_ptr<const GameScreenSample> front, lastAccepted, inFlight;
+        std::shared_ptr<const GameScreenSample> retainedPresentation;
+        struct SequenceFrameStamp
+        {
+            uint64_t sequence = 0;
+            uint64_t simulationEpoch = 0;
+            uint64_t completedWorldFrame = 0;
+        };
+        std::array<SequenceFrameStamp, 16> sequenceFrames{};
+        size_t sequenceFrameCursor = 0;
         std::vector<PendingSample> pending;
         std::shared_ptr<const RenderWorldFrame> acceptedSource;
         std::weak_ptr<const RenderWorldFrame> omittedSource;
@@ -86,15 +96,23 @@ class GameScreenOutputs final
         };
         std::map<std::string, Consumer> consumers;
 
-        bool HasPresentationConsumer() const
+        const std::shared_ptr<const GameScreenSample> &PresentationFallback() const noexcept
         {
-            return std::any_of(consumers.begin(), consumers.end(), [](const auto &entry) {
-                return entry.second.kind == GameScreenConsumerKind::Presentation;
+            if (front && front->generation != generation)
+                return front;
+            return retainedPresentation;
+        }
+
+        bool HasPresentationConsumer(bool includeHidden = false) const
+        {
+            return std::any_of(consumers.begin(), consumers.end(), [includeHidden](const auto &entry) {
+                return entry.second.kind == GameScreenConsumerKind::Presentation ||
+                       (includeHidden && entry.second.kind == GameScreenConsumerKind::HiddenPresentation);
             });
         }
     };
 
-    GameScreenOutputs(InxVkCoreModular &core, InxGUI &gui) : m_core(core), m_gui(gui)
+    GameScreenOutputs(rhi::RendererBackendHost &core, InxGUI &gui) : m_core(core), m_gui(gui)
     {
     }
     std::shared_ptr<Output> Touch(uint64_t worldId)
@@ -116,12 +134,9 @@ class GameScreenOutputs final
         const auto existing = output->consumers.find(consumer);
         if (existing != output->consumers.end() && existing->second.config == config && existing->second.kind == kind)
             return false;
-        // One logical screen output has one raster domain. Multiple consumers
-        // may choose independent display zoom; conflicting raster sizes are a
-        // configuration error, not implicit duplicate camera executions.
         for (const auto &[other, requested] : output->consumers)
-            if (kind == GameScreenConsumerKind::Presentation && other != consumer &&
-                requested.kind == GameScreenConsumerKind::Presentation && !(requested.config == config))
+            if (kind != GameScreenConsumerKind::Required && other != consumer &&
+                requested.kind != GameScreenConsumerKind::Required && !(requested.config == config))
                 throw std::invalid_argument("Consumers of one World screen output requested different raster sizes");
         const bool first = output->consumers.empty() && !output->requiredBufferWork;
         output->consumers[consumer] = {config, kind};
@@ -139,10 +154,11 @@ class GameScreenOutputs final
             if (world == keepWorld || !output->consumers.erase(consumer) || !output->consumers.empty() ||
                 output->requiredBufferWork)
                 continue;
-            output->config = m_defaultConfig;
             Reconfigure(*output, false);
             output->front.reset();
+            output->retainedPresentation.reset();
             output->lastAccepted.reset();
+            output->inFlight.reset();
             output->pending.clear();
             output->acceptedSource.reset();
             emptied.push_back(world);
@@ -156,10 +172,9 @@ class GameScreenOutputs final
         for (auto &[world, output] : m_outputs)
             if (output->samples != samples) {
                 output->samples = samples;
-                // No commands from this admission have been submitted. The
-                // new pipeline generation cannot use its older raster images.
                 output->work.reset();
                 output->admission.reset();
+                output->inFlight.reset();
                 Reconfigure(*output);
                 output->forceSample = true;
             }
@@ -170,6 +185,7 @@ class GameScreenOutputs final
         for (auto &[world, output] : m_outputs) {
             output->work.reset();
             output->admission.reset();
+            output->inFlight.reset();
             output->forceSample = true;
         }
     }
@@ -209,6 +225,29 @@ class GameScreenOutputs final
                           }));
     }
 
+    void RequestPausedPublications(SceneManager &scenes)
+    {
+        auto &bridge = SceneRenderBridge::Instance();
+        for (const auto &[worldId, output] : m_outputs) {
+            if ((output->front && output->front->generation == output->generation) ||
+                !output->HasPresentationConsumer())
+                continue;
+            auto *world = scenes.FindRuntimeWorld(worldId);
+            if (!world || !world->simulation.isPaused || world->pausedAuthor.Pending() ||
+                world->simulation.stepFrameOpen)
+                continue;
+            const auto publication = bridge.AcquireLatestDisplayPublication(worldId);
+            if (publication && publication->screenConfig && publication->screenConfig->outputId == output->id &&
+                publication->screenConfig->generation == output->generation &&
+                publication->screenConfig->config == output->config)
+                continue;
+            // A World can pause while its first view is still being prepared.
+            // The existing Game subscription must survive that missed publication.
+            const WorldExecutionScope scope(world);
+            scenes.RequestPausedAuthorPresentation();
+        }
+    }
+
     void RequestSample(const std::string &consumer, uint64_t worldId)
     {
         const auto output = Find(worldId);
@@ -227,12 +266,13 @@ class GameScreenOutputs final
             if (output->requiredBufferWork && !required.count(world)) {
                 output->requiredBufferWork = false;
                 if (output->consumers.empty()) {
-                    output->config = m_defaultConfig;
                     Reconfigure(*output, false);
                     output->work.reset();
                     output->admission.reset();
                     output->front.reset();
+                    output->retainedPresentation.reset();
                     output->lastAccepted.reset();
+                    output->inFlight.reset();
                     output->pending.clear();
                     emptied.push_back(world);
                 }
@@ -240,16 +280,19 @@ class GameScreenOutputs final
         return emptied;
     }
 
-    bool Due(uint64_t worldId, const std::shared_ptr<const RenderWorldFrame> &source) const
+    bool Due(uint64_t worldId, const std::shared_ptr<const RenderWorldFrame> &source, bool refresh = false) const
     {
         const auto output = Find(worldId);
         if (!source || !output || output->retired || (output->consumers.empty() && !output->requiredBufferWork))
             return false;
-        if (output->work || output->acceptedSource != source || output->forceSample || output->requiredBufferWork)
+        // Park the hidden tab after accepting the first frame for this generation.
+        if (!refresh && !output->forceSample && output->lastAccepted &&
+            output->lastAccepted->generation == output->generation && !output->HasPresentationConsumer() &&
+            !Required(worldId))
+            return false;
+        if (refresh || output->work || output->acceptedSource != source || output->forceSample || output->requiredBufferWork)
             return true;
 
-        // A visible paused camera can keep advancing its render history from
-        // the same sealed World. Explicit steps still own their exact output.
         const auto *world = SceneManager::Instance().FindRuntimeWorld(worldId);
         if (!world || !world->simulation.isPlaying || !world->simulation.isPaused || !output->lastAccepted ||
             output->lastAccepted->generation != output->generation || output->omittedSource.lock() == source)
@@ -259,13 +302,37 @@ class GameScreenOutputs final
                output->HasPresentationConsumer();
     }
 
-    /// At most one work generation per output in a Host opportunity. No wait:
-    /// allocation/lease pressure withholds only this output's new work.
-    bool Prepare(uint64_t worldId, const std::shared_ptr<const RenderWorldFrame> &source,
-                 std::shared_ptr<const RenderWorldPublication> publication = {})
+    void ObserveAuthoringScene(uint64_t worldId, uint64_t sceneId)
     {
         const auto output = Find(worldId);
-        if (!Due(worldId, source))
+        if (!output || output->activeAuthoringSceneId == sceneId)
+            return;
+        // A resident additive Scene can become active with the same output
+        // and raster. Keep its old completed pixels until the new Scene draws.
+        if (output->activeAuthoringSceneId) {
+            ++output->generation;
+            RejectUnsubmittedSource(worldId);
+        }
+        output->activeAuthoringSceneId = sceneId;
+    }
+
+    void ObserveScreenCamera(uint64_t worldId, bool present)
+    {
+        const auto output = Find(worldId);
+        if (!output || output->hasScreenCamera == present)
+            return;
+        if (output->HasPresentationConsumer())
+            m_gui.RequestFrame();
+        if (present && output->hasScreenCamera == false)
+            output->forceSample = true;
+        output->hasScreenCamera = present;
+    }
+
+    bool Prepare(uint64_t worldId, const std::shared_ptr<const RenderWorldFrame> &source,
+                 std::shared_ptr<const RenderWorldPublication> publication = {}, bool refresh = false)
+    {
+        const auto output = Find(worldId);
+        if (!Due(worldId, source, refresh))
             return false;
         if (output->work)
             return true;
@@ -318,8 +385,6 @@ class GameScreenOutputs final
                 return true;
             }
         }
-        // Bounded outstanding samples; allow enough slots for front, lastAccepted,
-        // and all in-flight retained frames without artificial slot starvation at high FPS.
         const size_t limit = static_cast<size_t>(m_core.GetMaxFramesInFlight()) * 2 + 2;
         if (output->slots.size() >= limit) {
             ++output->slotStalls;
@@ -333,14 +398,12 @@ class GameScreenOutputs final
             desc.height = raster.config.height;
             desc.filter = raster.config.filter;
             desc.colorFormat = rhi::PixelFormat::RGBA16SFloat;
-            desc.depthFormat = rhi::FromVkFormat(m_core.GetDeviceContext().FindSampledDepthFormat());
+            desc.depthFormat = m_core.FindSampledDepthFormat();
             desc.sampledDepth = true;
             desc.samples = raster.samples;
             slot->pixels->texture = std::make_shared<rhi::RenderTexture>(
-                m_core.GetDeviceContext().GetRhiDevice(),
+                m_core.GetRhiDevice(),
                 "WorldScreen/" + std::to_string(output->id) + "/storage/" + std::to_string(output->nextSlot++), desc);
-            // No synchronous SceneRenderTarget::Initialize or outline attachment.
-            // The normal frame pre-setup initializes this RHI generation once.
             slot->target = std::make_shared<SceneRenderTarget>(&m_core);
             slot->target->BindAttachments(slot->pixels->texture->Acquire());
             const auto generation = slot->pixels->texture->Acquire();
@@ -398,11 +461,7 @@ class GameScreenOutputs final
         return nullptr;
     }
 
-    /// Only authored preservation requires a copy. Ordinary full-clear Camera
-    /// stacks promote owning allocations directly, without a front resolve.
-    /// The previous accepted sample, not the older completed front, is the
-    /// source, preserving consecutive sample semantics on the Graphics queue.
-    uint32_t AppendPreserve(vk::VulkanFrameSubmission &submission, uint64_t worldId,
+    uint32_t AppendPreserve(rhi::FrameSubmissionHost &submission, uint64_t worldId,
                             const std::vector<uint32_t> &frameDependencies, bool color, bool depth)
     {
         const auto output = Find(worldId);
@@ -414,79 +473,12 @@ class GameScreenOutputs final
         const auto destination = output->work->pixels->texture->Acquire();
         if (source == destination)
             throw std::logic_error("A pinned screen sample was selected for writable work");
-        if (color && source->multisampleColor &&
-            !m_core.GetDeviceContext().GetRhiDevice().GetCapabilities().features.multisampleTextureCopies)
-            throw std::runtime_error("Preserving a multisampled screen requires multisample texture copies");
-        const auto work = submission.AddWork(
-            m_core.GetDeviceContext().GetDeviceId(), rhi::QueueRole::Graphics, rhi::SubmissionDomain::Frame, output->id,
-            rhi::PipelineStage::AllCommands, frameDependencies,
-            [this, source, destination, color, depth](VkCommandBuffer commands) {
-                const auto copy = [&](const rhi::TextureResource &from, const rhi::TextureResource &to,
-                                      VkImageLayout layout, VkAccessFlags access, VkImageAspectFlags aspect) {
-                    auto &device = m_core.GetDeviceContext().GetRhiDevice();
-                    VkImageMemoryBarrier barriers[2]{};
-                    for (auto &barrier : barriers) {
-                        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                        barrier.oldLayout = layout;
-                        barrier.srcAccessMask = access;
-                        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        barrier.subresourceRange.aspectMask = aspect;
-                        barrier.subresourceRange.levelCount = barrier.subresourceRange.layerCount = 1;
-                    }
-                    barriers[0].image = device.Resolve(from.GetTexture());
-                    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                    barriers[1].image = device.Resolve(to.GetTexture());
-                    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         0, 0, nullptr, 0, nullptr, 2, barriers);
-                    // Combined depth/stencil formats use separate aspect regions.
-                    VkImageCopy regions[2]{};
-                    uint32_t count = 0;
-                    for (const auto bit :
-                         {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT})
-                        if (aspect & bit) {
-                            auto &region = regions[count++];
-                            region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = bit;
-                            region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
-                            region.extent = {source->width, source->height, 1};
-                        }
-                    vkCmdCopyImage(commands, barriers[0].image, barriers[0].newLayout, barriers[1].image,
-                                   barriers[1].newLayout, count, regions);
-                    for (auto &barrier : barriers) {
-                        barrier.oldLayout = barrier.newLayout;
-                        barrier.newLayout = layout;
-                        barrier.srcAccessMask = barrier.dstAccessMask;
-                        barrier.dstAccessMask = access;
-                    }
-                    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                         0, 0, nullptr, 0, nullptr, 2, barriers);
-                };
-                if (color) {
-                    copy(*source->color, *destination->color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-                    if (source->multisampleColor)
-                        copy(*source->multisampleColor, *destination->multisampleColor,
-                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT);
-                }
-                if (depth && source->depth) {
-                    const bool sampled =
-                        source->description.sampledDepth && source->description.samples == rhi::SampleCount::One;
-                    copy(*source->depth, *destination->depth,
-                         sampled ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                         sampled ? VK_ACCESS_SHADER_READ_BIT
-                                 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                         rhi::ToVkImageAspectMask(rhi::ToVkFormat(source->description.depthFormat)));
-                }
-                return true;
-            },
-            "WorldScreen/PreserveAuthoredContents");
-        submission.Retain(std::const_pointer_cast<GameScreenSample>(previous));
-        submission.Retain(output->work);
+        const auto work = m_core.AppendScreenPreserveCopy(submission, output->id, source, destination,
+                                                          frameDependencies, color, depth);
+        if (work) {
+            submission.Retain(std::const_pointer_cast<GameScreenSample>(previous));
+            submission.Retain(output->work);
+        }
         return work;
     }
 
@@ -494,6 +486,38 @@ class GameScreenOutputs final
     {
         const auto output = Find(worldId);
         return output && !output->retired ? output->front : nullptr;
+    }
+
+    std::shared_ptr<const GameScreenSample> AcquireForReadback(uint64_t worldId,
+                                                               uint64_t timeoutNanoseconds = 250'000'000)
+    {
+        Poll(true);
+        const auto output = Find(worldId);
+        if (!output || output->retired)
+            return nullptr;
+        if (!output->pending.empty()) {
+            const auto ticket = output->pending.back().sample->completion;
+            if (m_core.WaitWorkCompletion(ticket, timeoutNanoseconds))
+                Poll(true);
+        }
+        return Acquire(worldId);
+    }
+
+    void AcknowledgePresentation(uint64_t worldId, rhi::RenderViewId outputId, uint64_t sequence, uint64_t acceptedNs)
+    {
+        const auto output = Find(worldId);
+        if (output && output->id == outputId && sequence > output->presentedSequence) {
+            output->presentedSequence = sequence;
+            output->presentedNs = acceptedNs;
+            ++output->presentedCount;
+            for (const auto &stamp : output->sequenceFrames) {
+                if (stamp.sequence == sequence && stamp.completedWorldFrame != 0) {
+                    SceneManager::Instance().RecordPresentedWorldFrame(worldId, stamp.simulationEpoch,
+                                                                       stamp.completedWorldFrame, acceptedNs);
+                    break;
+                }
+            }
+        }
     }
 
     GameScreenOutputStatus Status(uint64_t worldId) const
@@ -512,12 +536,16 @@ class GameScreenOutputs final
         result.hasCompletedSample = static_cast<bool>(output->front);
         result.guiRecordedSequence = output->guiRecordedSequence;
         result.guiRecordingCount = output->guiRecordingCount;
+        result.presentedSequence = output->presentedSequence;
+        result.presentedCount = output->presentedCount;
+        result.presentedNs = output->presentedNs;
         result.slotStalls = output->slotStalls;
         result.hasPresentationConsumer = output->HasPresentationConsumer();
         result.hasRequiredConsumer = Required(worldId);
         result.admitted = output->admission;
         result.accepted = output->lastAccepted;
         result.completed = output->front;
+        result.retainedPresentation = output->retainedPresentation;
         result.workWithheld = output->workWithheld;
         result.waitingForPublication = output->waitingForPublication;
         result.error = output->error;
@@ -541,6 +569,7 @@ class GameScreenOutputs final
                 output->omittedSource = output->admission->source;
             output->work.reset();
             output->admission.reset();
+            output->inFlight.reset();
         }
     }
 
@@ -557,11 +586,10 @@ class GameScreenOutputs final
             return true;
         }
         const auto previous = output->lastAccepted;
-        const auto issue =
-            contract.Check(checkPrevious && previous && output->admission &&
-                                   previous->generation == output->admission->generation
-                               ? std::optional{previous->displayEncoded}
-                               : std::nullopt);
+        const auto issue = contract.Check(checkPrevious && previous && output->admission &&
+                                                  previous->generation == output->admission->generation
+                                              ? std::optional{previous->displayEncoded}
+                                              : std::nullopt);
         const bool mixedPrevious = issue == GameScreenColorIssue::PreservedFrame;
         if (contract.compatible)
             output->colorDiagnostic.Reset();
@@ -577,11 +605,8 @@ class GameScreenOutputs final
             diagnostic.Set(LOG_ERROR, message);
             output->error = message;
             output->workWithheld = true;
-            if (checkPrevious) {
-                // These CPU plans were rejected before submission. Release the
-                // admission so it cannot pin the rejected source indefinitely.
+            if (checkPrevious)
                 RejectUnsubmittedSource(worldId);
-            }
             return false;
         }
         if (checkPrevious) {
@@ -591,8 +616,7 @@ class GameScreenOutputs final
         return true;
     }
 
-    /// The final camera's Graphics batch covers the whole screen stack.
-    void PublishOnCompletion(vk::VulkanFrameSubmission &submission, uint64_t worldId,
+    void PublishOnCompletion(rhi::FrameSubmissionHost &submission, uint64_t worldId,
                              const std::shared_ptr<const RenderWorldFrame> &source, uint32_t completionWork,
                              const std::shared_ptr<GameScreenStatisticsCapture> &statistics)
     {
@@ -618,43 +642,47 @@ class GameScreenOutputs final
         sample->admission = admission;
         sample->image = output->work->pixels->texture->Acquire();
         sample->storageOwner = output->work->pixels;
+        output->inFlight = sample;
+        output->sequenceFrames[output->sequenceFrameCursor++ % output->sequenceFrames.size()] = {
+            sample->sequence, sample->simulationEpoch, sample->completedWorldFrame};
         const auto workOwner = output->work;
-        submission.OnWorkAccepted(
-            completionWork, [this, output, sample, source, admission, workOwner, statistics](rhi::SubmissionTicket ticket) {
-                sample->completion = ticket;
-                m_core.GetBackendContext().Queues().WatchWorkCompletion(ticket, sample->receipt);
-                sample->retirementEpoch = m_core.GetLastSubmittedCompletionEpoch();
-                if (!output->retired) {
-                    output->acceptedSource = source;
-                    output->forceSample = false;
-                    if (statistics) {
-                        output->statisticsRequested = false;
-                        output->statisticsAcceptedGeneration = sample->generation;
-                    }
-                    output->pending.push_back({sample, statistics});
-                    output->lastAccepted = sample;
-                    if (output->admission == admission) {
-                        output->work.reset();
-                        output->admission.reset();
-                    }
-                    if (admission->generation != output->generation) {
-                        output->slots.erase(std::remove(output->slots.begin(), output->slots.end(), workOwner),
-                                            output->slots.end());
-                        m_core.GetRetirementQueue().RetireAfter(sample->retirementEpoch, [workOwner] {});
-                    }
+        submission.OnWorkAccepted(completionWork, [this, output, sample, source, admission, workOwner,
+                                                   statistics](rhi::SubmissionTicket ticket) {
+            sample->completion = ticket;
+            m_core.WatchWorkCompletion(ticket, sample->receipt);
+            sample->retirementEpoch = m_core.GetLastSubmittedCompletionEpoch();
+            if (!output->retired) {
+                output->acceptedSource = source;
+                output->forceSample = false;
+                if (statistics) {
+                    output->statisticsRequested = false;
+                    output->statisticsAcceptedGeneration = sample->generation;
                 }
-            });
-        // Retain pixels through the real frame owner even if retirement/source
-        // switch removes the registry entry before the GPU completes.
+                output->pending.push_back({sample, statistics});
+                output->lastAccepted = sample;
+                if (output->inFlight == sample)
+                    output->inFlight.reset();
+                if (output->admission == admission) {
+                    output->work.reset();
+                    output->admission.reset();
+                }
+                if (admission->generation != output->generation) {
+                    output->slots.erase(std::remove(output->slots.begin(), output->slots.end(), workOwner),
+                                        output->slots.end());
+                    m_core.GetRetirementQueue().RetireAfter(sample->retirementEpoch, [workOwner] {});
+                }
+            }
+        });
         submission.Retain(sample);
         submission.Retain(statistics);
     }
 
-    void Poll()
+    void Poll(bool forceObserve = false)
     {
-        m_core.GetBackendContext().Queues().ObserveWorkCompletions(m_core.GetFrameWorkOwner()->Opportunity());
+        m_core.ObserveWorkCompletions(forceObserve ? 0 : m_core.GetFrameWorkOwner()->Opportunity());
         for (auto &[world, output] : m_outputs) {
             auto &pending = output->pending;
+            const bool hadCurrentFrame = output->front && output->front->generation == output->generation;
             for (auto it = pending.begin(); it != pending.end();) {
                 const auto &sample = it->sample;
                 if (sample->receipt->Failed()) {
@@ -670,13 +698,19 @@ class GameScreenOutputs final
                 if (!output->retired) {
                     if (it->statistics && sample->generation == output->generation &&
                         sample->sequence > output->statistics.sequence) {
-                        it->statistics->ResolveMeshReadbacks(m_core.GetDeviceContext().GetRhiDevice());
+                        it->statistics->ResolveMeshReadbacks(m_core.GetRhiDevice());
                         output->statistics = {sample->generation, sample->sequence, it->statistics->totals};
                     }
                     if (!output->front || sample->sequence > output->front->sequence)
                         output->front = sample;
                 }
                 it = pending.erase(it);
+            }
+            if (!hadCurrentFrame && output->front && output->front->generation == output->generation) {
+                output->retainedPresentation.reset();
+                // A waiting Game panel may still have a static old image in its draw data.
+                if (output->HasPresentationConsumer())
+                    m_gui.RequestFrame();
             }
         }
         m_images.erase(
@@ -690,32 +724,42 @@ class GameScreenOutputs final
                            [](const auto &entry) { return !entry.second->pending.empty(); });
     }
 
-    void Retire(uint64_t worldId)
+    void Retire(uint64_t worldId, bool keepConsumers)
     {
         const auto found = m_outputs.find(worldId);
         if (found == m_outputs.end())
             return;
         auto output = found->second;
         output->retired = true;
-        output->consumers.clear();
+        if (keepConsumers && !output->consumers.empty()) {
+            // Authoring consumers follow the World across Scene replacements.
+            // Old submissions still hold the retired output until completion.
+            auto replacement = std::make_shared<Output>();
+            replacement->worldId = worldId;
+            replacement->generation = output->generation + 1;
+            replacement->config = output->config;
+            replacement->samples = output->samples;
+            if (output->HasPresentationConsumer(true))
+                replacement->retainedPresentation = output->front ? output->front : output->retainedPresentation;
+            replacement->consumers.swap(output->consumers);
+            found->second = std::move(replacement);
+        } else {
+            output->consumers.clear();
+            m_outputs.erase(found);
+        }
         Reconfigure(*output);
         output->front.reset();
         output->lastAccepted.reset();
+        output->inFlight.reset();
         output->pending.clear();
         output->acceptedSource.reset();
-        m_outputs.erase(found);
-        // RHI generations and GUI external views use existing deferred
-        // retirement. Public samples keep their own pixel/storage lease.
-        const auto epoch = m_core.GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+        const auto epoch = m_core.GetLastReservedCompletionEpoch();
         m_core.GetRetirementQueue().RetireAfter(epoch, [output = std::move(output)] {});
     }
 
     uint64_t ResidentBytes() const
     {
         uint64_t bytes = 0;
-        // Each actual attachment is registered once at allocation, not once
-        // per output/GUI/sample alias. Weak observation includes old fronts,
-        // in-flight and retired generations while any owner retains them.
         for (const auto &entry : m_images)
             if (const auto image = entry.lock())
                 bytes += image->GetResidentBytes();
@@ -762,8 +806,6 @@ class GameScreenOutputs final
             Unregister(*std::static_pointer_cast<const PixelStorage>(output.front->storageOwner));
         output.waitingForPublication = true;
         output.publicationWaitReason = "Waiting for a new completed World frame for the requested raster";
-        // Already admitted work continues with its immutable source/config.
-        // Desired generation changes only which allocation may be admitted next.
         auto slots = std::move(output.slots);
         output.slots.clear();
         if (output.work && !output.retired && (!output.consumers.empty() || output.requiredBufferWork)) {
@@ -773,12 +815,10 @@ class GameScreenOutputs final
             output.work.reset();
             output.admission.reset();
         }
-        const auto epoch = m_core.GetBackendContext().Queues().GetLastReservedCompletionEpoch();
+        const auto epoch = m_core.GetLastReservedCompletionEpoch();
         m_core.GetRetirementQueue().RetireAfter(epoch, [slots = std::move(slots)] {});
-        // Existing front stays valid until a new correctly sized sample
-        // completes. Its metadata reports its actual old dimensions/generation.
     }
-    InxVkCoreModular &m_core;
+    rhi::RendererBackendHost &m_core;
     InxGUI &m_gui;
     GameScreenOutputConfig m_defaultConfig;
     rhi::SampleCount m_samples = rhi::SampleCount::One;
