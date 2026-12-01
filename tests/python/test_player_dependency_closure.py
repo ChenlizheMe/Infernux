@@ -265,3 +265,30 @@ def test_dependency_errors_are_explicit_before_staging(tmp_path, monkeypatch, fa
         }[failure],
     ):
         resolve_runtime_dependencies([], requirements=["inx-bad"], forbidden=["numba", "llvmlite"])
+
+
+def test_same_directory_cooked_sibling_script_imports_are_not_treated_as_missing_pip_packages(tmp_path):
+    project = _make_project(tmp_path)
+    director = project / "Assets/Scripts/director.py"
+    overlays = project / "Assets/Scripts/overlays.py"
+    director.parent.mkdir(parents=True, exist_ok=True)
+    director.write_text(
+        "try:\n    from .overlays import Hud\nexcept ImportError:\n    from overlays import Hud\n",
+        encoding="utf-8",
+    )
+    overlays.write_text("class Hud:\n    pass\n", encoding="utf-8")
+    builder = GameBuilder(str(project), str(tmp_path / "output"))
+    sources = (director.resolve(), overlays.resolve())
+    builder._player_python_source_paths = {str(p) for p in sources}
+    builder._player_python_source_texts = {str(p): p.read_text(encoding="utf-8") for p in sources}
+    assert builder._collect_user_dependencies() == []
+
+    # Importing a non-sibling script module by bare name from another folder must still fail explicitly.
+    other = project / "Assets/Other/consumer.py"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text("from overlays import Hud\n", encoding="utf-8")
+    all_sources = (*sources, other.resolve())
+    builder._player_python_source_paths = {str(p) for p in all_sources}
+    builder._player_python_source_texts = {str(p): p.read_text(encoding="utf-8") for p in all_sources}
+    with pytest.raises(RuntimeError, match="overlays"):
+        builder._collect_user_dependencies()
