@@ -686,13 +686,19 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
         weight = (weight + friction * friction * weight) * 2.0 * friction * friction * ratio;
 
     const float position = contact.positionDistance.w - contact.normalMargin.w;
-    const float3 kbi = impedanceParameters(contact.reference.xy, contact.impedance, contact.extra.x, position,
+    const bool subStepRigidRef = implicitContact && contact.reference.x > 0.0 && contact.reference.x < world.x;
+    const bool staticBoundary = subStepRigidRef && (bodyA.x == NoIndex || bodyB.x == NoIndex);
+    const float4 effectiveImpedance = staticBoundary
+                                          ? float4(max(contact.impedance.x, 0.97), max(contact.impedance.y, 0.998),
+                                                   contact.impedance.z, contact.impedance.w)
+                                          : contact.impedance;
+    const float3 kbi = impedanceParameters(contact.reference.xy, effectiveImpedance, contact.extra.x, position,
                                            world.x, unclamped);
     const uint contactFlags = implicitContact ? (config.w | DiscreteConstraints) : config.w;
     const float4 response = constraintResponse(ContactRow, kbi, weight, world.x, contactFlags, contact.reference.x);
     const float2 frictionReference = any(contact.reference.zw != float2(0.0)) ?
                                         contact.reference.zw : contact.reference.xy;
-    const float tangentialDamping = impedanceParameters(frictionReference, contact.impedance, contact.extra.x,
+    const float tangentialDamping = impedanceParameters(frictionReference, effectiveImpedance, contact.extra.x,
                                                         position, world.x, unclamped).y;
     const float tangentialFactor = implicitContact ? 1.0 + world.x * tangentialDamping : 1.0;
     const uint base = worldIndex * limits.w + span.z;
@@ -743,23 +749,30 @@ void emitContactRows<let Prescribed : bool>(uint worldIndex, uint i, uint4 span,
                                   ? length(float2(velocities[1], span.y > 2 ? velocities[2] : 0.0))
                                   : 0.0;
     const float motionSpeed = max(abs(velocities[0]), tangentSlip);
-    const float depenRate = lerp(4.8, 0.35, saturate((motionSpeed - 0.04) * 6.25));
+    const float deepOverlap = saturate((-position - 0.025) * 25.0);
+    const float slideAtten = saturate((motionSpeed - 0.04) * 6.25) * (1.0 - deepOverlap);
+    const float depenRate = lerp(min(0.20 / world.x, 10.0), 0.35, slideAtten);
+    const float maxRecovery = asfloat(settings[2u + config.z].w);
+    const float maxDepenVel = asfloat(settings[3u + config.z].x);
+    const float slop = min(0.001, 0.25 * maxRecovery);
+    const float excessPos = clamp(position + slop, -maxRecovery, 0.0);
+    const float clampedPos = clamp(position, -maxRecovery, 0.0);
     for (uint row = 0; row < span.y; ++row)
     {
         const float velocity = velocities[row];
         float d = response.x;
         // Deep overlap (spawned bodies, tunnelling impacts) recovers at a bounded rate. The
         // impedance above still sees the true depth; only the spring target is limited.
-        const float maxRecovery = asfloat(settings[2u + config.z].w);
-        const float maxDepenVel = asfloat(settings[3u + config.z].x);
-        const float clampedPos = clamp(position, -maxRecovery, 0.0);
-        const bool subStepRigidRef = implicitContact && contact.reference.x > 0.0 && contact.reference.x < world.x;
+        // Resting scene contacts use 1 mm slop and 0.20/dt Baumgarte; shallow fast-sliding
+        // contacts attenuate depenetration rate, while genuine >2.5 cm overlaps keep full recovery.
         const float depenVel = subStepRigidRef
-                                   ? min(-depenRate * clampedPos, maxDepenVel)
+                                   ? min(-depenRate * excessPos, maxDepenVel)
                                    : min(-response.y * clampedPos * world.x / response.w, maxDepenVel);
         const float posAccel = depenVel / world.x;
         float acceleration = posAccel - (response.z * velocity) / response.w;
-        if ((velocity < -0.05 || (tangentSlip > 0.08 && velocity < 0.0)) && contact.extra.z == 0.0)
+        if (((velocity < -0.05 && -velocity * world.x >= -position) ||
+             (tangentSlip > 0.08 && velocity < 0.0 && -position < 0.025)) &&
+            contact.extra.z == 0.0)
             acceleration = min(acceleration, -velocity / world.x);
         float frictionCoefficient = 0.0;
         if (elliptic && row > 0)

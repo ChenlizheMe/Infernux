@@ -273,6 +273,12 @@ struct JoltCpuControl::State
             scene.SetBodyAwake(body, awake.awake);
     }
 
+    void Apply(uint32_t body, GravityFactor gravity)
+    {
+        if (!HasTemporaryStaticDrive(body))
+            scene.SetBodyGravityFactor(body, gravity.factor);
+    }
+
     void Apply(uint32_t, const MotionResets &resets, const RetiredJoints &)
     {
         for (const auto &reset : resets)

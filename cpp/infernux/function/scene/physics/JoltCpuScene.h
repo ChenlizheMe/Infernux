@@ -151,6 +151,7 @@ class JoltCpuScene final : private JPH::ContactListener,
     void SetBodyVelocity(uint32_t bodyId, const std::optional<JPH::Vec3> &linear,
                          const std::optional<JPH::Vec3> &angular);
     void SetBodyAwake(uint32_t bodyId, bool awake);
+    void SetBodyGravityFactor(uint32_t bodyId, float factor);
     void ResetBodyMotion(uint32_t bodyId);
     struct MotionReset
     {

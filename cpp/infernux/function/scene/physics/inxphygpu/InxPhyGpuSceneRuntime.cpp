@@ -8,6 +8,7 @@
 #include "../PhysicsParticipant.h"
 #include "../PhysicsWorld.h"
 #include "InxPhyGpuContactPublication.h"
+#include "contact_report_layout.slang"
 
 #include <algorithm>
 #include <atomic>
@@ -90,6 +91,12 @@ struct InxPhyGpuSceneLayout
 {
     struct World
     {
+        struct SurfaceGeometryRange
+        {
+            uint64_t generation = 0;
+            uint32_t first = 0;
+            uint32_t second = 0;
+        };
         std::vector<InxPhyGpuRegisteredBody> bodies; // Device row, including world row zero.
         std::unordered_map<uint32_t, uint32_t> rows;
         std::unordered_map<uint32_t, uint32_t> freeArticulationForces; // Body row to generalized force offset.
@@ -97,6 +104,7 @@ struct InxPhyGpuSceneLayout
         std::vector<std::array<float, 2>> surfaceParameters; // Cooked geometry rows.
         std::vector<PhysicsGpuMotionBinding> motion;
         uint64_t topologyGeneration = 0;
+        std::unordered_map<uint64_t, SurfaceGeometryRange> surfaceRanges{};
 
         [[nodiscard]] std::optional<uint32_t> BodyRow(uint32_t bodyId) const
         {
@@ -790,6 +798,15 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 scene.model.joints[modelBody.hierarchy[1]].indices[0] == static_cast<uint32_t>(ModelJointType::Free) &&
                 dynamic_cast<const ArticulationBody *>(binding.bodyTarget.GetComponent()))
                 world.freeArticulationForces.emplace(row, modelBody.dofs[0]);
+            for (size_t s = 0; s < binding.surfaces.size(); ++s) {
+                const auto &surf = binding.surfaces[s];
+                const auto &geomRange = layout->colliderGeometry[row][s];
+                if (geomRange.first < geomRange.second)
+                    world.surfaceRanges.emplace(
+                        surf.colliderId,
+                        InxPhyGpuSceneLayout::World::SurfaceGeometryRange{surf.generation, geomRange.first,
+                                                                          geomRange.second});
+            }
             world.bodies[row] = std::move(binding);
         }
         world.joints.reserve(source.joints.size());
@@ -1261,6 +1278,9 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
                         true,
                         {}};
     bool selectionChanged = members.size() != m_enabledWorldCount;
+    const uint32_t filterWords = captureContacts ? m_step->ContactReportFilterWordsPerWorld() : 0u;
+    if (filterWords != 0 && m_activeReportFilters.size() != worlds.size())
+        m_activeReportFilters.assign(worlds.size(), std::vector<uint32_t>(filterWords, 0xFFFFFFFFu));
     for (const auto &member : members) {
         const auto row = member.row;
         const auto &accepted = m_acceptedWorlds.at(row).identity;
@@ -1277,6 +1297,34 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
         const bool gravity = previous.gravity != member.input.gravity;
         if (duration || gravity)
             operation.fixedInputs.push_back({row, member.input, duration, gravity});
+        if (filterWords != 0) {
+            constexpr uint8_t collisionBits =
+                CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
+            constexpr uint8_t triggerBits = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
+            const auto &policy = member.contacts;
+            const uint32_t basePairBits =
+                ((policy.events || policy.impulses) ? 1u : 0u) | ((policy.events && policy.triggers) ? 2u : 0u);
+            std::vector<uint32_t> words(filterWords, basePairBits * 0x55555555u);
+            if (basePairBits != 3u && !policy.receivers.empty()) {
+                const auto &surfMap = worlds[row].surfaceRanges;
+                for (const auto &[surfaceKey, receivers] : policy.receivers) {
+                    const auto found = surfMap.find(surfaceKey.first);
+                    if (found == surfMap.end() || found->second.generation != surfaceKey.second)
+                        continue;
+                    uint8_t mask = 0;
+                    for (const auto &receiver : receivers)
+                        mask |= receiver.mask;
+                    const uint32_t bits =
+                        ((mask & collisionBits) != 0 ? 1u : 0u) | ((mask & triggerBits) != 0 ? 2u : 0u);
+                    if ((bits & ~basePairBits) == 0u)
+                        continue;
+                    for (uint32_t g = found->second.first; g < found->second.second; ++g)
+                        words[g >> 4u] |= bits << ((g & 15u) * 2u);
+                }
+            }
+            if (m_activeReportFilters[row] != words)
+                operation.reportFilterUpdates.emplace_back(row, std::move(words));
+        }
     }
     if (selectionChanged) {
         operation.enabledWorldUpdate.resize(worlds.size());
@@ -1543,7 +1591,8 @@ void InxPhyGpuSceneRuntime::EncodeSceneBodyCommands(const std::vector<PhysicsSce
         }
         const auto drive = m_layout->drive[*body];
         if ((drive != InxPhyGpuSceneLayout::Drive::None &&
-             std::holds_alternative<PhysicsBodyCommand::Force>(command.operation)) ||
+             (std::holds_alternative<PhysicsBodyCommand::Force>(command.operation) ||
+              std::holds_alternative<PhysicsBodyCommand::GravityFactor>(command.operation))) ||
             (drive == InxPhyGpuSceneLayout::Drive::Static && !target &&
              !std::holds_alternative<PhysicsBodyCommand::Pose>(command.operation)))
             continue;
@@ -1642,6 +1691,8 @@ void InxPhyGpuSceneRuntime::EncodeBodyCommand(uint32_t world, const PhysicsBodyC
             append(Kind::MoveRotation, rotation(*move->rotation), {}, timing).poseFlags = flags;
     } else if (const auto *activity = std::get_if<PhysicsBodyCommand::Activity>(&command.operation)) {
         append(activity->awake ? Kind::Wake : Kind::Sleep);
+    } else if (const auto *gravity = std::get_if<PhysicsBodyCommand::GravityFactor>(&command.operation)) {
+        append(Kind::SetGravityFactor, {gravity->factor, 0.0f, 0.0f, 0.0f});
     } else {
         const auto &reset = std::get<PhysicsBodyCommand::ResetMotion>(command.operation);
         append(Kind::ResetMotion);
@@ -2150,6 +2201,8 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
             AppendQuiescentClockSync(outputWork.uploads);
             m_quiescentStreak = 0;
         }
+        for (const auto &[worldRow, filterWords] : m_operation->reportFilterUpdates)
+            m_step->AppendContactReportFilter(outputWork.uploads, worldRow, filterWords);
         if (!m_operation->commands.empty() || !m_operation->jointUpdates.empty() || !m_operation->projectStages.empty())
             m_quiescentStreak = 0;
         if (m_step->JointState()) {
@@ -2271,6 +2324,9 @@ bool InxPhyGpuSceneRuntime::Submit()
         for (const auto &accept : m_operation->acceptProjectStages)
             accept();
         m_operation->acceptProjectStages.clear();
+        for (auto &[worldRow, filterWords] : m_operation->reportFilterUpdates)
+            m_activeReportFilters[worldRow] = std::move(filterWords);
+        m_operation->reportFilterUpdates.clear();
     }
     m_receipt.emplace(std::move(receipt));
     ++m_generation;
@@ -2652,20 +2708,45 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
         if (m_step->HasContactReports() && packet) {
             const bool packedStatus = motion && motion->motion.PacksFixedStatus();
             const auto statusReads = m_operation->host || (m_step->FixedStatus() && !packedStatus) ? 1u : 0u;
-            auto receipt = packet->Readback(m_operation->fixedOutputReadCount + statusReads);
+            const auto countReadIndex = m_operation->fixedOutputReadCount + statusReads;
+            auto receipt = packet->Readback(countReadIndex);
             (void)receipt->IsComplete();
             const auto counts = receipt->GetData();
             std::vector<uint32_t> acceptedCounts(result.contacts.size());
-            for (size_t row = 0; row < acceptedCounts.size(); ++row)
-                if (result.worlds[row % worldCount].status == 0)
+            uint64_t acceptedTotal = 0;
+            for (size_t row = 0; row < acceptedCounts.size(); ++row) {
+                if (result.worlds[row % worldCount].status == 0) {
                     std::memcpy(&acceptedCounts[row], counts.data() + row * sizeof(uint32_t), sizeof(uint32_t));
-            if (auto next = m_step->PrepareContactReports(acceptedCounts)) {
-                for (size_t row = 0; row < acceptedCounts.size(); ++row)
-                    result.contacts[row].resize(acceptedCounts[row]);
-                m_pendingPublication.emplace(std::move(result));
-                m_packet = std::move(next);
-                m_packetKind = Packet::Reports;
-                return;
+                    acceptedTotal += acceptedCounts[row];
+                }
+            }
+            if (acceptedTotal != 0) {
+                uint32_t inlineTotal = UINT32_MAX;
+                if (counts.size() >= (acceptedCounts.size() + 1u) * sizeof(uint32_t))
+                    std::memcpy(&inlineTotal, counts.data() + acceptedCounts.size() * sizeof(uint32_t),
+                                sizeof(uint32_t));
+                if (inlineTotal <= InlineContactReportCapacity) {
+                    auto inlineReadback = packet->Readback(countReadIndex + 1u);
+                    (void)inlineReadback->IsComplete();
+                    const auto inlineData = inlineReadback->GetData();
+                    for (size_t row = 0; row < acceptedCounts.size(); ++row)
+                        result.contacts[row].reserve(acceptedCounts[row]);
+                    for (uint32_t i = 0; i < inlineTotal; ++i) {
+                        InxPhyGpuContactReport rec;
+                        std::memcpy(&rec, inlineData.data() + size_t{i} * sizeof(rec), sizeof(rec));
+                        const uint32_t slice = rec.identity[3] >> 16u;
+                        rec.identity[3] &= 0xFFFFu;
+                        if (slice < result.contacts.size() && result.worlds[slice % worldCount].status == 0)
+                            result.contacts[slice].push_back(rec);
+                    }
+                } else if (auto next = m_step->PrepareContactReports(acceptedCounts)) {
+                    for (size_t row = 0; row < acceptedCounts.size(); ++row)
+                        result.contacts[row].resize(acceptedCounts[row]);
+                    m_pendingPublication.emplace(std::move(result));
+                    m_packet = std::move(next);
+                    m_packetKind = Packet::Reports;
+                    return;
+                }
             }
         }
     }

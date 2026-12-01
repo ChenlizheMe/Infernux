@@ -42,6 +42,10 @@ class JoltCpuControl final
     {
         bool preserveVelocity = false;
     };
+    struct GravityFactor
+    {
+        float factor = 1.0f;
+    };
     struct KinematicMove
     {
         std::optional<JPH::RVec3> position;
@@ -49,7 +53,7 @@ class JoltCpuControl final
         float duration;
         float maxSpeed;
     };
-    using Command = std::variant<Pose, Velocity, Force, Awake, Remove>;
+    using Command = std::variant<Pose, Velocity, Force, Awake, Remove, GravityFactor>;
     using RetiredJoints = std::function<void(uint32_t bodyId, const std::vector<uint64_t> &jointIds)>;
 
     explicit JoltCpuControl(JoltCpuScene &scene);

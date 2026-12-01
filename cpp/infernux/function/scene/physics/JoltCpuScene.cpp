@@ -701,6 +701,24 @@ void JoltCpuScene::SetBodyAwake(uint32_t bodyId, bool awake)
     }
 }
 
+void JoltCpuScene::SetBodyGravityFactor(uint32_t bodyId, float factor)
+{
+    auto &record = m_bodies.at(bodyId);
+    if (!record.authoredDynamic)
+        return;
+    JPH::BodyLockWrite lock(m_system.GetBodyLockInterface(), record.native);
+    auto &body = lock.GetBody();
+    if (body.IsStatic())
+        return;
+    if (auto *motion = body.GetMotionProperties()) {
+        if (motion->GetGravityFactor() == factor)
+            return;
+        motion->SetGravityFactor(factor);
+        if (factor != 0.0f && !AcceptedAwake(record, body))
+            WakeBody(record, body);
+    }
+}
+
 JPH::BodyID JoltCpuScene::ClearBodyMotion(uint32_t bodyId, bool wakeDetached)
 {
     auto &record = m_bodies.at(bodyId);

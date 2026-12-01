@@ -21,6 +21,7 @@ static const uint ResetMotion = 9;
 static const uint Sleep = 10;
 static const uint Wake = 11;
 static const uint ApplyPendingWrench = 12;
+static const uint SetGravityFactor = 13;
 static const uint SkippedPendingWrench = 1;
 static const uint PreserveDrive = 1;
 // Shares the snapshot lane used by dynamic sleep time. Negative zero is a
@@ -87,6 +88,15 @@ struct KinematicState
 [[vk::binding(31, 0)]] RWStructuredBuffer<float> deviceMotion;
 [[vk::binding(32, 0)]] StructuredBuffer<uint> kinematicRows; // Substep count, then model body rows.
 [[vk::binding(33, 0)]] RWStructuredBuffer<KinematicState> kinematicStart;
+[[vk::binding(34, 0)]] RWStructuredBuffer<BodyModel> editableBodies;
+
+uint editableBodyIndex(uint world, uint row)
+{
+    uint rows, elementBytes;
+    editableBodies.GetDimensions(rows, elementBytes);
+    const uint count = editableBodies[0].subtree.y;
+    return (rows == count ? 0u : world * count) + row;
+}
 
 float4 conjugate(float4 rotation)
 {
@@ -282,7 +292,7 @@ void apply_device_body_impulses(uint3 id : SV_DispatchThreadID)
 }
 
 void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint4 span, ModelDimensions size,
-                                                               BodyModel body)
+                                                               uint bodyIdx, BodyModel body)
 {
     const uint activityRow = span.x * size.state.z + span.y;
     const uint wrenchRow = activityRow * 6;
@@ -300,6 +310,8 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
     const float3 originSpeed = load3(qvel, offset.y);
     const float3 localSpin = load3(qvel, offset.y + 3);
     const Pose undo = pose;
+    const float undoGravityComp = body.subtreeMass.y;
+    float gravityComp = undoGravityComp;
     float3 shift = centerOffset(body, pose);
     float3 spin = rotateVector(localSpin, pose.rotation);
     float3 speed = originSpeed + cross(spin, shift);
@@ -318,6 +330,19 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
         {
             sleep = NoIndex;
             activity.marker = 0;
+        }
+        else if (operation == SetGravityFactor)
+        {
+            const float targetComp = 1.0 - command.value.x;
+            if (targetComp != gravityComp)
+            {
+                gravityComp = targetComp;
+                if (command.value.x != 0.0)
+                {
+                    sleep = NoIndex;
+                    activity.marker = 0;
+                }
+            }
         }
         else if (operation == SetPosition)
         {
@@ -398,6 +423,8 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
         if (any(speed != 0.0) || any(spin != 0.0) || any(force != 0.0) || any(torque != 0.0))
             sleep = NoIndex;
     }
+    if (gravityComp != undoGravityComp)
+        editableBodies[bodyIdx].subtreeMass.y = gravityComp;
     if (activity.group != sleep || any(speed != 0.0) || any(spin != 0.0) ||
         any(force != 0.0) || any(torque != 0.0))
         activity.marker = 0;
@@ -415,7 +442,7 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
     }
     saved[index] = {undo, float4(originSpeed, 0.0), float4(localSpin, 0.0), float3(0.0), 0u,
                     undo, float4(0.0), float4(0.0),
-                    float4(force, 0.0), float4(torque, 0.0)};
+                    float4(force, undoGravityComp), float4(torque, 0.0)};
     if (spans[0].z == 1u)
     {
         store3(commandedForce, offset.y, force);
@@ -423,24 +450,24 @@ void applyDynamic<let Integrate : bool, let SceneLimits : bool>(uint index, uint
     }
 }
 
-Pose loadPrescribedPose(uint world, BodyModel body, ModelDimensions size)
+Pose loadPrescribedPose(uint world, BodyModel body, BodyModel worldRoot, ModelDimensions size)
 {
     if (body.dofs.z != 0)
-        return staticPoses[world * bodies[0].dofs.w + body.dofs.z - 1];
+        return staticPoses[world * worldRoot.dofs.w + body.dofs.z - 1];
     return mocap[world * size.layout.y + body.hierarchy.w];
 }
 
-void storePrescribedPose(uint world, BodyModel body, ModelDimensions size, Pose pose)
+void storePrescribedPose(uint world, BodyModel body, BodyModel worldRoot, ModelDimensions size, Pose pose)
 {
     if (body.dofs.z != 0)
-        staticPoses[world * bodies[0].dofs.w + body.dofs.z - 1] = pose;
+        staticPoses[world * worldRoot.dofs.w + body.dofs.z - 1] = pose;
     else
         mocap[world * size.layout.y + body.hierarchy.w] = pose;
 }
 
-uint prescribedAddress(uint world, BodyModel body, ModelDimensions size)
+uint prescribedAddress(uint world, BodyModel body, BodyModel worldRoot, ModelDimensions size)
 {
-    return world * prescribedStride(size, bodies[0]) + prescribedRow(body, size.layout.y);
+    return world * prescribedStride(size, worldRoot) + prescribedRow(body, size.layout.y);
 }
 
 KinematicState prescribedStep(BodyModel body, Pose start, float3 travel, float3 path,
@@ -455,14 +482,14 @@ KinematicState prescribedStep(BodyModel body, Pose start, float3 travel, float3 
     return {pose, motion};
 }
 
-void writeCommandedPose(uint world, BodyModel body, ModelDimensions size, Pose start, float3 travel, float3 path,
-                        float fraction, float timestep, float velocityMode)
+void writeCommandedPose(uint world, BodyModel body, BodyModel worldRoot, ModelDimensions size, Pose start,
+                        float3 travel, float3 path, float fraction, float timestep, float velocityMode)
 {
     KinematicState value = prescribedStep(body, start, travel, path, fraction, timestep, velocityMode,
                                          fixedSteps[world] + 1u);
     value.motion.angular.w = 1.0;
-    storePrescribedPose(world, body, size, value.pose);
-    prescribed[prescribedAddress(world, body, size)] = value.motion;
+    storePrescribedPose(world, body, worldRoot, size, value.pose);
+    prescribed[prescribedAddress(world, body, worldRoot, size)] = value.motion;
 }
 
 [shader("compute")]
@@ -530,10 +557,10 @@ void restore_rejected_kinematic_state(uint3 id : SV_DispatchThreadID)
 }
 
 void applyPrescribed<let Integrate : bool, let SceneLimits : bool>(uint index, uint4 span, ModelDimensions size,
-                                                                   BodyModel body)
+                                                                   BodyModel body, BodyModel worldRoot)
 {
-    const uint row = prescribedAddress(span.x, body, size);
-    Pose origin = loadPrescribedPose(span.x, body, size);
+    const uint row = prescribedAddress(span.x, body, worldRoot, size);
+    Pose origin = loadPrescribedPose(span.x, body, worldRoot, size);
     Pose target = origin;
     const Pose undo = origin;
     bool moving = false;
@@ -607,7 +634,7 @@ void applyPrescribed<let Integrate : bool, let SceneLimits : bool>(uint index, u
         bodyActivity[span.x * size.state.z + span.y].marker = fixedSteps[span.x] + 1u;
     if (!Integrate)
     {
-        storePrescribedPose(span.x, body, size, origin);
+        storePrescribedPose(span.x, body, worldRoot, size, origin);
         prescribed[row] = {float4(linear, float(velocityMode)), float4(angular, 0.0),
                            origin.position.xyz + centerOffset(body, origin), fixedSteps[span.x]};
         return;
@@ -643,10 +670,10 @@ void applyPrescribed<let Integrate : bool, let SceneLimits : bool>(uint index, u
                     float4(0.0), float4(0.0)};
     if (spans[0].z > 1u)
     {
-        storePrescribedPose(span.x, body, size, origin);
+        storePrescribedPose(span.x, body, worldRoot, size, origin);
         return;
     }
-    writeCommandedPose(span.x, body, size, origin, travel, path, 1.0, timestep, float(velocityMode));
+    writeCommandedPose(span.x, body, worldRoot, size, origin, travel, path, 1.0, timestep, float(velocityMode));
 }
 
 [shader("compute")]
@@ -680,7 +707,7 @@ void advance_commanded_substep(uint3 id : SV_DispatchThreadID)
     const uint4 control = spans[0];
     const float alpha = float(next) / float(control.z);
     const float dt = fixedTimeSteps[span.x];
-    writeCommandedPose(span.x, body, model, motion.start, motion.centerTravel.xyz, motion.angularTravel.xyz,
+    writeCommandedPose(span.x, body, bodies[0], model, motion.start, motion.centerTravel.xyz, motion.angularTravel.xyz,
                        alpha, dt, motion.centerTravel.w);
 }
 
@@ -689,11 +716,13 @@ void applyBodyCommands<let Integrate : bool, let SceneLimits : bool>(uint index)
     if (index >= spans[0].x)
         return;
     const uint4 span = spans[index + 1];
-    const BodyModel body = worldBody(bodies, span.x, span.y);
+    const uint bodyIdx = editableBodyIndex(span.x, span.y);
+    const BodyModel body = editableBodies[bodyIdx];
+    const BodyModel worldRoot = editableBodies[0];
     if (isIndependentFreeBody(body))
-        applyDynamic<Integrate, SceneLimits>(index, span, model, body);
+        applyDynamic<Integrate, SceneLimits>(index, span, model, bodyIdx, body);
     else if (prescribedRow(body, model.layout.y) != NoIndex)
-        applyPrescribed<Integrate, SceneLimits>(index, span, model, body);
+        applyPrescribed<Integrate, SceneLimits>(index, span, model, body, worldRoot);
 }
 
 [shader("compute")]
@@ -751,7 +780,9 @@ void finishCommands<let HasStatus : bool>(uint index)
         return;
     const uint4 span = spans[index + 1];
     const ModelDimensions size = model;
-    const BodyModel body = worldBody(bodies, span.x, span.y);
+    const uint bodyIdx = editableBodyIndex(span.x, span.y);
+    const BodyModel body = editableBodies[bodyIdx];
+    const BodyModel worldRoot = editableBodies[0];
     const bool rejected = HasStatus && status[span.x] != 0;
     if (isIndependentFreeBody(body))
     {
@@ -766,6 +797,7 @@ void finishCommands<let HasStatus : bool>(uint index)
             storeOrigin(address.x, undo.pose);
             store3(qvel, address.y, undo.linear.xyz);
             store3(qvel, address.y + 3, undo.angular.xyz);
+            editableBodies[bodyIdx].subtreeMass.y = undo.worldForce.w;
         }
         else
         {
@@ -777,8 +809,8 @@ void finishCommands<let HasStatus : bool>(uint index)
     else if (rejected && body.dofs.z != 0)
     {
         const SavedMotion undo = saved[index];
-        const uint address = prescribedAddress(span.x, body, size);
-        staticPoses[span.x * bodies[0].dofs.w + body.dofs.z - 1u] = undo.pose;
+        const uint address = prescribedAddress(span.x, body, worldRoot, size);
+        staticPoses[span.x * worldRoot.dofs.w + body.dofs.z - 1u] = undo.pose;
         prescribed[address] = {undo.linear, undo.angular, undo.center, undo.step};
     }
 }
@@ -829,14 +861,14 @@ void evaluateArticulatedState(ModelDimensions size, uint world, uint targetBody,
         }
         Pose local = {b.position, b.rotation};
         if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
-            local = loadPrescribedPose(world, b, size);
+            local = loadPrescribedPose(world, b, bodies[0], size);
         const float3 r = rotateVector(local.position.xyz, pose.rotation);
         pose.position.xyz += r;
         velLin += cross(velAng, r);
         pose.rotation = normalize(mulQuat(pose.rotation, local.rotation));
         if (b.dofs.z != 0u || b.hierarchy.w != NoIndex)
         {
-            const PrescribedMotion motion = prescribed[prescribedAddress(world, b, size)];
+            const PrescribedMotion motion = prescribed[prescribedAddress(world, b, bodies[0], size)];
             if (motion.step == fixedSteps[world])
             {
                 velAng = motion.angular.xyz;
@@ -898,7 +930,7 @@ Pose publishedPose(ModelDimensions size, BodyModel body, uint3 id)
 
     Pose pose = {body.position, body.rotation};
     if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
-        pose = loadPrescribedPose(id.y, body, size);
+        pose = loadPrescribedPose(id.y, body, bodies[0], size);
     pose.position.xyz = root.position.xyz + rotateVector(pose.position.xyz, root.rotation);
     pose.rotation = normalize(mulQuat(root.rotation, pose.rotation));
     return pose;
@@ -936,7 +968,7 @@ void publishBodies<let HasStatus : bool>(uint3 id)
         }
         else if (body.dofs.z != 0 || body.hierarchy.w != NoIndex)
         {
-            const PrescribedMotion motion = prescribed[prescribedAddress(id.y, body, size)];
+            const PrescribedMotion motion = prescribed[prescribedAddress(id.y, body, bodies[0], size)];
             if (motion.step == fixedSteps[id.y])
             {
                 speed = motion.linear.xyz;

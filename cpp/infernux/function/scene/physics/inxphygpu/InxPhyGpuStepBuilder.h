@@ -172,7 +172,8 @@ class StepBuilder
     }
 
     template <class T, class Read>
-    uint32_t BindWorldTable(std::string name, const std::vector<T> &reference, Read read, bool *varies = nullptr)
+    uint32_t BindWorldTable(std::string name, const std::vector<T> &reference, Read read, bool *varies = nullptr,
+                            bool forcePerWorld = false)
     {
         static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint32_t) == 0);
         constexpr uint64_t elementWords = sizeof(T) / sizeof(uint32_t);
@@ -187,15 +188,19 @@ class StepBuilder
         }
         if (varies)
             *varies = varying;
-        const uint64_t wordCount = uint64_t{reference.size()} * elementWords * (varying ? worlds : 1u);
+        const bool perWorld = varying || forcePerWorld;
+        const uint64_t wordCount = uint64_t{reference.size()} * elementWords * (perWorld ? worlds : 1u);
         const uint64_t byteCount = wordCount * sizeof(uint32_t);
         const auto &limits = host.device.GetCapabilities().portable;
         if (wordCount > UINT32_MAX ||
             (limits.maxStorageBufferBinding != 0u && byteCount > limits.maxStorageBufferBinding) ||
             (limits.maxBufferSize != 0u && byteCount > limits.maxBufferSize))
             throw std::length_error("inxphygpu world parameters exceed the storage binding limit");
-        if (!varying)
+        if (!perWorld)
             return Shared(std::move(name), reference);
+        if (!initialWorlds)
+            return Seed(std::move(name), rowBytes / sizeof(uint32_t), reference.empty() ? nullptr : reference.data(),
+                        worlds);
         const auto slot = Seed(std::move(name), rowBytes / sizeof(uint32_t), nullptr, worlds);
         auto &upload = initial.back().data;
         for (uint32_t world = 0; world < worlds; ++world) {
@@ -207,11 +212,11 @@ class StepBuilder
 
     template <class T>
     uint32_t BindWorldTable(std::string name, const InxPhyGpuModel &model, std::vector<T> InxPhyGpuModel::*member,
-                            bool *varies = nullptr)
+                            bool *varies = nullptr, bool forcePerWorld = false)
     {
         return BindWorldTable(std::move(name), model.*member,
                               [&](uint32_t world) -> const auto & { return WorldParameters(world).*member; },
-                              varies);
+                              varies, forcePerWorld);
     }
 
     uint32_t BindCollisionMaterials(const InxPhyGpuCollisionModel &collision)
@@ -568,6 +573,10 @@ struct ContactResponse
     std::array<uint32_t, static_cast<size_t>(ConstraintTapeBuffer::TransposeOffsets)> constraintSources{};
     uint32_t constraintRows = 0;
     uint32_t constraintColumns = 0;
+    uint32_t reportFilter = NoModelIndex;
+    uint32_t inlineReportRecords = NoModelIndex;
+    uint32_t reportFilterWordsPerWorld = 0;
+    std::vector<ComputeWorkDispatch> clearReports;
 };
 
 struct SweptContactReports

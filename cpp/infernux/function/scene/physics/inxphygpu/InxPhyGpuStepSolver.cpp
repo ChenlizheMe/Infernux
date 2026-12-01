@@ -1068,7 +1068,7 @@ void AppendIslandCgSolver(StepBuilder &b, const ContactSlots &stream, const InxP
 
     const uint32_t lineRounds = std::min<uint32_t>(2u, solver.lineIterations);
     const uint32_t superIterations = solver.iterations;
-    constexpr uint32_t hessianRefreshIterations = 3u;
+    constexpr uint32_t hessianRefreshIterations = UINT32_MAX;
     for (uint32_t iteration = 0; iteration <= superIterations; ++iteration) {
         const bool first = iteration == 0;
         const bool refactor = iteration < hessianRefreshIterations;
@@ -1395,9 +1395,10 @@ void AppendGlobalAndLocalCgSolver(StepBuilder &b, const InxPhyGpuModel &model, c
     }
 }
 
-void AppendContactReportCapture(StepBuilder &b, const ContactSlots &stream, const ContactDynamics &dyn,
-                                bool contactReports, uint32_t substeps, SweptContactReports swept,
-                                const ConstraintSolverConfig &cfg, ContactResponse &response)
+void AppendContactReportCapture(StepBuilder &b, const InxPhyGpuModel &model, const ContactSlots &stream,
+                                const ContactDynamics &dyn, bool contactReports, uint32_t substeps,
+                                SweptContactReports swept, const ConstraintSolverConfig &cfg,
+                                ContactResponse &response)
 {
     if (b.sceneJointState != NoModelIndex) {
         const ModelWords layout{b.sceneJointCount, cfg.rows, b.worlds, substeps};
@@ -1415,25 +1416,38 @@ void AppendContactReportCapture(StepBuilder &b, const ContactSlots &stream, cons
     const auto reportCapacity = uint64_t{cfg.contacts} + swept.capacity;
     const auto output =
         b.Zero("contactReports", across(24 * reportCapacity * substeps), BufferUsageFlags::TransferSource);
+    const uint32_t filterWordsPerWorld = std::max(1u, (model.dimensions.layout[0] + 15u) / 16u);
+    const std::vector<uint32_t> defaultFilter(filterWordsPerWorld, 0xFFFFFFFFu);
+    const auto filter = b.Seed("contactReportFilter", filterWordsPerWorld, defaultFilter.data(), b.worlds);
+    const auto inlineOutput =
+        b.Zero("inlineContactReports", 24ull * InlineContactReportCapacity, BufferUsageFlags::TransferSource);
     response.reportRecords = output;
     response.reportCapacity = static_cast<uint32_t>(reportCapacity);
+    response.reportFilter = filter;
+    response.inlineReportRecords = inlineOutput;
+    response.reportFilterWordsPerWorld = filterWordsPerWorld;
     const bool prescribed = dyn.prescribedMotion != NoModelIndex;
     std::vector<Use> uses{
-        {0, cfg.settings, R},     {1, stream.records, R},  {2, stream.counts, R},    {3, cfg.contactTopology, R},
-        {4, cfg.reservations, R}, {5, cfg.constraintState, R}, {6, dyn.bodyVelocity, R}, {7, dyn.subtreeCom, R},
-        {8, cfg.status, RW},      {9, output, W}};
+        {0, cfg.settings, R},        {1, stream.records, R},    {2, stream.counts, R},       {3, cfg.contactTopology, R},
+        {4, cfg.reservations, R},    {5, cfg.constraintState, R}, {6, dyn.bodyVelocity, R},  {7, dyn.subtreeCom, R},
+        {8, cfg.status, RW},         {9, output, RW},           {14, filter, R},             {15, inlineOutput, RW}};
     if (prescribed) {
         uses.push_back({11, dyn.prescribedMotion, R});
         uses.push_back({12, dyn.fixedSteps, R});
     }
     const auto *entry = prescribed ? "capture_controlled_contact_reports" : "capture_contact_reports";
+    response.clearReports.reserve(substeps);
     response.capture.reserve(substeps);
     if (swept.capacity != 0)
         response.appendSweptReports.reserve(substeps);
     for (uint32_t substep = 0; substep < substeps; ++substep) {
-        const ModelWords dispatch{b.worlds, substep, multiple ? 1u : 0u, 0};
+        const ModelWords dispatch{b.worlds, substep, multiple ? 1u : 0u, substeps};
         const auto slot =
             b.Seed("contactReportDispatch" + std::to_string(substep), 4, &dispatch, 1, BufferUsageFlags::Uniform);
+        auto clearPass = b.Dispatch("contact_reports", "clear_contact_report_counts", b.worlds,
+                                    {{8, cfg.status, RW}, {10, slot, R}});
+        clearPass.groupCountY = 1;
+        response.clearReports.push_back(std::move(clearPass));
         uses.push_back({10, slot, R});
         response.capture.push_back(b.Bind("contact_reports", entry, cfg.contacts, uses));
         uses.pop_back();
@@ -1441,11 +1455,12 @@ void AppendContactReportCapture(StepBuilder &b, const ContactSlots &stream, cons
             response.appendSweptReports.push_back(b.Dispatch("contact_reports", "append_swept_contact_reports",
                                                              swept.capacity,
                                                              {{0, cfg.settings, R},
-                                                              {2, stream.counts, R},
                                                               {8, cfg.status, RW},
-                                                              {9, output, W},
+                                                              {9, output, RW},
                                                               {10, slot, R},
-                                                              {13, swept.slot, R}}));
+                                                              {13, swept.slot, R},
+                                                              {14, filter, R},
+                                                              {15, inlineOutput, RW}}));
     }
 }
 
@@ -1517,8 +1532,9 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
     cfg.preconditioned = cfg.localCg ? NoModelIndex : b.Zero("preconditionedContactGradient", across(cfg.nv));
     cfg.products = cfg.needsGlobalCgScratch ? b.Zero("contactMassProducts", across(2 * uint64_t{cfg.nv})) : NoModelIndex;
     const bool multiple = substeps > 1;
+    const uint64_t statusWords = across(uint64_t{1} + (contactReports ? substeps : 0)) + (contactReports ? 1ull : 0ull);
     cfg.status = multiple || contactReports
-                     ? b.Zero("fixedStepStatus", across(uint64_t{1} + (contactReports ? substeps : 0)),
+                     ? b.Zero("fixedStepStatus", statusWords,
                               contactReports ? BufferUsageFlags::TransferSource : BufferUsageFlags::None)
                      : b.Slot(b.worlds);
 
@@ -1571,7 +1587,7 @@ ContactResponse AddContactResponse(StepBuilder &b, const InxPhyGpuModel &model, 
                                    ? b.BindSelected("contact_cg", "finish_scene_contact_step", 1, std::move(uses))
                                    : b.Bind("contact_cg", "finish_contact_step", 1, uses));
     }
-    AppendContactReportCapture(b, stream, dyn, contactReports, substeps, swept, cfg, response);
+    AppendContactReportCapture(b, model, stream, dyn, contactReports, substeps, swept, cfg, response);
     return response;
 }
 

@@ -402,6 +402,7 @@ class InxPhyGpuSceneRuntime final
         ContactStreamIdentity identity;
         PhysicsFixedInputs input;
         uint32_t row = UINT32_MAX;
+        PhysicsContactPublication::Policy contacts{};
     };
     [[nodiscard]] bool ResolveReusableFixedMembers(std::vector<FixedMember> &members, uint32_t substeps) const noexcept;
     void AcceptTopology(uint64_t worldId);
@@ -605,6 +606,7 @@ class InxPhyGpuSceneRuntime final
         std::vector<std::array<float, 4>> fixedMotionWords{};
         bool recordConstraints = false;
         std::shared_ptr<InxPhyGpuConstraintTape> constraintTape{};
+        std::vector<std::pair<uint32_t, std::vector<uint32_t>>> reportFilterUpdates{};
     };
     struct Receipt
     {
@@ -693,6 +695,7 @@ class InxPhyGpuSceneRuntime final
     uint32_t m_quiescentStreak = 0;
     bool m_quiescentClockCatchup = false;
     std::vector<PhysicsFixedInputs> m_activeFixedInputs;
+    std::vector<std::vector<uint32_t>> m_activeReportFilters;
     std::vector<uint32_t> m_enabledWorlds;
     size_t m_enabledWorldCount = 0;
     std::vector<bool> m_enrolledWorlds;

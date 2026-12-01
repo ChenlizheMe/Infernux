@@ -667,7 +667,7 @@ void runFusedIndependentDynamics<let WithKinematics : bool, let WithDamping : bo
         qv[axis] = sceneVelocity[first + axis];
 
     SpatialMotion velocity = zeroMotion;
-    SpatialMotion accel = spatial(zero3, -fusedGravity[world].xyz);
+    SpatialMotion accel = spatial(zero3, -fusedGravity[world].xyz * (1.0 - body.subtreeMass.y));
     [ForceUnroll]
     for (uint axis = 0u; axis < 3u; ++axis)
         addMotion(velocity, coordinates[axis], qv[axis]);

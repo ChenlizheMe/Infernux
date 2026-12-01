@@ -275,36 +275,38 @@ static void CookMeshGeometry(std::vector<glm::vec3> &vertices, std::vector<uint3
 // reflections which flips winding).
 // ---------------------------------------------------------------------------
 static void EnsureOutwardWinding(std::vector<glm::vec3> &vertices, std::vector<uint32_t> &indices,
-                                 const glm::vec3 &worldScale)
+                                 const glm::vec3 &worldScale, bool closedMesh)
 {
     if (indices.size() < 3)
         return;
 
-    // Compute signed volume × 6 in double precision (already-scaled vertices).
-    double signedVol6 = 0.0;
-    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-        const glm::dvec3 a(vertices[indices[i]]);
-        const glm::dvec3 b(vertices[indices[i + 1]]);
-        const glm::dvec3 c(vertices[indices[i + 2]]);
-        signedVol6 += glm::dot(a, glm::cross(b, c));
-    }
-
-    // Compare against AABB volume to decide whether the mesh has enough
-    // "closed" volume for the heuristic to be reliable.
-    glm::vec3 mn(FLT_MAX), mx(-FLT_MAX);
-    for (const auto &v : vertices) {
-        mn = glm::min(mn, v);
-        mx = glm::max(mx, v);
-    }
-    double aabbVol =
-        static_cast<double>(mx.x - mn.x) * static_cast<double>(mx.y - mn.y) * static_cast<double>(mx.z - mn.z);
-
     bool needFlip = false;
-    if (std::abs(signedVol6) > aabbVol * 0.01) {
-        // Mesh has enough closed volume — trust the signed-volume test.
+    double signedVol6 = 0.0;
+    double aabbVol = 0.0;
+    if (closedMesh) {
+        // Compute signed volume × 6 in double precision (already-scaled vertices).
+        // The divergence theorem applies only to closed manifolds; open shells have
+        // origin-dependent signed tetrahedral sums.
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const glm::dvec3 a(vertices[indices[i]]);
+            const glm::dvec3 b(vertices[indices[i + 1]]);
+            const glm::dvec3 c(vertices[indices[i + 2]]);
+            signedVol6 += glm::dot(a, glm::cross(b, c));
+        }
+
+        glm::vec3 mn(FLT_MAX), mx(-FLT_MAX);
+        for (const auto &v : vertices) {
+            mn = glm::min(mn, v);
+            mx = glm::max(mx, v);
+        }
+        aabbVol =
+            static_cast<double>(mx.x - mn.x) * static_cast<double>(mx.y - mn.y) * static_cast<double>(mx.z - mn.z);
+    }
+
+    if (closedMesh && std::abs(signedVol6) > aabbVol * 0.01) {
         needFlip = (signedVol6 < 0.0);
     } else {
-        // Flat / open mesh — fall back to scale-determinant check.
+        // Open or degenerate mesh — preserve authored front faces unless odd-axis reflection inverted them.
         needFlip = (worldScale.x * worldScale.y * worldScale.z < 0.0f);
     }
 
@@ -365,23 +367,13 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
     }
 
     CookMeshGeometry(vertices, indices);
-    EnsureOutwardWinding(vertices, indices, worldScale);
     if (indices.size() < 3) {
         error = "mesh cooking removed every triangle";
         return nullptr;
     }
-    JPH::MeshShapeSettings settings;
-    settings.mTriangleVertices.reserve(static_cast<int>(vertices.size()));
-    for (const auto &vertex : vertices)
-        settings.mTriangleVertices.emplace_back(vertex.x, vertex.y, vertex.z);
-    settings.mIndexedTriangles.reserve(static_cast<int>(indices.size() / 3));
-    for (size_t index = 0; index < indices.size(); index += 3) {
-        settings.mIndexedTriangles.emplace_back(indices[index], indices[index + 1], indices[index + 2], 0,
-                                                static_cast<uint32_t>(index / 3));
-    }
     // The source has already been welded and cleaned. Preserve its topological
-    // boundary with the immutable cook: ray parity only defines an interior for
-    // a closed manifold, never for an open triangle surface.
+    // boundary with the immutable cook: ray parity and signed-volume winding
+    // checks only define an interior for a closed manifold, never for an open surface.
     std::unordered_map<uint64_t, uint32_t> edgeUses;
     edgeUses.reserve(indices.size());
     for (size_t index = 0; index < indices.size(); index += 3)
@@ -392,6 +384,16 @@ static std::shared_ptr<const CookedGeometry> CookGeometry(std::vector<glm::vec3>
         }
     cooked->closedMesh = !edgeUses.empty() && std::all_of(edgeUses.begin(), edgeUses.end(),
                                                           [](const auto &edge) { return edge.second == 2; });
+    EnsureOutwardWinding(vertices, indices, worldScale, cooked->closedMesh);
+    JPH::MeshShapeSettings settings;
+    settings.mTriangleVertices.reserve(static_cast<int>(vertices.size()));
+    for (const auto &vertex : vertices)
+        settings.mTriangleVertices.emplace_back(vertex.x, vertex.y, vertex.z);
+    settings.mIndexedTriangles.reserve(static_cast<int>(indices.size() / 3));
+    for (size_t index = 0; index < indices.size(); index += 3) {
+        settings.mIndexedTriangles.emplace_back(indices[index], indices[index + 1], indices[index + 2], 0,
+                                                static_cast<uint32_t>(index / 3));
+    }
     settings.mPerTriangleUserData = true;
     settings.SetEmbedded();
     return finish(settings.Create(), "mesh shape cooking failed");

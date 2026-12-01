@@ -77,7 +77,7 @@ class InfernuxJoltJobSystemAdapter final : public JPH::JobSystem
     class AdapterJob;
     class BarrierImpl;
 
-    void QueueOne(AdapterJob *job);
+    void QueueOne(AdapterJob *job, bool notifyWaiters);
     void RecordCaughtException(std::exception_ptr exception) noexcept;
     void NotifyProgress();
 
@@ -95,6 +95,8 @@ class InfernuxJoltJobSystemAdapter final : public JPH::JobSystem
     std::atomic<bool> m_accepting{true};
     std::atomic<uint32_t> m_liveJobs{0};
     std::atomic<uint32_t> m_capacityWaiters{0};
+    std::atomic<uint32_t> m_barrierWaiters{0};
+    std::atomic<uint32_t> m_abandonedWrappers{0};
     std::atomic<uint64_t> m_caughtExceptions{0};
     std::exception_ptr m_firstException;
     std::condition_variable m_jobCapacityCv;

@@ -130,7 +130,7 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
     const bool sweptReporting = reporting && !m_reports.appendSwept.empty();
     const bool advancing = driving || kinematics || reporting || bool(m_sceneJoints.state);
     const auto width =
-        (blocks ? 0 : numericalDispatches) + driving + kinematics + reporting + sweptReporting + advancing;
+        (blocks ? 0 : numericalDispatches) + driving + kinematics + 2 * reporting + sweptReporting + advancing;
     auto stepWidth = dispatches.size() + m_substeps.count * width + 4;
     for (const auto &substep : stages)
         for (const auto &phase : substep)
@@ -165,8 +165,10 @@ void InxPhyGpuStep::AppendFixedWork(std::vector<rhi::ComputeDispatchDesc> &dispa
         } else if (numericalDispatches != 0) {
             replay(SolverPart::Whole);
         }
-        if (reporting)
+        if (reporting) {
+            dispatches.push_back(m_reports.clear[substep]);
             dispatches.push_back(m_reports.capture[substep]);
+        }
         if (sweptReporting)
             dispatches.push_back(m_reports.appendSwept[substep]);
         if (!stages.empty())
@@ -457,8 +459,11 @@ std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareControlled(
         outputReads.push_back({m_controls.states, 0, m_controls.states->GetByteSize()});
     if (publication == InxPhyGpuBodyPublication::Status && FixedStatus() && !statusPackedWithOutput)
         outputReads.push_back({m_controls.fixedStatus, 0, 2 * sizeof(uint32_t)});
-    if (reportContacts)
-        outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes});
+    if (reportContacts) {
+        outputReads.push_back({m_reports.counts, m_reports.countsOffset, m_reports.countsBytes + sizeof(uint32_t)});
+        if (m_reports.inlineRecords)
+            outputReads.push_back({m_reports.inlineRecords, 0, m_reports.inlineRecords->GetByteSize()});
+    }
     auto host = m_work->GetRecipe().GetHost();
     return rhi::PrepareComputeBatch(host, std::move(updates), std::move(dispatches), std::move(outputReads), {}, blocks,
                                     rhi::ComputeBatchSignature::Omit);
@@ -634,7 +639,8 @@ uint32_t InxPhyGpuStep::AppendBodyCommands(std::vector<InxPhyGpuBodyCommand> com
             kind == InxPhyGpuBodyCommandKind::MovePosition || kind == InxPhyGpuBodyCommandKind::MoveRotation;
         const bool dynamic =
             (kind >= InxPhyGpuBodyCommandKind::Force && kind <= InxPhyGpuBodyCommandKind::ForceAtPosition) ||
-            kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench;
+            kind == InxPhyGpuBodyCommandKind::ApplyPendingWrench ||
+            kind == InxPhyGpuBodyCommandKind::SetGravityFactor;
         const auto drive =
             move && command.poseFlags == InxPhyGpuPoseCommandFlags::TemporaryStatic ? StaticControl : KinematicControl;
         if (command.world >= m_controls.worlds || motion == Uncontrolled || motion == ArticulatedControl ||
@@ -748,6 +754,17 @@ void InxPhyGpuStep::FixedInputs::Append(std::vector<rhi::ComputeBufferUpdate> &u
             row[0] = FloatWord(input.duration / divisions);
             return row;
         });
+}
+
+void InxPhyGpuStep::AppendContactReportFilter(std::vector<rhi::ComputeBufferUpdate> &updates, uint32_t world,
+                                              const std::vector<uint32_t> &words) const
+{
+    if (!m_reports.filter || world >= m_controls.worlds || words.size() != m_reports.filterWordsPerWorld)
+        return;
+    const uint64_t bytes = uint64_t{m_reports.filterWordsPerWorld} * sizeof(uint32_t);
+    auto &upload =
+        updates.emplace_back(rhi::ComputeBufferUpdate{m_reports.filter, uint64_t{world} * bytes, std::vector<uint8_t>(bytes)});
+    std::memcpy(upload.data.data(), words.data(), bytes);
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch>
@@ -919,7 +936,8 @@ std::vector<rhi::ComputeBufferRead> InxPhyGpuStep::SnapshotRanges(uint32_t world
             name == "prescribedMotion" || name == "acceptedFixedSteps" || name == "bodyActivity" ||
             name == "pendingWrenches" || name == "warmstartAcceleration" ||
             name == "sceneSleepAnchors" || name == "sceneJointParameters" ||
-            name == "sceneJointState" || name == "sceneJointReaction";
+            name == "sceneJointState" || name == "sceneJointReaction" ||
+            (name == "bodies" && m_controls.hasEditableBodies);
         if (!persistent)
             continue;
         if (capacityHandoff && (name == "time" || name == "acceptedFixedSteps"))

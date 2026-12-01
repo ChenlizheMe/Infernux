@@ -51,6 +51,10 @@ struct PhysicsBodyCommand
     {
         bool awake;
     };
+    struct GravityFactor
+    {
+        float factor;
+    };
     struct KinematicMove
     {
         std::optional<glm::vec3> position;
@@ -61,7 +65,7 @@ struct PhysicsBodyCommand
     };
 
     uint32_t bodyId;
-    std::variant<Pose, Velocity, Force, ResetMotion, KinematicMove, Activity> operation;
+    std::variant<Pose, Velocity, Force, ResetMotion, KinematicMove, Activity, GravityFactor> operation;
 };
 
 /// Ordered author input retained by the scene until its next control or fixed boundary.

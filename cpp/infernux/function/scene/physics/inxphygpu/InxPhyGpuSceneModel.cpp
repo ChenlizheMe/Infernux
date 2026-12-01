@@ -697,6 +697,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
             const auto kind = CookGeometry(leaf, shape, cache);
             shape.material.parameters[1] = surface.trigger ? 0.0f : 0.5f * contactDistance;
             shape.material.reference[0] = 0.004f;
+            shape.material.impedance = {0.93f, 0.97f, 0.001f, 0.5f};
             shape.material.friction[0] = surface.friction;
             shape.material.extra[2] = surface.bounciness;
             shape.material.dimensions[2] = 1 + static_cast<int32_t>(surface.frictionCombine);
@@ -934,6 +935,7 @@ bool InxPhyGpuSceneModel::MatchesImpl(const InxPhyGpuSceneModel &other, bool per
                 x.inertiaMass = y.inertiaMass = {};
                 x.inertiaPose.rotation = y.inertiaPose.rotation = {};
                 x.subtreeMass[0] = y.subtreeMass[0] = 0.0f;
+                x.subtreeMass[1] = y.subtreeMass[1] = 0.0f;
             }
             return std::memcmp(&x, &y, sizeof(x)) == 0;
         });

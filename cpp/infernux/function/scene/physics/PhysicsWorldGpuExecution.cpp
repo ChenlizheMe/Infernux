@@ -785,7 +785,7 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
             fixedMembers.reserve(members.size());
             for (const auto *domain : members) {
                 const auto &admission = *domain->nativeFixedAdmission;
-                fixedMembers.push_back({admission.identity, admission.input});
+                fixedMembers.push_back({admission.identity, admission.input, UINT32_MAX, admission.contacts});
             }
             const bool reuse = runtime &&
                                std::all_of(members.begin(), members.end(),

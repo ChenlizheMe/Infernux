@@ -265,6 +265,7 @@ enum class InxPhyGpuBodyCommandKind : uint32_t
     Sleep,
     Wake,
     ApplyPendingWrench,
+    SetGravityFactor,
 };
 
 enum class InxPhyGpuPoseCommandFlags : uint32_t
@@ -464,6 +465,12 @@ class InxPhyGpuStep
     {
         return bool(m_reports.records);
     }
+    [[nodiscard]] uint32_t ContactReportFilterWordsPerWorld() const noexcept
+    {
+        return m_reports.filterWordsPerWorld;
+    }
+    void AppendContactReportFilter(std::vector<rhi::ComputeBufferUpdate> &updates, uint32_t world,
+                                   const std::vector<uint32_t> &words) const;
     [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointState() const noexcept { return m_sceneJoints.state; }
     [[nodiscard]] const std::shared_ptr<rhi::ComputeBuffer> &JointReactions() const noexcept { return m_sceneJoints.reaction; }
     [[nodiscard]] uint32_t ReactionJointCount() const noexcept { return m_sceneJoints.count; }
@@ -573,15 +580,18 @@ class InxPhyGpuStep
         uint32_t bodyCount = 0;
         bool hasPositions = false, hasVelocities = false;
         bool hasKinematicPoses = false, hasStaticPoses = false;
+        bool hasEditableBodies = false;
         bool quiescentEligible = false;
     };
     struct ContactReports
     {
-        std::shared_ptr<rhi::ComputeBuffer> records, counts;
+        std::shared_ptr<rhi::ComputeBuffer> records, counts, filter, inlineRecords;
+        std::vector<rhi::ComputeDispatchDesc> clear;
         std::vector<rhi::ComputeDispatchDesc> capture;
         std::vector<rhi::ComputeDispatchDesc> appendSwept;
         uint64_t countsOffset = 0, countsBytes = 0;
         uint32_t capacity = 0;
+        uint32_t filterWordsPerWorld = 0;
     };
     struct SceneJoints
     {

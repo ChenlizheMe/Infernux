@@ -85,8 +85,21 @@ void collideMeshTriangle(uint world, ConvexGeometry shape, uint2 hullTopology, f
                           ConvexPolytope workspace, inout MeshManifold contacts)
 {
     const float3 face = normalize(cross(b - a, c - a));
-    if (dot(face, shape.frame.position.xyz - a) < 0.0)
-        return;
+    const float centerDist = dot(face, shape.frame.position.xyz - a);
+    bool centerEmbedded = false;
+    if (centerDist < 0.0)
+    {
+        float3 centerWeights;
+        convexTriangleCoordinates(a, b, c, shape.frame.position.xyz, centerWeights);
+        if (any(centerWeights < float3(-1.0e-3)))
+            return;
+        ConvexGeometry worldShape = shape;
+        worldShape.margin = material.parameters.x;
+        const float frontHeight = dot(convexSupport(worldShape, face, convexModel).point - a, face);
+        if (frontHeight <= max(0.005, -0.25 * centerDist))
+            return;
+        centerEmbedded = true;
+    }
     const float allowedDistance = material.parameters.x + material.parameters.y;
     if (shape.shape.type.x == GeomSphere)
     {
@@ -97,11 +110,13 @@ void collideMeshTriangle(uint world, ConvexGeometry shape, uint2 hullTopology, f
         const float3 delta = center - witness;
         const float length2 = dot(delta, delta);
         const float radius = shape.shape.size.x;
-        const float distance = sqrt(length2) - radius;
+        const float distance = (centerEmbedded ? -sqrt(length2) : sqrt(length2)) - radius;
         if (distance >= allowedDistance)
             return;
-        const float3 normal = meshContactNormal(a, b, c, witness, length2 > 0.0 ? normalize(delta) : face,
-                                                face, edges);
+        const float3 normal = centerEmbedded
+                                  ? face
+                                  : meshContactNormal(a, b, c, witness, length2 > 0.0 ? normalize(delta) : face,
+                                                      face, edges);
         const float3 point = 0.5 * (witness + center - radius * normal);
         includeMeshContact(contacts, {point, dot(delta, normal) - radius, normal, identity});
         return;
@@ -125,30 +140,69 @@ void collideMeshTriangle(uint world, ConvexGeometry shape, uint2 hullTopology, f
                                          convexScratch, convexHorizon);
     if (result.status >= EpaCapacity)
         convexStatus[world].or(1u << result.status);
-    if (result.distance >= material.parameters.y)
+    if (!centerEmbedded && result.distance >= material.parameters.y)
         return;
 
     const float direction = result.distance <= 0.0 ? 1.0 : -1.0;
     const float3 delta = direction * (result.first - result.second);
-    const float3 axis = dot(delta, delta) > 0.0 ? normalize(delta) : face;
-    const float3 normal = meshContactNormal(a, b, c, result.first + origin, axis, face, edges);
+    float3 axis = dot(delta, delta) > 0.0 ? normalize(delta) : face;
+    const float3 normal = centerEmbedded ? face : meshContactNormal(a, b, c, result.first + origin, axis, face, edges);
     if (dot(normal, face) < -tolerance)
         return;
 
     ConvexManifold clipped;
-    clipped.points[0] = float4(0.5 * (result.first + result.second), result.distance);
-    clipped.direction = result.first - result.second;
-    clipped.count = 1;
-    clipped.status = 0;
-    if (result.face != NoIndex && (convexFaceGeometry(shape.shape.type.x) || shape.shape.type.x == GeomCapsule))
+    if (centerEmbedded || (overlap && dot(axis, normal) <= 0.99985))
     {
-        const uint3 vertices = unpackEpaFace(convexScratch[workspace.faceBase + result.face].w);
-        ConvexSimplexVertex support[3];
-        for (uint j = 0; j < 3; ++j)
-            support[j] = loadEpaVertex(workspace, vertices[j], convexScratch);
-        buildConvexManifold(clipped, support, triangle, shape, result.first, result.second, uint2(NoIndex),
-                            hullTopology, workspace.faceBase + workspace.faceCapacity, options.w,
-                            convexModel, convexScratch);
+        // Center dipped below a front-facing triangle or EPA selected an inactive internal edge;
+        // recover the manifold along the outward triangle face.
+        axis = normal;
+        const ConvexSupportPoint deepest = convexSupport(shape, -normal, convexModel);
+        float3 deepWeights;
+        convexTriangleCoordinates(float3(0.0), triangle.frame.row1.xyz, triangle.frame.row2.xyz, deepest.point,
+                                  deepWeights);
+        const bool deepInside = all(deepWeights >= float3(-1.0e-4));
+        const float deepSep = dot(deepest.point, normal) - 0.5 * margin;
+        const float witnessSep = centerEmbedded ? min(0.0, deepSep) : min(0.0, dot(result.second - result.first, normal));
+        const float fallbackSep = deepInside ? min(0.0, deepSep) : witnessSep;
+        const float3 fallbackPoint = deepInside
+                                         ? (deepest.point - 0.5 * fallbackSep * normal)
+                                         : (centerEmbedded
+                                                ? (shape.frame.position.xyz - (centerDist + 0.5 * fallbackSep) * normal)
+                                                : 0.5 * (result.first + result.second));
+        clipped.points[0] = float4(fallbackPoint, fallbackSep);
+        clipped.direction = -min(fallbackSep, -1.0e-4) * normal;
+        clipped.count = 1;
+        clipped.status = 0;
+        if (convexFaceGeometry(shape.shape.type.x) || shape.shape.type.x == GeomCapsule)
+        {
+            ConvexSimplexVertex support[3];
+            for (uint j = 0; j < 3; ++j)
+            {
+                const float3 triV = triangleVertex(triangle.frame, j) + 0.5 * margin * normal;
+                support[j] = {triV, deepest.point, int2(int(j), deepest.vertex)};
+            }
+            const float3 synthFirst = deepest.point - min(deepSep, -1.0e-4) * normal;
+            buildConvexManifold(clipped, support, triangle, shape, synthFirst, deepest.point, uint2(NoIndex),
+                                hullTopology, workspace.faceBase + workspace.faceCapacity, options.w,
+                                convexModel, convexScratch);
+        }
+    }
+    else
+    {
+        clipped.points[0] = float4(0.5 * (result.first + result.second), result.distance);
+        clipped.direction = result.first - result.second;
+        clipped.count = 1;
+        clipped.status = 0;
+        if (result.face != NoIndex && (convexFaceGeometry(shape.shape.type.x) || shape.shape.type.x == GeomCapsule))
+        {
+            const uint3 vertices = unpackEpaFace(convexScratch[workspace.faceBase + result.face].w);
+            ConvexSimplexVertex support[3];
+            for (uint j = 0; j < 3; ++j)
+                support[j] = loadEpaVertex(workspace, vertices[j], convexScratch);
+            buildConvexManifold(clipped, support, triangle, shape, result.first, result.second, uint2(NoIndex),
+                                hullTopology, workspace.faceBase + workspace.faceCapacity, options.w,
+                                convexModel, convexScratch);
+        }
     }
     if (clipped.status != 0)
         convexStatus[world].or(1u << clipped.status);

@@ -469,7 +469,29 @@ void PhysicsWorld::SetBodyGravityFactor(uint32_t id, float factor)
 {
     if (!std::isfinite(factor))
         throw std::invalid_argument("Gravity factor must be finite");
+    RequireOwnerThread();
     auto &actor = ActorForBody(id);
+    auto &domain = DomainForActor(actor);
+    const auto found = domain.bodyActors.find(id);
+    if (found != domain.bodyActors.end() && !NeedsBodyBindingChange(actor) &&
+        !dynamic_cast<const ArticulationBody *>(actor.rigidbody)) {
+        auto &entry = found->second;
+        if (!domain.UsesGpu() && entry.HasCpuBody() && !entry.staticModel) {
+            RequireHealthyStep(domain);
+            domain.cpuControl->Queue(id, JoltCpuControl::GravityFactor{factor});
+            return;
+        }
+        if (domain.UsesGpu() && entry.HasGpuBody() && entry.nativeAuthor && domain.nativeRuntime &&
+            !domain.nativeNeedsLayout && !domain.nativeTopology) {
+            RequireHealthyStep(domain);
+            auto updated = std::make_shared<PhysicsActorAuthoring>(*entry.nativeAuthor);
+            if (updated->body)
+                updated->body->gravityFactor = factor;
+            entry.nativeAuthor = std::move(updated);
+            QueueGpuBodyCommand(domain, {id, PhysicsBodyCommand::GravityFactor{factor}});
+            return;
+        }
+    }
     StageActorModel(actor, actor, [=](PhysicsActorAuthoring &a) {
         if (a.body)
             a.body->gravityFactor = factor;

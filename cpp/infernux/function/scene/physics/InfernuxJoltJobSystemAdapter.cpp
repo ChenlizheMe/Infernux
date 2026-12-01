@@ -57,6 +57,7 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
         if (m_wrapperRefs.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
             !m_wrapperExecuted.load(std::memory_order_acquire)) {
             m_wrapperAbandoned.store(true, std::memory_order_release);
+            m_owner->m_abandonedWrappers.fetch_add(1, std::memory_order_acq_rel);
             return true;
         }
         return false;
@@ -69,7 +70,11 @@ class InfernuxJoltJobSystemAdapter::AdapterJob final : public JPH::JobSystem::Jo
 
     bool TakeWrapperAbandoned() noexcept
     {
-        return m_wrapperAbandoned.exchange(false, std::memory_order_acq_rel);
+        if (m_wrapperAbandoned.exchange(false, std::memory_order_acq_rel)) {
+            m_owner->m_abandonedWrappers.fetch_sub(1, std::memory_order_acq_rel);
+            return true;
+        }
+        return false;
     }
 
     void PublishStandaloneExecution(infernux::JobHandle handle)
@@ -168,48 +173,53 @@ class InfernuxJoltJobSystemAdapter::BarrierImpl final : public JPH::JobSystem::B
             }
 
             const uint64_t generation = m_owner->m_progress.load(std::memory_order_acquire);
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                ReleaseCompletedLocked();
-                if (m_pending.load(std::memory_order_acquire) == 0)
-                    return;
-                snapshot = m_jobs;
-            }
-
             bool helped = false;
-            for (AdapterJob *job : snapshot) {
-                if (job->IsDone())
-                    continue;
-                if (job->TakeWrapperAbandoned()) {
-                    m_owner->m_jobSystem->RunInDomain(JobDomain::Physics, [job] { job->Run(); });
-                    helped = true;
-                    continue;
+            if (!group || m_owner->m_abandonedWrappers.load(std::memory_order_acquire) != 0) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    ReleaseCompletedLocked();
+                    if (m_pending.load(std::memory_order_acquire) == 0)
+                        return;
+                    snapshot = m_jobs;
                 }
-                if (!group) {
-                    const infernux::JobHandle execution = job->GetStandaloneExecution();
-                    if (execution.IsValid()) {
-                        try {
-                            m_owner->m_jobSystem->Wait(execution);
-                        } catch (const JobCancelled &) {
-                            if (!job->IsDone()) {
-                                m_owner->m_jobSystem->RunInDomain(JobDomain::Physics, [job] { job->Run(); });
-                            }
-                        }
+
+                for (AdapterJob *job : snapshot) {
+                    if (job->IsDone())
+                        continue;
+                    if (job->TakeWrapperAbandoned()) {
+                        m_owner->m_jobSystem->RunInDomain(JobDomain::Physics, [job] { job->Run(); });
                         helped = true;
+                        continue;
+                    }
+                    if (!group) {
+                        const infernux::JobHandle execution = job->GetStandaloneExecution();
+                        if (execution.IsValid()) {
+                            try {
+                                m_owner->m_jobSystem->Wait(execution);
+                            } catch (const JobCancelled &) {
+                                if (!job->IsDone()) {
+                                    m_owner->m_jobSystem->RunInDomain(JobDomain::Physics, [job] { job->Run(); });
+                                }
+                            }
+                            helped = true;
+                        }
                     }
                 }
             }
 
             if (!helped && m_pending.load(std::memory_order_acquire) != 0) {
                 m_waiters.fetch_add(1, std::memory_order_acq_rel);
+                m_owner->m_barrierWaiters.fetch_add(1, std::memory_order_acq_rel);
                 if (m_pending.load(std::memory_order_acquire) != 0 &&
-                    m_owner->m_progress.load(std::memory_order_acquire) == generation) {
+                    m_owner->m_progress.load(std::memory_order_acquire) == generation &&
+                    (!group || !m_owner->m_jobSystem->RunPendingJobs(*group, 1))) {
                     std::unique_lock<std::mutex> waitLock(m_waitMutex);
                     m_waitCv.wait_for(waitLock, std::chrono::microseconds(200), [this, generation] {
                         return m_pending.load(std::memory_order_acquire) == 0 ||
                                m_owner->m_progress.load(std::memory_order_acquire) != generation;
                     });
                 }
+                m_owner->m_barrierWaiters.fetch_sub(1, std::memory_order_acq_rel);
                 m_waiters.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
@@ -434,17 +444,20 @@ void InfernuxJoltJobSystemAdapter::Shutdown() noexcept
 
 void InfernuxJoltJobSystemAdapter::QueueJob(JPH::JobSystem::Job *rawJob)
 {
-    QueueOne(static_cast<AdapterJob *>(rawJob));
+    QueueOne(static_cast<AdapterJob *>(rawJob), true);
 }
 
 void InfernuxJoltJobSystemAdapter::QueueJobs(JPH::JobSystem::Job **rawJobs, uint32_t count)
 {
     for (uint32_t index = 0; index < count; ++index) {
-        QueueOne(static_cast<AdapterJob *>(rawJobs[index]));
+        QueueOne(static_cast<AdapterJob *>(rawJobs[index]), false);
+    }
+    if (count != 0 && m_barrierWaiters.load(std::memory_order_acquire) != 0) {
+        NotifyProgress();
     }
 }
 
-void InfernuxJoltJobSystemAdapter::QueueOne(AdapterJob *job)
+void InfernuxJoltJobSystemAdapter::QueueOne(AdapterJob *job, bool notifyWaiters)
 {
     if (job == nullptr) {
         return;
@@ -497,6 +510,8 @@ void InfernuxJoltJobSystemAdapter::QueueOne(AdapterJob *job)
     try {
         if (group != nullptr) {
             (void)m_jobSystem->Schedule(*group, WrapperTask(reference));
+            if (notifyWaiters && m_barrierWaiters.load(std::memory_order_acquire) != 0)
+                NotifyProgress();
         } else {
             auto execution =
                 m_jobSystem->Schedule(WrapperTask(reference), JobDomain::Physics, JobPriority::Critical);

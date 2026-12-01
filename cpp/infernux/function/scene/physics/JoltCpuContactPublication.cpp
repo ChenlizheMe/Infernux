@@ -16,6 +16,7 @@ namespace
 using Reports = PhysicsContactPublication;
 using NativePair = std::tuple<JPH::BodyID, JPH::BodyID, uint32_t, uint32_t>;
 constexpr size_t MaxPoints = JPH::ContactConstraintManager::MaxContactPoints;
+constexpr uint8_t CollisionInterest = CollisionEnterInterest | CollisionStayInterest | CollisionExitInterest;
 constexpr uint8_t TriggerInterest = TriggerEnterInterest | TriggerStayInterest | TriggerExitInterest;
 
 template <class Vector> glm::vec3 ToGlm(const Vector &v)
@@ -188,11 +189,36 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
         m_afterSubstep = std::move(afterSubstep);
         m_streamTriggers = m_policy.events && m_policy.triggers;
         m_observeTriggers = m_policy.WantsTriggers();
+        m_observeAllSolid = m_policy.events || m_policy.impulses;
+        m_anySolidObserved = m_observeAllSolid;
+        m_bodySolidMask.clear();
+        if (!m_observeAllSolid && !m_policy.receivers.empty()) {
+            const auto &records = scene.m_nativeRecords;
+            m_bodySolidMask.assign(records.size(), 0u);
+            for (size_t idx = 0; idx < records.size(); ++idx) {
+                const auto *rec = records[idx];
+                if (!rec || rec->surfaces.empty())
+                    continue;
+                size_t matched = 0;
+                for (const auto &surf : rec->surfaces) {
+                    if (!surf.sensor && (m_policy.Interest(SurfaceKey(surf)) & CollisionInterest) != 0)
+                        ++matched;
+                }
+                if (matched != 0) {
+                    m_anySolidObserved = true;
+                    m_bodySolidMask[idx] = (matched == rec->surfaces.size()) ? 1u : 2u;
+                }
+            }
+        }
         m_failure = nullptr;
         m_frames.clear();
         m_frames.reserve(substeps);
         m_samples.clear();
         m_points.clear();
+        for (auto &shard : m_shards) {
+            shard.samples.clear();
+            shard.points.clear();
+        }
         m_previous = sameEpoch ? m_history : decltype(m_history){};
         for (auto &[key, retained] : m_previous) {
             const auto [a, b] = FindBodies(key);
@@ -476,8 +502,17 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
         if (trigger || manifold.mIsCCD)
             return;
         const auto sa = manifold.mSubShapeID1, sb = manifold.mSubShapeID2;
-        if (!Observes(a, sa, b, sb, false))
-            return;
+        if (!m_observeAllSolid) {
+            if (!m_anySolidObserved)
+                return;
+            const uint32_t idxA = a.GetID().GetIndex(), idxB = b.GetID().GetIndex();
+            const uint8_t mask = (idxA < m_bodySolidMask.size() ? m_bodySolidMask[idxA] : 2u) |
+                                 (idxB < m_bodySolidMask.size() ? m_bodySolidMask[idxB] : 2u);
+            if (mask == 0u)
+                return;
+            if ((mask & 1u) == 0u && !Observes(a, sa, b, sb, false))
+                return;
+        }
         const float sign = a.GetID() < b.GetID() ? 1.0f : -1.0f;
         const uint32_t count = m_policy.impulses ? static_cast<uint32_t>(manifold.mRelativeContactPointsOn1.size()) : 1;
         std::array<Reports::Point, MaxPoints> points;
@@ -498,16 +533,16 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
 
     void Append(const NativePair &key, const Reports::Point *points, uint32_t count, bool trigger, bool ccd) noexcept
     {
-        const std::scoped_lock lock(m_samplesMutex);
-        if (m_failure)
-            return;
+        const uint32_t hash =
+            (std::get<0>(key).GetIndexAndSequenceNumber() * 2654435761u) ^ std::get<1>(key).GetIndexAndSequenceNumber();
+        auto &shard = m_shards[(hash >> 16u) & 15u];
+        const std::scoped_lock lock(shard.mutex);
         try {
-            const auto offset = m_points.size();
-            m_points.insert(m_points.end(), points, points + count);
-            m_samples.push_back({key, offset, count, trigger, ccd});
+            const auto offset = shard.points.size();
+            shard.points.insert(shard.points.end(), points, points + count);
+            shard.samples.push_back({key, offset, count, trigger, ccd});
         } catch (...) {
-            // The observed leaf fanout can exceed native solver capacity. Keep
-            // scratch high-water capacity and discard this Fixed on allocation failure.
+            const std::scoped_lock errLock(m_samplesMutex);
             m_failure = std::current_exception();
         }
     }
@@ -565,6 +600,27 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
 
     Reports::Frame BuildFrame(const JPH::PhysicsSystem &system)
     {
+        size_t totalSamples = 0, totalPoints = 0;
+        for (const auto &shard : m_shards) {
+            totalSamples += shard.samples.size();
+            totalPoints += shard.points.size();
+        }
+        m_samples.clear();
+        m_points.clear();
+        m_samples.reserve(totalSamples);
+        m_points.reserve(totalPoints);
+        for (auto &shard : m_shards) {
+            if (shard.samples.empty())
+                continue;
+            const size_t baseOffset = m_points.size();
+            m_points.insert(m_points.end(), shard.points.begin(), shard.points.end());
+            for (auto sample : shard.samples) {
+                sample.offset += baseOffset;
+                m_samples.push_back(sample);
+            }
+            shard.samples.clear();
+            shard.points.clear();
+        }
         std::sort(m_samples.begin(), m_samples.end(), [](const Sample &a, const Sample &b) {
             return std::tie(a.key, a.ccd, a.offset) < std::tie(b.key, b.ccd, b.offset);
         });
@@ -616,12 +672,21 @@ struct JoltCpuContactPublication::Capture final : JPH::ContactListener
     Reports::Policy m_policy;
     std::map<NativePair, RetainedContact> m_history, m_previous;
     std::vector<Reports::Frame> m_frames;
+    struct alignas(64) SampleShard
+    {
+        std::mutex mutex;
+        std::vector<Sample> samples;
+        std::vector<Reports::Point> points;
+    };
+    std::array<SampleShard, 16> m_shards;
+    std::vector<uint8_t> m_bodySolidMask;
     std::vector<Sample> m_samples;
     std::vector<Reports::Point> m_points;
     std::mutex m_samplesMutex;
     std::exception_ptr m_failure;
     std::function<void(uint32_t)> m_afterSubstep;
     bool m_streamTriggers = false, m_observeTriggers = false;
+    bool m_observeAllSolid = false, m_anySolidObserved = false;
 };
 
 JoltCpuContactPublication::JoltCpuContactPublication() = default;

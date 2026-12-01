@@ -156,13 +156,16 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     const auto preparationStorage = [&](std::string name, uint64_t words) {
         return compactPreparation ? b.Zero(std::move(name), worldWords(words)) : b.Slot(worldWords(words));
     };
-    const bool hasPassiveGravity = std::any_of(model.bodies.begin(), model.bodies.end(),
+    const bool hasPassiveGravity = controlSlots.has_value() ||
+                                   std::any_of(model.bodies.begin(), model.bodies.end(),
                                                [](const auto &body) { return body.subtreeMass[1] != 0.0f; });
+    const bool hasActuatorGravityComp = std::any_of(model.dofs.begin(), model.dofs.end(),
+                                                    [](const auto &dof) { return (dof.flags & 1u) != 0u; });
     const bool hasArticulationDrive = model.articulationDriveOffset != NoModelIndex;
     const bool hasJointPassive = hasArticulationDrive || !model.jointSpring.empty() || !model.dofDamping.empty();
     const uint32_t maxStageStorageBuffers = host.device.GetCapabilities().limits.maxStorageBuffersPerStage;
     const bool canFuseIndependentDynamics =
-        nv != 0 && allIndependentBodies && independentScene && !hasPassiveGravity && !hasJointPassive &&
+        nv != 0 && allIndependentBodies && independentScene && !hasActuatorGravityComp && !hasJointPassive &&
         (sceneDynamics || nv <= 512) && !model.massFactors.smallBlocks.empty() &&
         model.massFactors.tiledBlocks.empty() && model.massFactors.sparseBlockCount == 0 &&
         maxStageStorageBuffers >= (20u + compactPreparation);
@@ -175,7 +178,8 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     } kinematics{};
     if (nv != 0 || hasGeometry || controlSlots) {
         auto &[bodies, joints, leaves, pose, jointPose, mocap, staticPoses] = kinematics;
-        bodies = b.BindWorldTable("bodies", model, &InxPhyGpuModel::bodies, &b.worldBodiesVary);
+        bodies = b.BindWorldTable("bodies", model, &InxPhyGpuModel::bodies, &b.worldBodiesVary,
+                                  controlSlots.has_value());
         joints = b.Shared("joints", model.joints);
         leaves = b.Shared("branches", model.branches);
         mocap = nm == 0
@@ -902,7 +906,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     if (controlSlots) {
         const auto &[spans, commands, force, saved, prescribed, fixedSteps, activity, pending] = *controlSlots;
         const auto &[bodies, joints, leaves, pose, jointPose, mocap, staticPoses] = kinematics;
-        std::vector<Use> commandBindings{{0, dimensions, R},  {1, bodies, R},        {2, joints, R},
+        std::vector<Use> commandBindings{{0, dimensions, R},  {34, bodies, RW},      {2, joints, R},
                                          {3, spans, R},       {4, commands, R},      {5, positions, RW},
                                          {6, velocities, RW}, {7, mocap, RW},        {12, prescribed, RW},
                                          {15, fixedSteps, R}, {16, staticPoses, RW}, {23, activity, RW}};
@@ -953,7 +957,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                 {22, fixedSizes, R}});
         finishCommands = response ? b.Dispatch("body_controls", "finish_contact_body_commands", bodyCommandCapacity,
                                                {{0, dimensions, R},
-                                                {1, bodies, R},
+                                                {34, bodies, RW},
                                                 {2, joints, R},
                                                 {3, spans, R},
                                                 {5, positions, RW},
@@ -966,7 +970,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
                                                 {24, pending, W}})
                                   : b.Dispatch("body_controls", "finish_body_commands", bodyCommandCapacity,
                                                {{0, dimensions, R},
-                                                {1, bodies, R},
+                                                {34, bodies, RW},
                                                 {2, joints, R},
                                                 {3, spans, R},
                                                 {8, force, RW},
@@ -1231,6 +1235,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         controls.hasVelocities = nv != 0;
         controls.hasKinematicPoses = nm != 0;
         controls.hasStaticPoses = ns != 0;
+        controls.hasEditableBodies = true;
         controls.quiescentEligible = nm == 0;
         if (planWorlds.kernel)
             controls.planWorlds = BindDispatch(std::move(planWorlds), buffers);
@@ -1249,9 +1254,20 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     }
     ContactReports reports;
     if (response && !response->capture.empty()) {
-        reports = {
-            buffers[response->reportRecords],        buffers[response->status], {}, {}, worlds * sizeof(uint32_t),
-            worldWords(substeps) * sizeof(uint32_t), response->reportCapacity};
+        reports = {buffers[response->reportRecords],
+                   buffers[response->status],
+                   buffers[response->reportFilter],
+                   buffers[response->inlineReportRecords],
+                   {},
+                   {},
+                   {},
+                   worlds * sizeof(uint32_t),
+                   worldWords(substeps) * sizeof(uint32_t),
+                   response->reportCapacity,
+                   response->reportFilterWordsPerWorld};
+        reports.clear.reserve(response->clearReports.size());
+        for (auto &pass : response->clearReports)
+            reports.clear.push_back(BindDispatch(std::move(pass), buffers));
         reports.capture.reserve(response->capture.size());
         for (auto &pass : response->capture)
             reports.capture.push_back(BindDispatch(std::move(pass), buffers));
