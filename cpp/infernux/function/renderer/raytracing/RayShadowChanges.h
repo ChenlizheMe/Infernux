@@ -115,13 +115,29 @@ class RayShadowChanges
                 break;
             case Phase::IndexReceivers:
                 if (m_cursor == 0) {
-                    m_phase = Phase::Query;
+                    m_phase = m_receivers.front().layers == 0 ? Phase::Done : Phase::Query;
                     break;
                 }
                 IndexReceivers(static_cast<uint32_t>(--m_cursor));
                 --budget;
                 break;
             case Phase::Query:
+                if (m_changedCasters.size() >= kBatchCasterThreshold) {
+                    if (m_receivers.front().layers == 0 ||
+                        (m_batchStack.empty() && m_nextLight == m_lights.size())) {
+                        m_phase = Phase::Done;
+                        break;
+                    }
+                    if (!m_batchStack.empty()) {
+                        const auto frame = m_batchStack.back();
+                        m_batchStack.pop_back();
+                        VisitBatch(frame);
+                    } else {
+                        PrepareBatchLight(m_lights[m_nextLight++]);
+                    }
+                    --budget;
+                    break;
+                }
                 if (m_receivers.front().layers == 0 ||
                     (m_stackSize == 0 && m_nextCaster == m_changedCasters.size())) {
                     m_phase = Phase::Done;
@@ -441,6 +457,168 @@ class RayShadowChanges
         }
     }
 
+    static constexpr size_t kBatchCasterThreshold = 8;
+
+    struct BatchQueryFrame
+    {
+        uint32_t nodeIndex = 0;
+        uint32_t casterBegin = 0;
+        uint32_t casterCount = 0;
+        uint32_t poolRewind = 0;
+    };
+
+    static bool DirectionalOverlap(const Box &projection, const Box &caster) noexcept
+    {
+        return projection.lower.x <= caster.upper.x && caster.lower.x <= projection.upper.x &&
+               projection.lower.y <= caster.upper.y && caster.lower.y <= projection.upper.y &&
+               projection.lower.z <= caster.upper.z;
+    }
+
+    static uint32_t ActiveEndpoints(const ShadowLight &light, const Box &receiver,
+                                    std::array<uint32_t, 4> &indices) noexcept
+    {
+        uint32_t count = 0;
+        const double maxDistSq = light.range * light.range;
+        for (uint32_t sample = 0; sample < light.endpointCount; ++sample) {
+            const auto &endpoint = light.endpoints[sample];
+            const Vec gap =
+                glm::max(Vec(0.0), glm::max(receiver.lower - endpoint.upper, endpoint.lower - receiver.upper));
+            if (glm::dot(gap, gap) <= maxDistSq)
+                indices[count++] = sample;
+        }
+        return count;
+    }
+
+    static bool LocalCasterReaches(const ShadowLight &light, const std::array<uint32_t, 4> &endpoints,
+                                   uint32_t endpointCount, const Box &receiver, const Box &caster)
+    {
+        for (uint32_t i = 0; i < endpointCount; ++i)
+            if (PathOverlaps(light.endpoints[endpoints[i]], receiver, caster))
+                return true;
+        return false;
+    }
+
+    void PrepareBatchLight(const ShadowLight &light)
+    {
+        m_batchStack.clear();
+        m_lightCasters.clear();
+        m_casterSubsetPool.clear();
+        if ((m_receivers.front().layers & light.layers) == 0)
+            return;
+
+        m_queryLight = &light;
+        m_lightCasters.reserve(m_changedCasters.size() * 2u);
+        const auto add = [&](const RayShadowInstance &caster) {
+            if (caster.castsShadows && (caster.layerMask & light.layers) != 0u) {
+                const auto bounds = PaddedBox(caster.bounds);
+                m_lightCasters.push_back(light.IsDirectional() ? Project(bounds, light.axes) : bounds);
+            }
+        };
+        for (const size_t instanceIndex : m_changedCasters) {
+            add(m_previous->instances[instanceIndex]);
+            add(m_state.instances[instanceIndex]);
+        }
+        if (m_lightCasters.empty())
+            return;
+
+        const auto count = static_cast<uint32_t>(m_lightCasters.size());
+        m_casterSubsetPool.resize(count);
+        for (uint32_t i = 0; i < count; ++i)
+            m_casterSubsetPool[i] = i;
+        m_batchStack.reserve(spatial::kBvhMaximumDepth + 1u);
+        m_batchStack.push_back({0u, 0u, count, 0u});
+    }
+
+    void VisitBatch(const BatchQueryFrame &frame)
+    {
+        uint32_t index = frame.nodeIndex;
+        const auto &light = *m_queryLight;
+        if ((m_receivers[index].layers & light.layers) == 0) {
+            m_casterSubsetPool.resize(frame.poolRewind);
+            return;
+        }
+
+        const auto &node = m_page.nodes[index];
+        const Box nodeBox = PaddedBox(node);
+        const uint32_t filteredBegin = static_cast<uint32_t>(m_casterSubsetPool.size());
+        if (light.IsDirectional()) {
+            const Box projection = Project(nodeBox, light.axes);
+            for (uint32_t i = 0; i < frame.casterCount; ++i) {
+                const uint32_t casterIdx = m_casterSubsetPool[frame.casterBegin + i];
+                if (DirectionalOverlap(projection, m_lightCasters[casterIdx]))
+                    m_casterSubsetPool.push_back(casterIdx);
+            }
+        } else {
+            std::array<uint32_t, 4> endpoints{};
+            const uint32_t endpointCount = ActiveEndpoints(light, nodeBox, endpoints);
+            if (endpointCount != 0) {
+                for (uint32_t i = 0; i < frame.casterCount; ++i) {
+                    const uint32_t casterIdx = m_casterSubsetPool[frame.casterBegin + i];
+                    if (LocalCasterReaches(light, endpoints, endpointCount, nodeBox, m_lightCasters[casterIdx]))
+                        m_casterSubsetPool.push_back(casterIdx);
+                }
+            }
+        }
+
+        const uint32_t filteredCount = static_cast<uint32_t>(m_casterSubsetPool.size()) - filteredBegin;
+        if (filteredCount == 0) {
+            m_casterSubsetPool.resize(frame.poolRewind);
+            return;
+        }
+
+        if ((node.second & spatial::kBvhLeafBit) == 0) {
+            m_batchStack.push_back({node.second, filteredBegin, filteredCount, frame.poolRewind});
+            m_batchStack.push_back({node.first, filteredBegin, filteredCount, filteredBegin + filteredCount});
+            return;
+        }
+
+        const auto count = node.second & ~spatial::kBvhLeafBit;
+        uint32_t remaining = 0;
+        for (uint32_t i = node.first; i < node.first + count; ++i) {
+            const auto &receiver = Receiver(i);
+            const auto layers = ReceiverLayers(receiver);
+            bool hit = false;
+            if ((layers & light.layers) != 0u) {
+                const Box rBox = PaddedBox(receiver.bounds);
+                if (light.IsDirectional()) {
+                    const Box projection = Project(rBox, light.axes);
+                    for (uint32_t c = 0; c < filteredCount; ++c) {
+                        if (DirectionalOverlap(projection, m_lightCasters[m_casterSubsetPool[filteredBegin + c]])) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                } else {
+                    std::array<uint32_t, 4> endpoints{};
+                    const uint32_t endpointCount = ActiveEndpoints(light, rBox, endpoints);
+                    if (endpointCount != 0) {
+                        for (uint32_t c = 0; c < filteredCount; ++c) {
+                            if (LocalCasterReaches(light, endpoints, endpointCount, rBox,
+                                                   m_lightCasters[m_casterSubsetPool[filteredBegin + c]])) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (hit)
+                Stamp(receiver.surfaceId) = m_state.serial;
+            else
+                remaining |= layers;
+        }
+        m_casterSubsetPool.resize(frame.poolRewind);
+
+        while (m_receivers[index].layers != remaining) {
+            m_receivers[index].layers = remaining;
+            index = m_receivers[index].parent;
+            if (index == kInvalidRayIndex)
+                break;
+            const auto &parent = m_page.nodes[index];
+            remaining = m_receivers[parent.first].layers | m_receivers[parent.second].layers;
+        }
+    }
+
     const RayShadowState *m_previous;
     const RayInstancePage &m_page;
     const RenderLightingSource &m_lighting;
@@ -459,6 +637,9 @@ class RayShadowChanges
     uint32_t m_queryCasterCount = 0;
     std::array<uint32_t, spatial::kBvhMaximumDepth + 1> m_stack{};
     size_t m_stackSize = 0;
+    std::vector<Box> m_lightCasters;
+    std::vector<uint32_t> m_casterSubsetPool;
+    std::vector<BatchQueryFrame> m_batchStack;
 };
 
 } // namespace infernux::raytracing

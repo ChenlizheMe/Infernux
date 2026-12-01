@@ -2,6 +2,7 @@
 #include <function/renderer/raytracing/RayEmissive.h>
 #include <function/renderer/raytracing/RayGeometry.h>
 #include <function/renderer/raytracing/RayShadowChanges.h>
+#include <function/renderer/raytracing/RayWideBvh.h>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -449,6 +450,85 @@ int main()
     for (size_t i = 0; i < rebuilt.instances.size(); ++i) {
         const auto sourceIndex = rebuilt.topology->primitiveOrder[i];
         assert(rebuilt.instances[i].surfaceId == reordered[sourceIndex].surfaceId);
+    }
+    {
+        // Batch shadow invalidation (>= 8 casters) matches union of single-caster queries.
+        RenderLightingSource batchLights;
+        auto &dir = batchLights.lights.emplace_back();
+        dir.type = 0;
+        dir.direction = {0.25f, -1.0f, 0.1f};
+        dir.shadows = 1;
+        dir.cullingMask = 1;
+        auto &pt = batchLights.lights.emplace_back();
+        pt.type = 1;
+        pt.position = {4.0f, 8.0f, 2.0f};
+        pt.range = 15.0f;
+        pt.shadows = 1;
+        pt.cullingMask = 1;
+        auto &rect = batchLights.lights.emplace_back();
+        rect.type = 3;
+        rect.position = {12.0f, 6.0f, 0.0f};
+        rect.right = {1.0f, 0.0f, 0.0f};
+        rect.up = {0.0f, 0.0f, 1.0f};
+        rect.areaSize = {2.0f, 3.0f};
+        rect.range = 12.0f;
+        rect.shadows = 1;
+        rect.cullingMask = 1;
+
+        std::vector<RayMeshInstance> draws;
+        std::vector<RayShadowInstance> vis;
+        for (uint32_t s = 1; s <= 48; ++s) {
+            glm::mat4 pose(1.0f);
+            const bool isCaster = s <= 24;
+            pose[3] = {float(s % 12) * 1.5f, isCaster ? 3.0f + float(s % 3) : 0.0f, float(s / 12) * 1.5f, 1.0f};
+            draws.push_back({meshPage.placements[0], pose, s, 1u});
+            vis.push_back({s, 1u, isCaster, true, pose, {}});
+        }
+        const auto buildPage = [&](const std::vector<RayMeshInstance> &src) {
+            RayInstancePageBuild b(src);
+            while (!b.Advance(UINT32_MAX)) {
+            }
+            return b.Take();
+        };
+        const auto basePage = buildPage(draws);
+        RayShadowChanges initChanges(nullptr, vis, basePage, batchLights, 49, false);
+        uint32_t budget = UINT32_MAX;
+        assert(initChanges.Advance(budget));
+        const auto baseShadow = initChanges.Take();
+
+        auto movedDraws = draws;
+        auto movedVis = vis;
+        for (size_t i = 0; i < 20; ++i) {
+            movedDraws[i].objectToWorld[3].x += 1.25f;
+            movedVis[i].objectToWorld = movedDraws[i].objectToWorld;
+        }
+        const auto nextPage = buildPage(movedDraws);
+        RayShadowChanges batchChanges(&baseShadow, movedVis, nextPage, batchLights, 49, false);
+        uint32_t stepBudget = 1;
+        while (!batchChanges.Advance(stepBudget))
+            stepBudget = 1;
+        const auto batchShadow = batchChanges.Take();
+
+        std::vector<bool> expectedStamped(49, false);
+        for (size_t i = 0; i < 20; ++i) {
+            auto singleDraws = draws;
+            auto singleVis = vis;
+            singleDraws[i] = movedDraws[i];
+            singleVis[i] = movedVis[i];
+            const auto singlePage = buildPage(singleDraws);
+            RayShadowChanges singleChanges(&baseShadow, singleVis, singlePage, batchLights, 49, false);
+            uint32_t full = UINT32_MAX;
+            assert(singleChanges.Advance(full));
+            const auto singleShadow = singleChanges.Take();
+            for (uint32_t s = 1; s <= 48; ++s) {
+                if (singleShadow.stamps[s / 4][s % 4] == singleShadow.serial)
+                    expectedStamped[s] = true;
+            }
+        }
+        for (uint32_t s = 1; s <= 48; ++s) {
+            const bool got = batchShadow.stamps[s / 4][s % 4] == batchShadow.serial;
+            assert(got == expectedStamped[s]);
+        }
     }
 
     const std::vector<uint32_t> indices{0, 1, 2, 3, 4, 5, 4, 6, 5};

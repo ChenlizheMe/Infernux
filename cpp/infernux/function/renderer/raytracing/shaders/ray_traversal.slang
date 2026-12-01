@@ -5,6 +5,10 @@ import inx_ray_layout;
 static const uint ray_leaf_bit = 0x80000000u;
 static const uint ray_invalid_index = 0xffffffffu;
 static const uint ray_page_ready = 1u;
+// Both BVH2 and 8-wide CWBVH traversals spill deeper levels to 64-level Laine restart trails,
+// keeping per-thread stacks compact so traversal stays in registers instead of local memory.
+static const uint ray_cursor_stack_depth = 12u;
+static const uint ray_wide_stack_depth = 10u;
 
 StructuredBuffer<uint4> world_ray_geometry;
 StructuredBuffer<uint4> world_ray_meshes;
@@ -29,8 +33,7 @@ RayPage ray_page()
     uint4 geometry = world_ray_geometry[0];
     uint4 meshes = world_ray_meshes[0];
     uint4 wide = world_ray_meshes[1];
-    return {geometry.x, geometry.y, geometry.z, geometry.w, 0u, meshes.y, meshes.z, meshes.w, 0u,
-            wide.x, wide.y};
+    return {geometry.x, geometry.y, geometry.z, geometry.w, 0u, meshes.y, meshes.z, meshes.w, 0u, wide.x, wide.y};
 }
 
 struct RayNode
@@ -108,8 +111,8 @@ struct RayCursor
 {
     // Short stack backed by a 64-level Laine restart trail so deep or pathological
     // BVH2 trees neither index out-of-bounds nor drop hit sibling subtrees.
-    uint2 pending[ray_bvh_maximum_depth];
-    uint pending_levels[(ray_bvh_maximum_depth + 3u) / 4u];
+    uint2 pending[ray_cursor_stack_depth];
+    uint3 pending_levels;
     uint count;
     uint2 current;
     uint root;
@@ -163,16 +166,23 @@ void ray_trail_clear_from(inout uint2 trail, uint from_lvl)
     }
 }
 
-void ray_pack_pending_level(inout uint levels[(ray_bvh_maximum_depth + 3u) / 4u], uint slot, uint lvl)
+void ray_pack_pending_level(inout uint3 levels, uint slot, uint lvl)
 {
-    uint word_idx = slot >> 2u;
     uint shift = (slot & 3u) * 8u;
-    levels[word_idx] = (levels[word_idx] & ~(0xffu << shift)) | ((lvl & 0xffu) << shift);
+    uint mask = ~(0xffu << shift);
+    uint bits = (lvl & 0xffu) << shift;
+    if (slot < 4u)
+        levels.x = (levels.x & mask) | bits;
+    else if (slot < 8u)
+        levels.y = (levels.y & mask) | bits;
+    else
+        levels.z = (levels.z & mask) | bits;
 }
 
-uint ray_unpack_pending_level(uint levels[(ray_bvh_maximum_depth + 3u) / 4u], uint slot)
+uint ray_unpack_pending_level(uint3 levels, uint slot)
 {
-    return (levels[slot >> 2u] >> ((slot & 3u) * 8u)) & 0xffu;
+    uint word = slot < 4u ? levels.x : (slot < 8u ? levels.y : levels.z);
+    return (word >> ((slot & 3u) * 8u)) & 0xffu;
 }
 
 // Precompute each axis once in the instance's coordinate system. Keep exactly
@@ -212,8 +222,7 @@ bool ray_box_entry(RayBoundsQuery ray, RayNode node, float maximum, out float en
 
 void ray_begin(uint nodes, out RayCursor cursor, RayBoundsQuery ray, uint root, float maximum)
 {
-    [unroll] for (uint i = 0u; i < (ray_bvh_maximum_depth + 3u) / 4u; ++i)
-        cursor.pending_levels[i] = 0u;
+    cursor.pending_levels = uint3(0u, 0u, 0u);
     cursor.count = 0u;
     cursor.root = root;
     cursor.level = 0u;
@@ -288,7 +297,7 @@ uint2 ray_next_leaf(uint nodes, inout RayCursor cursor, RayBoundsQuery ray, floa
                     cursor.level += 1u;
                     continue;
                 }
-                if (cursor.count < ray_bvh_maximum_depth)
+                if (cursor.count < ray_cursor_stack_depth)
                 {
                     ray_pack_pending_level(cursor.pending_levels, cursor.count, cursor.level);
                     cursor.pending[cursor.count++] = far_record;
@@ -525,27 +534,113 @@ uint ray_wide_hits<let DecodeBounds : bool>(uint4 w0, uint4 w1, uint4 w2, uint4 
     return hits;
 }
 
+void ray_wide_trail_set(inout uint4 trail0, inout uint4 trail1, uint d, uint choice)
+{
+    uint word = d >> 3u;
+    uint shift = (d & 7u) << 2u;
+    uint clear_mask = ~(0xfu << shift);
+    uint set_bits = (choice & 0xfu) << shift;
+    if (word < 4u)
+    {
+        bool4 sel = bool4(word == 0u, word == 1u, word == 2u, word == 3u);
+        trail0 = select(sel, (trail0 & clear_mask) | set_bits, trail0);
+    }
+    else
+    {
+        bool4 sel = bool4(word == 4u, word == 5u, word == 6u, word == 7u);
+        trail1 = select(sel, (trail1 & clear_mask) | set_bits, trail1);
+    }
+}
+
+uint ray_wide_trail_get(uint4 trail0, uint4 trail1, uint d)
+{
+    uint word = d >> 3u;
+    uint lane;
+    if (word < 4u)
+        lane = word < 2u ? (word == 0u ? trail0.x : trail0.y) : (word == 2u ? trail0.z : trail0.w);
+    else
+        lane = word < 6u ? (word == 4u ? trail1.x : trail1.y) : (word == 6u ? trail1.z : trail1.w);
+    return (lane >> ((d & 7u) << 2u)) & 7u;
+}
+
+bool trace_wide_leaf_triangles<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, TraceRay local_ray,
+                                                      RayProjection projection, uint instance_index,
+                                                      RayInstance instance, uint2 triangles, bool stop_on_first_hit,
+                                                      Policy policy, inout RayHit hit)
+{
+    while (triangles.y != 0u)
+    {
+        uint bit = firstbitlow(triangles.y);
+        triangles.y &= triangles.y - 1u;
+        uint offset = page.wide_triangles + 3u * (triangles.x + bit);
+        uint4 a = world_ray_meshes[offset];
+        uint4 b = world_ray_meshes[offset + 1u];
+        uint4 c = world_ray_meshes[offset + 2u];
+        float distance;
+        float2 weights;
+        if (!ray_intersect_corners(local_ray, projection, asfloat(a.xyz), asfloat(b.xyz), asfloat(c.xyz),
+                                   hit.distance, distance, weights))
+            continue;
+        bool earlier = instance.surface_id < hit.surface_id ||
+                       (instance.surface_id == hit.surface_id && b.w < hit.primitive);
+        if (distance < hit.distance || earlier)
+        {
+            RayHit candidate = {distance, weights, instance_index, a.w, b.w, instance.surface_id};
+            if (!policy.accepts(page, world_ray, candidate))
+                continue;
+            hit = candidate;
+            if (stop_on_first_hit)
+                return true;
+        }
+    }
+    return false;
+}
+
 void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, TraceRay local_ray, uint instance_index,
                                                 RayInstance instance, bool stop_on_first_hit,
                                                 Policy policy, inout RayHit hit)
 {
-    RayProjection projection = ray_projection(local_ray.direction);
     float3 direction = local_ray.direction;
     RayBoundsQuery bounds = ray_bounds_query(local_ray);
     // A surrogate direction can turn a parallel ray on a slab face into a ray that exits at t = 0.
-    bool decode_bounds = any(abs(direction) < 1.0e-20f);
+    bool decode_bounds = any(abs(direction) < 1.0e-20f) || local_ray.minimum < 0.0f;
     uint octant = (direction.x < 0.0f ? 4u : 0u) | (direction.y < 0.0f ? 2u : 0u) | (direction.z < 0.0f ? 1u : 0u);
     uint octant_inverse = (7u - octant) * 0x01010101u;
-    // Collapsing the binary tree cannot increase depth. Retain up to
-    // ray_bvh_maximum_depth levels on the register stack and spill deeper
-    // levels (up to 64 wide levels = 192 binary levels) into a 4-bit-per-level
-    // octary trail + 64-bit spilled_mask so sibling nodes are never dropped.
-    uint2 stack[ray_bvh_maximum_depth];
-    uint count = 0u;
-    uint trail[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    uint2 spilled_mask = uint2(0u, 0u);
     uint wide_root = instance.wide_root_and_orientation & ~ray_leaf_bit;
-    uint2 group = uint2(wide_root, ray_leaf_bit | (0xffu << 8u));
+
+    uint root_node = page.wide_nodes + 5u * wide_root;
+    uint4 rw0 = world_ray_meshes[root_node];
+    uint4 rw1 = world_ray_meshes[root_node + 1u];
+    uint4 rw2 = world_ray_meshes[root_node + 2u];
+    uint4 rw3 = world_ray_meshes[root_node + 3u];
+    uint4 rw4 = world_ray_meshes[root_node + 4u];
+    uint root_hits;
+    [branch] if (decode_bounds)
+        root_hits = ray_wide_hits<true>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance);
+    else
+        root_hits = ray_wide_hits<false>(rw0, rw1, rw2, rw3, rw4, bounds, octant_inverse, hit.distance);
+    if (root_hits == 0u)
+        return;
+
+    RayProjection projection = ray_projection(direction);
+    uint root_leaves = root_hits & 0x00ffffffu;
+    if (root_leaves != 0u &&
+        trace_wide_leaf_triangles(page, world_ray, local_ray, projection, instance_index, instance,
+                                  uint2(rw1.y, root_leaves), stop_on_first_hit, policy, hit))
+        return;
+
+    uint root_inner = root_hits & 0xff000000u;
+    if (root_inner == 0u)
+        return;
+
+    // Retain up to ray_wide_stack_depth levels on the register stack and spill deeper
+    // levels (up to 64 wide levels) into two register uint4 octary trails + 64-bit spilled_mask.
+    uint2 stack[ray_wide_stack_depth];
+    uint count = 0u;
+    uint4 trail0 = uint4(0u);
+    uint4 trail1 = uint4(0u);
+    uint2 spilled_mask = uint2(0u, 0u);
+    uint2 group = uint2(rw1.x, root_inner | (rw0.w >> 24u));
     for (;;)
     {
         uint2 triangles = uint2(0u);
@@ -557,14 +652,10 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
             uint slot = (bit - 24u) ^ (7u - octant);
             uint child = group.x + countbits(group.y & ((1u << slot) - 1u));
             if (d < 64u)
-            {
-                uint t_idx = d >> 3u;
-                uint t_sh = (d & 7u) << 2u;
-                trail[t_idx] = (trail[t_idx] & ~(0xfu << t_sh)) | ((bit - 24u) << t_sh);
-            }
+                ray_wide_trail_set(trail0, trail1, d, bit - 24u);
             if ((group.y & 0xff000000u) != 0u)
             {
-                if (count < ray_bvh_maximum_depth)
+                if (count < ray_wide_stack_depth)
                     stack[count++] = group;
                 else if (d < 32u)
                     spilled_mask.x |= (1u << d);
@@ -582,36 +673,15 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
                 hits = ray_wide_hits<true>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
             else
                 hits = ray_wide_hits<false>(w0, w1, w2, w3, w4, bounds, octant_inverse, hit.distance);
-            uint next_d = (d == 0xffu) ? 0u : (d + 1u);
+            uint next_d = d + 1u;
             group = (next_d < 64u) ? uint2(w1.x, (hits & 0xff000000u) | (w0.w >> 24u) | (next_d << 8u))
                                    : uint2(0u, 0u);
             triangles = uint2(w1.y, hits & 0x00ffffffu);
         }
-        while (triangles.y != 0u)
-        {
-            uint bit = firstbitlow(triangles.y);
-            triangles.y &= triangles.y - 1u;
-            uint offset = page.wide_triangles + 3u * (triangles.x + bit);
-            uint4 a = world_ray_meshes[offset];
-            uint4 b = world_ray_meshes[offset + 1u];
-            uint4 c = world_ray_meshes[offset + 2u];
-            float distance;
-            float2 weights;
-            if (!ray_intersect_corners(local_ray, projection, asfloat(a.xyz), asfloat(b.xyz), asfloat(c.xyz),
-                                       hit.distance, distance, weights))
-                continue;
-            bool earlier = instance.surface_id < hit.surface_id ||
-                           (instance.surface_id == hit.surface_id && b.w < hit.primitive);
-            if (distance < hit.distance || earlier)
-            {
-                RayHit candidate = {distance, weights, instance_index, a.w, b.w, instance.surface_id};
-                if (!policy.accepts(page, world_ray, candidate))
-                    continue;
-                hit = candidate;
-                if (stop_on_first_hit)
-                    return;
-            }
-        }
+        if (triangles.y != 0u &&
+            trace_wide_leaf_triangles(page, world_ray, local_ray, projection, instance_index, instance,
+                                      triangles, stop_on_first_hit, policy, hit))
+            return;
         if ((group.y & 0xff000000u) == 0u)
         {
             bool has_spill = (spilled_mask.x | spilled_mask.y) != 0u;
@@ -630,7 +700,7 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
                     uint k_node = page.wide_nodes + 5u * cur;
                     uint4 kw0 = world_ray_meshes[k_node];
                     uint4 kw1 = world_ray_meshes[k_node + 1u];
-                    uint k_b = (trail[k >> 3u] >> ((k & 7u) << 2u)) & 7u;
+                    uint k_b = ray_wide_trail_get(trail0, trail1, k);
                     uint k_slot = k_b ^ (7u - octant);
                     cur = kw1.x + countbits((kw0.w >> 24u) & ((1u << k_slot) - 1u));
                 }
@@ -645,7 +715,7 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
                     s_hits = ray_wide_hits<true>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
                 else
                     s_hits = ray_wide_hits<false>(sw0, sw1, sw2, sw3, sw4, bounds, octant_inverse, hit.distance);
-                uint last_b = (trail[spilled_d >> 3u] >> ((spilled_d & 7u) << 2u)) & 7u;
+                uint last_b = ray_wide_trail_get(trail0, trail1, spilled_d);
                 uint rem_mask = (last_b == 0u) ? 0u : (((1u << last_b) - 1u) << 24u);
                 group = uint2(sw1.x, (s_hits & rem_mask) | (sw0.w >> 24u) | (spilled_d << 8u));
                 continue;
@@ -655,6 +725,22 @@ void trace_instance_wide<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray
             group = stack[--count];
         }
     }
+}
+
+bool trace_world_instance<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint index, uint layer_mask,
+                                                 bool stop_on_first_hit, Policy policy, inout RayHit hit)
+{
+    uint offset = ray_instance_offset(page, index);
+    RayInstance instance = ray_instance(offset);
+    if ((instance.layer_mask & layer_mask) == 0u)
+        return false;
+
+    TraceRay local_ray = ray_to_object(world_ray, ray_instance_transform(offset));
+    if ((instance.root & ray_leaf_bit) != 0u)
+        trace_deformed_instance(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
+    else
+        trace_instance_wide(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
+    return stop_on_first_hit && hit.triangle_index != ray_invalid_index;
 }
 
 RayHit trace_ray<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint layer_mask, bool stop_on_first_hit,
@@ -668,8 +754,8 @@ RayHit trace_ray<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint l
     hit.primitive = ray_invalid_index;
     hit.surface_id = ray_invalid_index;
 
-    RayCursor world;
     RayBoundsQuery world_bounds = ray_bounds_query(world_ray);
+    RayCursor world;
     ray_begin(page.top_nodes, world, world_bounds, page.root, hit.distance);
     for (;;)
     {
@@ -678,17 +764,7 @@ RayHit trace_ray<Policy : RayHitPolicy>(RayPage page, TraceRay world_ray, uint l
             return hit;
         for (uint index = leaf.x; index < leaf.x + leaf.y; ++index)
         {
-            uint offset = ray_instance_offset(page, index);
-            RayInstance instance = ray_instance(offset);
-            if ((instance.layer_mask & layer_mask) == 0u)
-                continue;
-
-            TraceRay local_ray = ray_to_object(world_ray, ray_instance_transform(offset));
-            if ((instance.root & ray_leaf_bit) != 0u)
-                trace_deformed_instance(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
-            else
-                trace_instance_wide(page, world_ray, local_ray, index, instance, stop_on_first_hit, policy, hit);
-            if (stop_on_first_hit && hit.triangle_index != ray_invalid_index)
+            if (trace_world_instance(page, world_ray, index, layer_mask, stop_on_first_hit, policy, hit))
                 return hit;
         }
     }

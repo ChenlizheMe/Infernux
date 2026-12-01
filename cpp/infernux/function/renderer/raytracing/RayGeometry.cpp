@@ -55,35 +55,46 @@ Bounds TransformBounds(const Bounds &root, const glm::mat4 &matrix)
 
 RayInstance EncodeInstance(const RayMeshInstance &instance)
 {
-    const glm::dmat4 model(instance.objectToWorld);
-    if (model[0].w != 0.0 || model[1].w != 0.0 || model[2].w != 0.0 || model[3].w != 1.0)
+    const auto &m = instance.objectToWorld;
+    if (m[0].w != 0.0f || m[1].w != 0.0f || m[2].w != 0.0f || m[3].w != 1.0f)
         throw std::invalid_argument("Ray geometry instance requires an affine transform");
-    const glm::dmat3 linear(model);
-    const glm::dmat3 inverseLinear = glm::inverse(linear);
-    const glm::dvec3 inverseTranslation = -(inverseLinear * glm::dvec3(model[3]));
-    const auto row = [&](unsigned i) {
-        std::array<float, 4> components{
-            static_cast<float>(inverseLinear[0][i]), static_cast<float>(inverseLinear[1][i]),
-            static_cast<float>(inverseLinear[2][i]), static_cast<float>(inverseTranslation[i])};
-        if (!std::all_of(components.begin(), components.end(), [](float v) { return std::isfinite(v); }))
+
+    // Compute cofactors and determinant once in double precision instead of calling both inverse() and determinant().
+    const glm::dvec3 col0(m[0]);
+    const glm::dvec3 col1(m[1]);
+    const glm::dvec3 col2(m[2]);
+    const glm::dvec3 trans(m[3]);
+    const glm::dvec3 c0 = glm::cross(col1, col2);
+    const glm::dvec3 c1 = glm::cross(col2, col0);
+    const glm::dvec3 c2 = glm::cross(col0, col1);
+    const double det = glm::dot(col0, c0);
+    const double invDet = 1.0 / det;
+    if (!std::isfinite(invDet))
+        throw std::invalid_argument("Ray geometry instance requires a finite inverse transform");
+
+    const glm::dvec3 r0 = c0 * invDet;
+    const glm::dvec3 r1 = c1 * invDet;
+    const glm::dvec3 r2 = c2 * invDet;
+    const auto packRow = [&](const glm::dvec3 &r) {
+        const double t = -glm::dot(r, trans);
+        std::array<float, 4> components{static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.z),
+                                        static_cast<float>(t)};
+        if (!std::isfinite(components[0]) || !std::isfinite(components[1]) || !std::isfinite(components[2]) ||
+            !std::isfinite(components[3]))
             throw std::invalid_argument("Ray geometry instance requires a finite inverse transform");
         return components;
     };
-    const uint32_t orientation = glm::determinant(linear) < 0.0 ? kBvhLeafBit : 0u;
-    const auto forward = [&](unsigned i) {
-        return std::array<float, 4>{instance.objectToWorld[0][i], instance.objectToWorld[1][i],
-                                    instance.objectToWorld[2][i], instance.objectToWorld[3][i]};
-    };
-    return {row(0),
-            row(1),
-            row(2),
+    const uint32_t orientation = det < 0.0 ? kBvhLeafBit : 0u;
+    return {packRow(r0),
+            packRow(r1),
+            packRow(r2),
             instance.mesh.root,
             instance.surfaceId,
             instance.layerMask,
             instance.mesh.wideRoot | orientation,
-            forward(0),
-            forward(1),
-            forward(2)};
+            {m[0][0], m[1][0], m[2][0], m[3][0]},
+            {m[0][1], m[1][1], m[2][1], m[3][1]},
+            {m[0][2], m[1][2], m[2][2], m[3][2]}};
 }
 
 template <typename Visit> void VisitWindow(size_t &cursor, size_t count, uint32_t &budget, Visit visit)
@@ -629,7 +640,7 @@ RayPageUpload::RayPageUpload(const RayMeshPage &page)
     // Word 0: BVH2 nodes, positions, triangles, attributes. Word 1: wide nodes,
     // wide leaf triangles.
     bytes = m_headerBytes;
-    for (size_t index = 0; index < m_sections.size(); ++index) {
+    for (size_t index = 0; index < 6; ++index) {
         m_header[index / 4][index % 4] = PageWordOffset(bytes);
         bytes += m_sections[index].bytes;
     }
@@ -639,16 +650,17 @@ RayPageUpload::RayPageUpload(const RayMeshPage &page)
 RayPageUpload::RayPageUpload(const RayInstancePage &page, RayGeometryStatus status, uint32_t visibilitySerial,
                              const std::vector<RayGeometryWord> &visibility)
     : m_headerBytes(sizeof(m_header)),
-      m_sections{MeshSection(page.nodes), MeshSection(page.instances), MeshSection(visibility),
-                 MeshSection(page.emissiveRanges), MeshSection(page.emissiveTriangles)}
+      m_sections{MeshSection(page.nodes),     MeshSection(page.instances),
+                 MeshSection(visibility),     MeshSection(page.emissiveRanges),
+                 MeshSection(page.emissiveTriangles)}
 {
     const auto instances = m_headerBytes + m_sections[0].bytes;
     const auto shadowHistory = instances + m_sections[1].bytes;
+    const auto emissiveRanges = shadowHistory + m_sections[2].bytes;
+    const auto emissiveTriangles = emissiveRanges + m_sections[3].bytes;
     m_header[0] = {page.nodes.empty() ? kInvalidRayIndex : 0u, PageWordOffset(m_headerBytes), PageWordOffset(instances),
                    static_cast<uint32_t>(status)};
     m_header[1] = {PageWordOffset(shadowHistory), visibilitySerial, 0u, 0u};
-    const auto emissiveRanges = shadowHistory + m_sections[2].bytes;
-    const auto emissiveTriangles = emissiveRanges + m_sections[3].bytes;
     m_header[2] = {PageWordOffset(emissiveRanges), PageWordOffset(emissiveTriangles),
                    static_cast<uint32_t>(page.emissiveTriangles.size()),
                    static_cast<uint32_t>(page.emissiveRanges.size())};

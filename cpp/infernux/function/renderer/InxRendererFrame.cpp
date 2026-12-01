@@ -929,7 +929,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             isEmptyAuthoring &&
             (m_pendingEmptyWorldDrain || pendingRetired > 0 || materialResidency.retiredDescriptorSetCount > 0);
         const bool uncappedRetirementBacklog =
-            !pace && !explicitDelta && (pendingRetired > 16 || materialResidency.retiredDescriptorSetCount > 16);
+            !pace && !explicitDelta && (pendingRetired > 4096 || materialResidency.retiredDescriptorSetCount > 4096);
         if (emptyAuthoringTransition || uncappedRetirementBacklog) {
             m_vkCore->DrainRetiredGpuResources(explicitDelta ? 0 : 25'000'000);
             if (isEmptyAuthoring)

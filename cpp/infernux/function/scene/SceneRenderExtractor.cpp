@@ -1141,7 +1141,11 @@ void SceneRenderExtractor::UpdateCachedRenderableTransforms(RenderWorldFrame &fr
                     }
                     renderable.structural.isStatic = mr->GetGameObject()->IsStatic();
                     localAllStatic &= renderable.structural.isStatic;
-                    if (transformUnchanged && !poseAuthorityChanged && renderable.structural.isStatic) {
+                    if (!poseAuthorityChanged &&
+                        ((transformUnchanged && renderable.structural.isStatic) ||
+                         (!mr->HasInlineMesh() && cache.lastWorldMatrixSerial != 0 &&
+                          !transform->Store().GetWorldMatrixDirty(transform->GetECSHandle()) &&
+                          cache.lastWorldMatrixSerial == transform->GetWorldMatrixSerial()))) {
                         frameData.visible = true;
                         ++localVisible;
                         continue;

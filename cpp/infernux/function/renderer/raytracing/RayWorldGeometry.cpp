@@ -93,6 +93,7 @@ struct WorldRevision
 };
 constexpr uint32_t FullBuild = UINT32_MAX;
 constexpr uint32_t InlineWorkWindow = 1024;
+constexpr uint32_t InlineInstanceWindow = 16384;
 constexpr uint64_t UploadWindow = 4 * 1024 * 1024;
 constexpr uint64_t RequiredUploadWindow = 32 * 1024 * 1024;
 const RenderLightingSource kNoWorldLighting;
@@ -143,6 +144,9 @@ struct DrawMeshPlacement
     DeformationSource deformation;
     uint32_t triangleStart;
     uint32_t triangleCount;
+    const InxMaterial *cachedMaterial = nullptr;
+    uint64_t cachedMaterialVersion = 0;
+    float cachedEmissivePower = 0.0f;
 };
 
 // A selection proxy only: the shader evaluates emission and the current world
@@ -158,7 +162,7 @@ float RayEmissivePower(const InxMaterial &material, const RendererParameterBlock
     const bool lit = kind == RayMaterialParticipation::Lit;
     if (!lit && kind != RayMaterialParticipation::Unlit)
         return 0.0f;
-    const std::string property = lit ? "emission_color" : "base_color";
+    const char *property = lit ? "emission_color" : "base_color";
     if (lit) {
         const auto *enabled = material.GetProperty("emission_enabled");
         const auto *effectiveEnabled = enabled;
@@ -214,7 +218,7 @@ bool SupportsRayDraw(const DrawCall &draw, DeformationSource deformation) noexce
 
 bool SameResidentRayDraws(const RenderWorldFrame &world, const RayWorldMeshPage &page)
 {
-    if (world.DrawCalls().drawCalls.size() > InlineWorkWindow)
+    if (world.DrawCalls().drawCalls.size() > InlineInstanceWindow)
         return false;
     size_t next = 0;
     for (const auto &draw : world.DrawCalls().drawCalls) {
@@ -237,7 +241,7 @@ std::shared_ptr<const RayWorldMeshPage> RebindResidentRayDraws(
 {
     const auto &draws = world.DrawCalls().drawCalls;
     const auto &geometry = page->geometryOwner ? page->geometryOwner : page;
-    if (draws.size() > InlineWorkWindow || geometry->draws.size() > InlineWorkWindow)
+    if (draws.size() > InlineInstanceWindow || geometry->draws.size() > InlineInstanceWindow)
         return {};
 
     using Key = std::tuple<MeshSlice, uintptr_t, uint64_t, std::string_view, DeformationSource>;
@@ -536,7 +540,7 @@ bool RayWorldGeometryBuild::Plan(uint32_t window, uint32_t workers, uint64_t sto
         auto [entry, inserted] = sliceIndices.try_emplace(key, sliceIndices.size());
         const Slice slice{&draw, entry->second};
         instances.push_back(slice);
-        workspace = AddStorage(workspace, 512 + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource) +
+        workspace = AddStorage(workspace, 640 + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource) +
                                               uint64_t{draw.indexCount / 3u} * sizeof(RayGeometryWord));
         const uint64_t triangles = draw.indexCount / 3u;
         const uint64_t vertices = hasStreams ? std::min<uint64_t>(draw.meshVertices->size(), draw.indexCount)
@@ -792,20 +796,31 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                     continue;
                 RayMeshPlacement placement;
                 std::array<uint32_t, 2> triangles;
+                float cachedPower = -1.0f;
                 if (sharedMeshes) {
                     if (nextPlacement == sharedMeshes->draws.size() ||
                         sharedMeshes->draws[nextPlacement].surfaceId != draw.surfaceId)
                         throw std::logic_error("World mesh revision reused with a different frozen draw order");
-                    placement = sharedMeshes->draws[nextPlacement].placement;
-                    triangles = {sharedMeshes->draws[nextPlacement].triangleStart,
-                                 sharedMeshes->draws[nextPlacement].triangleCount};
+                    const auto &cachedDraw = sharedMeshes->draws[nextPlacement];
+                    placement = cachedDraw.placement;
+                    triangles = {cachedDraw.triangleStart, cachedDraw.triangleCount};
+                    if (draw.material && !draw.parameterBlock &&
+                        draw.material.get() == cachedDraw.cachedMaterial &&
+                        draw.material->GetVersion() == cachedDraw.cachedMaterialVersion) {
+                        cachedPower = cachedDraw.cachedEmissivePower;
+                    }
                 } else {
                     const auto mesh = instances[nextPlacement].mesh;
                     placement = meshPage.placements[mesh];
                     triangles = triangleRanges[mesh];
+                    const InxMaterial *matPtr = draw.material && !draw.parameterBlock ? draw.material.get() : nullptr;
+                    const uint64_t matVer = matPtr ? matPtr->GetVersion() : 0u;
+                    const float matPower = matPtr ? RayEmissivePower(*matPtr, nullptr) : 0.0f;
+                    if (matPtr)
+                        cachedPower = matPower;
                     meshCandidate->draws.push_back({draw.surfaceId, placement, GetMeshSlice(draw), draw.meshDataOwner,
                                                     draw.meshAssetGuid, draw.meshRuntimeVersion, SourceOf(draw),
-                                                    triangles[0], triangles[1]});
+                                                    triangles[0], triangles[1], matPtr, matVer, matPower});
                 }
                 ++nextPlacement;
                 if (placement.root != kInvalidRayIndex) {
@@ -815,7 +830,8 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                     shadowInstances.push_back(
                         {draw.surfaceId, draw.layerMask, lighting.w != 0u, lighting.z != 0u, draw.worldMatrix, {}});
                     if (draw.material) {
-                        const auto power = RayEmissivePower(*draw.material, draw.parameterBlock.get());
+                        const auto power =
+                            cachedPower >= 0.0f ? cachedPower : RayEmissivePower(*draw.material, draw.parameterBlock.get());
                         if (power > 0.0f) {
                             emissiveSources.push_back({draw.surfaceId, triangles[0], triangles[1], power});
                         }
@@ -841,7 +857,8 @@ void RayWorldGeometryBuild::Run(uint32_t window)
                     const auto &lighting = world->Lighting();
                     shadowChanges = std::make_unique<RayShadowChanges>(
                         sharedMeshes ? &sharedMeshes->shadowHistory : nullptr, std::move(shadowInstances), instancePage,
-                        lighting ? *lighting : kNoWorldLighting, surfaceCount, NeedsDeformation() || !deformed.empty());
+                        lighting ? *lighting : kNoWorldLighting, surfaceCount,
+                        NeedsDeformation() || !deformed.empty());
                     step = Step::UpdateShadows;
                     break;
                 }
@@ -1146,7 +1163,7 @@ bool RayWorldGeometry::TryPublishInlineInstances(const std::shared_ptr<RayWorldG
     uint64_t workspace = 3 * sizeof(RayGeometryWord);
     workspace = AddStorage(
         workspace,
-        publication->meshes->draws.size() * (512u + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource)) +
+        publication->meshes->draws.size() * (640u + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource)) +
             publication->meshes->shadowHistory.stamps.size() * 2u * sizeof(RayGeometryWord));
     for (const auto &draw : publication->meshes->draws)
         workspace = AddStorage(workspace, uint64_t{draw.triangleCount} * sizeof(RayGeometryWord));
@@ -1334,7 +1351,7 @@ bool RayWorldGeometry::Advance(bool gpu)
                 build->step = RayWorldGeometryBuild::Step::CollectInstances;
                 build->workspace = AddStorage(
                     build->workspace,
-                    build->sharedMeshes->draws.size() * (512u + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource)) +
+                    build->sharedMeshes->draws.size() * (640u + sizeof(RayShadowInstance) + sizeof(RayEmissiveSource)) +
                         build->sharedMeshes->shadowHistory.stamps.size() * 2u * sizeof(RayGeometryWord));
                 for (const auto &draw : build->sharedMeshes->draws)
                     build->workspace =

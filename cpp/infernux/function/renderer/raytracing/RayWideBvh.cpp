@@ -67,11 +67,13 @@ Bounds TriangleBounds(const RayMesh &mesh, uint32_t first, uint32_t count)
 }
 
 /// Greedily open the largest inner child until eight slots are in use.
-size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity> &units)
+template <typename LeafBoundsFn>
+size_t CollapseHierarchy(const std::vector<BvhNode> &nodes, uint32_t index, std::array<Unit, WideArity> &units,
+                         LeafBoundsFn &&leafBounds)
 {
     std::array<uint32_t, WideArity> children;
     size_t childCount = 1;
-    const auto &node = mesh.nodes[index];
+    const auto &node = nodes[index];
     if (IsLeaf(node)) {
         children[0] = index;
     } else {
@@ -81,15 +83,15 @@ size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity>
         for (;;) {
             uint32_t slots = 0;
             for (size_t i = 0; i < childCount; ++i)
-                slots += SlotsOf(mesh.nodes[children[i]]);
+                slots += SlotsOf(nodes[children[i]]);
             int best = -1;
             double bestArea = -1.0;
             for (size_t i = 0; i < childCount; ++i) {
-                const auto &candidate = mesh.nodes[children[i]];
+                const auto &candidate = nodes[children[i]];
                 if (IsLeaf(candidate))
                     continue;
                 const auto opened =
-                    slots - 1 + SlotsOf(mesh.nodes[candidate.first]) + SlotsOf(mesh.nodes[candidate.second]);
+                    slots - 1 + SlotsOf(nodes[candidate.first]) + SlotsOf(nodes[candidate.second]);
                 const auto area = NodeBounds(candidate).Area();
                 if (opened <= WideArity && area > bestArea) {
                     best = static_cast<int>(i);
@@ -98,7 +100,7 @@ size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity>
             }
             if (best < 0)
                 break;
-            const auto &opened = mesh.nodes[children[best]];
+            const auto &opened = nodes[children[best]];
             children[best] = opened.first;
             children[childCount++] = opened.second;
         }
@@ -107,17 +109,23 @@ size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity>
     size_t unitCount = 0;
     for (size_t i = 0; i < childCount; ++i) {
         const auto child = children[i];
-        const auto &entry = mesh.nodes[child];
+        const auto &entry = nodes[child];
         if (!IsLeaf(entry)) {
             units[unitCount++] = {true, child, 0, 0, NodeBounds(entry)};
             continue;
         }
         for (uint32_t first = entry.first; first < entry.first + LeafCount(entry); first += SlotTriangles) {
             const auto count = std::min(SlotTriangles, entry.first + LeafCount(entry) - first);
-            units[unitCount++] = {false, child, first, count, TriangleBounds(mesh, first, count)};
+            units[unitCount++] = {false, child, first, count, leafBounds(first, count)};
         }
     }
     return unitCount;
+}
+
+size_t Collapse(const RayMesh &mesh, uint32_t index, std::array<Unit, WideArity> &units)
+{
+    return CollapseHierarchy(mesh.nodes, index, units,
+                             [&](uint32_t first, uint32_t count) { return TriangleBounds(mesh, first, count); });
 }
 
 /// Order slots so that slot ``o`` holds the child met first by rays in octant ``o``.
