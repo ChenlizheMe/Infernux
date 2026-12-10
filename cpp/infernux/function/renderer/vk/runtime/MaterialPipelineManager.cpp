@@ -1037,6 +1037,27 @@ void MaterialPipelineManager::DestroyCachedPipeline(size_t hash)
     }
 
     if (pipeline) {
+        // Render-data entries borrow the cache's pipeline. Replacing a shader
+        // publication can retire it before the materials are refreshed.
+        bool invalidated = false;
+        for (auto &entry : m_renderDataMap) {
+            auto &data = entry.second;
+            if (data && data->pipeline == pipeline) {
+                data->pipeline = VK_NULL_HANDLE;
+                invalidated = true;
+            }
+        }
+        for (auto entry = m_passRenderDataMap.begin(); entry != m_passRenderDataMap.end();) {
+            if (entry->second && entry->second->pipeline == pipeline) {
+                entry = m_passRenderDataMap.erase(entry);
+                invalidated = true;
+            } else {
+                ++entry;
+            }
+        }
+        if (invalidated)
+            ++m_publicationGeneration;
+
         if (m_deletionQueue) {
             const auto device = m_device;
             m_deletionQueue->Retire([device, pipeline, program = std::move(program)]() mutable {
@@ -1098,16 +1119,8 @@ void MaterialPipelineManager::RetirePipelineIfUnreferenced(VkPipeline pipeline, 
             matchingHashes.push_back(hash);
     }
 
-    if (matchingHashes.empty()) {
-        if (m_deletionQueue) {
-            const auto device = m_device;
-            m_deletionQueue->Retire([device, pipeline] { vkDestroyPipeline(device, pipeline, nullptr); });
-        } else {
-            vkDestroyPipeline(m_device, pipeline, nullptr);
-        }
-        return;
-    }
-
+    // Only the cache owns native pipelines. A borrowed handle can refer to a
+    // pipeline already queued for retirement after a shader publication change.
     for (const size_t hash : matchingHashes) {
         const auto progIt = m_pipelinePrograms.find(hash);
         const bool canRetain = !forceDestroy && m_deletionQueue != nullptr && progIt != m_pipelinePrograms.end() &&
