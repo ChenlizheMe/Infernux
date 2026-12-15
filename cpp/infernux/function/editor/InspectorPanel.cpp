@@ -4,6 +4,7 @@
 #include <function/editor/InspectorPanel.h>
 #include <function/renderer/ProfileConfig.h>
 #include <function/renderer/gui/InxGUISemantics.h>
+#include <function/renderer/gui/NumericExpression.h>
 #include <platform/filesystem/InxPath.h>
 
 #include <imgui.h>
@@ -1418,7 +1419,10 @@ void InspectorPanel::RenderMultiTransform(InxGUIContext *ctx, const std::vector<
     float pos[3] = {first.px, first.py, first.pz};
     float rot[3] = {first.rx, first.ry, first.rz};
     float scl[3] = {first.sx, first.sy, first.sz};
+    ImGui::PushID(static_cast<int>(m_frameRevisions.target));
+    auto selectionGuard = MakeInspectorScopeExit([] { ImGui::PopID(); });
     bool axisChanged[9] = {};
+    NumericExpression edits[9];
     uint32_t rowLifecycle[3] = {};
 
     auto renderRow = [&](const std::string &label, const char *rowId, float *values, const float *originalValues,
@@ -1439,32 +1443,25 @@ void InspectorPanel::RenderMultiTransform(InxGUIContext *ctx, const std::vector<
 
             ImGui::PushID(axisIndex);
             ImGui::SetNextItemWidth(cellWidth);
+            const int axis = baseIndex + axisIndex;
             if (rowMixed[axisIndex]) {
-                static std::unordered_map<std::string, std::array<char, 64>> mixedBuffers;
-                const std::string bufferKey = std::string(rowId) + ":" + std::to_string(axisIndex);
-                auto &buffer = mixedBuffers[bufferKey];
-                const bool submitted = ImGui::InputTextWithHint("##mixed", "--", buffer.data(), buffer.size(),
+                // ImGui owns the active text. Never retain a draft across selections.
+                char buffer[256] = {};
+                const bool submitted = ImGui::InputTextWithHint("##mixed", "--", buffer, IM_COUNTOF(buffer),
                                                                 ImGuiInputTextFlags_EnterReturnsTrue);
-                rowLifecycle[baseIndex / 3] |= CaptureInspectorEditLifecycle(submitted);
-                const bool committed = submitted || ImGui::IsItemDeactivatedAfterEdit();
-                if (committed) {
-                    char *end = nullptr;
-                    const float parsed = std::strtof(buffer.data(), &end);
-                    while (end && *end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
-                        ++end;
-                    if (end != buffer.data() && end && *end == '\0') {
-                        values[axisIndex] = parsed;
-                        axisChanged[baseIndex + axisIndex] = true;
+                if (submitted || ImGui::IsItemDeactivatedAfterEdit()) {
+                    if (const auto expression = NumericExpression::Parse(buffer)) {
+                        edits[axis] = *expression;
+                        axisChanged[axis] = true;
                     }
-                    buffer.fill('\0');
                 }
             } else {
                 const bool edited =
                     ctx->DragFloat("##value", &values[axisIndex], speed, -1000000.0f, 1000000.0f, "%.3f");
-                rowLifecycle[baseIndex / 3] |= CaptureInspectorEditLifecycle(edited);
-                axisChanged[baseIndex + axisIndex] =
-                    edited && std::abs(values[axisIndex] - originalValues[axisIndex]) > 1e-6f;
+                axisChanged[axis] = edited && std::abs(values[axisIndex] - originalValues[axisIndex]) > 1e-6f;
+                edits[axis].operand = values[axisIndex];
             }
+            rowLifecycle[baseIndex / 3] |= CaptureInspectorEditLifecycle(axisChanged[axis]);
             ImGui::PopID();
         }
         ImGui::PopID();
@@ -1502,26 +1499,17 @@ void InspectorPanel::RenderMultiTransform(InxGUIContext *ctx, const std::vector<
 
     nlohmann::json transforms = nlohmann::json::array();
     for (uint64_t id : ids) {
-        TransformData td = getTransformData(id);
-        if (axisChanged[0])
-            td.px = pos[0];
-        if (axisChanged[1])
-            td.py = pos[1];
-        if (axisChanged[2])
-            td.pz = pos[2];
-        if (axisChanged[3])
-            td.rx = rot[0];
-        if (axisChanged[4])
-            td.ry = rot[1];
-        if (axisChanged[5])
-            td.rz = rot[2];
-        if (axisChanged[6])
-            td.sx = scl[0];
-        if (axisChanged[7])
-            td.sy = scl[1];
-        if (axisChanged[8])
-            td.sz = scl[2];
-        transforms.push_back(MakeTransformValue(td.px, td.py, td.pz, td.rx, td.ry, td.rz, td.sx, td.sy, td.sz));
+        const TransformData td = getTransformData(id);
+        std::array<float, 9> values{td.px, td.py, td.pz, td.rx, td.ry, td.rz, td.sx, td.sy, td.sz};
+        for (size_t axis = 0; axis < values.size(); ++axis) {
+            if (axisChanged[axis] && !edits[axis].Apply(values[axis])) {
+                for (size_t row = 0; row < 3; ++row)
+                    FinishTransformGesture(row, rowLifecycle[row]);
+                return;
+            }
+        }
+        transforms.push_back(MakeTransformValue(values[0], values[1], values[2], values[3], values[4], values[5],
+                                                values[6], values[7], values[8]));
     }
     size_t changedRow = 0;
     while (changedRow < 2 && !axisChanged[changedRow * 3] && !axisChanged[changedRow * 3 + 1] &&
