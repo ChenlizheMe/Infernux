@@ -280,6 +280,7 @@ set(INFERNUX_ALL_CPP_RUNTIME_FILES
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/MaterialPreviewRenderer.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/MeshPreviewPreparation.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/MeshPreviewPreparation.h"
+    "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/NumericExpression.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/PreviewImage.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/RhiScreenUIRenderer.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/gui/RhiScreenUIRenderer.h"

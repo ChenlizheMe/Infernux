@@ -5,6 +5,7 @@
 #include "InxGUISemantics.h"
 #include "InxTextGeometry.h"
 #include "InxTextLayout.h"
+#include "NumericExpression.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cctype>
@@ -305,35 +306,69 @@ std::string WindowSemanticId(const std::string &name)
     return name.substr(separator + 3);
 }
 
-// Live author values may change while a numeric text editor retains its own
-// buffer. ImGui reapplies that buffer even without a text edit; do not publish
-// that replay as another author write. Dragging still uses ImGui's normal result.
-bool DrawLiveDragFloat(const char *label, float *value, float speed, float min = 0.0f, float max = 0.0f,
-                       const char *format = "%.3f", ImGuiSliderFlags flags = ImGuiSliderFlags_None)
+template <typename T> bool ApplyNumericInput(std::string_view text, T &value)
+{
+    if constexpr (std::is_integral_v<T>) {
+        // Preserve the full integer range for literal input, including 64-bit fields.
+        T literal;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, literal);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) {
+            value = literal;
+            return true;
+        }
+    }
+    const auto expression = NumericExpression::Parse(text);
+    return expression && expression->Apply(value);
+}
+
+// Keep native drag/activation behavior. While the temporary text editor owns the
+// field, defer author writes until confirmation so "10+4" never publishes "10".
+bool DrawNumericDrag(const char *label, ImGuiDataType type, void *data, float speed, const void *min, const void *max,
+                     const char *format, ImGuiSliderFlags flags)
 {
     ImGuiContext &g = *GImGui;
     const ImGuiID id = ImGui::GetCurrentWindow()->GetID(label);
-    const float incoming = *value;
-    const bool wasTextInput = ImGui::TempInputIsActive(id);
-    const ImGuiID previousActiveId = g.ActiveId;
-    const bool editedBefore = g.ActiveIdHasBeenEditedBefore;
-    const bool editedThisFrame = g.ActiveIdHasBeenEditedThisFrame;
-    const bool changed = ImGui::DragFloat(label, value, speed, min, max, format, flags);
-    if (!changed || (!wasTextInput && !ImGui::TempInputIsActive(id)) || g.InputTextState.ID != id ||
-        g.InputTextState.Edited)
-        return changed;
+    const bool active = ImGui::TempInputIsActive(id);
+    // Clicking a field earlier in the draw order may have transferred focus already.
+    const bool pending = g.InputTextDeactivatedState.ID == id && g.DeactivatedItemData.ID == id &&
+                         g.DeactivatedItemData.ElapseFrame >= g.FrameCount && g.DeactivatedItemData.HasBeenEditedBefore;
+    if (!active && !pending)
+        return ImGui::DragScalar(label, type, data, speed, min, max, format, flags);
 
-    *value = incoming;
+    char text[256] = {};
+    const char *original = active ? g.InputTextState.TextToRevertTo.Data : "";
+    ImStrncpy(text, original, IM_COUNTOF(text));
+    const bool enter = ImGui::InputText(label, text, IM_COUNTOF(text),
+                                       ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
     g.LastItemData.StatusFlags &= ~ImGuiItemStatusFlags_Edited;
-    // Undo only the edit bookkeeping that TempInputScalar just set. Genuine
-    // earlier edits retain their deactivation/undo gesture history.
-    if (g.ActiveId == id || (g.ActiveId == 0 && previousActiveId == id)) {
-        g.ActiveIdHasBeenEditedBefore = previousActiveId == id && editedBefore;
-        g.ActiveIdHasBeenEditedThisFrame = previousActiveId == id && editedThisFrame;
-        if (g.DeactivatedItemData.ID == id)
-            g.DeactivatedItemData.HasBeenEditedBefore = previousActiveId == id && editedBefore;
+    if ((!enter && !ImGui::IsItemDeactivatedAfterEdit()) || !text[0] || std::strcmp(text, original) == 0)
+        return false;
+
+    auto apply = [&](auto *number) {
+        auto next = *number;
+        if (!ApplyNumericInput(text, next))
+            return false;
+        if (flags & ImGuiSliderFlags_ClampOnInput)
+            ImGui::DataTypeClamp(type, &next, min, max);
+        if (next == *number)
+            return false;
+        *number = next;
+        ImGui::MarkItemEdited(id);
+        return true;
+    };
+    switch (type) {
+    case ImGuiDataType_Float: return apply(static_cast<float *>(data));
+    case ImGuiDataType_S32: return apply(static_cast<int *>(data));
+    case ImGuiDataType_S64: return apply(static_cast<int64_t *>(data));
+    default: IM_ASSERT(false); return false;
     }
-    return false;
+}
+
+bool DrawLiveDragFloat(const char *label, float *value, float speed, float min = 0.0f, float max = 0.0f,
+                       const char *format = "%.3f", ImGuiSliderFlags flags = ImGuiSliderFlags_None)
+{
+    return DrawNumericDrag(label, ImGuiDataType_Float, value, speed, &min, &max, format, flags);
 }
 
 bool DrawInspectorSliderScalar(const char *id, ImGuiDataType dataType, void *data, const void *minimum,
@@ -437,7 +472,7 @@ void InxGUIContext::DrawRangedScalar(const char *baseId, ImGuiDataType type, voi
             DrawLiveDragFloat("##input", static_cast<float *>(value), speed, *static_cast<const float *>(min),
                               *static_cast<const float *>(max), format ? format : "%.3f", ImGuiSliderFlags_AlwaysClamp);
         else
-            ImGui::DragScalar("##input", type, value, speed, min, max, format, ImGuiSliderFlags_AlwaysClamp);
+            DrawNumericDrag("##input", type, value, speed, min, max, format, ImGuiSliderFlags_AlwaysClamp);
     }
     if (!ImGui::TempInputIsActive(inputId))
         HandleDragCapture();
@@ -716,7 +751,7 @@ bool InxGUIContext::DragInt(const std::string &label, int *value, float speed, i
     bool changed = false;
     {
         MonoValueFontScope mono(label.c_str());
-        changed = ImGui::DragInt(label.c_str(), value, speed, min, max, fmt, flags);
+        changed = DrawNumericDrag(label.c_str(), ImGuiDataType_S32, value, speed, &min, &max, fmt, flags);
     }
     if (InxGUISemantics::IsCaptureEnabled())
         RecordSemanticItem("drag_int", label, true, "", std::nullopt, static_cast<double>(*value));
@@ -1756,7 +1791,7 @@ std::vector<PropertyChange> InxGUIContext::RenderPropertyBatch(const std::vector
                     CompensateWarp();
                     const ImGuiSliderFlags flags = d.hasRange ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
                     MonoValueFontScope mono(d.widgetId.c_str());
-                    ImGui::DragScalar(d.widgetId.c_str(), ImGuiDataType_S64, &val, d.speed,
+                    DrawNumericDrag(d.widgetId.c_str(), ImGuiDataType_S64, &val, d.speed,
                                       d.hasRange ? &d.intRangeMin : nullptr, d.hasRange ? &d.intRangeMax : nullptr,
                                       nullptr, flags);
                     HandleDragCapture();
